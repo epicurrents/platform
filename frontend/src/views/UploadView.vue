@@ -3,7 +3,7 @@ import { reactive, ref, computed, shallowRef, onMounted, onUnmounted, watch } fr
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { t } from '#i18n'
 import { useRecordingsStore } from '#stores/recordings'
-import { checkChannels, listChannelMaps, listUploadExtensions } from '#api/recordings'
+import { checkChannels, getUploadPolicy, listChannelMaps, listUploadExtensions } from '#api/recordings'
 import { firstFiles, readChannelLabels } from '#lib/channelLabels'
 import { pairHypnograms, type HypnogramPairing } from '#lib/hypnogramPairing'
 import { showToast } from '#lib/toast'
@@ -84,6 +84,8 @@ const hypnogramInputRef = ref<HTMLInputElement | null>(null)
 
 // The channel maps this deployment offers. The picker is not shown without one.
 const channelMaps = ref<string[]>([])
+/** False where the deployment accepts only files prepared in the viewer, which this page cannot produce. */
+const directUpload = ref(true)
 
 // Scored stages chosen by hand for a lone study. A batch pairs its own, below.
 const hypnogram = shallowRef<File | null>(null)
@@ -485,6 +487,12 @@ onBeforeRouteLeave(() => {
 onMounted(async () => {
     window.addEventListener('beforeunload', onBeforeUnload)
     try {
+        directUpload.value = (await getUploadPolicy()).direct_upload
+    } catch {
+        // The endpoint refuses an unprepared file whatever this page shows.
+        directUpload.value = true
+    }
+    try {
         channelMaps.value = await listChannelMaps()
     } catch {
         // Uploading works without one, and the shipped rules still apply.
@@ -568,7 +576,21 @@ function phaseIconClass (phase: string | undefined) {
             <!-- ----------------------------------------------------------------
                  Stage: select — drop zone fills the available content space.
                  ---------------------------------------------------------------- -->
-            <template v-if="stage === 'select'">
+            <wa-callout v-if="!directUpload" variant="neutral">
+                <wa-icon name="circle-info" slot="icon"></wa-icon>
+                <p>
+                    {{ t(
+                        'This deployment accepts only recordings prepared in the viewer. Open the recording in the ' +
+                        'viewer and upload it from there.',
+                        SCOPE,
+                    ) }}
+                </p>
+                <wa-button variant="brand" @click="router.push({ name: 'viewer' })">
+                    {{ t('Open the viewer', SCOPE) }}
+                </wa-button>
+            </wa-callout>
+
+            <template v-else-if="stage === 'select'">
                 <div
                     class="drop-zone"
                     :class="{ 'drop-zone--over': isDragOver }"

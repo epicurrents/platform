@@ -230,6 +230,28 @@ class RecordingUploadOut(Schema):
     warnings: list[NameWarningOut] = []
 
 
+class UploadViolationOut(Schema):
+    """One reason an upload was refused with the direct route closed."""
+
+    code: str
+    message: str
+
+
+class UploadRejectedOut(Schema):
+    """The answer to an upload the closed direct route refuses. Nothing was written."""
+
+    accepted: bool = False
+    violations: list[UploadViolationOut]
+
+
+class UploadPolicyOut(Schema):
+    """What the upload endpoint takes on this deployment."""
+
+    direct_upload: bool
+    # The extensions a file may have: with the direct route closed, the prepared formats only.
+    extensions: list[str]
+
+
 class TrashedCollectionRef(Schema):
     """The trashed collection a root-surfaced recording will return to on restore."""
 
@@ -1531,7 +1553,26 @@ def _read_upload_hypnogram(file, hypnogram, extension: str, modality: str) -> li
         raise HttpError(400, str(exc))
 
 
-@api.post("/upload", response={202: RecordingUploadOut})
+@api.get("/upload-policy", response=UploadPolicyOut)
+def get_upload_policy(request):
+    """Whether the direct upload route is open to the caller, and the extensions their upload may have, for the
+    upload page."""
+    from recordings.direct_upload import direct_upload_allowed, prepared_extensions
+    from recordings.pipelines import converter_extensions
+
+    user = _require_auth(request)
+    # The caller's own case: an account with an allowance sees the open route on a deployment that closes it.
+    direct = direct_upload_allowed(user)
+    extensions = (
+        sorted({*_EDF_EXTENSIONS, *converter_extensions(available_only=True)})
+        if direct
+        else list(prepared_extensions())
+    )
+    log_activity(verb="recordings.upload_policy.read", metadata={"direct_upload": direct})
+    return {"direct_upload": direct, "extensions": extensions}
+
+
+@api.post("/upload", response={202: RecordingUploadOut, 422: UploadRejectedOut})
 def upload_recording(
     request,
     file: UploadedFile = File(...),
@@ -1565,9 +1606,36 @@ def upload_recording(
     DOI or URL of the published dataset the data was taken from, refused with
     400 when it is neither. ``hypnogram`` is a file of scored stages for a
     study declared ``psg``, which joins it as coded events and is not kept.
+
+    With ``RECORDINGS_DIRECT_UPLOAD`` off the endpoint takes only a file the viewer prepared, and answers anything
+    else with 422 and every violation before it is staged, a file whose header fails before a byte of it is written.
+    An account a project's allowance names keeps the direct route (``recordings.direct_upload``).
     """
 
     user = _require_auth(request)
+    from recordings.direct_upload import direct_upload_enabled, held_to_prepared_files, upload_violations
+
+    # True for an account a registered allowance lets through a closed route, which the audit row then says.
+    under_allowance = not direct_upload_enabled() and not held_to_prepared_files(request, user)
+    if held_to_prepared_files(request, user):
+        violations = upload_violations(
+            request,
+            file,
+            hypnogram_given=hypnogram is not None,
+            channel_map=channel_map,
+            preserve_annotations=preserve_annotations,
+        )
+        if violations:
+            rows = [{"code": v.code, "message": v.message} for v in violations]
+            # No target: nothing was created, and a message may quote the file, so only the codes are kept.
+            log_activity(
+                verb="recordings.upload.reject",
+                metadata={
+                    "violation_count": len(rows),
+                    "violation_codes": sorted({row["code"] for row in rows}),
+                },
+            )
+            return 422, {"accepted": False, "violations": rows}
     user_assignments = _parse_target_access_list(user_access, "user_access")
     group_assignments = _parse_target_access_list(group_access, "group_access")
     try:
@@ -1782,6 +1850,8 @@ def upload_recording(
                 "granted_share_token": bool(normalized_share_token),
                 # The file is not kept, so this is the record that one was given.
                 "hypnogram_given": hypnogram is not None,
+                # An upload the closed direct route let through for an account with an allowance.
+                **({"direct_upload_allowance": True} if under_allowance else {}),
             },
         )
 
@@ -1953,12 +2023,17 @@ def list_upload_extensions(request):
 
     A converter registered but not installed is left out, since every file of its format would fail at processing.
     Each carries the modality its converter declares, so the upload page can say when a selection is declared as
-    something else.
+    something else. A caller the direct upload route is closed to gets the prepared formats only, as
+    ``/upload-policy`` answers, since a file needing conversion is refused from them.
     """
+    from recordings.direct_upload import direct_upload_allowed, prepared_extensions
     from recordings.pipelines import converter_extensions, converter_modality
 
-    _require_auth(request)
-    extensions = sorted(_EDF_EXTENSIONS | converter_extensions(available_only=True))
+    user = _require_auth(request)
+    if direct_upload_allowed(user):
+        extensions = sorted(_EDF_EXTENSIONS | converter_extensions(available_only=True))
+    else:
+        extensions = list(prepared_extensions())
     log_activity(verb="recordings.upload_extension.list", metadata={"returned_count": len(extensions)})
     return [{"extension": extension, "modality": converter_modality(extension)} for extension in extensions]
 

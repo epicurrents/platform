@@ -94,6 +94,11 @@ MIDDLEWARE = [
     # middleware so the 413 leaves an Activity row; nothing above reads the body.
     # See recordings/upload_handlers.py.
     "recordings.upload_handlers.SubmissionUploadMiddleware",
+    # With RECORDINGS_DIRECT_UPLOAD off, checks an upload's header as the body
+    # arrives and writes nothing of a file whose header fails. Reads request.user,
+    # so it stays below AuthenticationMiddleware; otherwise placed as the handler
+    # above is, for the same reasons. See recordings/direct_upload.py.
+    "recordings.direct_upload.PreparedUploadMiddleware",
     # Sets COOP/COEP/CORP when ENABLE_CROSS_ORIGIN_ISOLATION is true so the
     # browser flips on crossOriginIsolated and SharedArrayBuffer becomes
     # available. No-op when the setting is false. Single platform-wide source
@@ -385,6 +390,17 @@ RECORDINGS_DISCARD_EMBEDDED_ANNOTATIONS = env_bool("RECORDINGS_DISCARD_EMBEDDED_
 # discard setting above governs the rows and not the file, so a deployment that
 # wants neither sets both.
 RECORDINGS_ALLOW_PRESERVE_ANNOTATIONS = env_bool("RECORDINGS_ALLOW_PRESERVE_ANNOTATIONS", default=True)
+
+# The direct upload route: the upload endpoint taking any file the platform can
+# ingest and preparing it itself. On by default, since every existing deployment
+# relies on it. Off, the endpoint accepts only a file the viewer prepared (an EDF
+# or BDF whose identification fields are already blank and which carries no
+# annotation channel, alone or as the viewer's export container) and refuses
+# everything else, a format needing a converter and a channel map included,
+# before it is staged; a file whose header fails is never written at all. The
+# operator's import_recordings, a project's own upload routes and the accounts
+# a project's allowance names are outside it. See recordings/direct_upload.py.
+RECORDINGS_DIRECT_UPLOAD = env_bool("RECORDINGS_DIRECT_UPLOAD", default=True)
 
 # Whether to keep each channel's ORIGINAL name, transducer and filter strings and
 # its original position, alongside the cleaned values. The cleaned values are

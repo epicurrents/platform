@@ -532,7 +532,8 @@ Mounted at `/recordings/api/v1/`. Full request/response detail in [api/v1/ninja.
 | `PATCH` | `/{hash}` | Update mutable metadata (`display_name`, `modality`, `public_source`). `original_name` is immutable — sending it is silently ignored. A changed `modality` must be one [the platform knows](#modality), and `psg` must pass the continuity check; either refusal is 400 and nothing is written. Returns `warnings` for a label that looks like an identifier; the rename happens either way. A `public_source` that is neither a DOI nor a plain URL is 400 and nothing is written; an accepted one is checked by `name_warnings` too. |
 | `POST` | `/channel-check` | How many of a file's channels would be stored unnamed under a declared modality, asked before upload. See [Registered channel names](#registered-channel-names). |
 | `GET` | `/channel-maps` | Keys of the [channel maps](#channel-maps) an upload may name. |
-| `GET` | `/upload-extensions` | The extensions an upload is accepted with, as `{extension, modality}` rows: `.edf`, `.bdf` and each extension whose [converter](#format-converters) is installed, with the modality a command spec declares or `null`. The upload page filters a selection by it and flags one declared as another modality. |
+| `GET` | `/upload-extensions` | The extensions an upload is accepted with, as `{extension, modality}` rows: `.edf`, `.bdf` and each extension whose [converter](#format-converters) is installed, with the modality a command spec declares or `null`. The upload page filters a selection by it and flags one declared as another modality. A caller the [direct upload route](#api) is closed to gets `.edf` and `.bdf` only. |
+| `GET` | `/upload-policy` | Whether the direct upload route is open to the caller, and the extensions their upload may have. See [The direct upload route](#api). |
 | `POST` | `/set-mains` | Batch-set (or clear, with `null`) `power_line_frequency` across a list of recording hashes. Skips invalid hashes and recordings the caller cannot write; returns `{updated, skipped}`. |
 | `DELETE` | `/{hash}` | Soft-delete (sets `deleted_at`). |
 | `GET` | `/{hash}/access/` | List the access rights granted on a recording. See [Access management](#access-management). |
@@ -573,6 +574,22 @@ The upload endpoint accepts these multipart fields beyond `file`:
 | `display_name` | Optional grantee-visible label. When omitted, the field is left null and responses fall back to the `stored_name` hash prefix. The original filename is never used as the display name unless the author explicitly passes it here (or via a later PATCH). |
 
 The endpoint wraps the `Recording` row, the `AccessRight` rows, and the `process_recording` dispatch in a single `transaction.atomic()` block — the Celery worker never sees a row that wasn't committed.
+
+### The direct upload route
+
+By default the endpoint takes any file ingest can read and prepares it on the platform: the bytes as sent are staged, then de-identified, converted or renamed. `RECORDINGS_DIRECT_UPLOAD=False` closes that route. The endpoint then accepts only a file the viewer prepared and answers anything else with 422 and every violation, as `{"accepted": false, "violations": [{code, message}]}`, before it is staged ([recordings/direct_upload.py](direct_upload.py)).
+
+A prepared file is an EDF or BDF with at least one signal that passes the [submission gate's](#submissions) header checks under a profile with no values: identification fields as the de-identifier writes them, no annotation channel, a blank transducer, a unit the platform reads, prefiltering in the de-identifier's `HP: LP: N:` form, blank per-signal reserved fields, one-second records, a length matching the header. `validate_file` is called for it, so a header check added to the gate closes this route too. Three checks are this route's own: the fixed header's reserved field holds a format marker or the container marker and nothing else; every channel label is one the platform resolves whole to a stored name, or `MISC_<n>`, where a pool's profile pins the channel set instead; and a container's footer has the length its marker states and parses as the viewer's sidecar. A format that needs a converter, `channel_map`, `hypnogram` and `preserve_annotations` are refused, each being work on bytes nobody prepared.
+
+**What is written when.** The header check runs while the body arrives. `PreparedUploadMiddleware` installs `PreparedUploadHandler` as the only upload handler on the route: the header is held in memory, and the part goes to a temporary file only after it passes, so a file whose header fails is written nowhere. A file whose header passes and whose length or footer does not is refused before staging, and its temporary file goes with the request. The view runs the same checks when the request carries no verdict from the handler; Django's own handlers may by then have written a temporary file. A refusal audits as `recordings.upload.reject` with the violation codes and no target; a message can quote the file and is not kept.
+
+**What the checks do not read.** No header field is left that takes free text. A label that resolves may still be spelled the source's way (`EEG Fp1-A1` for `Fp1`), which ingest rewrites. Sample bytes are not inspected. The labels a user types get the [text hygiene](../epicurrents/text_hygiene.py) warning, and a container's events are read by ingest under the [ingest privacy overrides](#ingest-privacy-overrides). A project's own upload routes and `import_recordings`, which runs on the host with files the operator already holds, are outside the switch.
+
+**Allowances.** A project lets named accounts keep the direct route with `register_direct_upload_allowance(predicate)` from its `AppConfig.ready()`. With none registered nobody has it, superusers included; a predicate that raises allows nobody. An upload made under one carries `direct_upload_allowance` in its `recordings.upload` row. A request the handler judged is held to its verdict whatever the caller may do.
+
+**Further formats.** `register_prepared_check(extension, check, header_length=..., first_bytes=..., check_tail=...)` declares a stored format: how long its header is, what the header must say, and optionally what lies past it. The handler and the view both go through the registration.
+
+`GET /upload-policy` answers for the caller, and the upload page shows a notice in place of its file picker to an account without the route.
 
 ### Serving and the middleware pipeline
 
@@ -835,6 +852,7 @@ What happens at ingest, in order:
 | `RECORDINGS_DISCARD_EMBEDDED_ANNOTATIONS` | `False` | Write no raw record and no placeholder for events that arrived inside the file. Translated events and gap records are unaffected. |
 | `RECORDINGS_DISCARD_SOURCE_CHANNEL_METADATA` | `False` | Store no `SignalInfo.source_*` values — the pre-cleaning channel originals. The cleaned values are unaffected. |
 | `RECORDINGS_ALLOW_PRESERVE_ANNOTATIONS` | `True` | When false, a caller may not ask for annotation text to be kept in the stored file. `RECORDINGS_DISCARD_EMBEDDED_ANNOTATIONS` governs rows and not the file, so a deployment that wants neither sets both. |
+| `RECORDINGS_DIRECT_UPLOAD` | `True` | When false, `POST /upload` accepts only a file the viewer prepared and refuses everything else before staging it; a project's allowance may name accounts that keep the route. See [The direct upload route](#api). |
 | `RECORDINGS_SUBMISSION_MAX_SIZE` | `64 * 1024 * 1024` (64 MiB) | Cap on a submitted file or sidecar, read into memory for the gate. Prepared excerpts, not whole recordings. See [Submissions](#submissions). |
 | `RECORDINGS_SUBMISSION_POOLING_DELAY_HOURS` | `24` | How long an accepted submission waits in the spool before the hourly pooled run may take it. |
 | `RECORDINGS_SUBMISSION_SPOOL_PATH` | `<staging>/submissions` | Where accepted submissions wait. |
@@ -896,7 +914,7 @@ The module is deliberately stdlib-only — no pytest, no Django — so it is imp
 pytest recordings/tests/
 ```
 
-The pipeline / converter test surface lives in `recordings/tests/test_pipelines.py`. Upload and serve endpoint tests are in `recordings/tests/test_api.py`. Format-specific EDF processing has its own suite in `recordings/tests/test_edf_processor.py`. Shared fixture builders live in [recordings/testing.py](testing.py), not in the test modules.
+The pipeline / converter test surface lives in `recordings/tests/test_pipelines.py`. The closed direct upload route is covered in [test_direct_upload.py](tests/test_direct_upload.py). Upload and serve endpoint tests are in `recordings/tests/test_api.py`. Format-specific EDF processing has its own suite in `recordings/tests/test_edf_processor.py`. Shared fixture builders live in [recordings/testing.py](testing.py), not in the test modules.
 
 ## Gotchas
 

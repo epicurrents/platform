@@ -8,6 +8,14 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Changed
+
+- **The submission gate refuses text in a signal's transducer, unit and prefiltering fields.** `recordings.submissions.validate_file` now requires a blank transducer, a unit the platform reads and prefiltering in the de-identifier's `HP: LP: N:` form, on the pool submission route and on every project route that calls it. The viewer's de-identified export writes them that way from the edf-reader build shipped with this version; a file prepared by an older build that carried the source's transducer string is refused, so the platform and the viewer bundle are deployed together.
+
+### Added
+
+- **The direct upload route can be closed.** `RECORDINGS_DIRECT_UPLOAD=False` makes `POST /recordings/api/v1/upload` accept only an EDF or BDF the viewer prepared, alone or as its export container, and answer anything else with 422 and a list of violations before it is staged; a converter format, `channel_map`, `hypnogram` and `preserve_annotations` are refused. On by default, so nothing changes for a deployment that does not set it. A project keeps the route for named accounts with `recordings.direct_upload.register_direct_upload_allowance`, and declares a further stored format with `register_prepared_check`. `GET /upload-policy` tells a client which case the caller is in. [recordings/README.md → API](recordings/README.md#api).
+
 ## [0.3.0] — 2026-12-09
 
 Every project and plugin moves its pin to `>=0.3,<0.4` after checking the points below that reach it: the change-log and annotation lists answer a page with a cursor, `attached_read_candidate_ids` answers with a queryset where it answered a set, `RECORDING_CONVERTERS` and `RECORDING_CHANNEL_RULES` extend the earlier layers rather than replacing them, a recording's modality can no longer change to or from `seeg`, and `manage.py check` warns of a read-permission extension registered without `candidate_ids` or `batch`.

@@ -36,6 +36,14 @@ class TestUploadExtensions:
             {"extension": ".wav", "modality": "emg"},
         ]
 
+    @override_settings(RECORDING_CONVERTERS={}, RECORDINGS_DIRECT_UPLOAD=False)
+    def test_a_closed_direct_route_lists_the_prepared_formats_only(self, auth_client):
+        client, _ = auth_client
+        assert client.get(URL).json() == [
+            {"extension": ".bdf", "modality": None},
+            {"extension": ".edf", "modality": None},
+        ]
+
     def test_the_list_is_not_public(self, client):
         assert client.get(URL).status_code == 401
 
