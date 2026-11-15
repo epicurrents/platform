@@ -1557,8 +1557,8 @@ def _template_profile() -> IngestProfile:
 def _template_excerpt(profile: IngestProfile) -> bytes:
     """A file prepared against *profile*: its channels labelled as the profile lists them, ten one-second records.
 
-    The transducer and prefiltering strings are written as the source gave them, as the viewer's exporter does, and
-    the gate does not read them, so the ingest pass has the signal block to rewrite.
+    The transducer is blank and the prefiltering in the de-identifier's form, as the viewer's de-identified export
+    writes them and the gate requires.
     """
     signals = [
         {
@@ -1567,7 +1567,7 @@ def _template_excerpt(profile: IngestProfile) -> bytes:
             "phys_min": -3276.8,
             "phys_max": 3276.7,
             "sample_count": 200,
-            "transducer": "AgAgCl cup electrode",
+            "transducer": "",
             "prefiltering": "HP:0.53Hz LP:70Hz N:50Hz",
         }
         for channel in profile.channels
@@ -1644,8 +1644,8 @@ class TestUploadAgainstProfile:
 
         stored = Path(recording.file_path).read_bytes()
         header_record = 256 * (1 + len(profile.channels))
-        # The pass rewrote the signal block, so the check below is of its output rather than of the upload.
-        assert stored[256:header_record] != data[256:header_record]
+        # A prepared file's signal block is already what the pass writes, so the pass leaves it as it was sent.
+        assert stored[256:header_record] == data[256:header_record]
         assert validate_upload(profile, stored) == []
         assert validate_file(profile, stored) == []
         labels = [s.label.strip() for s in parse_signal_infos(stored, parse_edf_header(stored))]
@@ -1762,3 +1762,57 @@ class TestSubjectFields:
         assert row.status == SubmissionFile.Status.FAILED
         assert Recording.objects.count() == 0
         assert DatasetItemSubject.objects.count() == 0
+
+
+class TestSignalFieldText:
+    """``validate_file``: the per-signal fields that would otherwise carry whatever the source wrote."""
+
+    @staticmethod
+    def _with(**fields) -> bytes:
+        return _edf(signals=[{**SIGNALS[0], **fields}, SIGNALS[1]])
+
+    def test_the_fixture_passes_untouched(self):
+        assert validate_file(_profile(), _edf()) == []
+
+    @pytest.mark.parametrize("transducer", ["AgAgCl cup electrode", "Dr Smith lab 3, pt Jane Doe", "x"])
+    def test_a_transducer_must_be_blank(self, transducer):
+        assert _codes(validate_file(_profile(), self._with(transducer=transducer))) == {"transducer"}
+
+    @pytest.mark.parametrize(
+        "prefiltering",
+        ["Patient: Jane Doe, born 1970", "HP:0.5Hz LP:70Hz Jane", "LP:70Hz HP:0.5Hz", "HP:0.5 Hz", "HP:Hz", "N:50"],
+    )
+    def test_prefiltering_takes_the_de_identifiers_form_only(self, prefiltering):
+        assert _codes(validate_file(_profile(), self._with(prefiltering=prefiltering))) == {"prefiltering"}
+
+    @pytest.mark.parametrize("prefiltering", ["", "HP:0.53Hz", "LP:70Hz", "N:50Hz", "HP:0.53Hz LP:70Hz N:50Hz"])
+    def test_the_de_identifiers_form_passes(self, prefiltering):
+        assert validate_file(_profile(), self._with(prefiltering=prefiltering)) == []
+
+    @pytest.mark.parametrize("values", [(0.53, 70, 50), (0, 35, 0), (1e-05, 1e3, 60), (0.1, 0, 0)])
+    def test_what_the_de_identifier_writes_passes(self, values):
+        from recordings.processors.edf import format_prefiltering
+
+        assert validate_file(_profile(), self._with(prefiltering=format_prefiltering(*values))) == []
+
+    def test_a_unit_must_be_one_the_platform_reads(self):
+        profile = _profile(physical_unit=None)
+        assert _codes(validate_file(profile, self._with(unit="JaneDoe"))) == {"unit"}
+        assert validate_file(profile, self._with(unit="mV")) == []
+        assert validate_file(profile, self._with(unit="")) == []
+
+    def test_the_stored_file_of_the_ingest_pass_passes(self):
+        """What the de-identifier writes into the signal block is what the gate accepts."""
+        from recordings.processors.edf import deidentify_signal_infos, parse_edf_header, parse_signal_infos
+
+        data = _edf(signals=[{**s, "transducer": "AgAgCl", "prefiltering": "HP:0.5Hz LP:70Hz"} for s in SIGNALS])
+        header = parse_edf_header(data)
+        infos = parse_signal_infos(data, header)
+        deidentify_signal_infos(infos, modality="")
+        assert all(info.transducer_type == "" for info in infos)
+        rewritten = _edf(
+            signals=[
+                {**s, "transducer": i.transducer_type, "prefiltering": i.prefiltering} for s, i in zip(SIGNALS, infos)
+            ]
+        )
+        assert validate_file(_profile(), rewritten) == []

@@ -5,11 +5,11 @@ The gate is what keeps a pooled dataset's members indistinguishable by origin, a
 bytes that might identify someone from being written anywhere. Every check in
 :func:`validate_file` and :func:`validate_sidecar` is a fingerprint or an identifier the profile
 promised is absent: blanked identification fields as the de-identifier writes them, no
-annotation channel, the channel set and order, the rate, ranges, length, the forbidden sidecar
-keys, the declared hash, the embargo attestation and the subject field values against the pool's
-schema. Dropping one, or letting a failing check repair the file instead of
-refusing it, admits the site's or the vendor's signature into the pool with every locally
-written test still green. The accept path is the other half: :func:`accept_submission` runs the
+annotation channel, no text in a signal's transducer, unit or prefiltering field, the channel set and
+order, the rate, ranges, length, the forbidden sidecar keys, the declared hash, the embargo attestation
+and the subject field values against the pool's schema. Dropping one, or letting a failing check repair
+the file instead of refusing it, admits the site's or the vendor's signature into the pool with every
+locally written test still green. The accept path is the other half: :func:`accept_submission` runs the
 gate before any write, so a refused submission writes no row and no file, and a file the server
 already holds reaches the spool only through :func:`spool_held_file`'s re-dither. Contract tests are
 in ``recordings/tests/test_submissions.py`` (``TestGate`` pins each check, including the blank
@@ -49,6 +49,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -107,6 +108,11 @@ SUBJECT_FIELDS_KEY = "subject_fields"
 SIDECAR_MAX_DEPTH = 32
 
 _FLOAT_TOLERANCE = 1e-6
+
+# The prefiltering field as ``recordings.processors.edf.format_prefiltering`` writes it: up to three filters in
+# a fixed order, each a number and nothing else. The field is 80 bytes of the source's own wording otherwise.
+_FILTER_VALUE = r"\d+(?:\.\d+)?(?:e[+-]?\d+)?"
+_PREFILTERING = re.compile(rf"^(?:HP:{_FILTER_VALUE}Hz)?(?: ?LP:{_FILTER_VALUE}Hz)?(?: ?N:{_FILTER_VALUE}Hz)?$")
 
 
 @dataclass(frozen=True)
@@ -415,6 +421,26 @@ def validate_file(profile: IngestProfile, data: bytes) -> list[Violation]:
 
     if any(s.is_annotation_channel for s in signals):
         violations.append(Violation("annotations", "The file carries an annotation channel; export without TALs."))
+
+    # The three per-signal fields that hold whatever the source wrote, raw for the reason the identification
+    # fields are. The de-identifier blanks the transducer and rewrites the prefiltering from its parsed values,
+    # so a prepared file carries a blank and that form; a unit is one of the spellings the platform reads.
+    from recordings.processors.units import GENERIC_UNIT, canonical_unit
+
+    transducers = 256 + ns * 16
+    units = transducers + ns * 80
+    prefilterings = units + ns * (8 * 5)
+    for index in range(ns):
+        if signals[index].is_annotation_channel:
+            continue
+        where = f"channel {index + 1}"
+        if _read(data, transducers + index * 80, 80):
+            violations.append(Violation("transducer", f"{where}: the transducer field is not blank."))
+        unit = _read(data, units + index * 8, 8)
+        if unit and unit != GENERIC_UNIT and canonical_unit(unit) == GENERIC_UNIT:
+            violations.append(Violation("unit", f"{where}: the unit is not one the platform reads."))
+        if not _PREFILTERING.match(_read(data, prefilterings + index * 80, 80)):
+            violations.append(Violation("prefiltering", f"{where}: the prefiltering field is not in the HP/LP/N form."))
 
     # One-second records, whatever the profile says. The ingest normalises every other split it can, and
     # the ones it cannot are the odd splits a particular writer chose, so an unusual record duration

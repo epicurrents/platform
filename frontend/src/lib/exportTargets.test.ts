@@ -109,6 +109,27 @@ describe('createUploadTarget', () => {
         const result = await createUploadTarget().submit({ data: bytes, sidecar: null })
         expect(result).toEqual({ message: 'Quota exceeded.', success: false })
     })
+
+    it('reports the violations of an upload a closed direct route refused, once per code', async () => {
+        mockUpload.mockRejectedValue({
+            response: {
+                data: {
+                    accepted: false,
+                    violations: [
+                        { code: 'annotations', message: 'The file carries an annotation channel; export without TALs.' },
+                        { code: 'annotations', message: 'again' },
+                        { code: 'header_reserved', message: 'The reserved field holds something else.' },
+                    ],
+                },
+                status: 422,
+            },
+        })
+        const result = await createUploadTarget().submit({ data: bytes, sidecar: null })
+        expect(result.success).toBe(false)
+        expect(result.message).toContain('export it without annotations')
+        expect(result.message).toContain('The reserved field holds something else.')
+        expect(result.message.match(/annotation channel/g)).toHaveLength(1)
+    })
 })
 
 describe('createSubmissionTarget', () => {

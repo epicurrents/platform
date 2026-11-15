@@ -104,6 +104,16 @@ export function violationText(violation: SubmissionViolation): string {
     }
 }
 
+/**
+ * The violations of an upload refused by a deployment that accepts only prepared files, or null for any other failure.
+ * @param error - What the upload request rejected with.
+ */
+function refusedUploadViolations(error: unknown): SubmissionViolation[] | null {
+    const response = (error as { response?: { data?: { violations?: unknown }; status?: number } })?.response
+    const violations = response?.data?.violations
+    return response?.status === 422 && Array.isArray(violations) ? (violations as SubmissionViolation[]) : null
+}
+
 /** Hex SHA-256 of `data`. */
 async function sha256Hex(data: ArrayBuffer): Promise<string> {
     const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data))
@@ -194,6 +204,15 @@ export function createUploadTarget(label?: string): SignalExportTarget {
                     success: true,
                 }
             } catch (error) {
+                const violations = refusedUploadViolations(error)
+                if (violations) {
+                    return {
+                        message: t('Refused: {reasons}', SCOPE, {
+                            reasons: [...new Set(violations.map(violationText))].join(' '),
+                        }),
+                        success: false,
+                    }
+                }
                 return { message: errorDetail(error, t('The upload failed.', SCOPE)), success: false }
             }
         },

@@ -372,6 +372,20 @@ export async function listSubmissionPools(): Promise<SubmissionPool[]> {
     return response.data
 }
 
+/** What the upload endpoint takes on this deployment. */
+export type UploadPolicy = {
+    /** False where the deployment accepts only files prepared in the viewer. */
+    direct_upload: boolean
+    /** The extensions an uploaded file may have. */
+    extensions: string[]
+}
+
+/** Whether the direct upload route is open, and the extensions an upload may have. */
+export async function getUploadPolicy(): Promise<UploadPolicy> {
+    const response = await http.get<UploadPolicy>('/recordings/api/v1/upload-policy')
+    return response.data
+}
+
 /** The channel maps an upload may name, for a source whose labels the platform does not read by itself. */
 export async function listChannelMaps(): Promise<string[]> {
     const response = await http.get<string[]>('/recordings/api/v1/channel-maps')

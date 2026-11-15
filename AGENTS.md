@@ -287,6 +287,7 @@ The registry, with the feature each file upholds and the contract test that back
 - [recordings/tasks.py](recordings/tasks.py) — `purge_deleted_recordings`: recording purge after the retention window
 - [media/tasks.py](media/tasks.py) — `purge_deleted_media`: media purge after the retention window
 - [library/release.py](library/release.py): the release gate and member ordering
+- [recordings/direct_upload.py](recordings/direct_upload.py): the closed direct upload route
 - [recordings/submissions.py](recordings/submissions.py): the submission gate, where a refusal writes nothing
 - [library/reports.py](library/reports.py): the access and anonymity reports, which name nobody
 - [epicurrents/assessment.py](epicurrents/assessment.py): who sees a grant's assessment, and the assessment's currency
