@@ -58,9 +58,10 @@ publishes is the project's, through :func:`register_release_selector`. Without a
 publishes everything eligible. :func:`select_by_class_size` is the class-size condition a selector
 builds on: an eligible member is published once its equivalence class holds k recordings.
 :func:`approved_items` is the curator review: a member is published once enough dataset managers
-approved it, and :func:`veto_member` removes one a manager found identifying. The equivalence classes the anonymity report counts are the
-project's too, through :func:`register_equivalence_class`, joined with the subject fields the dataset displays to its
-readers; the reports themselves are in :mod:`library.reports`.
+approved it, and :func:`veto_member` removes one a manager found identifying. A project names what a
+run published through :func:`register_release_namer`. The equivalence classes the anonymity report
+counts are the project's too, through :func:`register_equivalence_class`, joined with the subject fields
+the dataset displays to its readers; the reports themselves are in :mod:`library.reports`.
 """
 
 from __future__ import annotations
@@ -810,6 +811,25 @@ def register_release_selector(selector: ReleaseSelector | None) -> None:
     _RELEASE_SELECTOR = selector
 
 
+ReleaseNamer = Callable[[DatasetRelease, list[DatasetItem]], None]
+
+_RELEASE_NAMER: ReleaseNamer | None = None
+
+
+def register_release_namer(namer: ReleaseNamer | None) -> None:
+    """Register the project's namer for released members, or clear it with ``None``.
+
+    The namer is called as ``namer(release, items)`` by :func:`run_release`, inside the run's
+    transaction and audited scope, once the members it published carry their release pointer. This
+    is where a project gives a member that nobody named a name of its own, so a reader sees
+    something other than a hash prefix; what a name may say is the project's to decide, and it
+    must not follow arrival order, since listings of members order by name. A dry run never calls
+    it. One namer per deployment, like the selector.
+    """
+    global _RELEASE_NAMER
+    _RELEASE_NAMER = namer
+
+
 EquivalenceClass = Callable[[Any], Hashable | None]
 
 _EQUIVALENCE_CLASS: EquivalenceClass | None = None
@@ -1098,7 +1118,8 @@ def run_release(
     Must be called inside an audited scope and a transaction: the dataset row and its unreleased
     items are locked first, so two runs cannot select the same members; the run row is created,
     each released item is saved with its release pointer and the pass version it carried, so the
-    audit signal records the change, and nothing else moves. Command-line values fill whichever
+    audit signal records the change, and nothing else moves but what the project's namer
+    (:func:`register_release_namer`) names. Command-line values fill whichever
     record fields the selector left blank, except the sign-off, which is the union of the
     selector's and the command line's: the curators who approved the members and anyone who
     signed the run off as a whole, one ``DatasetReleaseSignOff`` row per existing account. A run
@@ -1149,6 +1170,8 @@ def run_release(
         item.release = release
         item.released_deidentification_version = versions.get(str(item.object_id))
         item.save(update_fields=["release", "released_deidentification_version"])
+    if _RELEASE_NAMER is not None and decision.items:
+        _RELEASE_NAMER(release, list(decision.items))
     return release, eligible, decision.items
 
 

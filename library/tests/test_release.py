@@ -628,6 +628,35 @@ class TestClassSize:
 
 
 @pytest.mark.usefixtures("frozen_today")
+class TestReleaseNamer:
+    @pytest.fixture
+    def named(self):
+        from library.release import register_release_namer
+
+        calls = []
+        register_release_namer(lambda release, items: calls.append((release.pk, [item.pk for item in items])))
+        yield calls
+        register_release_namer(None)
+
+    def test_a_run_hands_the_namer_what_it_published(self, make_user, named):
+        author = make_user()
+        old = _recording(author, index=0, created_at=datetime(2026, 7, 5, tzinfo=UTC))
+        new = _recording(author, index=1, created_at=datetime(2026, 9, 5, tzinfo=UTC))
+        dataset, items = _gated_dataset(author, old, new)
+        call_command("release_dataset", dataset.object_hash, "--as-of", "2026-10-01", stdout=io.StringIO())
+        release = DatasetRelease.objects.get(dataset=dataset)
+        assert named == [(release.pk, [items[0].pk])]
+
+    def test_a_dry_run_and_an_empty_run_name_nothing(self, make_user, named):
+        author = make_user()
+        new = _recording(author, index=0, created_at=datetime(2026, 9, 5, tzinfo=UTC))
+        dataset, _items = _gated_dataset(author, new)
+        call_command("release_dataset", dataset.object_hash, "--as-of", "2026-10-01", "--dry-run", stdout=io.StringIO())
+        call_command("release_dataset", dataset.object_hash, "--as-of", "2026-10-01", stdout=io.StringIO())
+        assert DatasetRelease.objects.filter(dataset=dataset).count() == 1
+        assert named == []
+
+
 class TestReleaseCommand:
     def _run(self, *args):
         out = io.StringIO()
