@@ -14,6 +14,7 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ### Added
 
+- **A project can name what a release run publishes.** `library.release.register_release_namer(fn)` registers a function the run calls as `fn(release, items)` inside its transaction, once the published members carry their release; a dry run does not call it. [library/README.md → Release gating](library/README.md#release-gating).
 - **The direct upload route can be closed.** `RECORDINGS_DIRECT_UPLOAD=False` makes `POST /recordings/api/v1/upload` accept only an EDF or BDF the viewer prepared, alone or as its export container, and answer anything else with 422 and a list of violations before it is staged; a converter format, `channel_map`, `hypnogram` and `preserve_annotations` are refused. On by default, so nothing changes for a deployment that does not set it. A project keeps the route for named accounts with `recordings.direct_upload.register_direct_upload_allowance`, and declares a further stored format with `register_prepared_check`. `GET /upload-policy` tells a client which case the caller is in. [recordings/README.md → API](recordings/README.md#api).
 
 ## [0.3.0] — 2026-12-09
