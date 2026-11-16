@@ -417,6 +417,25 @@ All read in [epicurrents/settings/common.py](../epicurrents/settings/common.py);
 - **Provisioned users have no usable password.** They cannot use the password form or password reset; that is intended.
 - **Guest / B2B accounts are rejected by a non-empty allowlist.** Their UPN is mangled (`user_home.com#EXT#@tenant.onmicrosoft.com`) and yields no home domain.
 
+## Access review
+
+`manage.py access_review` gathers what a periodic review of access takes, for an operator to read beside the list of people who should have access ([access_review.py](access_review.py)):
+
+```bash
+docker compose run --rm web python manage.py access_review                    # the last quarter, to stdout
+docker compose run --rm web python manage.py access_review --days 30
+docker compose run --rm web python manage.py access_review --since 2026-08-01 --format json --output review.json
+```
+
+- **Accounts.** Every account, inactive ones included: tier, activation, the day it joined and last signed in, whether it holds a usable password, a confirmed second factor and an external login, its groups, its [affiliations](#affiliations), and the [project roles](#project-roles) its groups carry. An active account that never signed in is flagged `never_signed_in`, and one whose last sign-in is before the window `dormant`.
+- **Superuser and staff activity.** Per superuser and staff account, the requests and the writes the `Activity` trail holds for it over the window and the day of the last one, archived rows included.
+- **Account changes.** From `ObjectChangeLog` over the window: accounts created and deleted, and every change of `is_active`, `is_staff`, `is_superuser` or [group membership](#group-membership-and-the-audit-trail), with who made it. Other edits to an account are left out.
+- **Group changes.** Groups created, changed (renamed, or given or relieved of a role) and deleted over the window, from the account surface's `user.group.*` activity rows.
+
+The command reads only and decides nothing. The flags mark accounts worth a look, and an account without one is not thereby in order: whether a person still needs the access is the reviewer's to answer. The run is recorded as a `user.access_review` activity row with the window and the counts, so the trail shows that a review was produced and when, and names nobody. The output names accounts and is personal data wherever it is written.
+
+A change made outside the account surface and outside an audited scope, in a Django shell say, is in neither trail and so not in the change sections; the accounts section still shows the resulting state. A membership change says that the membership changed and by whom, not which groups: the trail holds a digest of the result.
+
 ## Subject access export (GDPR Art. 15)
 
 The mirror of [account erasure](#account-erasure-gdpr-art-17): erasure answers "remove what you hold about me", this answers "show me". Both are operator-mediated, and for the same reason — establishing that a requester is the subject is not a software problem, and an endpoint handing a complete personal-data dossier to whoever holds a session is a worse answer than a person doing it on request.
