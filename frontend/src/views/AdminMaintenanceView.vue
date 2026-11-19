@@ -138,7 +138,11 @@ const workerSlotFree = computed(() => {
     }
     return active.every(job => job.executor === 'host' && job.state === 'awaiting_verification')
 })
-const applicablePackages = computed(() => packages.value.filter(pkg => pkg.applicable))
+const applicablePackages = computed(() => packages.value.filter(pkg => pkg.applicable && !pkg.needs_other_superuser))
+/** Whether the only packages that could be applied are ones the caller uploaded and so may not apply. */
+const onlyOwnUploads = computed(() => {
+    return !applicablePackages.value.length && packages.value.some(pkg => pkg.applicable && pkg.needs_other_superuser)
+})
 /** The section shows once the host tier is on, and stays for the history once anything was uploaded. */
 const showPackages = computed(() => hostTier.value || packages.value.length > 0)
 /** The snapshots the agent reports; the section shows once an agent has reported and the host tier is on. */
@@ -424,7 +428,7 @@ function onConfigurationRequested (job: MaintenanceJob) {
 }
 
 function canApply (pkg: MaintenancePackage) {
-    return pkg.applicable && canRunHost(updateOperation.value)
+    return pkg.applicable && !pkg.needs_other_superuser && canRunHost(updateOperation.value)
 }
 
 /** An unverified or invalid package can never be applied, so it gets no Apply button at all. */
@@ -740,6 +744,9 @@ onBeforeUnmount(() => {
                                 <span v-if="packageStateHint(pkg.state)" class="operation-description">
                                     {{ packageStateHint(pkg.state) }}
                                 </span>
+                                <span v-if="pkg.applicable && pkg.needs_other_superuser" class="operation-description">
+                                    {{ t('You uploaded this package. Another superuser applies it.', SCOPE) }}
+                                </span>
                                 <div class="row-badges">
                                     <wa-badge appearance="outlined" :variant="packageStateVariant(pkg)">
                                         {{ packageStateLabel(pkg.state, pkg.applicable) }}
@@ -879,6 +886,9 @@ onBeforeUnmount(() => {
                             {{ t('Version {version} ({hash})', SCOPE, { version: pkg.version, hash: shortHash(pkg.sha256) }) }}
                         </wa-option>
                     </wa-select>
+                    <wa-callout v-else-if="onlyOwnUploads" variant="warning">
+                        {{ t('You uploaded the package that could be applied. Another superuser applies it.', SCOPE) }}
+                    </wa-callout>
                     <wa-callout v-else variant="warning">
                         {{ t('No uploaded package is newer than the installed version. Upload one first.', SCOPE) }}
                     </wa-callout>

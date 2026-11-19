@@ -758,6 +758,10 @@ REMOTE_UPDATE_VERIFY_WINDOW_MINUTES = min(
 # Largest package the upload endpoint accepts, in bytes; also declared to the
 # proxy's body limit guard.
 REMOTE_UPDATE_MAX_PACKAGE_SIZE = config("REMOTE_UPDATE_MAX_PACKAGE_SIZE", default=1024 * 1024 * 1024, cast=int)
+# Whether an update takes two superusers: the one who uploaded a package may not be the one who asks for it to be
+# applied. Holds only while another active superuser exists, since a deployment that keeps a single superuser to
+# keep the number of people with that access down must still be able to update.
+REMOTE_UPDATE_SECOND_SUPERUSER = env_bool("REMOTE_UPDATE_SECOND_SUPERUSER", default=False)
 # Uploaded packages kept beside the one applied; older ones are pruned.
 REMOTE_UPDATE_KEEP_PACKAGES = config("REMOTE_UPDATE_KEEP_PACKAGES", default=2, cast=int)
 # The release public key the upload endpoint verifies a package's manifest

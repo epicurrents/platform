@@ -88,6 +88,9 @@ SHELL_ONLY = {
     "EPICURRENTS_NONCOMMERCIAL_USE",
     "LIBRARY_PUBLIC_DATASET_LISTING",
     "EMAIL_DISABLED",
+    # A rule that an update takes two superusers, which one superuser could
+    # otherwise turn off from the tab.
+    "REMOTE_UPDATE_SECOND_SUPERUSER",
 }
 
 

@@ -191,7 +191,10 @@ are named here so that no application event takes either.
   the first two) counts failures toward the step-up lockout, which shares its
   failures with the login lockouts.
 - ``maintenance.job_requested`` — a superuser requested a maintenance
-  operation. Fields: ``job_id``, ``operation``, ``executor``, ``actor_id``.
+  operation. Fields: ``job_id``, ``operation``, ``executor``, ``actor_id``, and
+  ``sole_superuser`` (true, and present only then) when the deployment asks
+  for a second superuser to apply an update and the only superuser applied a
+  package they uploaded themselves.
 - ``maintenance.rollback_requested`` — a superuser asked for an update to be
   rolled back; ``reason`` carries the job's state at the time
   (``awaiting_verification`` or ``succeeded``). Fields: ``job_id``, ``actor_id``.

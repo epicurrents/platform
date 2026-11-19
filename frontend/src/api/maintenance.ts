@@ -213,6 +213,8 @@ export interface MaintenancePackage {
     state: PackageState
     /** Whether a `platform.update` request may name it now: available and newer than what runs. */
     applicable: boolean
+    /** The caller uploaded it and the deployment has another superuser apply an update. */
+    needs_other_superuser: boolean
 }
 
 /** What bounds a setting's value; the server and the host agent each check it again. */
