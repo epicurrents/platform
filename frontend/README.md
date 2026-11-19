@@ -117,6 +117,7 @@ The plugin contract in `src/projects/types.ts` supports:
 
 - `routes`: additional Vue Router records injected at startup.
 - `navLinks`: additional top-navigation links injected into `App.vue`.
+- `publicPage`: a component and a label for the deployment's public page at `/about`, which anyone can read without an account: who runs the deployment, who processes what, whom to contact. The platform owns the address, the frame ([src/views/PublicPageView.vue](src/views/PublicPageView.vue)) and the links that lead there, from the sign-in page, the user agreement and the user menu; the project owns what the page says. A project route without `requiresAuth` is public too, but nothing links to it for a visitor who is signed out, which is what this field adds. The component must not need a session or call the API. Without the field there is no route and no link ([src/router/publicPage.ts](src/router/publicPage.ts)).
 - `icons`: additional icon name → raw SVG entries for project-only views/nav.
 - `iconLibraries`: optional named icon libraries for variant icons (for
     example regular + solid with the same `name`).
@@ -229,6 +230,7 @@ A target reports its outcome as a message rather than throwing, and the gate's 4
 | `/datasets/:id/browse` | `DatasetBrowseView` | A dataset's recordings in the read-only browser, under its name, description and licence; the browser's own button opens what it matches in the viewer. Opened with `?token=` it needs no account and reads the dataset with that share token; it is the page a copied browse link and the public listing open |
 | `/public-datasets` | `PublicDatasetsView` | The deployment's [public listing](../library/README.md#public-listing), needing no account: each listed dataset with its published sources, a browse link and a viewer link through its token. Shows the listing as unavailable when the deployment does not serve it |
 | `/upload` | `UploadView` | Recording upload |
+| `/about` | `PublicPageView` | The project's public page, when it supplies one (`publicPage` on its plugin); public |
 | `/viewer` | `ViewerView` | Embedded signal viewer; [held light](#light-theme-on-viewer-routes) |
 | `/annotations/export` | `AnnotationExportView` | Annotation export (staff) |
 | `/settings/viewer` | `ViewerConfigView` | Viewer settings (staff) |

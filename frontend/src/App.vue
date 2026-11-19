@@ -13,6 +13,7 @@ import type { EpicurrentsGlobal } from '@epicurrents/core/dist/types'
 import { plugin } from '#projects/active'
 import { plugin as pluginsPlugin } from '#plugins/active'
 import type { ProjectNavLink } from '#projects/types'
+import { PUBLIC_PAGE_ROUTE } from '#router/publicPage'
 import { useAuthStore } from '#stores/auth'
 import { useDeploymentStore } from '#stores/deployment'
 import { useMaintenanceStore } from '#stores/maintenance'
@@ -240,6 +241,8 @@ function handleUserMenu (event: Event) {
     const value = (event as CustomEvent<{ item: { value: string } }>).detail.item.value
     if (value === 'profile') {
         router.push({ name: 'profile' })
+    } else if (value === 'about') {
+        router.push({ name: PUBLIC_PAGE_ROUTE })
     } else if (value === 'admin') {
         router.push({ name: 'admin-accounts' })
     } else if (value === 'logout') {
@@ -327,6 +330,10 @@ function handleUserMenu (event: Event) {
                 <wa-dropdown-item v-if="authStore.isStaff" value="admin">
                     <wa-icon name="user-shield" slot="icon"></wa-icon>
                     {{ t('Administration', SCOPE) }}
+                </wa-dropdown-item>
+                <wa-dropdown-item v-if="plugin.publicPage" value="about">
+                    <wa-icon name="circle-info" slot="icon"></wa-icon>
+                    {{ t(plugin.publicPage.label, SCOPE) }}
                 </wa-dropdown-item>
                 <wa-divider></wa-divider>
                 <wa-dropdown-item value="logout" variant="danger">

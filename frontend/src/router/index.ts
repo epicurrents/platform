@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { t } from '#i18n'
 import { authGuard } from './guard'
+import { publicPageRoutes } from './publicPage'
 import { syncRouteTheme } from './theme'
 import { plugin } from '#projects/active'
 import { plugin as pluginsPlugin } from '#plugins/active'
@@ -290,6 +291,7 @@ export const router = createRouter({
                 title: 'Maintenance job',
             },
         },
+        ...publicPageRoutes(plugin),
         ...(plugin.routes ?? []),
         ...(pluginsPlugin.routes ?? []),
     ],

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
+import { RouterLink, useRouter, useRoute } from 'vue-router'
 import axios from 'axios'
 import { t } from '#i18n'
+import { plugin } from '#projects/active'
+import { PUBLIC_PAGE_ROUTE } from '#router/publicPage'
 import { useAuthStore } from '#stores/auth'
 import { useMaintenanceStore } from '#stores/maintenance'
 import { fetchAuthConfig, requestPasswordReset, type OIDCProvider } from '#api/user'
@@ -335,6 +337,10 @@ function toggleForgot () {
             <button type="button" class="forgot-link" @click="toggleForgot">
                 {{ t('Forgot password?', SCOPE) }}
             </button>
+            <!-- The project's public page, for a visitor who wants to know who is behind the deployment. -->
+            <RouterLink v-if="plugin.publicPage" class="public-page-link" :to="{ name: PUBLIC_PAGE_ROUTE }">
+                {{ t(plugin.publicPage.label, SCOPE) }}
+            </RouterLink>
         </form>
 
         <div v-if="mode === 'signin' && oidcProviders.length" class="oidc-methods">
@@ -453,6 +459,12 @@ function toggleForgot () {
     font-size: 0.875rem;
     text-align: center;
     text-decoration: underline;
+}
+
+.public-page-link {
+    color: var(--wa-color-text-quiet);
+    font-size: 0.875rem;
+    text-align: center;
 }
 
 .forgot-link:hover {

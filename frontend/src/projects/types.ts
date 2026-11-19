@@ -33,6 +33,14 @@ export interface ProjectNavLink {
     requiresSuperuser?: boolean
 }
 
+/** A project's public page; see `ViewerPlugin.publicPage`. */
+export interface ProjectPublicPage {
+    /** What the page shows. It is rendered for visitors without an account, so it must not need one. */
+    component: Component
+    /** The text of the links that lead to the page and its browser tab title, passed through `t()`. */
+    label: string
+}
+
 /**
  * One dataset behind a session token, as `resolveSessionDatasets` returns it.
  * `shareToken` is per dataset rather than per session, so each is loaded under
@@ -121,6 +129,14 @@ export interface ViewerPlugin {
      *    the core viewer route, which sets the flag.
      */
     routes?: RouteRecordRaw[]
+
+    /**
+     * The page the deployment shows to anyone, signed in or not, at `/about`: who runs it, who processes what,
+     * whom to contact. The platform registers the route, frames the component and links to it from the sign-in
+     * page, the user agreement and the user menu, so the page can be found by someone who holds no account. A
+     * project without one gets no route and no links.
+     */
+    publicPage?: ProjectPublicPage
 
     /**
      * Additional top-navigation links rendered in App.vue.
