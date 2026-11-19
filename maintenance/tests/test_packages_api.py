@@ -944,3 +944,85 @@ class TestRemovalRace:
         )
         assert response.status_code == 409 and "removed" in response.json()["detail"]
         assert not MaintenanceJob.objects.exists()
+
+
+@pytest.mark.django_db
+class TestSecondSuperuser:
+    """With the rule on, the superuser who uploaded a package is not the one who has it applied."""
+
+    def _request(self, client, sha256):
+        return _post_json(
+            client,
+            f"{BASE}/jobs",
+            {"operation": "platform.update", "args": {"package_sha256": sha256}, "password": PASSWORD},
+        )
+
+    def _listed(self, client, sha256):
+        (row,) = [row for row in client.get(f"{BASE}/packages").json() if row["sha256"] == sha256]
+        return row
+
+    def test_the_uploader_is_refused_while_another_superuser_exists(self, ready, make_superuser, caplog):
+        make_superuser(password=PASSWORD)
+        data = tarball()
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
+            assert upload(ready, data).json()["needs_other_superuser"] is True
+            with caplog.at_level(logging.WARNING, logger=SECURITY):
+                response = self._request(ready.client, sha_of(data))
+            assert self._listed(ready.client, sha_of(data))["needs_other_superuser"] is True
+        assert response.status_code == 403 and "another superuser" in response.json()["detail"]
+        assert not MaintenanceJob.objects.exists()
+        (event,) = security_events(caplog, "permission.denied")
+        assert event.permission == "maintenance.second_superuser"
+
+    def test_another_superuser_applies_it(self, ready, make_superuser, client, django_capture_on_commit_callbacks):
+        other = make_superuser(password=PASSWORD)
+        data = tarball()
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
+            upload(ready, data)
+            client.force_login(other)
+            assert self._listed(client, sha_of(data))["needs_other_superuser"] is False
+            with django_capture_on_commit_callbacks(execute=True):
+                response = self._request(client, sha_of(data))
+        assert response.status_code == 202, response.content
+        job = MaintenanceJob.objects.get()
+        assert job.requested_by == other and job.package.uploaded_by == ready.user
+        assert "sole_superuser" not in Activity.objects.get(verb="maintenance.job.create").metadata
+
+    def test_a_sole_superuser_applies_their_own_upload_and_the_trail_says_so(
+        self, ready, make_superuser, django_capture_on_commit_callbacks, caplog
+    ):
+        # A superuser who was deactivated cannot apply anything, so does not count.
+        make_superuser(password=PASSWORD, is_active=False)
+        data = tarball()
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
+            assert upload(ready, data).json()["needs_other_superuser"] is False
+            with django_capture_on_commit_callbacks(execute=True), caplog.at_level(logging.INFO, logger=SECURITY):
+                response = self._request(ready.client, sha_of(data))
+        assert response.status_code == 202, response.content
+        assert Activity.objects.get(verb="maintenance.job.create").metadata == {
+            "package_sha256": sha_of(data),
+            "sole_superuser": True,
+        }
+        (event,) = security_events(caplog, "maintenance.job_requested")
+        assert event.sole_superuser is True
+
+    def test_with_the_rule_off_the_uploader_applies_it(self, ready, make_superuser, django_capture_on_commit_callbacks):
+        # Off is the platform's default; pinned here because a project may turn it on.
+        make_superuser(password=PASSWORD)
+        data = tarball()
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=False):
+            assert upload(ready, data).json()["needs_other_superuser"] is False
+            with django_capture_on_commit_callbacks(execute=True):
+                assert self._request(ready.client, sha_of(data)).status_code == 202
+        assert "sole_superuser" not in Activity.objects.get(verb="maintenance.job.create").metadata
+
+    def test_a_package_nobody_is_recorded_as_uploading_is_held_from_nobody(
+        self, ready, make_superuser, django_capture_on_commit_callbacks
+    ):
+        # Placed on the host by an operator, or uploaded by an account since erased.
+        make_superuser(password=PASSWORD)
+        data = tarball()
+        upload(ready, data)
+        MaintenancePackage.objects.update(uploaded_by=None)
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True), django_capture_on_commit_callbacks(execute=True):
+            assert self._request(ready.client, sha_of(data)).status_code == 202

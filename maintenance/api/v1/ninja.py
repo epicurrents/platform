@@ -43,6 +43,7 @@ import uuid
 from datetime import UTC, datetime
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from ninja import NinjaAPI, Schema
@@ -263,6 +264,8 @@ class PackageOut(Schema):
     uploaded_at: str
     state: str
     applicable: bool
+    #: The caller uploaded it and the deployment asks for a second superuser to apply it.
+    needs_other_superuser: bool
 
 
 class SettingOut(Schema):
@@ -532,7 +535,8 @@ def _get_job(job_id: str):
     return job
 
 
-def _serialize_package(package) -> dict:
+def _serialize_package(package, *, held_from=None) -> dict:
+    """*held_from* is the id of the account that may not apply what it uploaded; see ``_held_from``."""
     return {
         "sha256": package.sha256,
         "version": package.version,
@@ -547,6 +551,7 @@ def _serialize_package(package) -> dict:
         "uploaded_at": package.uploaded_at.isoformat(),
         "state": package.state,
         "applicable": _package_applicable(package),
+        "needs_other_superuser": held_from is not None and package.uploaded_by_id == held_from,
     }
 
 
@@ -569,6 +574,24 @@ def _package_applicable(package) -> bool:
         return packaging.parse_version(package.version) > VERSION_INFO
     except packaging.InvalidVersion:
         return False
+
+
+def _second_superuser_rule() -> bool:
+    return bool(getattr(settings, "REMOTE_UPDATE_SECOND_SUPERUSER", False))
+
+
+def _held_from(user) -> int | None:
+    """The id of *user* when the packages they uploaded are held from them, else ``None``.
+
+    With ``REMOTE_UPDATE_SECOND_SUPERUSER`` on, an update takes two superusers: one uploads the package, another
+    asks for it to be applied. The rule holds only while another active superuser exists. A deployment may keep a
+    single superuser on purpose, every further one being another person who reaches everything, and it must still
+    be able to update; such an update is marked ``sole_superuser`` in its audit row and its security event.
+    """
+    if not _second_superuser_rule() or not user.is_superuser:
+        return None
+    others = get_user_model().objects.filter(is_active=True, is_superuser=True).exclude(pk=user.pk)
+    return user.pk if others.exists() else None
 
 
 def _get_package(sha256: str):
@@ -865,6 +888,7 @@ def create_job(request, payload: JobCreateIn):
         raise HttpError(400, f"Invalid arguments: {errors}") from None
 
     package = None
+    sole_superuser = False
     target_version = ""
     request_args = args.model_dump(exclude_none=True)
     conflict = None
@@ -876,6 +900,16 @@ def create_job(request, payload: JobCreateIn):
                 raise HttpError(400, "No uploaded package has that hash, or it has not been verified.")
             if not _package_applicable(package):
                 raise HttpError(400, f"Package {package.version} is not newer than the installed {__version__}.")
+            if package.uploaded_by_id == user.pk and _second_superuser_rule():
+                if _held_from(user) is not None:
+                    _deny(request, "maintenance.second_superuser", user)
+                    raise HttpError(
+                        403,
+                        "You uploaded this package, and this deployment has another superuser apply an update. "
+                        "Ask another superuser to apply it.",
+                    )
+                # Nobody else could have: recorded, so the trail shows which updates one person carried alone.
+                sole_superuser = True
             target_version = package.version
         snapshot = getattr(args, "snapshot", None)
         if snapshot:
@@ -915,6 +949,7 @@ def create_job(request, payload: JobCreateIn):
         package=package,
         target_version=target_version,
         before_save=_hold_package,
+        sole_superuser=sole_superuser,
     )
     return 202, _serialize_job(job, for_superuser=True)
 
@@ -928,14 +963,24 @@ def _refuse_while_blocked(operation) -> None:
 
 
 def _commit_job(
-    request, user, operation, *, request_args: dict, package=None, target_version="", delta=None, before_save=None
+    request,
+    user,
+    operation,
+    *,
+    request_args: dict,
+    package=None,
+    target_version="",
+    delta=None,
+    before_save=None,
+    sole_superuser=False,
 ):
     """Commit the job row, record the request and engage the executor; returns the row as the executor left it.
 
     The one place a job comes into being, for both request endpoints. The
     caller has made every check that can refuse, the step-up last;
     ``before_save`` runs inside the transaction for a check that has to hold
-    until the commit.
+    until the commit. ``sole_superuser`` marks an update its uploader applied
+    because no other superuser exists, in the audit row and the security event.
     """
     job = MaintenanceJob(
         operation=operation.key,
@@ -952,11 +997,12 @@ def _commit_job(
             job.save()
             # The row carries the operation, executor and target version; only
             # the cross-model reference is worth repeating.
-            log_activity(
-                verb="maintenance.job.create",
-                target=job,
-                metadata={"package_sha256": package.sha256} if package is not None else None,
-            )
+            metadata = None
+            if package is not None:
+                metadata = {"package_sha256": package.sha256}
+                if sole_superuser:
+                    metadata["sole_superuser"] = True
+            log_activity(verb="maintenance.job.create", target=job, metadata=metadata)
     except IntegrityError:
         raise HttpError(409, "Another maintenance job is in flight.") from None
     log_security_event(
@@ -966,6 +1012,7 @@ def _commit_job(
         job_id=str(job.job_id),
         operation=job.operation,
         executor=job.executor,
+        **({"sole_superuser": True} if sole_superuser else {}),
     )
     _engage(job, operation, delta=delta)
     job.refresh_from_db()
@@ -1209,11 +1256,12 @@ def abandon_job(request, job_id: str, payload: ConfirmIn):
 def list_packages(request):
     """The uploaded packages, newest first, pruned ones included so the history reads whole."""
     _gate_enabled(request)
-    _require_staff(request)
+    user = _require_staff(request)
     _sync_for_read()
     packages = MaintenancePackage.objects.select_related("uploaded_by")[:JOB_LIST_LIMIT]
     log_activity(verb="maintenance.package.list")
-    return [_serialize_package(package) for package in packages]
+    held_from = _held_from(user)
+    return [_serialize_package(package, held_from=held_from) for package in packages]
 
 
 def _reject_package(request, user, exc: packaging.PackageRejected, *, declared_version: str = ""):
@@ -1291,7 +1339,7 @@ def upload_package(request):
         version=row.version,
         pruned=len(pruned),
     )
-    return 201, _serialize_package(row)
+    return 201, _serialize_package(row, held_from=_held_from(user))
 
 
 @api.delete("/packages/{sha256}", response=PackageOut)
@@ -1327,7 +1375,7 @@ def delete_package(request, sha256: str):
         sha256=package.sha256,
         version=package.version,
     )
-    return _serialize_package(package)
+    return _serialize_package(package, held_from=_held_from(user))
 
 
 # ── Configuration ────────────────────────────────────────────────────────────
