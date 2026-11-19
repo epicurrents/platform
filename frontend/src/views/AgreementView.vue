@@ -9,11 +9,13 @@
  * @package    epicurrents-platform
  */
 import { computed, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import MarkdownIt from 'markdown-it'
 import { t } from '#i18n'
 import { fetchAgreement, type UserAgreement } from '#api/user'
 import { errorDetail } from '#lib/http'
+import { plugin } from '#projects/active'
+import { PUBLIC_PAGE_ROUTE } from '#router/publicPage'
 import { useAuthStore } from '#stores/auth'
 
 const SCOPE = 'AgreementView'
@@ -109,6 +111,9 @@ onMounted(async () => {
         <wa-scroller orientation="vertical">
             <div class="agreement-view__scroll-wrap">
                 <h1>{{ t('User agreement', SCOPE) }}</h1>
+                <p v-if="plugin.publicPage" class="agreement-view__meta">
+                    <RouterLink :to="{ name: PUBLIC_PAGE_ROUTE }">{{ t(plugin.publicPage.label, SCOPE) }}</RouterLink>
+                </p>
                 <p v-if="loadError" class="agreement-view__error">{{ loadError }}</p>
                 <template v-else-if="agreement && !agreement.published">
                     <p class="agreement-view__meta">{{ notPublishedLine }}</p>
