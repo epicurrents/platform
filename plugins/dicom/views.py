@@ -104,6 +104,15 @@ def _with_csp(response):
     return response
 
 
+def frameable(response):
+    """Let the platform's own pages frame *response* as they frame the OHIF mount.
+
+    For a response served outside the mount that a frame passes through on its way into it, the study viewer
+    redirect in ``urls.py``: with the platform's ``DENY`` it could be refused before the frame reaches the page.
+    """
+    return _with_csp(response)
+
+
 def _ohif_dist_path() -> str:
     return getattr(
         settings,

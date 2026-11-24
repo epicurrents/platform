@@ -172,13 +172,13 @@ export const dicomApi = {
     /**
      * URL of the OHIF viewer pre-loaded with a specific study.
      * @remarks
-     * `viewer` is OHIF's longitudinal mode route and `dicomjson` the data source configured in
-     * plugins/dicom/ohif-app-config.js, which fetches the study from the `url` parameter. The bare
-     * mount would open OHIF's worklist instead of the study.
+     * The study endpoint redirects to OHIF's longitudinal mode on the `platform` DICOMweb source, naming the study by
+     * its UID, which a listing does not carry. That source is the one OHIF loads a multi-frame segmentation through;
+     * the `dicomjson` source cannot. A UID resolves to the caller's own copy first, so where two copies share one the
+     * page may open the other (plugins/dicom/README.md, Embedded view).
      * @param studyHash - The study's `hash` from the study listing.
      */
     ohifViewerUrl(studyHash: string): string {
-        const jsonUrl = encodeURIComponent(`${window.location.origin}${studyPath(studyHash)}/ohif-json/`)
-        return `/plugin/dicom/ohif/viewer/dicomjson?url=${jsonUrl}`
+        return `${studyPath(studyHash)}/viewer/`
     },
 }

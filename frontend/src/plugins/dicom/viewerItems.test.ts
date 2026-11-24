@@ -69,8 +69,7 @@ describe('describeStudy', () => {
         expect(described.name).toBe('Median nerve US')
         const source = new URL(described.source)
         expect(source.origin).toBe(window.location.origin)
-        expect(source.pathname).toBe('/plugin/dicom/ohif/viewer/dicomjson')
-        expect(source.searchParams.get('url')).toContain('/studies/abc/ohif-json/')
+        expect(source.pathname).toBe('/plugin/dicom/api/v1/dicom/studies/abc/viewer/')
         expect(described.properties).toBeNull()
     })
 
@@ -113,7 +112,7 @@ describe('describeAttachedStudy', () => {
         const described = describeAttachedStudy(attachment)
         expect(described?.loader).toBe(STUDY_IMPORTER)
         expect(described?.name).toBe('US study')
-        expect(new URL(described!.source).searchParams.get('url')).toContain('/studies/abc/ohif-json/')
+        expect(new URL(described!.source).pathname).toBe('/plugin/dicom/api/v1/dicom/studies/abc/viewer/')
         expect(describeAttachedStudy({ ...attachment, type: 'mediafile' })).toBeNull()
     })
 })

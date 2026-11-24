@@ -23,9 +23,86 @@
  *
  * OHIF's investigational-use notice is not shown in the frame: the study endpoints serve signed-in users only, and the
  * platform viewer around the frame spares a signed-in user its own disclaimer. Standalone, the notice is shown once
- * and stays hidden for 30 days after it is confirmed, rather than on every new tab, which is OHIF's default.
+ * and stays hidden for 30 days after it is confirmed, rather than on every new tab, which is OHIF's default. *
+ * Two changes are made to Cornerstone at runtime, as OHIF's cornerstone extension publishes the core module as
+ * `window.cornerstone` (see `onCornerstoneLoaded`): an extra volume rendering preset, and a guard against the
+ * duplicate segmentation surfaces OHIF 3.13 leaves in a 3D viewport. Both rest on that global, which OHIF does not
+ * document, so an OHIF upgrade has to be checked against them (plugins/dicom/README.md, Runtime changes to OHIF).
  */
 const framed = window.parent !== window;
+
+/**
+ * Volume rendering presets added to Cornerstone's own list. OHIF applies a preset by looking its name up in
+ * `VIEWPORT_PRESETS`, so one added through the customization service is listed but never applies; the list is also
+ * the menu's default, so adding to it does both. `MR-T1-GreyMatter` shows grey matter opaque and white matter faint on
+ * a skull-stripped T1: its intensity breakpoints were set on one 3 T T1 TFE protocol and move with the protocol.
+ */
+const EXTRA_VOLUME_PRESETS = [
+  {
+    name: 'MR-T1-GreyMatter',
+    gradientOpacity: '4 0 1 255 1',
+    specularPower: '1',
+    scalarOpacity: '16 0 0 220 0 300 0.6 360 0.6 420 0.08 520 0.08 580 0 1300 0',
+    specular: '0',
+    shade: '1',
+    ambient: '0.2',
+    colorTransfer: '20 0 0 0 0 300 0.75 0.55 0.5 360 0.8 0.6 0.55 500 0.95 0.95 0.92 1300 1 1 1',
+    diffuse: '1',
+    interpolation: '1',
+  },
+];
+
+/**
+ * Drop segmentation actors that a replaced viewport adds. OHIF replaces a 3D viewport when a segmentation is hydrated
+ * into it, and segmentation rendering keeps calling the replaced instance, which shares the live one's renderer but no
+ * longer has its actor list. Each of its renders adds a full set of surfaces nothing tracks, so hiding a segment
+ * hides only the live copy. An actor carrying a `representationUID`, added by a viewport that is not the live one for
+ * its id, is not added; every other actor is.
+ */
+const guardStaleViewportActors = Viewport => {
+  const proto = Viewport?.prototype;
+  if (!proto || typeof proto.addActor !== 'function' || proto.addActor.epicurrentsGuarded) {
+    return;
+  }
+  const addActor = proto.addActor;
+  const guarded = function (actorEntry) {
+    if (actorEntry?.representationUID) {
+      const live = this.getRenderingEngine?.()?.getViewport?.(this.id);
+      if (live && live !== this) {
+        return;
+      }
+    }
+    return addActor.apply(this, arguments);
+  };
+  guarded.epicurrentsGuarded = true;
+  proto.addActor = guarded;
+};
+
+/** Apply the runtime changes to the Cornerstone core module OHIF publishes. */
+const onCornerstoneLoaded = core => {
+  const presets = core?.CONSTANTS?.VIEWPORT_PRESETS;
+  if (Array.isArray(presets)) {
+    for (const preset of EXTRA_VOLUME_PRESETS) {
+      if (!presets.some(p => p.name === preset.name)) {
+        presets.push(preset);
+      }
+    }
+  }
+  guardStaleViewportActors(core?.Viewport);
+};
+
+// OHIF assigns `window.cornerstone` when its cornerstone extension loads, after this file has run.
+(() => {
+  let core;
+  Object.defineProperty(window, 'cornerstone', {
+    configurable: true,
+    get: () => core,
+    set: value => {
+      core = value;
+      onCornerstoneLoaded(value);
+    },
+  });
+})();
 
 window.config = {
   name: 'epicurrents',

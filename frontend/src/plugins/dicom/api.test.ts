@@ -1,6 +1,6 @@
 /**
- * The dicom plugin's API client: the study link it hands to OHIF, which must name a mode route and the dicomjson
- * data source or OHIF opens its worklist instead of the study, and the upload's burned-in confirmation flag.
+ * The dicom plugin's API client: the study link it hands the viewer, which names the study by hash at the endpoint
+ * that redirects into OHIF, and the upload's burned-in confirmation flag.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -29,12 +29,10 @@ beforeEach(() => {
 })
 
 describe('ohifViewerUrl', () => {
-    it('opens the longitudinal mode on the dicomjson source with the study JSON as url', () => {
+    it('names the study by hash at the endpoint that redirects into the viewer', () => {
         const url = new URL(dicomApi.ohifViewerUrl('abc123'), window.location.origin)
-        expect(url.pathname).toBe('/plugin/dicom/ohif/viewer/dicomjson')
-        expect(url.searchParams.get('url')).toBe(
-            `${window.location.origin}/plugin/dicom/api/v1/dicom/studies/abc123/ohif-json/`
-        )
+        expect(url.pathname).toBe('/plugin/dicom/api/v1/dicom/studies/abc123/viewer/')
+        expect(url.search).toBe('')
     })
 })
 
@@ -60,10 +58,9 @@ describe('study paths', () => {
         expect(mockPost.mock.calls[0][0]).toBe(`/plugin/dicom/api/v1/dicom/studies/${escaped}/access/`)
     })
 
-    it('hand OHIF a study JSON address that stays under the studies route', () => {
+    it('hand the viewer a study address that stays under the studies route', () => {
         const url = new URL(dicomApi.ohifViewerUrl(hostile), window.location.origin)
-        const json = new URL(url.searchParams.get('url')!)
-        expect(json.pathname).toBe(`/plugin/dicom/api/v1/dicom/studies/${encodeURIComponent(hostile)}/ohif-json/`)
+        expect(url.pathname).toBe(`/plugin/dicom/api/v1/dicom/studies/${encodeURIComponent(hostile)}/viewer/`)
     })
 })
 
