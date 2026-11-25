@@ -74,12 +74,12 @@ class TestFormatPrefiltering:
 class TestDeidentifySignalInfos:
     def test_resolved_label_replaced_with_canonical(self):
         infos = _parse_fixture()
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert infos[0].label == "Fp1"
 
     def test_unresolved_label_replaced_with_misc(self):
         infos = _parse_fixture()
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert infos[1].label == "MISC_1"
 
     def test_misc_numbering_is_positional(self):
@@ -89,7 +89,7 @@ class TestDeidentifySignalInfos:
             {"label": "QQQ7", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [s.label for s in infos] == ["MISC_1", "Fp1", "MISC_2"]
 
     def test_annotation_channel_label_untouched(self):
@@ -98,27 +98,27 @@ class TestDeidentifySignalInfos:
             {"label": "EDF Annotations", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert infos[1].label == "EDF Annotations"
 
     def test_transducer_blanked_on_every_channel(self):
         infos = _parse_fixture()
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert all(s.transducer_type == "" for s in infos)
 
     def test_recognised_prefiltering_reconstructed(self):
         infos = _parse_fixture()
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert infos[0].prefiltering == "HP:0.1Hz LP:75Hz"
 
     def test_unrecognised_prefiltering_dropped(self):
         infos = _parse_fixture()
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert infos[1].prefiltering == ""
 
     def test_source_fields_capture_originals(self):
         infos = _parse_fixture()
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert infos[0].source_label == "EEG Fp1-Cz"
         assert infos[0].source_transducer_type == "AgAgCl sintered VendorCorp"
         assert infos[0].source_prefiltering == "HP:0.1Hz LP:75Hz"
@@ -133,7 +133,7 @@ class TestDeidentifySignalInfos:
             {"label": "EEG Fp2-A2", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [s.label for s in infos] == ["Fp1-A1", "Fp1-A2", "Fp2"]
 
     def test_true_duplicate_channels_demoted_to_misc(self):
@@ -142,7 +142,7 @@ class TestDeidentifySignalInfos:
             {"label": "EEG Fp1-A1", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert infos[0].label == "Fp1-A1"
         assert infos[1].label == "MISC_1"
 
@@ -155,7 +155,7 @@ class TestDeidentifySignalInfos:
             {"label": "XYZ99", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         labels = [s.label for s in infos]
         assert len(labels) == len(set(labels))
 
@@ -168,7 +168,7 @@ class TestDeidentifySignalInfos:
             {"label": "EEG O1'-A1'", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [s.label for s in infos] == ["C3", "C4", "Fp1", "O1"]
         assert all(s.signal_type == "eeg" for s in infos)
         # The primed originals survive as author-private provenance.
@@ -181,7 +181,7 @@ class TestDeidentifySignalInfos:
             {"label": "C3'", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [s.label for s in infos] == ["C3", "MISC_1"]
 
     def test_misc_names_embed_no_electrode_tokens(self):
@@ -204,16 +204,16 @@ class TestDeidentifySignalInfos:
             {"label": "EMG Chin", "sample_count": 16},
         ]
         infos = _parse_fixture(signals)
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         stored = [infos[i].label for i in compute_channel_order(infos)]
         assert stored == ["Fp1", "EMG/Chin", "MISC_1", "MISC_2", "MISC_3"]
 
     def test_second_pass_is_stable(self):
         """Re-cleaning already-clean infos reproduces the same public values."""
         infos = _parse_fixture()
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         first = [(s.label, s.transducer_type, s.prefiltering) for s in infos]
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [(s.label, s.transducer_type, s.prefiltering) for s in infos] == first
 
 
@@ -227,7 +227,7 @@ class TestProcessFileChannelCleaning:
             tmp.write(header_bytes + data_bytes)
             path = Path(tmp.name)
         try:
-            result = process_edf_file(path)
+            result = process_edf_file(path, modality="")
             on_disk = path.read_bytes()
         finally:
             path.unlink(missing_ok=True)
@@ -254,7 +254,7 @@ class TestProcessFileChannelCleaning:
             tmp.write(header_bytes + data_bytes)
             path = Path(tmp.name)
         try:
-            process_edf_file(path)
+            process_edf_file(path, modality="")
             on_disk = path.read_bytes()
         finally:
             path.unlink(missing_ok=True)
@@ -320,14 +320,14 @@ class TestProcessFileChannelCleaning:
             tmp.write(header_bytes + data_bytes)
             path = Path(tmp.name)
         try:
-            process_edf_file(path)
+            process_edf_file(path, modality="")
             on_disk = path.read_bytes()
         finally:
             path.unlink(missing_ok=True)
         header = parse_edf_header(on_disk)
         infos = parse_signal_infos(on_disk, header)
         stored_labels = [s.label for s in infos]
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [s.label for s in infos] == stored_labels
         assert _build_clean_header(header, infos) == on_disk[: header.header_record_bytes]
 
@@ -354,7 +354,7 @@ def _ingest_fixture(user, tmp_path):
     data_bytes = _make_edf_data(FIXTURE_SIGNALS)
     path = tmp_path / "rec.edf"
     path.write_bytes(header_bytes + data_bytes)
-    result = process_edf_file(path)
+    result = process_edf_file(path, modality="")
     recording = Recording.objects.create(
         author=user,
         original_name="rec.edf",

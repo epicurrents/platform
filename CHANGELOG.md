@@ -8,9 +8,13 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Changed
+
+- **A recording cannot change to or from `seeg` after ingest.** `PATCH /recordings/api/v1/{hash}` answers 400 to a modality change either way, for every recording, because a stored contact name is read back under the declaration on every de-identified download. A recording declared wrongly is uploaded again. [recordings/README.md → Registered channel names](recordings/README.md#registered-channel-names).
+
 ### Added
 
-- **Stored channel names registered by pattern.** `register_channel_patterns({"<regex>": "seeg"})` from [recordings/processors/channel_patterns.py](recordings/processors/channel_patterns.py), called in `AppConfig.ready()`, registers names that cannot be listed, stereo-EEG contacts, for recordings declared `seeg` only. The de-identification record gains `project_channel_patterns`. The pass does not read the patterns yet. [recordings/README.md → Registered channel names](recordings/README.md#registered-channel-names).
+- **Stored channel names registered by pattern.** `register_channel_patterns({"<regex>": "seeg"})` from [recordings/processors/channel_patterns.py](recordings/processors/channel_patterns.py), called in `AppConfig.ready()`, registers names that cannot be listed, stereo-EEG contacts. The de-identification pass, version 8, stores a label the pattern admits as a `seeg` channel under its own name in a recording declared `seeg`, at ingest, for linked recordings and on the wire; every other recording is stored as before. The de-identification record gains `project_channel_patterns`, and `deidentification_report` flags a `seeg` recording sealed under other patterns. `DeidentifyEDFHeader` takes the recording's `modality`. [recordings/README.md → Registered channel names](recordings/README.md#registered-channel-names).
 
 ## [0.2.2] — 2026-11-22
 

@@ -156,3 +156,188 @@ class TestRecord:
         out = StringIO()
         call_command("deidentification_report", stdout=out)
         assert f"Registered channel patterns now: {CONTACT}=seeg" in out.getvalue()
+
+
+# The synthetic implant: three shafts, two of them named like scalp electrodes at one contact.
+IMPLANT = ["EEG LA1-Ref", "EEG LA2-Ref", "RHc1", "RHc2", "LINM12", "A1", "C3", "ECG"]
+CONTACTS = ["LA1", "LA2", "RHc1", "RHc2", "LINM12", "A1", "C3"]
+
+
+def _edf(labels):
+    from recordings.tests.test_edf_processor import _make_edf_data, _make_edf_header
+    from recordings.tests.test_registered_channel_names import _signal
+
+    signals = [_signal(label, unit="mV" if label == "ECG" else "uV") for label in labels]
+    return _make_edf_header(signals=signals) + _make_edf_data(signals)
+
+
+def _processed(tmp_path, labels, modality, **kwargs):
+    """Run the ingest pass over an EDF of *labels*, returning the result and the stored bytes."""
+    from recordings.processors.edf import process_edf_file
+
+    path = tmp_path / "implant.edf"
+    path.write_bytes(_edf(labels))
+    result = process_edf_file(path, modality=modality, **kwargs)
+    return result, path.read_bytes()
+
+
+def _by_source(result):
+    return {info.source_label: (info.signal_type, info.label) for info in result.signal_infos}
+
+
+@pytest.mark.usefixtures("contacts")
+class TestPass:
+    def test_a_declared_recording_stores_its_contacts(self, tmp_path):
+        result, _ = _processed(tmp_path, IMPLANT, "seeg")
+        stored = _by_source(result)
+        assert [stored[label] for label in IMPLANT[:-1]] == [("seeg", name) for name in CONTACTS]
+        assert stored["ECG"][0] != "seeg"
+
+    def test_an_undeclared_recording_is_read_as_before(self, tmp_path):
+        result, _ = _processed(tmp_path, IMPLANT, "")
+        stored = _by_source(result)
+        assert stored["C3"] == ("eeg", "C3")
+        for label in ("EEG LA1-Ref", "RHc1", "LINM12"):
+            assert stored[label][1].startswith("MISC_")
+        assert not any(kind == "seeg" for kind, _ in stored.values())
+
+    def test_a_declaration_without_a_registration_stores_no_contact(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(channel_patterns, "_REGISTERED_PATTERNS", {})
+        monkeypatch.setattr(channel_patterns, "_COMPILED_PATTERNS", {})
+        result, _ = _processed(tmp_path, IMPLANT, "seeg")
+        assert _by_source(result)["RHc1"][1].startswith("MISC_")
+
+    def test_two_channels_never_store_one_contact(self, tmp_path):
+        result, _ = _processed(tmp_path, ["LA1", "EEG LA1-Ref", "LA2"], "seeg")
+        labels = [info.label for info in result.signal_infos]
+        assert labels.count("LA1") == 1
+        assert sum(label.startswith("MISC_") for label in labels) == 1
+
+    def test_a_derivation_of_two_contacts_is_kept_with_or_without_keep_reference(self, tmp_path):
+        for keep_reference in (False, True):
+            result, _ = _processed(tmp_path, ["LA1-LA2", "LA2-LA3"], "seeg", keep_reference=keep_reference)
+            assert sorted(info.label for info in result.signal_infos) == ["LA1-LA2", "LA2-LA3"]
+
+    def test_the_stored_file_reads_back_as_itself_under_the_declaration(self, tmp_path):
+        from federation.middleware import DeidentifyEDFHeader
+        from recordings.processors.edf import parse_edf_header
+
+        _, stored = _processed(tmp_path, IMPLANT, "seeg")
+        size = parse_edf_header(stored).header_record_bytes
+        header = stored[:size]
+        assert DeidentifyEDFHeader(modality="seeg", keep_reference=True).transform_header(header) == header
+
+    def test_read_without_the_declaration_the_contacts_are_renamed(self, tmp_path):
+        # Why the serving pipeline passes the recording's modality, and why it cannot change after ingest.
+        from federation.middleware import DeidentifyEDFHeader
+        from recordings.processors.edf import parse_edf_header, parse_signal_infos
+
+        _, stored = _processed(tmp_path, IMPLANT, "seeg")
+        header = stored[: parse_edf_header(stored).header_record_bytes]
+        served = DeidentifyEDFHeader(keep_reference=True).transform_header(header)
+        labels = [info.label for info in parse_signal_infos(served, parse_edf_header(served))]
+        assert "RHc1" not in labels
+
+    def test_a_linked_file_is_read_under_its_declaration(self, tmp_path):
+        from recordings.linked import read_linked_edf
+
+        path = tmp_path / "linked.edf"
+        path.write_bytes(_edf(IMPLANT))
+        result = read_linked_edf(path, path.read_bytes(), modality="seeg")
+        assert [info.label for info in result.signal_infos][:-1] == CONTACTS
+
+
+def _header_pass(pipeline):
+    from federation.middleware import DeidentifyEDFHeader
+
+    return next(stage for stage in pipeline._middlewares if isinstance(stage, DeidentifyEDFHeader))
+
+
+@pytest.mark.django_db
+class TestServing:
+    @pytest.mark.parametrize("modality", ["seeg", "eeg", ""])
+    def test_the_serve_pipeline_reads_under_the_recording_modality(self, user, modality):
+        from model_bakery import baker
+
+        from recordings.api.v1.ninja import _build_serve_pipeline
+        from recordings.models import Recording
+
+        recording = baker.make(Recording, author=user, modality=modality)
+        assert _header_pass(_build_serve_pipeline(recording)).modality == modality
+
+    def test_the_size_computation_reads_under_none(self):
+        from recordings.api.v1.ninja import _build_serve_pipeline
+
+        assert _header_pass(_build_serve_pipeline(None)).modality == ""
+
+
+@pytest.mark.django_db
+class TestReport:
+    def _seeg_recording(self, user, tmp_path):
+        from django.test import override_settings
+
+        from recordings.models import Recording
+        from recordings.tasks import process_recording
+        from recordings.tests.test_deidentification_record import _stage
+
+        recording, staging, uploads = _stage(user, tmp_path, _edf(IMPLANT))
+        Recording.objects.filter(pk=recording.pk).update(modality="seeg")
+        with (
+            override_settings(RECORDINGS_STAGING_PATH=str(staging), RECORDINGS_UPLOAD_PATH=str(uploads)),
+            patch("notifications.tasks.send_push_to_user.delay"),
+        ):
+            process_recording(recording.pk)
+        recording.refresh_from_db()
+        return recording
+
+    def _flags(self):
+        out = StringIO()
+        call_command("deidentification_report", "--format", "json", stdout=out)
+        return {row["hash"]: row["registered_names_differ"] for row in json.loads(out.getvalue())["recordings"]}
+
+    def test_a_declared_recording_sealed_under_other_patterns_is_flagged(self, register, user, tmp_path):
+        register({CONTACT: "seeg"})
+        recording = self._seeg_recording(user, tmp_path)
+        stem = recording.stored_name.split(".", 1)[0]
+        assert self._flags()[stem] is False
+        channel_patterns._REGISTERED_PATTERNS.clear()
+        assert self._flags()[stem] is True
+
+    def test_an_undeclared_recording_is_not_flagged_for_patterns(self, register, user, tmp_path):
+        from recordings.tests.test_deidentification_record import _ingest
+
+        register({CONTACT: "seeg"})
+        recording = _ingest(user, tmp_path)
+        channel_patterns._REGISTERED_PATTERNS.clear()
+        assert self._flags()[recording.stored_name.split(".", 1)[0]] is False
+
+
+@pytest.mark.django_db
+class TestRederivation:
+    def _rows(self, recording):
+        from recordings.models import SignalInfo
+
+        return {
+            row.label: (row.signal_type, row.canonical_label)
+            for row in SignalInfo.objects.filter(meta__object_id=str(recording.pk))
+        }
+
+    def test_a_refresh_keeps_the_contacts(self, register, user, tmp_path):
+        from recordings.metadata import refresh_signal_metadata
+        from recordings.models import SignalInfo
+
+        register({CONTACT: "seeg"})
+        recording = TestReport()._seeg_recording(user, tmp_path)
+        before = self._rows(recording)
+        assert before["RHc1"] == ("seeg", "RHc1")
+        # Drift a row so the refresh rewrites them all from the stored file.
+        SignalInfo.objects.filter(meta__object_id=str(recording.pk), label="RHc1").update(physical_unit="mV")
+        assert refresh_signal_metadata(recording).changed
+        assert self._rows(recording) == before
+
+    def test_the_backfill_leaves_the_contacts_named(self, register, user, tmp_path):
+        register({CONTACT: "seeg"})
+        recording = TestReport()._seeg_recording(user, tmp_path)
+        before = self._rows(recording)
+        call_command("backfill_canonical_labels", stdout=StringIO())
+        assert self._rows(recording) == before

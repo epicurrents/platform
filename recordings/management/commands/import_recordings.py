@@ -689,6 +689,7 @@ class Command(BaseCommand):
             result = process_edf_file(
                 permanent_path,
                 strip_annotation_text=pipeline.header.strip_annotation_text,
+                modality=self._modality,
                 keep_reference=self._modality == PSG,
                 channel_map=self._channel_map,
             )
@@ -750,7 +751,7 @@ class Command(BaseCommand):
         data = resolved.read_bytes()
         # The bytes are served unaltered, so the digest of the source is also the digest of the stored file.
         digest = hashlib.sha256(data).hexdigest()
-        result = read_linked_edf(resolved, data, keep_reference=self._modality == PSG)
+        result = read_linked_edf(resolved, data, modality=self._modality, keep_reference=self._modality == PSG)
         del data
         after = resolved.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):

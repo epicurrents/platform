@@ -313,7 +313,11 @@ def wall_clock_to_data_position(onset: float, gaps: GapMap) -> float:
 # Version 7 lets a project register stored channel names
 # (``channel_labels.register_channel_names``); without a registration it writes what 6 wrote,
 # and with one the recording's record seals the registered names.
-DEIDENTIFICATION_VERSION = 7
+# Version 8 takes the recording's declared modality and, under one a project has registered a
+# channel pattern for (``channel_patterns.register_channel_patterns``), stores a label the pattern
+# admits as that type: a stereo-EEG contact keeps its name instead of falling to ``MISC_<n>``.
+# Without a declared pattern modality it writes what 7 wrote.
+DEIDENTIFICATION_VERSION = 8
 
 # Label the de-identification pass writes for a channel that resolved to no
 # canonical name, numbered ``MISC_1``, ``MISC_2``… in stored order.
@@ -1418,7 +1422,7 @@ def _same_primary(label: str, name: str) -> bool:
     return bool(label) and label.partition("-")[0] == name.partition("-")[0]
 
 
-def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, keep_reference: bool = False) -> None:
+def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, modality: str, keep_reference: bool = False) -> None:
     """Rewrite the site-fingerprinting per-signal fields in place, capturing originals.
 
     The channel-block counterpart of the subject de-identification in
@@ -1463,6 +1467,16 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, keep_reference
     caller re-running the pass over such a file passes the same flag, or the second
     look renames the channel.
 
+    *modality* is the recording's declared modality, and every caller passes it, the empty
+    string included, so none reads a file without deciding. Under one of
+    :data:`~recordings.processors.channel_patterns.PATTERN_TYPES`, a label a registered pattern
+    admits is stored as the pattern reads it (:func:`~recordings.processors.channel_patterns.pattern_name`),
+    typed as the modality, ahead of the vocabulary: in a stereo-EEG recording ``C3`` is shaft
+    ``C`` contact 3. Such a channel is never rewritten to a derivation by *keep_reference*, since
+    the pattern already keeps one of two contacts, and joins the EEG channels in the uniqueness
+    sweep, so two channels never store one contact's name. A caller re-reading a stored file
+    passes the modality the file was written under, or its contacts are renamed on the way out.
+
     Originals land in the ``source_*`` attributes before being overwritten.
     Idempotent, including over the stored file read back: canonical labels
     resolve to themselves, kept-reference forms re-collide to themselves, and
@@ -1471,6 +1485,7 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, keep_reference
     same header.
     """
     from recordings.processors.channel_labels import canonicalise_label_keep_reference, derivation_label
+    from recordings.processors.channel_patterns import PATTERN_TYPES, pattern_name
 
     for info in signal_infos:
         info.source_label = info.label
@@ -1479,6 +1494,14 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, keep_reference
         info.transducer_type = ""
         info.prefiltering = format_prefiltering(info.highpass, info.lowpass, info.notch)
 
+    # A declared pattern modality decides before the vocabulary does.
+    contacts: list[bool] = []
+    for info in signal_infos:
+        found = None if info.is_annotation_channel else pattern_name(info.label, modality)
+        if found is not None:
+            info.signal_type, info.canonical_label = found
+        contacts.append(found is not None)
+
     # Tentative labels: canonical where resolved, None where a MISC name is needed.
     cleaned: list[str | None] = [
         (info.canonical_label or None) if not info.is_annotation_channel else info.label for info in signal_infos
@@ -1486,7 +1509,7 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, keep_reference
 
     if keep_reference:
         for i, info in enumerate(signal_infos):
-            if cleaned[i] and not info.is_annotation_channel:
+            if cleaned[i] and not info.is_annotation_channel and not contacts[i]:
                 derivation = derivation_label(info.source_label, info.signal_type)
                 if _same_primary(derivation, cleaned[i]):
                     cleaned[i] = derivation
@@ -1500,13 +1523,13 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, keep_reference
         if _same_primary(with_reference, cleaned[i]):
             cleaned[i] = with_reference
 
-    # Uniqueness sweep: an EEG label still duplicated (true duplicate channels in
-    # the source) keeps its first occurrence; the rest get MISC names.
+    # Uniqueness sweep: an EEG label or contact still duplicated (true duplicate channels
+    # in the source) keeps its first occurrence; the rest get MISC names.
     seen: set[str] = set()
     for i, info in enumerate(signal_infos):
         if info.is_annotation_channel or not cleaned[i]:
             continue
-        if info.signal_type == "eeg":
+        if info.signal_type == "eeg" or info.signal_type in PATTERN_TYPES:
             if cleaned[i] in seen:
                 cleaned[i] = None
             else:
@@ -1903,6 +1926,7 @@ def process_edf_file(
     path: Path,
     strip_annotation_text: bool = False,
     *,
+    modality: str,
     keep_reference: bool = False,
     channel_map: ChannelMap | None = None,
 ) -> EdfProcessingResult:
@@ -1927,6 +1951,8 @@ def process_edf_file(
     file on disk (record count / duration / sample counts may have changed if
     normalisation occurred).
 
+    *modality* is the recording's declared modality, passed to :func:`deidentify_signal_infos`.
+
     Raises :class:`EdfParseError` on unrecoverable parse failures.
     """
     data = path.read_bytes()
@@ -1940,7 +1966,7 @@ def process_edf_file(
     # the written header on both paths and the returned signal_infos keep
     # describing the file on disk. The raw values survive in source_* for
     # author-private persistence.
-    deidentify_signal_infos(signal_infos, keep_reference=keep_reference)
+    deidentify_signal_infos(signal_infos, modality=modality, keep_reference=keep_reference)
 
     restructured = normalise_edf_records(path, data, header, signal_infos, annotations, gaps, strip_annotation_text)
     if not restructured:

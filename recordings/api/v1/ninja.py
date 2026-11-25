@@ -116,6 +116,7 @@ from recordings.models import Recording, stored_original_name
 from recordings.pipeline import SOURCE_VERSION_ID
 from recordings.pipelines import get_converter
 from recordings.processors.channel_labels import channel_map_paths
+from recordings.processors.channel_patterns import PATTERN_TYPES
 from recordings.public_source import normalise_public_source
 
 logger = logging.getLogger(__name__)
@@ -927,8 +928,10 @@ def _build_serve_pipeline(recording):
     which a montage then references a second time. A file this platform wrote already holds the
     labels it should have, so the pass keeps them, whatever the modality says now: it can change
     after the file was written. A linked file was never rewritten, so its labels are worked out
-    here, and its modality cannot change to or from ``psg``. The size computation passes ``None``,
-    since the pass is isometric.
+    here, and its modality cannot change to or from ``psg``. The declared modality is passed as it
+    stands, since it cannot change to or from a type a channel pattern reads either: a stored
+    contact is read back as itself only under it. The size computation passes ``None``, since the
+    pass is isometric.
     """
     from federation.middleware import (
         DeidentifyEDFHeader,
@@ -939,8 +942,9 @@ def _build_serve_pipeline(recording):
     keep_reference = recording is not None and (
         recording.storage != recording.Storage.LINKED or recording.modality == PSG
     )
+    modality = recording.modality if recording is not None else ""
     return MiddlewarePipeline(
-        [DeidentifyEDFHeader(keep_reference=keep_reference), StripAnnotationTextMiddleware()]
+        [DeidentifyEDFHeader(modality=modality, keep_reference=keep_reference), StripAnnotationTextMiddleware()]
     ).for_scope("api")
 
 
@@ -3477,6 +3481,15 @@ def update_recording(request, hash: str, payload: RecordingPatchIn):
                 if recording.storage == recording.Storage.LINKED and PSG in (declared, recording.modality):
                     # Its labels were worked out at import from this value, and the file holds no others.
                     raise ModalityError("A linked recording cannot change to or from a polysomnography.")
+                pattern_type = next(iter(PATTERN_TYPES & {declared, recording.modality}), None)
+                if pattern_type:
+                    # The stored names were written under the declaration and are read back under it: a
+                    # contact is renamed on the way out once it is gone, and a file stored without it has
+                    # already lost the names it would declare.
+                    raise ModalityError(
+                        f"A recording cannot change to or from {pattern_type} after ingest; "
+                        "upload it again with the modality declared."
+                    )
                 if declared == PSG:
                     changed = linked_file_change(recording)
                     if changed:

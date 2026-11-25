@@ -144,7 +144,7 @@ class TestLayoutPersistence:
         ]
         path = tmp_path / "repaired.edf"
         path.write_bytes(_make_edf_header(signals=signals) + _make_edf_data(signals))
-        process_edf_file(path)
+        process_edf_file(path, modality="")
         on_disk = path.read_bytes()
         disk_infos = parse_signal_infos(on_disk, parse_edf_header(on_disk))
         assert [s.label for s in disk_infos] == ["Fp1", "Fp1_orig"]

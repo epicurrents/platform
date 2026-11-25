@@ -280,6 +280,22 @@ class TestPatch:
         Recording.objects.filter(pk=recording.pk).update(storage=Recording.Storage.LINKED)
         assert self._patch(client, "emg").status_code == 200
 
+    @pytest.mark.parametrize(("stored", "declared"), [("eeg", "seeg"), ("seeg", "eeg"), ("seeg", ""), ("", "seeg")])
+    def test_no_recording_changes_to_or_from_stereo_eeg(self, auth_client, tmp_path, stored, declared):
+        # Its contacts were stored under the declaration and are read back under it.
+        client, user = auth_client
+        recording = self._recording(user, tmp_path, _continuous(), modality=stored)
+        response = self._patch(client, declared)
+        assert response.status_code == 400
+        assert "upload it again" in response.json()["detail"]
+        recording.refresh_from_db()
+        assert recording.modality == stored
+
+    def test_a_stereo_eeg_recording_can_send_its_modality_back(self, auth_client, tmp_path):
+        client, user = auth_client
+        self._recording(user, tmp_path, _continuous(), modality="seeg")
+        assert self._patch(client, "seeg").status_code == 200
+
     def test_a_stored_value_outside_the_list_can_be_sent_back(self, auth_client, tmp_path):
         # The edit dialog sends the field whether or not it was touched.
         client, user = auth_client

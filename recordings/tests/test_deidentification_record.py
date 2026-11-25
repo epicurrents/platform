@@ -60,6 +60,9 @@ from recordings.tests.test_edf_processor import _make_edfplus_file
 # source digest cannot see would move the pass's output under an unchanged version. A rule can ask
 # for a unit, so the unit vocabulary in ``processors/units.py`` is inside it too. A channel map is
 # inside no digest: it is the deployment's, and each recording's record seals the one that named it.
+# From version 8 the pass reads registered channel patterns under a declared modality, so
+# ``processors/channel_patterns.py`` is inside it; the patterns themselves are deployment data,
+# sealed per recording as a map is.
 PINNED_SOURCE_DIGESTS = {
     1: "0a9d581ddfab1a3f05ffd1f7b024feff1ae13a4a38302c6173b2f3707d67b4a0",
     2: "742540826cb2490ebfb2dbcd4677ccc1223a14c0eb44270b770e013736d5b79c",
@@ -68,6 +71,7 @@ PINNED_SOURCE_DIGESTS = {
     5: "44cbef20cf3291cff77b5bce85b989194560f319a81fcde2274a82a050b098b9",
     6: "82be1a0df70445928e220b83f249ed31b1416113930ebd932f9458da66fa43f4",
     7: "d218e236128506e561934399abff3664bccb8353b86e43eaec4cab8f545f23a2",
+    8: "39ecc141b1ca7cb098b527ec37b1ed5e075a372673e1aa9d4df8c5a289c8b5cb",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 
@@ -152,7 +156,7 @@ def _module_definitions(module) -> list[ast.stmt]:
 
 def _pass_scope_source() -> str:
     """The canonical source of everything inside the pass from version 3, in a fixed order."""
-    from recordings.processors import channel_labels, edf, units
+    from recordings.processors import channel_labels, channel_patterns, edf, units
 
     by_name = {}
     for node in _module_definitions(edf):
@@ -169,6 +173,7 @@ def _pass_scope_source() -> str:
     rules = json.loads(channel_labels._CHANNEL_RULES_PATH.read_text(encoding="utf-8"))
     parts.append(json.dumps(rules, sort_keys=True))
     parts += [ast.unparse(node) for node in _module_definitions(units)]
+    parts += [ast.unparse(node) for node in _module_definitions(channel_patterns)]
     return "\n".join(parts)
 
 
@@ -199,6 +204,7 @@ class TestVersionBumpDiscipline:
         assert "CANONICAL_EEG_ORDER" not in scope
         assert "Resp oronasal" in scope, "the digest must cover the rule table's content"
         assert "cmH2O" in scope, "a rule reads the unit vocabulary, so the digest must cover it"
+        assert "pattern_name" in scope, "the pass reads channel patterns, so the digest must cover them"
 
     def test_versions_are_never_reused(self):
         assert len(set(PINNED_SOURCE_DIGESTS.values())) == len(PINNED_SOURCE_DIGESTS)
@@ -299,7 +305,7 @@ class TestStamping:
         # pass reports: no separate flag exists to fall out of step with it.
         path = tmp_path / "direct.edf"
         path.write_bytes(_make_edfplus_file(tals_per_record=[[b"+0.0\x14" + SECRET + b"\x14\x00"]]))
-        result = process_edf_file(path, strip_annotation_text=False)
+        result = process_edf_file(path, modality="", strip_annotation_text=False)
         assert result.annotation_text_preserved is True
         recording = Recording.objects.create(
             author=user,

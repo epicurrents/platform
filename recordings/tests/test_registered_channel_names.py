@@ -64,7 +64,7 @@ def _stored_labels(signals):
         tmp.write(content)
         path = Path(tmp.name)
     try:
-        process_edf_file(path)
+        process_edf_file(path, modality="")
         on_disk = path.read_bytes()
     finally:
         path.unlink(missing_ok=True)
