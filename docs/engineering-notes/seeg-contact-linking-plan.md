@@ -1,6 +1,6 @@
 # Stereo-EEG contacts linked to the imaging
 
-A plan for showing a stereo-EEG recording beside its post-implant imaging and highlighting the electrode contacts an event involves while the pointer is over that event. Phase 1 is built: the pattern registration, the pass reading it under the declared modality, the ordering rule and the [seeg plugin](../../plugins/seeg/README.md) registering the pattern. No real patient data with localised contacts is at hand: the contacts used so far are simulated, so every phase is developed and tested against simulated studies, and the first real study will be the test of the assumptions below.
+A plan for showing a stereo-EEG recording beside its post-implant imaging and highlighting the electrode contacts an event involves while the pointer is over that event. Phase 1 is built: the pattern registration, the pass reading it under the declared modality, the ordering rule and the [seeg plugin](../../plugins/seeg/README.md) registering the pattern. Phase 2 is built in the viewer interface: the side pane. No real patient data with localised contacts is at hand: the contacts used so far are simulated, so every phase is developed and tested against simulated studies, and the first real study will be the test of the assumptions below.
 
 ## What exists
 
@@ -31,7 +31,7 @@ A contact name is more than a device fingerprint. Shaft names encode the implant
 
 ## The viewer side
 
-1. **A split pane.** The interface shows one view at a time, so the EEG and the imaging cannot be seen together. The radiology frame goes in a pane of the EEG view rather than in the detached window, because moving an iframe between documents reloads it and loses its state. This is the same work as the ROADMAP's side-by-side NCS and ultrasound view and is built once for both, together with the per-resource theme the interface ROADMAP lists, since OHIF is dark and the EEG view light.
+1. **A split pane.** Built. The biosignal view shows a child resource in a side pane beside the recording, toggled from the footer, for every biosignal module, so the side-by-side NCS and ultrasound view gets the same pane. The pane frames the study's page in a frame of its own rather than in the detached window, because moving an iframe reloads it and loses its state, and one radiology frame runs at a time between the pane and the radiology view. The pane takes the radiology view's dark theme while the EEG stays light; a module can have it follow the view's theme instead. Mechanics in the interface AGENTS.md (Radiology module, The side pane).
 2. **A hover event.** A new interface event carries the hovered event's contacts, resolved to electrode names through the montage. Hovering a label sends it, leaving sends a clear. Hovering over the event on a channel's trace, outside its label, comes through `useBiosignalPointer` as a second step.
 3. **The frame message.** The radiology pane forwards the event into the frame as `epicurrents:radiology:highlight` with the contact names, and `epicurrents:radiology:clear`, posted to OHIF's origin only. The config's listener checks the source is the parent window and the origin its own, matches names to the segment labels of the loaded segmentation, and highlights those segments with the others dimmed. Hover only highlights; centring the 2D viewports on a contact happens on click, so moving the pointer across the trace does not move the images.
 4. **The reverse direction**, a contact clicked in OHIF highlighting its channel, uses the same message channel from the other side and comes later.
@@ -41,7 +41,7 @@ A viewer `seeg-module` package, registered only in editions whose profile includ
 ## Phases
 
 1. Contact names at ingest: the pattern registration, the declared modality, the `seeg` signal type and the ordering rule in core; the plugin that registers the pattern; the assessment-log row.
-2. The split pane in the EEG view, with the per-resource theme.
+2. The split pane in the EEG view, with a theme of its own. Built.
 3. The hover event, the frame messages and the OHIF listener, tested against a simulated segmentation whose segment labels match a simulated recording's contacts, plus the test pinning that the DICOM pass keeps segment labels.
 4. Contact positions that arrive in another form, a BIDS `electrodes.tsv` converted to a segmentation, which needs the coordinate system mapped to the image's frame of reference (RAS against DICOM's LPS) and is where most of the error would come from.
 
