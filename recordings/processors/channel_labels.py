@@ -1226,6 +1226,9 @@ def assess_channel_layout(channels) -> tuple[str, int]:
 # ``RecordingMeta.channel_order_version`` at ingest so downstream code never has
 # to guess which convention a stored file follows; bump when the ordering rules
 # change. Version 2 sorts every ``MISC_<n>`` channel with the unresolved group.
+# Stereo-EEG contacts were given their order (``contact_order_rank``) under version 2 without a
+# bump: de-identification version 8, the first pass to store a contact, was never released with
+# the earlier order.
 CHANNEL_ORDER_VERSION = 2
 
 # The fixed EEG sequence: anterior to posterior, left/right homologous pairs
@@ -1332,3 +1335,36 @@ def eeg_order_rank(label: str) -> tuple[int, int]:
     primary_rank = _EEG_ORDER_RANK.get(_PRIME_SUFFIX.sub("", primary.strip().upper()), _UNRANKED)
     suffix_rank = _EEG_ORDER_RANK.get(_PRIME_SUFFIX.sub("", suffix.strip().upper()), _UNRANKED) if suffix else -1
     return (primary_rank, suffix_rank)
+
+
+# A contact name split into its shaft and its number along the shaft.
+_CONTACT_PARTS = re.compile(r"(.*?)([0-9]*)")
+
+
+def _contact_rank(token: str) -> tuple[str, str, int, str]:
+    shaft, number = _CONTACT_PARTS.fullmatch(token).groups()
+    return (shaft.casefold(), shaft, int(number) if number else -1, token)
+
+
+def contact_order_rank(label: str) -> tuple:
+    """Return the canonical-order sort key for a stored stereo-EEG contact label.
+
+    Shafts in alphabetical order, ignoring case, and along each shaft the contacts by number, so
+    ``LA2`` sorts before ``LA10``. The acquisition order is not kept: it is the implant session's
+    and the amplifier's, and says nothing a reader needs. A bare contact sorts before its
+    derivations (``LA1``, ``LA1-LA2``), which sort by their second contact.
+    """
+    primary, _, suffix = label.partition("-")
+    return (_contact_rank(primary), _contact_rank(suffix) if suffix else ("", "", -2, ""))
+
+
+def channel_order_rank(signal_type: str, label: str) -> tuple:
+    """Return the within-group sort key of a stored channel: EEG electrodes and stereo-EEG contacts are ranked.
+
+    Every other type answers the empty key, so its group keeps the original relative order.
+    """
+    if signal_type == "eeg":
+        return eeg_order_rank(label)
+    if signal_type == "seeg":
+        return contact_order_rank(label)
+    return ()

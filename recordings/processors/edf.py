@@ -317,7 +317,11 @@ def wall_clock_to_data_position(onset: float, gaps: GapMap) -> float:
 # channel pattern for (``channel_patterns.register_channel_patterns``), stores a label the pattern
 # admits as that type: a stereo-EEG contact keeps its name instead of falling to ``MISC_<n>``.
 # Without a declared pattern modality it writes what 7 wrote.
-DEIDENTIFICATION_VERSION = 8
+# Version 9 takes the within-group order keys out of ``compute_channel_order`` into
+# ``channel_labels.channel_order_rank``, which ``CHANNEL_ORDER_VERSION`` versions, and gives stereo-EEG
+# contacts a group of their own; the labels it writes are what 8 wrote, since the ``MISC_<n>`` group
+# keeps its relative order.
+DEIDENTIFICATION_VERSION = 9
 
 # Label the de-identification pass writes for a channel that resolved to no
 # canonical name, numbered ``MISC_1``, ``MISC_2``… in stored order.
@@ -1552,29 +1556,31 @@ def compute_channel_order(signal_infos: list[EdfSignalInfo]) -> list[int]:
 
     The order spec (versioned as ``CHANNEL_ORDER_VERSION`` in
     ``processors.channel_labels``): EEG first, in the fixed homologous-pair
-    sequence keyed by ``eeg_order_rank``; then EOG, EMG, EKG; then everything
-    else (aux, trigger, unresolved, derived copies) in original relative order;
-    annotation channels last. Groups without an internal spec keep their
-    original relative order — the sort is stable by original index, so the
-    result is deterministic for any input.
+    sequence keyed by ``eeg_order_rank``; then stereo-EEG contacts, by shaft and
+    then by contact number (``contact_order_rank``); then EOG, EMG, EKG; then
+    everything else (aux, trigger, unresolved, derived copies) in original
+    relative order; annotation channels last. Groups without an internal spec
+    keep their original relative order — the sort is stable by original index,
+    so the result is deterministic for any input. The within-group keys come from
+    ``channel_order_rank``, outside the de-identification pass: only the relative
+    order of the ``MISC_<n>`` group reaches the labels the pass writes.
 
     A ``MISC_<n>`` channel sorts with the unresolved group whatever its parsed
     type: read back from the stored file it is untyped, so placing a demoted EEG
     duplicate among the EEG would make a reprocess permute the file again.
     """
-    from recordings.processors.channel_labels import eeg_order_rank
+    from recordings.processors.channel_labels import channel_order_rank
 
-    group_by_type = {"eeg": 0, "eog": 1, "emg": 2, "ekg": 3}
+    group_by_type = {"eeg": 0, "seeg": 1, "eog": 2, "emg": 3, "ekg": 4}
+    unranked = len(group_by_type)
 
     def key(idx: int) -> tuple:
         info = signal_infos[idx]
         if info.is_annotation_channel:
-            return (5, (0, 0), idx)
+            return (unranked + 1, (), idx)
         if _MISC_LABEL.fullmatch(info.label):
-            return (4, (0, 0), idx)
-        group = group_by_type.get(info.signal_type, 4)
-        sub = eeg_order_rank(info.label) if group == 0 else (0, 0)
-        return (group, sub, idx)
+            return (unranked, (), idx)
+        return (group_by_type.get(info.signal_type, unranked), channel_order_rank(info.signal_type, info.label), idx)
 
     return sorted(range(len(signal_infos)), key=key)
 

@@ -62,7 +62,8 @@ from recordings.tests.test_edf_processor import _make_edfplus_file
 # inside no digest: it is the deployment's, and each recording's record seals the one that named it.
 # From version 8 the pass reads registered channel patterns under a declared modality, so
 # ``processors/channel_patterns.py`` is inside it; the patterns themselves are deployment data,
-# sealed per recording as a map is.
+# sealed per recording as a map is. Version 9 moves the within-group order keys out to
+# ``channel_labels.channel_order_rank``, outside the pass with the rest of the channel order.
 PINNED_SOURCE_DIGESTS = {
     1: "0a9d581ddfab1a3f05ffd1f7b024feff1ae13a4a38302c6173b2f3707d67b4a0",
     2: "742540826cb2490ebfb2dbcd4677ccc1223a14c0eb44270b770e013736d5b79c",
@@ -72,6 +73,7 @@ PINNED_SOURCE_DIGESTS = {
     6: "82be1a0df70445928e220b83f249ed31b1416113930ebd932f9458da66fa43f4",
     7: "d218e236128506e561934399abff3664bccb8353b86e43eaec4cab8f545f23a2",
     8: "39ecc141b1ca7cb098b527ec37b1ed5e075a372673e1aa9d4df8c5a289c8b5cb",
+    9: "8f8b73b9cc4778b343808f276c223f4f88f5ec03c5323ecf9554fff53e7fe25a",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 
@@ -106,6 +108,10 @@ _OUTSIDE_PASS_CHANNEL_LABELS = frozenset(
         "_EEG_ORDER_RANK",
         "_UNRANKED",
         "eeg_order_rank",
+        "_CONTACT_PARTS",
+        "_contact_rank",
+        "contact_order_rank",
+        "channel_order_rank",
     }
 )
 
@@ -202,6 +208,7 @@ class TestVersionBumpDiscipline:
         for name in ("format_prefiltering", "_SYMBOL_MAP", "_DEFAULT_TYPE_MATCHERS"):
             assert name in scope
         assert "CANONICAL_EEG_ORDER" not in scope
+        assert "contact_order_rank" not in scope, "the channel order is versioned by CHANNEL_ORDER_VERSION"
         assert "Resp oronasal" in scope, "the digest must cover the rule table's content"
         assert "cmH2O" in scope, "a rule reads the unit vocabulary, so the digest must cover it"
         assert "pattern_name" in scope, "the pass reads channel patterns, so the digest must cover them"

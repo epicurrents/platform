@@ -341,3 +341,100 @@ class TestRederivation:
         before = self._rows(recording)
         call_command("backfill_canonical_labels", stdout=StringIO())
         assert self._rows(recording) == before
+
+
+# Contacts out of shaft and number order, with a scalp-like name, a derivation, a lead, an unresolved
+# channel and the annotation channel among them. Distinct sample counts exercise the mixed-rate offsets.
+SCRAMBLED = [
+    {"label": "RHc2", "sample_count": 4},
+    {"label": "EEG LA10-Ref", "sample_count": 8},
+    {"label": "ECG", "sample_count": 2},
+    {"label": "LA2", "sample_count": 6},
+    {"label": "EDF Annotations", "sample_count": 32},
+    {"label": "LINM12", "sample_count": 8},
+    {"label": "xyz", "sample_count": 4},
+    {"label": "RHc1", "sample_count": 6},
+    {"label": "LA1-LA2", "sample_count": 8},
+    {"label": "LA1", "sample_count": 2},
+]
+SCRAMBLED_STORED = ["LA1", "LA1-LA2", "LA2", "LA10", "LINM12", "RHc1", "RHc2", "ECG", "MISC_1", "EDF Annotations"]
+
+
+def _scrambled(tmp_path, *, bdf=False):
+    from recordings.tests.test_channel_order import _patterned_record
+    from recordings.tests.test_edf_processor import _make_edf_header
+
+    signals = [dict(s) for s in SCRAMBLED]
+    if bdf:
+        signals[4]["label"] = "BDF Annotations"
+    header = _make_edf_header(
+        version=(bytes([0xFF]) + b"BIOSEMI") if bdf else b"0       ",
+        reserved="BDF+C" if bdf else "EDF+C",
+        n_records=3,
+        signals=signals,
+    )
+    path = tmp_path / ("implant.bdf" if bdf else "implant.edf")
+    path.write_bytes(header + _patterned_record(signals, 3 if bdf else 2) * 3)
+    return path
+
+
+class TestContactOrderRank:
+    def test_shafts_alphabetically_then_contacts_by_number(self):
+        from recordings.processors.channel_labels import contact_order_rank
+
+        labels = ["RHc2", "LA10", "LINM1", "LA2-LA3", "RHa1", "LA2", "LA1"]
+        assert sorted(labels, key=contact_order_rank) == ["LA1", "LA2", "LA2-LA3", "LA10", "LINM1", "RHa1", "RHc2"]
+
+    def test_shafts_differing_in_case_alone_stay_apart(self):
+        # Patterns are case-sensitive, so these are two shafts; the order between them is still fixed.
+        from recordings.processors.channel_labels import contact_order_rank
+
+        assert sorted(["la1", "LA2", "la2", "LA1"], key=contact_order_rank) == ["LA1", "LA2", "la1", "la2"]
+
+
+@pytest.mark.usefixtures("contacts")
+class TestOrder:
+    def test_a_declared_recording_stores_its_contacts_by_shaft_then_number(self, tmp_path):
+        from recordings.processors.edf import parse_edf_header, parse_signal_infos, process_edf_file
+
+        path = _scrambled(tmp_path)
+        result = process_edf_file(path, modality="seeg")
+        stored = path.read_bytes()
+        assert [info.label for info in parse_signal_infos(stored, parse_edf_header(stored))] == SCRAMBLED_STORED
+        assert [info.label for info in result.signal_infos] == SCRAMBLED_STORED
+
+    @pytest.mark.parametrize("bdf", [False, True])
+    def test_samples_move_bit_exactly(self, tmp_path, bdf):
+        from recordings.processors.edf import parse_edf_header, parse_signal_infos, process_edf_file
+        from recordings.tests.test_channel_order import _channel_bytes
+
+        width = 3 if bdf else 2
+        path = _scrambled(tmp_path, bdf=bdf)
+        original = path.read_bytes()
+        result = process_edf_file(path, modality="seeg")
+        stored = path.read_bytes()
+        source_header = parse_edf_header(original)
+        source_infos = parse_signal_infos(original, source_header)
+        source = _channel_bytes(original, source_header, source_infos, width)
+        stored_header = parse_edf_header(stored)
+        moved = _channel_bytes(stored, stored_header, parse_signal_infos(stored, stored_header), width)
+        for info in result.signal_infos:
+            assert moved[info.label] == source[source_infos[info.source_index].label], info.label
+
+    def test_the_ordered_file_is_left_alone_when_processed_again(self, tmp_path):
+        from recordings.processors.edf import process_edf_file
+
+        path = _scrambled(tmp_path)
+        process_edf_file(path, modality="seeg")
+        ordered = path.read_bytes()
+        result = process_edf_file(path, modality="seeg")
+        assert path.read_bytes() == ordered
+        assert [info.source_index for info in result.signal_infos] == list(range(len(SCRAMBLED)))
+
+    def test_an_undeclared_recording_keeps_the_names_in_their_source_order(self, tmp_path):
+        from recordings.processors.edf import process_edf_file
+
+        result = process_edf_file(_scrambled(tmp_path), modality="")
+        unresolved = [info.source_index for info in result.signal_infos if info.label.startswith("MISC_")]
+        assert unresolved == sorted(unresolved)
+        assert not any(info.signal_type == "seeg" for info in result.signal_infos)
