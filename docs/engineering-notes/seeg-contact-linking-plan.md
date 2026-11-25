@@ -1,0 +1,51 @@
+# Stereo-EEG contacts linked to the imaging
+
+A plan for showing a stereo-EEG recording beside its post-implant imaging and highlighting the electrode contacts an event involves while the pointer is over that event. Nothing here is built. No real patient data with localised contacts is at hand: the contacts used so far are simulated, so every phase is developed and tested against simulated studies, and the first real study will be the test of the assumptions below.
+
+## What exists
+
+- **Recording to study.** The attachments registry ([epicurrents/attachments.py](../../epicurrents/attachments.py)) ties a DICOM study to its recording, so the EEG view can find the imaging without a link of its own.
+- **Event to channels.** A `BiosignalAnnotationEvent` carries `channels`, and `resolveEventChannelIndices` in the viewer interface ([eventChannels.ts](../../frontend/viewer/interface/src/app/views/biosignal/eventChannels.ts)) resolves them against the active montage. A bipolar derivation names both of its contacts through the montage, so `LA1-LA2` highlights two.
+- **Hover.** `hoverAnnotation` and `unhoverAnnotation` in [AnnotationLabels.vue](../../frontend/viewer/interface/src/app/views/biosignal/overlays/AnnotationLabels.vue) run when the pointer is over an event's label. They draw the channel highlight bands but emit nothing outside the component.
+- **The frame.** [ohif-app-config.js](../../plugins/dicom/ohif-app-config.js) reaches Cornerstone through `onCornerstoneLoaded` and already posts one same-origin message to the parent, the radiology view's way back. Nothing is posted into the frame yet.
+- **Contacts in the imaging.** Segmentations load in both viewers since 84e31f9. A DICOM SEG with one segment per contact, the segment label set to the contact name, is the form electrode localisation tools export, and Cornerstone can highlight a segment, dim the rest and centre a viewport on one.
+- **Segment labels survive ingest.** Annex E has no action for Segment Label (0062,0005), and the value-type fallback in [plugins/dicom/deidentify.py](../../plugins/dicom/deidentify.py) keeps a long string, so the names the link matches on are stored. Segment Description (0062,0006) is free text and blanked. Checked against `_action_for` on 2026-11-25; a change to the pass that starts emptying long strings breaks the link silently, so phase 3 adds a test that pins it.
+
+## The blocker: contact names at ingest
+
+The channel de-identification pass knows no intracranial naming, so a stereo-EEG file loses its contact labels to `MISC_<n>` (142 of 145 in the file behind the ROADMAP entry). A stored recording then cannot say which contact is which, and nothing can be linked. Files opened in the viewer directly are not affected.
+
+### As a plugin a deployment enables
+
+Contact names fit the platform's existing stance on registered channel names: deployment data a deployment accepts, not pass code, so no `DEIDENTIFICATION_VERSION` bump, and sealed per recording in the READY audit row as `project_channel_names` is today. A `plugins/seeg/` app registering them from its `ready()` keeps the decision with the deployment that holds such recordings. `register_channel_names` cannot carry it as it stands, for three reasons:
+
+1. **The names are a pattern, not a list.** Contacts are shaft letters plus a number, and the shafts are named per implant (`LA`, `RHc`, `LINM`). Enumerating them is not possible; the plugin needs a pattern registration, a regular expression the whole label must match with a typed result, validated at registration with the same refusals a registered name meets.
+2. **The names collide with scalp electrodes.** Shaft `A` contact 1 is `A1`, shaft `C` contact 3 is `C3`, shaft `F` contact 1 is `F1`. The same label is a scalp electrode in one file and a contact in another, so the decision cannot be made per label; it has to be made per recording. The shape that fits is a declared modality, as `psg` is declared for event translation: the upload or import names the recording stereo-EEG, and only then are its labels read as contacts, under a signal type of their own (`seeg`) rather than `eeg`, so nothing downstream positions them on a scalp montage. An undeclared file keeps today's behaviour.
+3. **The canonical order has no place for them.** Registered names are stored after the ranked electrodes. For contacts the natural order is by shaft and then by contact number, which is a second ordering rule rather than an exception to the first; whether that moves `CHANNEL_ORDER_VERSION` or applies only under the declared modality is to decide.
+
+### Privacy
+
+A contact name is more than a device fingerprint. Shaft names encode the implant plan, the targeted structures and their side, and so the clinical hypothesis about the subject's seizure onset. The output is pseudonymised special-category data either way, but this is a new kind of given data in the served file, so enabling the names needs a row in the assessment log of [docs/anonymisation-compliance.md](../anonymisation-compliance.md) and the `anonymisation` agent's review. The same reasoning covers the segment labels in the imaging, which carry the same names.
+
+## The viewer side
+
+1. **A split pane.** The interface shows one view at a time, so the EEG and the imaging cannot be seen together. The radiology frame goes in a pane of the EEG view rather than in the detached window, because moving an iframe between documents reloads it and loses its state. This is the same work as the ROADMAP's side-by-side NCS and ultrasound view and is built once for both, together with the per-resource theme the interface ROADMAP lists, since OHIF is dark and the EEG view light.
+2. **A hover event.** A new interface event carries the hovered event's contacts, resolved to electrode names through the montage. Hovering a label sends it, leaving sends a clear. Hovering over the event on a channel's trace, outside its label, comes through `useBiosignalPointer` as a second step.
+3. **The frame message.** The radiology pane forwards the event into the frame as `epicurrents:radiology:highlight` with the contact names, and `epicurrents:radiology:clear`, posted to OHIF's origin only. The config's listener checks the source is the parent window and the origin its own, matches names to the segment labels of the loaded segmentation, and highlights those segments with the others dimmed. Hover only highlights; centring the 2D viewports on a contact happens on click, so moving the pointer across the trace does not move the images.
+4. **The reverse direction**, a contact clicked in OHIF highlighting its channel, uses the same message channel from the other side and comes later.
+
+A viewer `seeg-module` package, registered only in editions whose profile includes it, gives the viewer the same opt-in: the montages along each shaft (bipolar neighbours, the shaft's own reference) and the reading of labels as contacts. It is how the viewer learns the declared modality from a stored recording.
+
+## Phases
+
+1. Contact names at ingest: the pattern registration, the declared modality, the `seeg` signal type and the ordering rule in core; the plugin that registers the pattern; the assessment-log row.
+2. The split pane in the EEG view, with the per-resource theme.
+3. The hover event, the frame messages and the OHIF listener, tested against a simulated segmentation whose segment labels match a simulated recording's contacts, plus the test pinning that the DICOM pass keeps segment labels.
+4. Contact positions that arrive in another form, a BIDS `electrodes.tsv` converted to a segmentation, which needs the coordinate system mapped to the image's frame of reference (RAS against DICOM's LPS) and is where most of the error would come from.
+
+## Open decisions
+
+- How a recording is declared stereo-EEG: an upload field, the import option, or a channel map key that implies it.
+- Whether contact ordering moves `CHANNEL_ORDER_VERSION` or applies only to declared recordings.
+- Whether a mixed recording, contacts plus scalp electrodes recorded together, is in scope for the first version.
+- Whether the viewer module is a public package or private as `psg-module` is.
