@@ -23,11 +23,13 @@
  *
  * OHIF's investigational-use notice is not shown in the frame: the study endpoints serve signed-in users only, and the
  * platform viewer around the frame spares a signed-in user its own disclaimer. Standalone, the notice is shown once
- * and stays hidden for 30 days after it is confirmed, rather than on every new tab, which is OHIF's default. *
- * Two changes are made to Cornerstone at runtime, as OHIF's cornerstone extension publishes the core module as
- * `window.cornerstone` (see `onCornerstoneLoaded`): an extra volume rendering preset, and a guard against the
- * duplicate segmentation surfaces OHIF 3.13 leaves in a 3D viewport. Both rest on that global, which OHIF does not
- * document, so an OHIF upgrade has to be checked against them (plugins/dicom/README.md, Runtime changes to OHIF).
+ * and stays hidden for 30 days after it is confirmed, rather than on every new tab, which is OHIF's default.
+ *
+ * Three changes are made to Cornerstone at runtime, as OHIF's cornerstone extension publishes the core module as
+ * `window.cornerstone` (see `onCornerstoneLoaded`): an extra volume rendering preset, a guard against the duplicate
+ * segmentation surfaces OHIF 3.13 leaves in a 3D viewport, and a faint shadow in place of a hidden segment's surface.
+ * All three rest on that global, which OHIF does not document, so an OHIF upgrade has to be checked against them
+ * (plugins/dicom/README.md, Runtime changes to OHIF).
  */
 const framed = window.parent !== window;
 
@@ -52,6 +54,39 @@ const EXTRA_VOLUME_PRESETS = [
   },
 ];
 
+/** The opacity a hidden segment's surface keeps in a 3D viewport, so that it stays behind as a shadow. */
+const HIDDEN_SURFACE_OPACITY = 0.08;
+
+/**
+ * Keep a hidden segment's surface in a 3D viewport as a shadow. Cornerstone hides a segment's surface by calling the
+ * actor's `setVisibility`; the actor is frozen, as every vtk.js object is, so the viewport is given a proxy that keeps
+ * the actor visible and sets its opacity instead. The proxy forwards everything else to the actor; its target is an
+ * empty object because a proxy of a frozen object may not answer a property with a value of its own. Returns the
+ * actor entry to add, unchanged for any other actor.
+ */
+const shadowHiddenSurface = (viewport, actorEntry) => {
+  const actor = actorEntry?.actor;
+  if (
+    viewport.type !== 'volume3d' ||
+    !String(actorEntry?.representationUID).includes('-Surface-') ||
+    typeof actor?.setVisibility !== 'function'
+  ) {
+    return actorEntry;
+  }
+  const setVisibility = visible => {
+    actor.getProperty().setOpacity(visible ? 1 : HIDDEN_SURFACE_OPACITY);
+    return actor.setVisibility(true);
+  };
+  const shadowed = new Proxy(
+    {},
+    {
+      get: (_, key) => (key === 'setVisibility' ? setVisibility : actor[key]),
+      has: (_, key) => key in actor,
+    }
+  );
+  return { ...actorEntry, actor: shadowed };
+};
+
 /**
  * Drop segmentation actors that a replaced viewport adds. OHIF replaces a 3D viewport when a segmentation is hydrated
  * into it, and segmentation rendering keeps calling the replaced instance, which shares the live one's renderer but no
@@ -71,6 +106,7 @@ const guardStaleViewportActors = Viewport => {
       if (live && live !== this) {
         return;
       }
+      return addActor.call(this, shadowHiddenSurface(this, actorEntry));
     }
     return addActor.apply(this, arguments);
   };
