@@ -21,6 +21,17 @@
  * `{ type: 'epicurrents:radiology:return' }` to the parent window at this origin. Standalone, the viewer keeps its
  * list and its logo.
  *
+ * Framed, the viewer also takes two messages from the parent window, honoured from the parent and this origin only.
+ * `{ type: 'epicurrents:radiology:highlight', contacts: [...] }` marks the segments whose label names one of the
+ * contacts, case aside, in every loaded segmentation that has one: in a 2D viewport they are filled and outlined and
+ * the other segments dimmed, in a 3D viewport the other segments' surfaces are hidden to the shadow below. A
+ * segmentation with no such segment is left alone. `{ type: 'epicurrents:radiology:clear' }` takes the marks back,
+ * restoring each style and visibility it changed. The platform viewer posts them while the pointer is over an event of
+ * the recording the study is attached to, naming the event's electrodes, so a segmentation whose segments are labelled
+ * by contact shows where the event is. The marks are made through OHIF's segmentation service, which its cornerstone
+ * extension publishes as `window.services` without documenting it, so an OHIF upgrade checks them as it checks the
+ * changes below.
+ *
  * OHIF's investigational-use notice is not shown in the frame: the study endpoints serve signed-in users only, and the
  * platform viewer around the frame spares a signed-in user its own disclaimer. Standalone, the notice is shown once
  * and stays hidden for 30 days after it is confirmed, rather than on every new tab, which is OHIF's default.
@@ -139,6 +150,107 @@ const onCornerstoneLoaded = core => {
     },
   });
 })();
+
+/** Types of the messages the parent window posts to mark the segments of named contacts and to take the marks back. */
+const HIGHLIGHT_MESSAGE = 'epicurrents:radiology:highlight';
+const CLEAR_MESSAGE = 'epicurrents:radiology:clear';
+
+/** The 2D style of a marked segment, and of the other segments of its segmentation. */
+const HIGHLIGHTED_STYLE = {
+  renderFill: true,
+  fillAlpha: 0.9,
+  renderOutline: true,
+  outlineOpacity: 1,
+  outlineWidth: 3,
+};
+const DIMMED_STYLE = { fillAlpha: 0.1, outlineOpacity: 0.2 };
+
+/** Steps restoring what the marks in place changed, in the order they were made. */
+const highlightUndo = [];
+
+/** A segment label or a contact name in the form the two are compared in. */
+const comparable = name => String(name ?? '').trim().toLowerCase();
+
+/** Take back the marks in place, last change first. */
+const clearContacts = () => {
+  for (const undo of highlightUndo.splice(0).reverse()) {
+    try {
+      undo();
+    } catch (error) {
+      console.warn('Epicurrents could not restore a segment', error);
+    }
+  }
+};
+
+/**
+ * Mark the segments whose label names one of `contacts`, after taking back the marks in place. A surface already
+ * hidden is left hidden and not restored to visible, and a segmentation with no matching segment is not touched.
+ */
+const highlightContacts = contacts => {
+  clearContacts();
+  const service = window.services?.segmentationService;
+  if (!service) {
+    return;
+  }
+  const wanted = new Set(contacts.map(comparable).filter(Boolean));
+  for (const segmentation of service.getSegmentations() ?? []) {
+    const segments = Object.values(segmentation?.segments ?? {}).filter(Boolean);
+    const matched = new Set(
+      segments.filter(segment => wanted.has(comparable(segment.label))).map(segment => segment.segmentIndex)
+    );
+    if (!matched.size) {
+      continue;
+    }
+    const { segmentationId } = segmentation;
+    for (const viewportId of service.getViewportIdsWithSegmentation(segmentationId)) {
+      const representations = service.getSegmentationRepresentations(viewportId, { segmentationId });
+      for (const representation of representations) {
+        if (representation.viewportId && representation.viewportId !== viewportId) {
+          continue;
+        }
+        const { type } = representation;
+        for (const { segmentIndex } of segments) {
+          const marked = matched.has(segmentIndex);
+          if (type === 'Surface') {
+            if (marked || representation.segments?.[segmentIndex]?.visible === false) {
+              continue;
+            }
+            service.setSegmentVisibility(viewportId, segmentationId, segmentIndex, false, type);
+            highlightUndo.push(() =>
+              service.setSegmentVisibility(viewportId, segmentationId, segmentIndex, true, type)
+            );
+            continue;
+          }
+          const specifier = { type, viewportId, segmentationId, segmentIndex };
+          const before = { ...service.getStyle(specifier) };
+          service.setStyle(specifier, marked ? HIGHLIGHTED_STYLE : DIMMED_STYLE);
+          highlightUndo.push(() => service.setStyle(specifier, before, false));
+        }
+      }
+    }
+  }
+};
+
+/** Answer the parent window's highlight and clear messages; any other message, sender or origin is ignored. */
+const handleParentMessage = event => {
+  if (event.source !== window.parent || event.origin !== window.location.origin) {
+    return;
+  }
+  const { type, contacts } = event.data ?? {};
+  try {
+    if (type === HIGHLIGHT_MESSAGE && Array.isArray(contacts)) {
+      highlightContacts(contacts.filter(name => typeof name === 'string'));
+    } else if (type === CLEAR_MESSAGE) {
+      clearContacts();
+    }
+  } catch (error) {
+    console.warn('Epicurrents could not mark the contacts', error);
+  }
+};
+
+if (framed) {
+  window.addEventListener('message', handleParentMessage);
+}
 
 window.config = {
   name: 'epicurrents',
