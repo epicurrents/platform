@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Added
+
+- **Stored channel names registered by pattern.** `register_channel_patterns({"<regex>": "seeg"})` from [recordings/processors/channel_patterns.py](recordings/processors/channel_patterns.py), called in `AppConfig.ready()`, registers names that cannot be listed, stereo-EEG contacts, for recordings declared `seeg` only. The de-identification record gains `project_channel_patterns`. The pass does not read the patterns yet. [recordings/README.md → Registered channel names](recordings/README.md#registered-channel-names).
+
 ## [0.2.2] — 2026-11-22
 
 ### Changed

@@ -1,6 +1,6 @@
 # Stereo-EEG contacts linked to the imaging
 
-A plan for showing a stereo-EEG recording beside its post-implant imaging and highlighting the electrode contacts an event involves while the pointer is over that event. Nothing here is built. No real patient data with localised contacts is at hand: the contacts used so far are simulated, so every phase is developed and tested against simulated studies, and the first real study will be the test of the assumptions below.
+A plan for showing a stereo-EEG recording beside its post-implant imaging and highlighting the electrode contacts an event involves while the pointer is over that event. Of phase 1, the pattern registration is built; the rest is not. No real patient data with localised contacts is at hand: the contacts used so far are simulated, so every phase is developed and tested against simulated studies, and the first real study will be the test of the assumptions below.
 
 ## What exists
 
@@ -8,6 +8,8 @@ A plan for showing a stereo-EEG recording beside its post-implant imaging and hi
 - **Event to channels.** A `BiosignalAnnotationEvent` carries `channels`, and `resolveEventChannelIndices` in the viewer interface ([eventChannels.ts](../../frontend/viewer/interface/src/app/views/biosignal/eventChannels.ts)) resolves them against the active montage. A bipolar derivation names both of its contacts through the montage, so `LA1-LA2` highlights two.
 - **Hover.** `hoverAnnotation` and `unhoverAnnotation` in [AnnotationLabels.vue](../../frontend/viewer/interface/src/app/views/biosignal/overlays/AnnotationLabels.vue) run when the pointer is over an event's label. They draw the channel highlight bands but emit nothing outside the component.
 - **The frame.** [ohif-app-config.js](../../plugins/dicom/ohif-app-config.js) reaches Cornerstone through `onCornerstoneLoaded` and already posts one same-origin message to the parent, the radiology view's way back. Nothing is posted into the frame yet.
+- **Pattern registration.** `register_channel_patterns` in [channel_patterns.py](../../recordings/processors/channel_patterns.py) registers contact names as a regular expression typed `seeg`, read only under that declared modality, and the READY audit row seals the patterns as `project_channel_patterns`. The pass does not consult it yet.
+- **The declaration.** `seeg` is already a modality a recording can be declared through [modalities.py](../../recordings/modalities.py), on upload, by `PATCH` and with `import_recordings --modality`.
 - **Contacts in the imaging.** Segmentations load in both viewers since 84e31f9. A DICOM SEG with one segment per contact, the segment label set to the contact name, is the form electrode localisation tools export, and Cornerstone can highlight a segment, dim the rest and centre a viewport on one.
 - **Segment labels survive ingest.** Annex E has no action for Segment Label (0062,0005), and the value-type fallback in [plugins/dicom/deidentify.py](../../plugins/dicom/deidentify.py) keeps a long string, so the names the link matches on are stored. Segment Description (0062,0006) is free text and blanked. Checked against `_action_for` on 2026-11-25; a change to the pass that starts emptying long strings breaks the link silently, so phase 3 adds a test that pins it.
 
@@ -19,9 +21,9 @@ The channel de-identification pass knows no intracranial naming, so a stereo-EEG
 
 Contact names fit the platform's existing stance on registered channel names: deployment data a deployment accepts, not pass code, so no `DEIDENTIFICATION_VERSION` bump, and sealed per recording in the READY audit row as `project_channel_names` is today. A `plugins/seeg/` app registering them from its `ready()` keeps the decision with the deployment that holds such recordings, and a `meg` plugin for MEGIN sensor names takes the same route (ROADMAP, MEG and SEEG channel names at ingest). `register_channel_names` cannot carry it as it stands, for three reasons:
 
-1. **The names are a pattern, not a list.** Contacts are shaft letters plus a number, and the shafts are named per implant (`LA`, `RHc`, `LINM`). Enumerating them is not possible; the plugin needs a pattern registration, a regular expression the whole label must match with a typed result, validated at registration with the same refusals a registered name meets.
-2. **The names collide with scalp electrodes.** Shaft `A` contact 1 is `A1`, shaft `C` contact 3 is `C3`, shaft `F` contact 1 is `F1`. The same label is a scalp electrode in one file and a contact in another, so the decision cannot be made per label; it has to be made per recording. The shape that fits is a declared modality, as `psg` is declared for event translation: the upload or import names the recording stereo-EEG, and only then are its labels read as contacts, under a signal type of their own (`seeg`) rather than `eeg`, so nothing downstream positions them on a scalp montage. An undeclared file keeps today's behaviour.
-3. **The canonical order has no place for them.** Registered names are stored after the ranked electrodes. For contacts the natural order is by shaft and then by contact number, which is a second ordering rule rather than an exception to the first; whether that moves `CHANNEL_ORDER_VERSION` or applies only under the declared modality is to decide.
+1. **The names are a pattern, not a list.** Contacts are shaft letters plus a number, and the shafts are named per implant (`LA`, `RHc`, `LINM`). Enumerating them is not possible, so the plugin registers a regular expression the whole label must match, with a typed result. Built: the registration refuses a pattern that admits a name the platform writes, and a match is stored only under the registered-name refusals that do not depend on the shipped vocabulary.
+2. **The names collide with scalp electrodes.** Shaft `A` contact 1 is `A1`, shaft `C` contact 3 is `C3`, shaft `F` contact 1 is `F1`. The same label is a scalp electrode in one file and a contact in another, so the decision cannot be made per label; it has to be made per recording. The shape that fits is a declared modality, as `psg` is declared for event translation: the upload or import names the recording stereo-EEG, and only then are its labels read as contacts, under a signal type of their own (`seeg`) rather than `eeg`, so nothing downstream positions them on a scalp montage. An undeclared file keeps today's behaviour. The declaration exists; what remains is threading it into the pass at all three of its call sites (ingest, linked recordings and the federation middleware, which re-reads a stored file on every de-identified download), so a served contact is not renamed on the way out. A `PATCH` to `seeg` after ingest cannot bring back names the stored file has already lost, so that edit is refused or needs a re-upload.
+3. **The canonical order has no place for them.** Registered names are stored after the ranked electrodes. For contacts the natural order is by shaft and then by contact number, a second ordering rule rather than an exception to the first, applied only under the declared modality so that `CHANNEL_ORDER_VERSION` does not move for any existing recording.
 
 ### Privacy
 
@@ -45,7 +47,7 @@ A viewer `seeg-module` package, registered only in editions whose profile includ
 
 ## Open decisions
 
-- How a recording is declared stereo-EEG: an upload field, the import option, or a channel map key that implies it.
-- Whether contact ordering moves `CHANNEL_ORDER_VERSION` or applies only to declared recordings.
-- Whether a mixed recording, contacts plus scalp electrodes recorded together, is in scope for the first version.
+- Whether a `PATCH` to `seeg` after ingest is refused or allowed with a warning that the stored names stay lost.
+- Whether the prime notation for left-hemisphere shafts (`A'1`) is admitted: the stored-name rule allows only letters, digits and `_`.
+- A mixed recording, contacts plus scalp electrodes recorded together, is out of scope for the first version: under the declaration `C3` reads as a contact.
 - Whether the viewer module is a public package or private as `psg-module` is.

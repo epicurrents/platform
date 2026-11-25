@@ -360,6 +360,7 @@ class TestAuditRecord:
             "channel_order_version": CHANNEL_ORDER_VERSION,
             "site_channel_rules": "",
             "project_channel_names": {},
+            "project_channel_patterns": {},
             "channel_map": None,
             "ingest_overrides": {
                 "RECORDINGS_DISCARD_ORIGINAL_NAME": True,

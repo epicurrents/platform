@@ -56,6 +56,7 @@ from recordings.deidentification_record import (
 )
 from recordings.models import Recording, RecordingMeta
 from recordings.processors.channel_labels import registered_channel_names
+from recordings.processors.channel_patterns import registered_channel_patterns
 
 _TEXT_STATES = {None: "unknown", True: "preserved", False: "stripped"}
 
@@ -143,7 +144,11 @@ class Command(BaseCommand):
             if not recordings.exists():
                 raise CommandError(f"No ingested recording with hash {wanted}.")
 
-        current = {**current_pass_versions(), "project_channel_names": registered_channel_names()}
+        current = {
+            **current_pass_versions(),
+            "project_channel_names": registered_channel_names(),
+            "project_channel_patterns": registered_channel_patterns(),
+        }
         overrides_now = current_ingest_overrides()
         recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
         # Two batch reads rather than two queries per recording: every meta row
@@ -187,6 +192,9 @@ class Command(BaseCommand):
         names = current["project_channel_names"]
         listed = " ".join(f"{name}={kind}" for name, kind in sorted(names.items())) or "none"
         self.stdout.write(f"Registered channel names now: {listed}")
+        patterns = current["project_channel_patterns"]
+        listed = " ".join(f"{pattern}={kind}" for pattern, kind in sorted(patterns.items())) or "none"
+        self.stdout.write(f"Registered channel patterns now: {listed}")
         self.stdout.write("")
         self.stdout.write(
             f"{'HASH':32}  {'PASS':>4}  {'ORDER':>5}  {'ANNOTATION TEXT':15}  {'RECORDED OVERRIDES':60}  PUBLIC SOURCE"
