@@ -1,6 +1,6 @@
 # Stereo-EEG contacts linked to the imaging
 
-A plan for showing a stereo-EEG recording beside its post-implant imaging and highlighting the electrode contacts an event involves while the pointer is over that event. Of phase 1, the pattern registration, the pass reading it under the declared modality and the ordering rule are built; the plugin is not. No real patient data with localised contacts is at hand: the contacts used so far are simulated, so every phase is developed and tested against simulated studies, and the first real study will be the test of the assumptions below.
+A plan for showing a stereo-EEG recording beside its post-implant imaging and highlighting the electrode contacts an event involves while the pointer is over that event. Phase 1 is built: the pattern registration, the pass reading it under the declared modality, the ordering rule and the [seeg plugin](../../plugins/seeg/README.md) registering the pattern. No real patient data with localised contacts is at hand: the contacts used so far are simulated, so every phase is developed and tested against simulated studies, and the first real study will be the test of the assumptions below.
 
 ## What exists
 
@@ -45,8 +45,11 @@ A viewer `seeg-module` package, registered only in editions whose profile includ
 3. The hover event, the frame messages and the OHIF listener, tested against a simulated segmentation whose segment labels match a simulated recording's contacts, plus the test pinning that the DICOM pass keeps segment labels.
 4. Contact positions that arrive in another form, a BIDS `electrodes.tsv` converted to a segmentation, which needs the coordinate system mapped to the image's frame of reference (RAS against DICOM's LPS) and is where most of the error would come from.
 
+## Decided limitations
+
+- The prime notation for left-hemisphere shafts (`A'1`) is not admitted, decided 2026-11-25. The stored-name rule allows only letters, digits and `_`, so the plugin's pattern leaves it out and such a contact is stored as `MISC_<n>`, which leaves a recording using that notation unlinkable. Admitting it needs a stored spelling for the prime that cannot collide with another shaft's name (`A'` against a shaft `Ap`), applied in the pass, so a `DEIDENTIFICATION_VERSION` bump, a widened pattern and a new assessment-log row; the segment labels in the imaging would have to be matched under the same spelling.
+
 ## Open decisions
 
-- Whether the prime notation for left-hemisphere shafts (`A'1`) is admitted: the stored-name rule allows only letters, digits and `_`.
 - A mixed recording, contacts plus scalp electrodes recorded together, is out of scope for the first version: under the declaration `C3` reads as a contact.
 - Whether the viewer module is a public package or private as `psg-module` is.

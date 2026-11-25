@@ -15,6 +15,7 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 ### Added
 
 - **Stored channel names registered by pattern.** `register_channel_patterns({"<regex>": "seeg"})` from [recordings/processors/channel_patterns.py](recordings/processors/channel_patterns.py), called in `AppConfig.ready()`, registers names that cannot be listed, stereo-EEG contacts. The de-identification pass, version 9, stores a label the pattern admits as a `seeg` channel under its own name in a recording declared `seeg`, at ingest, for linked recordings and on the wire, and the canonical order stores the contacts after the scalp electrodes by shaft and then by contact number; every other recording is stored as before. The de-identification record gains `project_channel_patterns`, and `deidentification_report` flags a `seeg` recording sealed under other patterns. `DeidentifyEDFHeader` takes the recording's `modality`. [recordings/README.md → Registered channel names](recordings/README.md#registered-channel-names).
+- **The `seeg` plugin.** Registers the stereo-EEG contact pattern, a shaft name and a contact number (`LA1`, `RHc12`), leaving out numbered ECG, EMG, EOG, `DC`, `AUX` and `SpO2` channels, so a recording declared `seeg` keeps its contact names. Enable it with `scripts/enable_plugin.sh seeg`. [plugins/seeg/README.md](plugins/seeg/README.md).
 
 ## [0.2.2] — 2026-11-22
 

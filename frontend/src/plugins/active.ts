@@ -23,9 +23,10 @@ import { plugin as hedscorePlugin } from './hedscore/index'
  *
  * Registering a new plugin: add its `import` above, a `__PLUGIN_<NAME>__`
  * define in vite.config.ts (+ declaration in `src/vite-plugins.d.ts`), a
- * guarded `push` below, and its name in `KNOWN_PLUGINS`.
+ * guarded `push` below, and its name in `KNOWN_PLUGINS`. A plugin with no
+ * frontend half (`seeg`) is listed in `KNOWN_PLUGINS` alone.
  */
-const KNOWN_PLUGINS = ['dicom', 'hedscore']
+const KNOWN_PLUGINS = ['dicom', 'hedscore', 'seeg']
 
 const active: ViewerPlugin[] = []
 if (__PLUGIN_DICOM__) {
