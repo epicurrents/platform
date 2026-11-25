@@ -2,7 +2,7 @@
 
 Registers the stereo-EEG contact pattern, so a recording declared `seeg` keeps its contact names through de-identification instead of losing them to `MISC_<n>`. The pass, the declaration and the order by shaft and contact are core ([recordings/README.md → Registered channel names](../../recordings/README.md#registered-channel-names)); the plugin is the deployment's decision to use them. It is phase 1 of linking a recording's contacts to the segmentation in its attached imaging ([seeg-contact-linking-plan.md](../../docs/engineering-notes/seeg-contact-linking-plan.md)).
 
-The plugin has no models, settings, endpoints or frontend half, so it adds nothing to the erasure or subject-export registries. Enable it with `scripts/enable_plugin.sh seeg`, and declare each stereo-EEG recording `seeg` on upload or with `import_recordings --modality seeg`. A recording cannot be declared afterwards, and one ingested without the plugin has already lost its names.
+The plugin has no models, settings, endpoints or frontend half, so it adds nothing to the erasure or subject-export registries. Enable it with `scripts/enable_plugin.sh seeg`, and declare each stereo-EEG recording `seeg` on upload or with `import_recordings --modality seeg`. A recording cannot be declared afterwards, and one ingested without the plugin has already lost its names. A stored recording opens in the viewer only in an edition carrying the private `seeg-module`, since the platform names the importer after the declared modality (`seeg/edf-file`); the public full edition carries none.
 
 ## The pattern
 
