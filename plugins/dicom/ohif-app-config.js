@@ -23,23 +23,26 @@
  *
  * Framed, the viewer also takes two messages from the parent window, honoured from the parent and this origin only.
  * `{ type: 'epicurrents:radiology:highlight', contacts: [...] }` marks the segments whose label names one of the
- * contacts, case aside, in every loaded segmentation that has one: in a 2D viewport they are filled and outlined and
- * the other segments dimmed, in a 3D viewport the other segments' surfaces are hidden to the shadow below. A
- * segmentation with no such segment is left alone. `{ type: 'epicurrents:radiology:clear' }` takes the marks back,
- * restoring each style and visibility it changed. The platform viewer posts them while the pointer is over an event of
- * the recording the study is attached to, naming the event's electrodes, so a segmentation whose segments are labelled
- * by contact shows where the event is. The marks are made through OHIF's segmentation service, which its cornerstone
- * extension publishes as `window.services` without documenting it, so an OHIF upgrade checks them as it checks the
- * changes below.
+ * contacts, case aside, in every loaded segmentation that has one, or where a segmentation has no segment for a
+ * contact, the segment named after its shaft (`LAMY` for `LAMY3`), as a segmentation drawn per shaft labels them: in a
+ * 2D viewport they are filled and outlined and the other segments dimmed, in a 3D viewport the other segments' surfaces
+ * are hidden to the shadow below. A segmentation with no such segment is left alone.
+ * `{ type: 'epicurrents:radiology:clear' }` takes the marks back, restoring each style and visibility it changed. The
+ * platform viewer posts them while the pointer is over an event of the recording the study is attached to, naming the
+ * event's electrodes, so a segmentation whose segments are labelled by contact shows where the event is. The marks are
+ * made through OHIF's segmentation service, which its cornerstone extension publishes as `window.services` without
+ * documenting it, so an OHIF upgrade checks them as it checks the changes below.
  *
  * OHIF's investigational-use notice is not shown in the frame: the study endpoints serve signed-in users only, and the
  * platform viewer around the frame spares a signed-in user its own disclaimer. Standalone, the notice is shown once
  * and stays hidden for 30 days after it is confirmed, rather than on every new tab, which is OHIF's default.
  *
- * Three changes are made to Cornerstone at runtime, as OHIF's cornerstone extension publishes the core module as
+ * Five changes are made to Cornerstone at runtime, as OHIF's cornerstone extension publishes the core module as
  * `window.cornerstone` (see `onCornerstoneLoaded`): an extra volume rendering preset, a guard against the duplicate
- * segmentation surfaces OHIF 3.13 leaves in a 3D viewport, and a faint shadow in place of a hidden segment's surface.
- * All three rest on that global, which OHIF does not document, so an OHIF upgrade has to be checked against them
+ * segmentation surfaces OHIF 3.13 leaves in a 3D viewport, a faint shadow in place of a hidden segment's surface,
+ * framed, a rendering pool of one WebGL context, so the frame leaves the platform viewer's plot its context, and one
+ * labelmap-to-surface conversion per segment where a 3D viewport would start one per render. All five rest on that
+ * global, which OHIF does not document, so an OHIF upgrade has to be checked against them
  * (plugins/dicom/README.md, Runtime changes to OHIF).
  */
 const framed = window.parent !== window;
@@ -125,6 +128,101 @@ const guardStaleViewportActors = Viewport => {
   proto.addActor = guarded;
 };
 
+/**
+ * How many WebGL contexts Cornerstone's rendering pool keeps while framed, where Cornerstone's default is seven. A
+ * frame of the application's own origin runs in the platform viewer's renderer process, and Chrome keeps a limited
+ * number of live contexts per process, about sixteen, dropping the oldest for every one over and never giving it back.
+ * The oldest is the platform viewer's own signal plot, created when its recording opened, so a pool of seven beside
+ * Cornerstone's probe contexts, segmentations and thumbnails takes the plot's context as the study opens. One context
+ * renders every viewport, as Cornerstone does on a mobile device.
+ */
+const FRAMED_WEBGL_CONTEXTS = 1;
+
+/**
+ * Size Cornerstone's context pool for the frame. The pool reads its size from the configuration once, when the
+ * rendering engine first renders a viewport, which is after Cornerstone's initialisation has replaced the
+ * configuration, so the size is set at that moment rather than when the module is published.
+ */
+const limitFramedContextPool = core => {
+  const proto = core?.ContextPoolRenderingEngine?.prototype;
+  if (!framed || !proto || typeof proto.ensureContextPool !== 'function' || proto.ensureContextPool.epicurrentsSized) {
+    return;
+  }
+  const ensureContextPool = proto.ensureContextPool;
+  const sized = function () {
+    const configuration = core.getConfiguration?.();
+    if (!this.contextPool && configuration?.rendering?.webGlContextCount > FRAMED_WEBGL_CONTEXTS) {
+      core.setConfiguration({
+        ...configuration,
+        rendering: { ...configuration.rendering, webGlContextCount: FRAMED_WEBGL_CONTEXTS },
+      });
+    }
+    return ensureContextPool.apply(this, arguments);
+  };
+  sized.epicurrentsSized = true;
+  proto.ensureContextPool = sized;
+};
+
+/** A 32-bit FNV-1a digest of a typed array's bytes, read a word at a time where the array is aligned for it. */
+const digestOf = array => {
+  const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
+  const words = array.byteOffset % 4 === 0 ? new Int32Array(array.buffer, array.byteOffset, bytes.length >> 2) : null;
+  let hash = 0x811c9dc5;
+  const wordCount = words ? words.length : 0;
+  for (let i = 0; i < wordCount; i++) {
+    hash = Math.imul(hash ^ words[i], 16777619);
+  }
+  for (let i = wordCount * 4; i < bytes.length; i++) {
+    hash = Math.imul(hash ^ bytes[i], 16777619);
+  }
+  return hash >>> 0;
+};
+
+/**
+ * Share Cornerstone's labelmap-to-surface conversions. A 3D viewport converts a segmentation on every render that finds
+ * it without a surface, and nothing waits for a conversion already running, so a segmentation loaded into a 3D view
+ * starts a round per render, each with a full copy of the labelmap for every segment queued for the one worker: 15
+ * segments of a 256-cube labelmap held 2.6 GB within a minute. A request for the segment and labelmap of one in flight
+ * or done takes its result instead, the copy it was given dropped at once; one per segment and labelmap geometry is
+ * kept, replaced when the labelmap changes. An empty segment has no points, which Cornerstone turns into a failure of
+ * the whole segmentation and, with no surface stored, into another round; it refuses an empty surface as well, so the
+ * segment is given one triangle of no area at the volume's origin, which draws nothing.
+ */
+const shareSurfaceConversions = core => {
+  const manager = core?.getWebWorkerManager?.();
+  if (!manager || typeof manager.executeTask !== 'function' || manager.executeTask.epicurrentsShared) {
+    return;
+  }
+  const executeTask = manager.executeTask;
+  const conversions = new Map();
+  const shared = function (workerName, methodName, args) {
+    const converts = workerName === 'polySeg' && methodName === 'convertLabelmapToSurface';
+    if (!converts || !ArrayBuffer.isView(args?.scalarData)) {
+      return executeTask.apply(this, arguments);
+    }
+    const { dimensions, direction, origin, scalarData, segmentIndex, spacing } = args;
+    const slot = JSON.stringify([segmentIndex, dimensions, spacing, origin, direction]);
+    const digest = digestOf(scalarData);
+    const known = conversions.get(slot);
+    if (known?.digest === digest) {
+      return known.result;
+    }
+    const result = executeTask.apply(this, arguments).then(surface =>
+      surface?.points?.length ? surface : { ...surface, points: [...origin, ...origin, ...origin], polys: [3, 0, 1, 2] }
+    );
+    const entry = { digest, result };
+    conversions.set(slot, entry);
+    result.catch(() => {
+      if (conversions.get(slot) === entry) {
+        conversions.delete(slot);
+      }
+    });
+    return result;
+  };
+  shared.epicurrentsShared = true;
+  manager.executeTask = shared;
+};
+
 /** Apply the runtime changes to the Cornerstone core module OHIF publishes. */
 const onCornerstoneLoaded = core => {
   const presets = core?.CONSTANTS?.VIEWPORT_PRESETS;
@@ -136,6 +234,8 @@ const onCornerstoneLoaded = core => {
     }
   }
   guardStaleViewportActors(core?.Viewport);
+  limitFramedContextPool(core);
+  shareSurfaceConversions(core);
 };
 
 // OHIF assigns `window.cornerstone` when its cornerstone extension loads, after this file has run.
@@ -171,6 +271,28 @@ const highlightUndo = [];
 /** A segment label or a contact name in the form the two are compared in. */
 const comparable = name => String(name ?? '').trim().toLowerCase();
 
+/** The shaft a contact is on, its name without the contact number, or null for a name ending in no number. */
+const shaftOf = contact => /^(.*\D)\d+$/.exec(contact)?.[1] ?? null;
+
+/**
+ * The indices of the segments of `segments` that mark `contacts`, compared names: for each contact, the segments
+ * labelled with its name, and where there are none, those labelled with its shaft.
+ */
+const markedSegments = (segments, contacts) => {
+  const byLabel = new Map();
+  for (const { label, segmentIndex } of segments) {
+    const key = comparable(label);
+    byLabel.set(key, [...(byLabel.get(key) ?? []), segmentIndex]);
+  }
+  const marked = new Set();
+  for (const contact of contacts) {
+    for (const index of byLabel.get(contact) ?? byLabel.get(shaftOf(contact)) ?? []) {
+      marked.add(index);
+    }
+  }
+  return marked;
+};
+
 /** Take back the marks in place, last change first. */
 const clearContacts = () => {
   for (const undo of highlightUndo.splice(0).reverse()) {
@@ -183,8 +305,9 @@ const clearContacts = () => {
 };
 
 /**
- * Mark the segments whose label names one of `contacts`, after taking back the marks in place. A surface already
- * hidden is left hidden and not restored to visible, and a segmentation with no matching segment is not touched.
+ * Mark the segments whose label names one of `contacts`, or its shaft where a segmentation has no segment for it,
+ * after taking back the marks in place. A surface already hidden is left hidden and not restored to visible, and a
+ * segmentation with no matching segment is not touched.
  */
 const highlightContacts = contacts => {
   clearContacts();
@@ -195,9 +318,7 @@ const highlightContacts = contacts => {
   const wanted = new Set(contacts.map(comparable).filter(Boolean));
   for (const segmentation of service.getSegmentations() ?? []) {
     const segments = Object.values(segmentation?.segments ?? {}).filter(Boolean);
-    const matched = new Set(
-      segments.filter(segment => wanted.has(comparable(segment.label))).map(segment => segment.segmentIndex)
-    );
+    const matched = markedSegments(segments, wanted);
     if (!matched.size) {
       continue;
     }
