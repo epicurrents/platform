@@ -1,6 +1,6 @@
 /**
  * The dicom plugin's API client: the study link it hands the viewer, which names the study by hash at the endpoint
- * that redirects into OHIF, and the upload's burned-in confirmation flag.
+ * that redirects into OHIF, the upload's burned-in confirmation flag, and the contact file it places on a study.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +10,7 @@ vi.mock('#lib/http', () => ({
         delete: vi.fn(),
         get: vi.fn(),
         post: vi.fn(),
+        put: vi.fn(),
     },
 }))
 
@@ -20,11 +21,13 @@ import { http } from '#lib/http'
 const mockDelete = vi.mocked(http.delete)
 const mockGet = vi.mocked(http.get)
 const mockPost = vi.mocked(http.post)
+const mockPut = vi.mocked(http.put)
 
 beforeEach(() => {
     mockDelete.mockReset()
     mockGet.mockReset()
     mockPost.mockReset()
+    mockPut.mockReset()
     mockPost.mockResolvedValue({ data: { studies: [], files: [], accepted: 0, rejected: 0 } })
 })
 
@@ -78,5 +81,30 @@ describe('uploadFiles', () => {
     it('sends the burned-in confirmation as a query parameter', async () => {
         await dicomApi.uploadFiles(files, true)
         expect(mockPost.mock.calls[0][2]?.params).toEqual({ confirm_burned_in: true })
+    })
+})
+
+describe('contact positions', () => {
+    const file = new File(['{"markups": []}'], 'implant.mrk.json', { type: 'application/json' })
+
+    it('sends the markups file as the body, as JSON, to the study\'s contacts', async () => {
+        mockPut.mockResolvedValue({ data: { contacts: [{ name: 'LA1' }] } })
+        expect(await dicomApi.setContacts('abc', file)).toEqual([{ name: 'LA1' }])
+        expect(mockPut).toHaveBeenCalledWith(
+            '/plugin/dicom/api/v1/dicom/studies/abc/contacts/',
+            '{"markups": []}',
+            { headers: { 'Content-Type': 'application/json' }, params: {} },
+        )
+    })
+
+    it('sends the type and radius given every contact as query parameters', async () => {
+        mockPut.mockResolvedValue({ data: { contacts: [] } })
+        await dicomApi.setContacts('abc', file, { radius: 5, type: 'eeg' })
+        expect(mockPut.mock.calls[0][2]).toMatchObject({ params: { radius: 5, type: 'eeg' } })
+    })
+
+    it('removes them at the same address', async () => {
+        await dicomApi.clearContacts('abc')
+        expect(mockDelete).toHaveBeenCalledWith('/plugin/dicom/api/v1/dicom/studies/abc/contacts/')
     })
 })

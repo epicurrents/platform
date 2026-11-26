@@ -27,6 +27,12 @@
  * contact, the segment named after its shaft (`LAMY` for `LAMY3`), as a segmentation drawn per shaft labels them: in a
  * 2D viewport they are filled and outlined and the other segments dimmed, in a 3D viewport the other segments' surfaces
  * are hidden to the shadow below. A segmentation with no such segment is left alone.
+ * Where the study places contacts (`contact_positions`, plugins/dicom/contacts.py), the contacts named are also marked
+ * where they are: a disc where a 2D viewport's plane cuts a contact's sphere, and in a 3D viewport the sphere with a
+ * ring drawn over it, which stays visible where the volume rendering hides the sphere. A Show contacts button at the
+ * frame's lower left shows every placed contact, so their placement can be checked against the images. The marks
+ * are applied again when OHIF builds its viewports anew, on a change of layout or protocol, and when a segmentation
+ * is loaded, so a highlight survives a switch between the 2D and 3D views.
  * `{ type: 'epicurrents:radiology:clear' }` takes the marks back, restoring each style and visibility it changed. The
  * platform viewer posts them while the pointer is over an event of the recording the study is attached to, naming the
  * event's electrodes, so a segmentation whose segments are labelled by contact shows where the event is. The marks are
@@ -236,6 +242,7 @@ const onCornerstoneLoaded = core => {
   guardStaleViewportActors(core?.Viewport);
   limitFramedContextPool(core);
   shareSurfaceConversions(core);
+  watchViewportChanges(core);
 };
 
 // OHIF assigns `window.cornerstone` when its cornerstone extension loads, after this file has run.
@@ -293,7 +300,7 @@ const markedSegments = (segments, contacts) => {
   return marked;
 };
 
-/** Take back the marks in place, last change first. */
+/** Take back the marks in place, last change first, and the markers of the contacts they named. */
 const clearContacts = () => {
   for (const undo of highlightUndo.splice(0).reverse()) {
     try {
@@ -302,15 +309,337 @@ const clearContacts = () => {
       console.warn('Epicurrents could not restore a segment', error);
     }
   }
+  setHoveredContacts([]);
+};
+
+/** Where the positions of the open study's contacts are served, by the UID the page opened it by. */
+const CONTACTS_URL = '/plugin/dicom/api/v1/dicom/contacts/';
+/** The radius a contact's marker is drawn with when its position gives none, in millimetres. */
+const CONTACT_RADIUS_MM = 2.5;
+/** The colour of a contact's marker, as Cornerstone's mesh geometry takes it. */
+const CONTACT_RGB = [230, 30, 30];
+/** The opacity of a marked contact's sphere in a 3D viewport, and of one shown only as one of all the contacts. */
+const CONTACT_SPHERE_OPACITY = 0.6;
+const CONTACT_SPHERE_OPACITY_QUIET = 0.25;
+/** The smallest ring a 3D viewport draws around a contact, in CSS pixels, so a distant one stays findable. */
+const CONTACT_RING_MIN_PX = 6;
+/** The smallest disc a 2D viewport draws for a contact its plane cuts, in CSS pixels, so a zoomed-out one shows. */
+const CONTACT_DISC_MIN_PX = 3;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** The positions of the open study's contacts by compared name, requested once; a failed request is tried again. */
+let contactsRequest = null;
+
+/** Whether a contact the server sent has a position of three finite numbers. */
+const isPlaced = contact =>
+  Array.isArray(contact?.position) && contact.position.length === 3 && contact.position.every(Number.isFinite);
+
+/** The open study's contacts by compared name, for the first study the page's address names. */
+const loadContacts = () => {
+  if (!contactsRequest) {
+    const uid = new URLSearchParams(window.location.search).get('StudyInstanceUIDs')?.split(',')[0];
+    if (!uid) {
+      return Promise.resolve(new Map());
+    }
+    contactsRequest = fetch(`${CONTACTS_URL}?${new URLSearchParams({ studyUID: uid })}`, {
+      credentials: 'same-origin',
+    })
+      .then(response => (response.ok ? response.json() : { contacts: [] }))
+      .then(body => new Map((body?.contacts ?? []).filter(isPlaced).map(c => [comparable(c.name), c])))
+      .catch(error => {
+        contactsRequest = null;
+        console.warn('Epicurrents could not load the contact positions', error);
+        return new Map();
+      });
+  }
+  return contactsRequest;
+};
+
+/** The contacts the parent window names, and whether every contact is shown, which together say what is drawn. */
+const markerState = { all: false, hovered: new Set() };
+/** Steps removing the markers drawn, and the number of the latest drawing, which an older one gives way to. */
+const markerUndo = [];
+let markerRound = 0;
+
+/**
+ * The text of a mesh in OBJ format: a sphere of *radius* millimetres around *centre*, in quadrilaterals between its
+ * parallels and triangles at its poles.
+ */
+const sphereObj = (centre, radius, stacks = 10, slices = 16) => {
+  const lines = [`v ${centre[0]} ${centre[1]} ${centre[2] + radius}`];
+  for (let i = 1; i < stacks; i++) {
+    const polar = (Math.PI * i) / stacks;
+    for (let j = 0; j < slices; j++) {
+      const azimuth = (2 * Math.PI * j) / slices;
+      const x = centre[0] + radius * Math.sin(polar) * Math.cos(azimuth);
+      const y = centre[1] + radius * Math.sin(polar) * Math.sin(azimuth);
+      lines.push(`v ${x} ${y} ${centre[2] + radius * Math.cos(polar)}`);
+    }
+  }
+  lines.push(`v ${centre[0]} ${centre[1]} ${centre[2] - radius}`);
+  const ring = (i, j) => 2 + (i - 1) * slices + (j % slices);
+  const south = 2 + (stacks - 1) * slices;
+  for (let j = 0; j < slices; j++) {
+    lines.push(`f 1 ${ring(1, j)} ${ring(1, j + 1)}`);
+    for (let i = 1; i < stacks - 1; i++) {
+      lines.push(`f ${ring(i, j)} ${ring(i + 1, j)} ${ring(i + 1, j + 1)} ${ring(i, j + 1)}`);
+    }
+    lines.push(`f ${ring(stacks - 1, j + 1)} ${ring(stacks - 1, j)} ${south}`);
+  }
+  return lines.join('\n');
+};
+
+/** Each contact's sphere actor by its position and radius, built once. */
+const sphereActors = new Map();
+
+/**
+ * The actor drawing *contact*'s sphere in a 3D viewport. The bundle publishes no vtk.js constructors, and
+ * Cornerstone's in-memory mesh geometry is cached before it is built, so the sphere is loaded through the `mesh:`
+ * geometry loader from a blob address of its OBJ text, which is why the page's `connect-src` takes `blob:`.
+ */
+const sphereActor = (core, contact) => {
+  const radius = contact.radius ?? CONTACT_RADIUS_MM;
+  const key = JSON.stringify([contact.position, radius]);
+  if (!sphereActors.has(key)) {
+    const url = URL.createObjectURL(new Blob([sphereObj(contact.position, radius)], { type: 'text/plain' }));
+    const id = `mesh:${url}`;
+    const actor = core.geometryLoader
+      .loadAndCacheGeometry(id, { geometryData: { id, format: 'OBJ', color: CONTACT_RGB } })
+      .then(geometry => {
+        const created = geometry.data.defaultActor;
+        created.getProperty().setAmbient(0.6);
+        created.getProperty().setDiffuse(0.6);
+        return created;
+      })
+      .finally(() => URL.revokeObjectURL(url));
+    actor.catch(() => sphereActors.delete(key));
+    sphereActors.set(key, actor);
+  }
+  return sphereActors.get(key);
+};
+
+const add = (a, b) => a.map((value, i) => value + b[i]);
+const scaled = (a, factor) => a.map(value => value * factor);
+const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
+
+/** A circle element of the marker overlay. */
+const circle = (centre, radius, { fill = 'none', stroke, width = 1.5 }) => {
+  const element = document.createElementNS(SVG_NS, 'circle');
+  element.setAttribute('cx', String(centre[0]));
+  element.setAttribute('cy', String(centre[1]));
+  element.setAttribute('r', String(Math.max(radius, 0)));
+  element.setAttribute('fill', fill);
+  element.setAttribute('stroke', stroke);
+  element.setAttribute('stroke-width', String(width));
+  return element;
+};
+
+/**
+ * The overlay shapes of *contact* in *viewport* as its camera stands. A 2D viewport draws the disc its plane cuts from
+ * the contact's sphere and nothing when the plane misses it; a 3D viewport draws a ring around the sphere's outline,
+ * which stays visible where the volume rendering hides the sphere. A marked contact is filled, one shown only as one
+ * of all the contacts is outlined.
+ */
+const markerShapes = (viewport, contact, marked) => {
+  const camera = viewport.getCamera();
+  const radius = contact.radius ?? CONTACT_RADIUS_MM;
+  const colour = `rgb(${CONTACT_RGB.join(', ')})`;
+  if (viewport.type === 'volume3d') {
+    const centre = viewport.worldToCanvas(contact.position);
+    const edge = viewport.worldToCanvas(add(contact.position, scaled(camera.viewUp, radius)));
+    const pixels = Math.max(Math.hypot(edge[0] - centre[0], edge[1] - centre[1]) + 2, CONTACT_RING_MIN_PX);
+    return [circle(centre, pixels, { stroke: colour, width: marked ? 2 : 1 })];
+  }
+  const distance = dot(add(contact.position, scaled(camera.focalPoint, -1)), camera.viewPlaneNormal);
+  if (Math.abs(distance) >= radius) {
+    return [];
+  }
+  const inPlane = add(contact.position, scaled(camera.viewPlaneNormal, -distance));
+  const cut = Math.sqrt(radius * radius - distance * distance);
+  const centre = viewport.worldToCanvas(inPlane);
+  const edge = viewport.worldToCanvas(add(inPlane, scaled(camera.viewUp, cut)));
+  const pixels = Math.max(Math.hypot(edge[0] - centre[0], edge[1] - centre[1]), CONTACT_DISC_MIN_PX);
+  return [
+    circle(centre, pixels, {
+      fill: marked ? `rgba(${CONTACT_RGB.join(', ')}, 0.45)` : 'none',
+      stroke: colour,
+      width: marked ? 2 : 1,
+    }),
+  ];
+};
+
+/** Draw *contacts* over *viewport* in an overlay of its own, redrawn on every render until the markers are removed. */
+const drawOverlay = (core, viewport, contacts) => {
+  const element = viewport.element;
+  if (!element) {
+    return;
+  }
+  const overlay = document.createElementNS(SVG_NS, 'svg');
+  overlay.setAttribute('class', 'epicurrents-contact-markers');
+  overlay.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:5';
+  element.appendChild(overlay);
+  const draw = () => {
+    try {
+      overlay.replaceChildren(...contacts.flatMap(({ contact, marked }) => markerShapes(viewport, contact, marked)));
+    } catch (error) {
+      overlay.replaceChildren();
+    }
+  };
+  const rendered = core.Enums?.Events?.IMAGE_RENDERED ?? 'CORNERSTONE_IMAGE_RENDERED';
+  element.addEventListener(rendered, draw);
+  draw();
+  markerUndo.push(() => {
+    element.removeEventListener(rendered, draw);
+    overlay.remove();
+  });
+};
+
+/** Add the spheres of *contacts* to the 3D *viewport*, unless a newer drawing has started meanwhile. */
+const addSpheres = async (core, viewport, contacts, round) => {
+  const actors = await Promise.all(contacts.map(({ contact }) => sphereActor(core, contact).catch(() => null)));
+  if (round !== markerRound) {
+    return;
+  }
+  const uids = [];
+  contacts.forEach(({ contact, marked }, i) => {
+    if (!actors[i]) {
+      return;
+    }
+    const uid = `epicurrents-contact:${comparable(contact.name)}`;
+    actors[i].getProperty().setOpacity(marked ? CONTACT_SPHERE_OPACITY : CONTACT_SPHERE_OPACITY_QUIET);
+    viewport.addActor({ uid, actor: actors[i] });
+    uids.push(uid);
+  });
+  if (!uids.length) {
+    return;
+  }
+  viewport.render();
+  markerUndo.push(() => {
+    viewport.removeActors(uids);
+    viewport.render();
+  });
+};
+
+/**
+ * Remove the markers drawn and draw what the marker state asks for: the hovered contacts, or every contact with the
+ * hovered ones filled. A drawing waits for the positions, and gives way to one started after it.
+ */
+const drawMarkers = async () => {
+  markerRound++;
+  const round = markerRound;
+  for (const undo of markerUndo.splice(0).reverse()) {
+    try {
+      undo();
+    } catch (error) {
+      console.warn('Epicurrents could not remove a contact marker', error);
+    }
+  }
+  const core = window.cornerstone;
+  if (!core || (!markerState.all && !markerState.hovered.size)) {
+    return;
+  }
+  const positions = await loadContacts();
+  if (round !== markerRound) {
+    return;
+  }
+  const contacts = [...positions.entries()]
+    .filter(([name]) => markerState.all || markerState.hovered.has(name))
+    .map(([name, contact]) => ({ contact, marked: markerState.hovered.has(name) }));
+  if (!contacts.length) {
+    return;
+  }
+  const viewports = core.getRenderingEngines?.()?.flatMap(engine => engine.getViewports()) ?? [];
+  for (const viewport of viewports) {
+    drawOverlay(core, viewport, contacts);
+    if (viewport.type === 'volume3d') {
+      addSpheres(core, viewport, contacts, round).catch(error =>
+        console.warn('Epicurrents could not draw the contact spheres', error)
+      );
+    }
+  }
+};
+
+/** Mark the contacts named *names*, compared, in place of those marked before. */
+const setHoveredContacts = names => {
+  markerState.hovered = new Set(names.map(comparable).filter(Boolean));
+  drawMarkers();
+};
+
+/** Show every contact the study places, or only the hovered ones again. */
+const showAllContacts = shown => {
+  markerState.all = shown;
+  drawMarkers();
+};
+
+/** The contacts the parent window last asked to highlight, applied again when OHIF builds its viewports anew. */
+let highlightedContacts = [];
+/** How long viewport changes are let settle before the highlight is applied again, in milliseconds. */
+const REAPPLY_DELAY_MS = 300;
+let reapplyTimer = null;
+/** The viewport elements already watched for a volume or image set loaded into them. */
+const watchedElements = new WeakSet();
+
+/**
+ * Apply the last highlight again once viewport changes settle, or the markers of every contact where only those are
+ * shown. A layout or protocol change replaces OHIF's viewports, and with them the segment styles, the overlays and the
+ * spheres a highlight made, and loading a segmentation adds representations no highlight has marked yet.
+ */
+const scheduleReapply = () => {
+  if (!highlightedContacts.length && !markerState.all) {
+    return;
+  }
+  clearTimeout(reapplyTimer);
+  reapplyTimer = setTimeout(() => {
+    reapplyTimer = null;
+    try {
+      if (highlightedContacts.length) {
+        highlightContacts(highlightedContacts);
+      } else {
+        drawMarkers();
+      }
+    } catch (error) {
+      console.warn('Epicurrents could not mark the contacts again', error);
+    }
+  }, REAPPLY_DELAY_MS);
+};
+
+/**
+ * Apply the highlight again whenever Cornerstone enables a viewport element, loads a volume or an image set into one,
+ * or a segmentation representation is added. An element announces its own loads, which do not bubble, so each enabled
+ * element is watched once; the enabling and the representations are announced on Cornerstone's event target.
+ */
+const watchViewportChanges = core => {
+  const target = core?.eventTarget;
+  if (!framed || typeof target?.addEventListener !== 'function' || watchViewportChanges.watching) {
+    return;
+  }
+  watchViewportChanges.watching = true;
+  const events = core.Enums?.Events ?? {};
+  const loads = [
+    events.VOLUME_VIEWPORT_NEW_VOLUME ?? 'CORNERSTONE_VOLUME_VIEWPORT_NEW_VOLUME',
+    events.VIEWPORT_NEW_IMAGE_SET ?? 'CORNERSTONE_VIEWPORT_NEW_IMAGE_SET',
+  ];
+  target.addEventListener(events.ELEMENT_ENABLED ?? 'CORNERSTONE_ELEMENT_ENABLED', event => {
+    const element = event?.detail?.element;
+    if (element && !watchedElements.has(element)) {
+      watchedElements.add(element);
+      for (const name of loads) {
+        element.addEventListener(name, scheduleReapply);
+      }
+    }
+    scheduleReapply();
+  });
+  target.addEventListener('CORNERSTONE_TOOLS_SEGMENTATION_REPRESENTATION_ADDED', scheduleReapply);
 };
 
 /**
  * Mark the segments whose label names one of `contacts`, or its shaft where a segmentation has no segment for it,
- * after taking back the marks in place. A surface already hidden is left hidden and not restored to visible, and a
- * segmentation with no matching segment is not touched.
+ * after taking back the marks in place, and the positions of the contacts the study places. A surface already hidden
+ * is left hidden and not restored to visible, and a segmentation with no matching segment is not touched.
  */
 const highlightContacts = contacts => {
   clearContacts();
+  setHoveredContacts(contacts);
   const service = window.services?.segmentationService;
   if (!service) {
     return;
@@ -360,8 +689,10 @@ const handleParentMessage = event => {
   const { type, contacts } = event.data ?? {};
   try {
     if (type === HIGHLIGHT_MESSAGE && Array.isArray(contacts)) {
-      highlightContacts(contacts.filter(name => typeof name === 'string'));
+      highlightedContacts = contacts.filter(name => typeof name === 'string');
+      highlightContacts(highlightedContacts);
     } else if (type === CLEAR_MESSAGE) {
+      highlightedContacts = [];
       clearContacts();
     }
   } catch (error) {
@@ -371,6 +702,45 @@ const handleParentMessage = event => {
 
 if (framed) {
   window.addEventListener('message', handleParentMessage);
+}
+
+/**
+ * A button at the frame's lower left showing every contact the study places, so that whoever placed them can check
+ * them against the images, added once the study turns out to place any. It floats rather than sitting in the header,
+ * where OHIF centres its toolbar over whatever a narrow frame puts beside the Back button.
+ */
+const addContactsToggle = () =>
+  loadContacts().then(contacts => {
+    if (!contacts.size || document.querySelector('.epicurrents-contacts-toggle')) {
+      return;
+    }
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className =
+      'epicurrents-contacts-toggle text-primary border-primary fixed bottom-2 left-2 z-50 rounded border bg-black ' +
+      'px-2 py-1 text-base hover:opacity-80';
+    const label = () => {
+      button.textContent = markerState.all ? 'Hide contacts' : 'Show contacts';
+      button.title = markerState.all
+        ? 'Show only the contacts of the hovered event'
+        : `Show all ${contacts.size} placed contacts`;
+      button.setAttribute('aria-pressed', String(markerState.all));
+    };
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      showAllContacts(!markerState.all);
+      label();
+    });
+    label();
+    document.body.appendChild(button);
+  });
+
+if (framed) {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', addContactsToggle);
+  } else {
+    addContactsToggle();
+  }
 }
 
 window.config = {

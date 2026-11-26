@@ -75,7 +75,14 @@
                         >
                             {{ t('Share', SCOPE) }}
                         </wa-button>
-                        <wa-button v-if="canDeleteStudy(study)"
+                        <wa-button v-if="canWriteStudy(study)"
+                            appearance="plain"
+                            size="s"
+                            @click="openContactsDialog(study)"
+                        >
+                            {{ t('Contacts', SCOPE) }}
+                        </wa-button>
+                        <wa-button v-if="canWriteStudy(study)"
                             appearance="plain"
                             size="s"
                             variant="danger"
@@ -249,6 +256,94 @@
             </div>
         </wa-dialog>
 
+        <!-- Contact positions dialog -->
+        <wa-dialog
+            :label="t('Contact positions', SCOPE)"
+            :open="!!studyForContacts"
+            @wa-after-hide.self="closeContactsDialog"
+            @wa-hide.self="onContactsDialogHide"
+        >
+            <template v-if="studyForContacts">
+                <p>
+                    {{
+                        studyForContacts.contact_count
+                            ? t('{count} contact(s) are placed on this study.', SCOPE, {
+                                count: studyForContacts.contact_count,
+                            })
+                            : t('No contacts are placed on this study.', SCOPE)
+                    }}
+                </p>
+                <p class="dialog-note">
+                    {{
+                        t(
+                            'Choose a 3D Slicer markups file (.mrk.json) placed on this study\'s images, with one point '
+                                + 'per contact named as the recording names its channel. A new file replaces the '
+                                + 'contacts placed before. The viewer marks a contact where an event names it.',
+                            SCOPE
+                        )
+                    }}
+                </p>
+                <div class="contacts-options">
+                    <wa-select
+                        :disabled="savingContacts"
+                        :label="t('Type', SCOPE)"
+                        :placeholder="t('Not given', SCOPE)"
+                        size="s"
+                        with-clear
+                        v-wa="[contactsForm, 'type']"
+                    >
+                        <wa-option v-for="type in DICOM_CONTACT_TYPES" :key="type" :value="type">
+                            {{ contactTypeLabel(type) }}
+                        </wa-option>
+                    </wa-select>
+                    <wa-input
+                        :disabled="savingContacts"
+                        :hint="t('Each contact is marked with this radius, 2.5 mm when left empty.', SCOPE)"
+                        :label="t('Marker radius (mm)', SCOPE)"
+                        max="50"
+                        min="0.1"
+                        size="s"
+                        step="0.1"
+                        type="number"
+                        v-wa="[contactsForm, 'radius']"
+                    ></wa-input>
+                </div>
+                <input
+                    accept=".json,application/json"
+                    class="file-input"
+                    ref="contactsInputRef"
+                    type="file"
+                    @change="onContactsFileSelected"
+                />
+                <wa-button appearance="plain" :disabled="savingContacts" @click="chooseContactsFile">
+                    {{ t('Choose file', SCOPE) }}
+                </wa-button>
+                <span v-if="contactsFile" class="file-count">{{ contactsFile.name }}</span>
+            </template>
+            <div class="dialog-footer" slot="footer">
+                <wa-button v-if="studyForContacts?.contact_count"
+                    appearance="plain"
+                    :disabled="savingContacts"
+                    variant="danger"
+                    @click="removeContacts"
+                >
+                    {{ t('Remove contacts', SCOPE) }}
+                </wa-button>
+                <wa-button appearance="plain" :disabled="savingContacts" @click="closeContactsDialog">
+                    {{ t('Cancel', SCOPE) }}
+                </wa-button>
+                <wa-button
+                    appearance="filled-outlined"
+                    :disabled="!contactsFile || savingContacts"
+                    :loading="savingContacts"
+                    variant="brand"
+                    @click="placeContacts"
+                >
+                    {{ t('Place contacts', SCOPE) }}
+                </wa-button>
+            </div>
+        </wa-dialog>
+
         <!-- Delete confirmation dialog -->
         <wa-dialog
             :label="t('Delete Study', SCOPE)"
@@ -290,8 +385,8 @@ import { t } from '#i18n'
 import AccessRightsPanel from '#components/AccessRightsPanel.vue'
 import StoredAsUploadedTag from '#components/StoredAsUploadedTag.vue'
 import { addDatasetItem, listAllDatasets, type AccessRight, type GrantAccessPayload } from '#api/library'
-import type { DicomStudyOut, DicomUploadOut } from './api'
-import { BURNED_IN_CONFIRMATION_REQUIRED, dicomApi, studyStoredAsUploaded } from './api'
+import type { DicomContactType, DicomStudyOut, DicomUploadOut } from './api'
+import { BURNED_IN_CONFIRMATION_REQUIRED, DICOM_CONTACT_TYPES, dicomApi, studyStoredAsUploaded } from './api'
 import { datasetChoicesFor, type DatasetChoice } from './datasetChoices'
 
 const SCOPE = 'DicomStudiesView'
@@ -321,6 +416,11 @@ const addingToDataset = ref(false)
 const addForm = reactive({ datasetHash: '' })
 const accessRights = ref<AccessRight[]>([])
 const accessLoading = ref(false)
+const studyForContacts = ref<DicomStudyOut | null>(null)
+const contactsFile = ref<File | null>(null)
+const contactsForm = reactive({ radius: '', type: '' })
+const contactsInputRef = ref<HTMLInputElement | null>(null)
+const savingContacts = ref(false)
 
 onMounted(loadStudies)
 
@@ -336,7 +436,7 @@ async function loadStudies() {
     }
 }
 
-function canDeleteStudy(study: DicomStudyOut): boolean {
+function canWriteStudy(study: DicomStudyOut): boolean {
     // Mirrors the backend rule: author or superuser (ensure_can_write_object).
     return study.is_author || authStore.isSuperuser
 }
@@ -586,6 +686,112 @@ function revokeFn(right: AccessRight): Promise<void> {
     return dicomApi.revokeAccess(studyToShare.value!.hash, right.id)
 }
 
+function contactTypeLabel(type: DicomContactType): string {
+    return {
+        ecog: t('ECoG contacts', SCOPE),
+        eeg: t('Scalp EEG electrodes', SCOPE),
+        meg: t('MEG sensors', SCOPE),
+        seeg: t('Stereo-EEG contacts', SCOPE),
+    }[type]
+}
+
+function openContactsDialog(study: DicomStudyOut) {
+    studyForContacts.value = study
+    contactsFile.value = null
+    contactsForm.radius = ''
+    contactsForm.type = ''
+}
+
+/** Close the contacts dialog, unless a file is being placed or the contacts removed. */
+function closeContactsDialog() {
+    if (savingContacts.value) {
+        return
+    }
+    studyForContacts.value = null
+    contactsFile.value = null
+    if (contactsInputRef.value) {
+        contactsInputRef.value.value = ''
+    }
+}
+
+/**
+ * The contacts dialog's `wa-hide` handler: refuse to close while a request is out, otherwise close.
+ * @param event - The dialog's `wa-hide`, which asked to close.
+ */
+function onContactsDialogHide(event: Event) {
+    if (savingContacts.value) {
+        event.preventDefault()
+        return
+    }
+    closeContactsDialog()
+}
+
+function chooseContactsFile() {
+    contactsInputRef.value?.click()
+}
+
+function onContactsFileSelected(event: Event) {
+    contactsFile.value = (event.target as HTMLInputElement).files?.[0] ?? null
+}
+
+/** Replace *study* in the listing with *changes* applied, and the study the dialog shows with it. */
+function updateStudy(study: DicomStudyOut, changes: Partial<DicomStudyOut>) {
+    const updated = { ...study, ...changes }
+    studies.value = studies.value.map(s => s.hash === study.hash ? updated : s)
+    if (studyForContacts.value?.hash === study.hash) {
+        studyForContacts.value = updated
+    }
+}
+
+/** The reason a request was refused, as the server worded it, or *fallback*. */
+function refusalOf(error: unknown, fallback: string): string {
+    const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
+    return typeof detail === 'string' && detail ? detail : fallback
+}
+
+async function placeContacts() {
+    const study = studyForContacts.value
+    const file = contactsFile.value
+    if (!study || !file || savingContacts.value) {
+        return
+    }
+    const radius = Number(contactsForm.radius)
+    savingContacts.value = true
+    try {
+        const contacts = await dicomApi.setContacts(study.hash, file, {
+            radius: contactsForm.radius !== '' && Number.isFinite(radius) ? radius : undefined,
+            type: (contactsForm.type || undefined) as DicomContactType | undefined,
+        })
+        updateStudy(study, { contact_count: contacts.length })
+        showToast(t('{count} contact(s) placed.', SCOPE, { count: contacts.length }), 'neutral')
+    } catch (e) {
+        showToast(refusalOf(e, t('The contacts could not be placed.', SCOPE)), 'danger')
+        return
+    } finally {
+        savingContacts.value = false
+    }
+    closeContactsDialog()
+}
+
+async function removeContacts() {
+    const study = studyForContacts.value
+    if (!study || savingContacts.value) {
+        return
+    }
+    savingContacts.value = true
+    try {
+        await dicomApi.clearContacts(study.hash)
+        updateStudy(study, { contact_count: 0 })
+        showToast(t('Contacts removed.', SCOPE), 'neutral')
+    } catch {
+        showToast(t('The contacts could not be removed.', SCOPE), 'danger')
+        return
+    } finally {
+        savingContacts.value = false
+    }
+    closeContactsDialog()
+}
+
 function confirmDelete(study: DicomStudyOut) {
     studyToDelete.value = study
 }
@@ -692,6 +898,16 @@ async function deleteStudy() {
     margin-left: 0.75rem;
     color: var(--wa-color-text-quiet);
     font-size: 0.9rem;
+}
+
+.contacts-options {
+    display: flex;
+    gap: var(--wa-space-m);
+    margin-bottom: var(--wa-space-m);
+}
+
+.contacts-options > * {
+    flex: 1;
 }
 
 .review-step {

@@ -10,6 +10,9 @@ GET    /dicom/studies/                         List studies visible to the calle
 GET    /dicom/studies/{hash}/                  Study detail with series summary.
 GET    /dicom/studies/{hash}/ohif-json/        DICOMweb JSON for the OHIF viewer.
 DELETE /dicom/studies/{hash}/                  Trash a study (soft delete).
+PUT    /dicom/studies/{hash}/contacts/         Place a study's electrode contacts from a 3D Slicer markups file.
+DELETE /dicom/studies/{hash}/contacts/         Remove a study's contact positions.
+GET    /dicom/contacts/                        The contact positions of the study a UID opens.
 GET    /dicom/wado/                            WADO-URI — stream one DICOM instance file.
 GET    /dicom/studies/{hash}/access/           List a study's access rights.
 POST   /dicom/studies/{hash}/access/           Grant a user an access right.
@@ -66,6 +69,7 @@ from epicurrents.permissions import (
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from plugins.dicom import dicomweb
+from plugins.dicom.contacts import ContactFileRefused, contact_options, read_slicer_markups
 from plugins.dicom.ingest import (
     DeidentificationFailed,
     DeidentificationUnavailable,
@@ -143,12 +147,34 @@ class DicomStudyOut(Schema):
     can_share: bool
     #: The de-identification pass every file of the study was rewritten by, or null when any is stored as uploaded.
     deidentification_version: int | None = None
+    #: How many electrode contacts are placed on the study's images.
+    contact_count: int = 0
 
 
 class DicomStudyDetailOut(DicomStudyOut):
     """Study detail with its series."""
 
     series: list[DicomSeriesOut]
+
+
+class DicomContactOut(Schema):
+    """One electrode contact placed on a study's images."""
+
+    name: str
+    #: Where the contact or sensor is, in millimetres in the study's patient coordinates (LPS).
+    position: list[float]
+    #: A unit vector pointing away from the head, in the same coordinates, where one is known.
+    orientation: list[float] | None = None
+    #: The radius its marker is drawn with, in millimetres, where one was given.
+    radius: float | None = None
+    #: ``seeg``, ``ecog``, ``eeg`` or ``meg``, where one was given.
+    type: str | None = None
+
+
+class DicomContactsOut(Schema):
+    """The electrode contacts placed on a study's images."""
+
+    contacts: list[DicomContactOut]
 
 
 class DicomUploadStudyOut(Schema):
@@ -274,6 +300,7 @@ def _study_out(study: DicomStudy, user, *, can_share: bool | None = None) -> Dic
         is_author=study.author_id == user.pk,
         can_share=can_share,
         deidentification_version=study.deidentification_version,
+        contact_count=len(study.contact_positions or []),
     )
 
 
@@ -1015,6 +1042,81 @@ def delete_study(request, content_hash: str):
         study.save(update_fields=["deleted_at", "modified_at"])
 
     return 204, None
+
+
+#: The largest markups file a study's contacts are read from, in bytes.
+CONTACT_FILE_LIMIT = 2 * 1024 * 1024
+
+
+@api.put(
+    "/dicom/studies/{content_hash}/contacts/",
+    response=DicomContactsOut,
+    summary="Place a study's electrode contacts from a 3D Slicer markups file.",
+)
+def set_study_contacts(
+    request,
+    content_hash: str,
+    type: str = Query("", description="The kind of every contact of the file: seeg, ecog, eeg or meg."),
+    radius: float | None = Query(None, description="The marker radius of every contact of the file, in mm."),
+):
+    """Replace the study's contact positions with those the markups file in the request body places.
+
+    The body is the file itself, a 3D Slicer ``.mrk.json``, read by ``plugins.dicom.contacts.read_slicer_markups``
+    with *type* and *radius* given to every contact: a file or an option it refuses answers 400 naming the problems
+    and changes nothing. Requires write access to the study.
+    """
+    user = _require_auth(request)
+    study = _get_study_or_404(content_hash, user)
+    ensure_can_write_object(user, study)
+    if len(request.body) > CONTACT_FILE_LIMIT:
+        raise HttpError(413, f"The file is larger than {CONTACT_FILE_LIMIT // (1024 * 1024)} MB.")
+    try:
+        document = json.loads(request.body)
+    except (UnicodeDecodeError, ValueError):
+        raise HttpError(400, "The file is not JSON.")
+    try:
+        contacts = read_slicer_markups(document, **contact_options(type or None, radius))
+    except ContactFileRefused as exc:
+        raise HttpError(400, str(exc))
+    with transaction.atomic():
+        log_activity(verb="dicom.study.contacts.update", target=study, metadata={"count": len(contacts)})
+        study.contact_positions = contacts
+        study.save(update_fields=["contact_positions", "modified_at"])
+    return {"contacts": contacts}
+
+
+@api.delete(
+    "/dicom/studies/{content_hash}/contacts/",
+    response={204: None},
+    summary="Remove a study's contact positions.",
+)
+def clear_study_contacts(request, content_hash: str):
+    """Remove the study's contact positions. Requires write access to the study."""
+    user = _require_auth(request)
+    study = _get_study_or_404(content_hash, user)
+    ensure_can_write_object(user, study)
+    with transaction.atomic():
+        log_activity(verb="dicom.study.contacts.delete", target=study)
+        study.contact_positions = []
+        study.save(update_fields=["contact_positions", "modified_at"])
+    return 204, None
+
+
+@api.get(
+    "/dicom/contacts/",
+    response=DicomContactsOut,
+    summary="The electrode contacts placed on the study a UID opens.",
+)
+def get_study_contacts(request, studyUID: str = Query(..., description="StudyInstanceUID of the open study.")):
+    """Return the contact positions of the copy of *studyUID* the caller reaches.
+
+    Addressed by UID because that is all the viewer page knows of its study, and resolved as the DICOMweb endpoints
+    resolve it (``dicomweb.resolve_study``), so the positions are those of the copy the page shows.
+    """
+    user = _require_auth(request)
+    study = _resolve_study_or_404(user, studyUID)
+    log_activity(verb="dicom.study.contacts.read", target=study, metadata={"count": len(study.contact_positions)})
+    return {"contacts": study.contact_positions or []}
 
 
 def _study_ct() -> ContentType:

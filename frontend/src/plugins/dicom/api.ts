@@ -34,6 +34,29 @@ export interface DicomStudyOut {
     can_share: boolean
     /** The de-identification pass every file was rewritten by, or null when any file is stored as uploaded. */
     deidentification_version: number | null
+    /** How many electrode contacts are placed on the study's images. */
+    contact_count: number
+}
+
+/** The kinds of contact or sensor a study's positions may be given as. */
+export const DICOM_CONTACT_TYPES = ['seeg', 'ecog', 'eeg', 'meg'] as const
+export type DicomContactType = typeof DICOM_CONTACT_TYPES[number]
+
+/** One electrode contact or sensor placed on a study's images, in millimetres in its patient coordinates (LPS). */
+export interface DicomContactOut {
+    name: string
+    position: [number, number, number]
+    /** A unit vector pointing away from the head, where one is known. */
+    orientation: [number, number, number] | null
+    /** The radius its marker is drawn with, where one was given. */
+    radius: number | null
+    type: DicomContactType | null
+}
+
+/** What every contact of a placed file is given beside its position. */
+export interface DicomContactOptions {
+    radius?: number
+    type?: DicomContactType
 }
 
 /**
@@ -131,6 +154,34 @@ export const dicomApi = {
 
     deleteStudy(hash: string): Promise<void> {
         return http.delete(`${studyPath(hash)}/`)
+    },
+
+    /**
+     * Place a study's electrode contacts from a 3D Slicer markups file, replacing those placed before. The server
+     * reads the file and refuses it whole, with a 400 naming the problems, rather than placing part of it.
+     * @param hash - The study's `hash` from the study listing.
+     * @param file - The markups file (`.mrk.json`), one point per contact named as the recording names its channel.
+     * @param options - The type and marker radius every contact of the file is given.
+     */
+    async setContacts(hash: string, file: File, options: DicomContactOptions = {}): Promise<DicomContactOut[]> {
+        const params: Record<string, string | number> = {}
+        if (options.type) {
+            params.type = options.type
+        }
+        if (options.radius !== undefined) {
+            params.radius = options.radius
+        }
+        const response = await http.put<{ contacts: DicomContactOut[] }>(
+            `${studyPath(hash)}/contacts/`,
+            await file.text(),
+            { headers: { 'Content-Type': 'application/json' }, params },
+        )
+        return response.data.contacts
+    },
+
+    /** Remove the contacts placed on a study. */
+    clearContacts(hash: string): Promise<void> {
+        return http.delete(`${studyPath(hash)}/contacts/`)
     },
 
     /** The study's access rights other than its author's own. */
