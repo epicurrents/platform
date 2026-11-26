@@ -72,7 +72,9 @@ const segmentationService = () => {
 /** Run the configuration in a window of its own, framed unless told otherwise, and return its message listeners. */
 const load = (options: { framed?: boolean, search?: string, withService?: boolean } = {}) => {
     const fake = segmentationService()
-    const parent = {}
+    /** What the page posts to the parent window. */
+    const toParent = [] as [unknown, string][]
+    const parent = { postMessage: (message: unknown, origin: string) => toParent.push([message, origin]) }
     const listeners = [] as ((event: unknown) => void)[]
     const window = {
         addEventListener: (type: string, listener: (event: unknown) => void) => {
@@ -92,11 +94,12 @@ const load = (options: { framed?: boolean, search?: string, withService?: boolea
             listener({ data, origin: from.origin ?? ORIGIN, source: 'source' in from ? from.source : parent })
         }
     }
-    return { ...fake, frameWindow: window as Record<string, unknown>, listeners, post }
+    return { ...fake, frameWindow: window as Record<string, unknown>, listeners, post, toParent }
 }
 
 const HIGHLIGHT = 'epicurrents:radiology:highlight'
 const CLEAR = 'epicurrents:radiology:clear'
+const SHOW = 'epicurrents:radiology:show-contacts'
 
 describe('marking the segments of named contacts', () => {
     it('fills the named segments and dims the others in a 2D viewport', () => {
@@ -162,14 +165,20 @@ describe('marking the segments of named contacts', () => {
         expect([...hidden].sort()).toEqual(['3d|contacts|1', '3d|contacts|2', '3d|contacts|4'])
     })
 
-    it('ignores a message from another window or another origin, and any other message', () => {
+    it('ignores a message from another origin or from no window, and any other message', () => {
         const { calls, post } = load()
-        post({ contacts: ['LA1'], type: HIGHLIGHT }, { source: {} })
+        post({ contacts: ['LA1'], type: HIGHLIGHT }, { source: null })
         post({ contacts: ['LA1'], type: HIGHLIGHT }, { origin: 'https://elsewhere.example' })
         post({ contacts: 'LA1', type: HIGHLIGHT })
         post({ type: 'epicurrents:radiology:return' })
         post(null)
         expect(calls).toEqual([])
+    })
+
+    it('takes a message from the window that opened a Picture-in-Picture window holding the frame', () => {
+        const { post, style } = load()
+        post({ contacts: ['LA1'], type: HIGHLIGHT }, { source: {} })
+        expect(style('ax', 'contacts', 1)).toMatchObject({ fillAlpha: 0.9 })
     })
 
     it('does nothing before OHIF has published its services', () => {
@@ -405,9 +414,13 @@ const PLACED = [
 ]
 
 /** Run the framed configuration on a page opened by a study UID, with *contacts* placed, and two viewports. */
+/** The pages loaded with markers, so a test's pages can be kept from adding a toggle during a later test. */
+const markerPages = [] as ReturnType<typeof load>[]
+
 const withMarkers = (contacts: unknown[] = PLACED, answered?: Promise<unknown>) => {
     const requests = contactsEndpoint(contacts, answered)
     const loaded = load({ search: '?StudyInstanceUIDs=1.2.3%2C4.5.6' })
+    markerPages.push(loaded)
     const axial = fakeViewport('orthographic')
     const volume = fakeViewport('volume3d')
     const viewports = [axial, volume]
@@ -422,6 +435,9 @@ describe('the contact markers', () => {
     afterEach(() => {
         vi.unstubAllGlobals()
         vi.restoreAllMocks()
+        for (const page of markerPages.splice(0)) {
+            page.post({ shown: false, type: 'epicurrents:radiology:show-contacts' })
+        }
         document.querySelectorAll('.epicurrents-contacts-toggle').forEach(button => button.remove())
     })
 
@@ -519,9 +535,45 @@ describe('the contact markers', () => {
         expect(circles(axial)).toEqual([])
     })
 
+    /** Wait out the time the frame gives the parent window to offer the toggle. */
+    const graced = async () => {
+        await new Promise(resolve => setTimeout(resolve, 550))
+        await settle()
+    }
+
+    it('tells the parent window how many contacts the study places', async () => {
+        const { toParent } = withMarkers()
+        await settle()
+        expect(toParent).toEqual([[{ count: 3, type: 'epicurrents:radiology:contacts' }, ORIGIN]])
+    })
+
+    it('shows every placed contact while the parent asks, and shows no toggle of its own', async () => {
+        const { post, volume } = withMarkers()
+        await settle()
+        post({ shown: true, type: SHOW })
+        await settle()
+        expect(volume.actors.size).toBe(3)
+        await graced()
+        expect(toggle()).toBeNull()
+        post({ shown: false, type: SHOW })
+        await settle()
+        expect(volume.actors.size).toBe(0)
+        post({ shown: 'yes', type: SHOW })
+        await settle()
+        expect(volume.actors.size).toBe(0)
+    })
+
+    it('takes its own toggle away once the parent offers one', async () => {
+        const { post } = withMarkers()
+        await graced()
+        expect(toggle()).not.toBeNull()
+        post({ shown: false, type: SHOW })
+        expect(toggle()).toBeNull()
+    })
+
     it('shows every placed contact with the toggle, the named ones filled, until it is pressed again', async () => {
         const { axial, post, volume } = withMarkers()
-        await settle()
+        await graced()
         expect(toggle()?.textContent).toBe('Show contacts')
         toggle()!.click()
         post({ contacts: ['LA1'], type: HIGHLIGHT })
@@ -541,12 +593,13 @@ describe('the contact markers', () => {
     })
 
     it('adds no toggle where the study places no contacts, or standalone', async () => {
-        withMarkers([])
-        await settle()
+        const { toParent } = withMarkers([])
+        await graced()
         expect(toggle()).toBeNull()
+        expect(toParent).toEqual([])
         contactsEndpoint(PLACED)
         load({ framed: false, search: '?StudyInstanceUIDs=1.2.3' })
-        await settle()
+        await graced()
         expect(toggle()).toBeNull()
     })
 

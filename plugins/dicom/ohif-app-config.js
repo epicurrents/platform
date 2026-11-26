@@ -21,7 +21,7 @@
  * `{ type: 'epicurrents:radiology:return' }` to the parent window at this origin. Standalone, the viewer keeps its
  * list and its logo.
  *
- * Framed, the viewer also takes two messages from the parent window, honoured from the parent and this origin only.
+ * Framed, the viewer also takes three messages from the parent window, honoured from this origin only.
  * `{ type: 'epicurrents:radiology:highlight', contacts: [...] }` marks the segments whose label names one of the
  * contacts, case aside, in every loaded segmentation that has one, or where a segmentation has no segment for a
  * contact, the segment named after its shaft (`LAMY` for `LAMY3`), as a segmentation drawn per shaft labels them: in a
@@ -29,10 +29,13 @@
  * are hidden to the shadow below. A segmentation with no such segment is left alone.
  * Where the study places contacts (`contact_positions`, plugins/dicom/contacts.py), the contacts named are also marked
  * where they are: a disc where a 2D viewport's plane cuts a contact's sphere, and in a 3D viewport the sphere with a
- * ring drawn over it, which stays visible where the volume rendering hides the sphere. A Show contacts button at the
- * frame's lower left shows every placed contact, so their placement can be checked against the images. The marks
- * are applied again when OHIF builds its viewports anew, on a change of layout or protocol, and when a segmentation
- * is loaded, so a highlight survives a switch between the 2D and 3D views.
+ * ring drawn over it, which stays visible where the volume rendering hides the sphere. Once the page has loaded, it
+ * posts `{ type: 'epicurrents:radiology:contacts', count }` to the parent window when the study places any, and
+ * `{ type: 'epicurrents:radiology:show-contacts', shown }` from the parent shows every placed contact, or only the
+ * highlighted ones again, so their placement can be checked against the images; a parent that never sends it gets a
+ * Show contacts button at the frame's lower left instead. The marks are applied again when OHIF builds its viewports
+ * anew, on a change of layout or protocol, and when a segmentation is loaded, so a highlight survives a switch between
+ * the 2D and 3D views.
  * `{ type: 'epicurrents:radiology:clear' }` takes the marks back, restoring each style and visibility it changed. The
  * platform viewer posts them while the pointer is over an event of the recording the study is attached to, naming the
  * event's electrodes, so a segmentation whose segments are labelled by contact shows where the event is. The marks are
@@ -261,6 +264,10 @@ const onCornerstoneLoaded = core => {
 /** Types of the messages the parent window posts to mark the segments of named contacts and to take the marks back. */
 const HIGHLIGHT_MESSAGE = 'epicurrents:radiology:highlight';
 const CLEAR_MESSAGE = 'epicurrents:radiology:clear';
+/** Type of the message the parent window posts to show every placed contact, or only the highlighted ones. */
+const SHOW_CONTACTS_MESSAGE = 'epicurrents:radiology:show-contacts';
+/** Type of the message this page posts to the parent window once it knows how many contacts the study places. */
+const CONTACTS_MESSAGE = 'epicurrents:radiology:contacts';
 
 /** The 2D style of a marked segment, and of the other segments of its segmentation. */
 const HIGHLIGHTED_STYLE = {
@@ -681,12 +688,20 @@ const highlightContacts = contacts => {
   }
 };
 
-/** Answer the parent window's highlight and clear messages; any other message, sender or origin is ignored. */
+/** Whether the parent window shows the toggle for every contact, so the frame does not show its own. */
+let toggleHosted = false;
+
+/**
+ * Answer the parent window's highlight, clear and show-contacts messages; any other message or origin is ignored.
+ * The sender is not compared with `window.parent`: a frame moved into a Picture-in-Picture window has that window as
+ * its parent while the application posting to it is the page that opened it, and a window of this origin could
+ * script the frame directly anyway.
+ */
 const handleParentMessage = event => {
-  if (event.source !== window.parent || event.origin !== window.location.origin) {
+  if (!event.source || event.origin !== window.location.origin) {
     return;
   }
-  const { type, contacts } = event.data ?? {};
+  const { type, contacts, shown } = event.data ?? {};
   try {
     if (type === HIGHLIGHT_MESSAGE && Array.isArray(contacts)) {
       highlightedContacts = contacts.filter(name => typeof name === 'string');
@@ -694,6 +709,10 @@ const handleParentMessage = event => {
     } else if (type === CLEAR_MESSAGE) {
       highlightedContacts = [];
       clearContacts();
+    } else if (type === SHOW_CONTACTS_MESSAGE && typeof shown === 'boolean') {
+      toggleHosted = true;
+      document.querySelector('.epicurrents-contacts-toggle')?.remove();
+      showAllContacts(shown);
     }
   } catch (error) {
     console.warn('Epicurrents could not mark the contacts', error);
@@ -704,42 +723,60 @@ if (framed) {
   window.addEventListener('message', handleParentMessage);
 }
 
+/** How long the frame waits for the parent window to offer the contacts toggle before showing its own, in ms. */
+const TOGGLE_GRACE_MS = 500;
+
 /**
  * A button at the frame's lower left showing every contact the study places, so that whoever placed them can check
- * them against the images, added once the study turns out to place any. It floats rather than sitting in the header,
- * where OHIF centres its toolbar over whatever a narrow frame puts beside the Back button.
+ * them against the images. It floats rather than sitting in the header, where OHIF centres its toolbar over whatever a
+ * narrow frame puts beside the Back button, and it is shown only where the parent window does not offer the toggle
+ * itself, which it does by answering the contact count with a show-contacts message.
  */
-const addContactsToggle = () =>
+const addContactsToggle = contacts => {
+  if (toggleHosted || document.querySelector('.epicurrents-contacts-toggle')) {
+    return;
+  }
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className =
+    'epicurrents-contacts-toggle text-primary border-primary fixed bottom-2 left-2 z-50 rounded border bg-black ' +
+    'px-2 py-1 text-base hover:opacity-80';
+  const label = () => {
+    button.textContent = markerState.all ? 'Hide contacts' : 'Show contacts';
+    button.title = markerState.all
+      ? 'Show only the contacts of the hovered event'
+      : `Show all ${contacts.size} placed contacts`;
+    button.setAttribute('aria-pressed', String(markerState.all));
+  };
+  button.addEventListener('click', event => {
+    event.stopPropagation();
+    showAllContacts(!markerState.all);
+    label();
+  });
+  label();
+  document.body.appendChild(button);
+};
+
+/**
+ * Tell the parent window how many contacts the study places, once the page has loaded, so it can offer the toggle and
+ * post its highlight again into a page framed anew; then show the frame's own toggle unless the parent answers. The
+ * count waits for the page's load event because the parent's frame hears of a load only then, and a frame moved
+ * between windows starts listening to its new window at that point.
+ */
+const announceContacts = () =>
   loadContacts().then(contacts => {
-    if (!contacts.size || document.querySelector('.epicurrents-contacts-toggle')) {
+    if (!contacts.size) {
       return;
     }
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className =
-      'epicurrents-contacts-toggle text-primary border-primary fixed bottom-2 left-2 z-50 rounded border bg-black ' +
-      'px-2 py-1 text-base hover:opacity-80';
-    const label = () => {
-      button.textContent = markerState.all ? 'Hide contacts' : 'Show contacts';
-      button.title = markerState.all
-        ? 'Show only the contacts of the hovered event'
-        : `Show all ${contacts.size} placed contacts`;
-      button.setAttribute('aria-pressed', String(markerState.all));
-    };
-    button.addEventListener('click', event => {
-      event.stopPropagation();
-      showAllContacts(!markerState.all);
-      label();
-    });
-    label();
-    document.body.appendChild(button);
+    window.parent.postMessage({ type: CONTACTS_MESSAGE, count: contacts.size }, window.location.origin);
+    setTimeout(() => addContactsToggle(contacts), TOGGLE_GRACE_MS);
   });
 
 if (framed) {
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', addContactsToggle);
+  if (document.readyState === 'complete') {
+    announceContacts();
   } else {
-    addContactsToggle();
+    window.addEventListener('load', announceContacts, { once: true });
   }
 }
 
