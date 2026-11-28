@@ -50,7 +50,7 @@ Contact for privacy questions: `[FILL: email address]`.
 | Sign-in events, including failed attempts and the IP address they came from | Automatically | Detecting attacks on accounts; rate-limiting | `[FILL — commonly legitimate interests in security]` |
 | A record of every action you take in the application: what you read, created, changed or deleted, when, and from which interface | Automatically | Reconstructing who did what to clinical data — a requirement of processing health data, not an optional feature | `[FILL]` |
 | Free text you write: annotation content, collection and dataset names, tags | You | Providing the service | `[FILL]` |
-| Client settings, e.g. your chosen montage | You | Restoring your preferences on another machine | `[FILL]` |
+| Client settings, e.g. your chosen montage, and the montages you define in the viewer | You | Restoring your preferences and montages on another machine | `[FILL]` |
 | Which versions of the user agreement you accepted, and when | You, when you accept | Showing that you accepted the terms in force | `[FILL — commonly contract]` |
 | Push notification endpoint and encryption keys, if you enable notifications | Your browser | Delivering notifications you asked for | `[FILL — commonly consent]` |
 
@@ -67,6 +67,7 @@ Contact for privacy questions: `[FILL: email address]`.
 | Action log — the searchable index | 90 days, then archived but retained (`ACTIVITY_ARCHIVE_AFTER_DAYS`) |
 | Action log — the tamper-evident record of changes | **Permanently.** It is an integrity record: entries are chained to each other, so removing one would break the chain that proves the rest were not altered. When you exercise your right to erasure we overwrite the personal data inside these entries and re-seal them, leaving the chain verifiable and the personal data gone |
 | Things you put in the trash | 30 days, then permanently deleted (`RECORDINGS_TRASH_RETENTION_DAYS`, `MEDIA_TRASH_RETENTION_DAYS`, `LIBRARY_TRASH_RETENTION_DAYS`) |
+| Montages you define in the viewer | On your account as long as the account exists, with earlier versions in the change record above. A copy is also kept in your browser, written when you save a montage because you asked for it to be kept there; it stays until you delete the montage or clear the browser's storage, and is not removed by signing out or by erasure of your account |
 | Backups | Up to about six months, encrypted `[FILL if you changed the retention, and for an off-site copy state how often it is compacted: until then it keeps everything it was sent]` |
 
 ## Who else sees it

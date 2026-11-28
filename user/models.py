@@ -131,19 +131,19 @@ class TwoFactorCredential(models.Model):
 class UserPreference(models.Model):
     """Client-owned settings for a user, stored as an opaque JSON blob.
 
-    The platform does not interpret ``values``; it is a flat map of client
-    setting names to primitive values whose meaning belongs entirely to the
-    client that wrote it (today: the viewer's user-definable settings). Keeping
-    it opaque means a new client setting needs no migration here. ``scope``
-    separates one client's map from another's — a user has at most one row per
-    scope, enforced by the uniqueness constraint.
+    The platform does not interpret ``values``; its meaning belongs entirely to
+    the client that wrote it. For most scopes it is a flat map of client setting
+    names to primitive values (the viewer's user-definable settings); a document
+    scope holds one versioned, structured document instead (the viewer's own
+    montage definitions). Keeping it opaque means a new client setting needs no
+    migration here. ``scope`` separates one client's data from another's — a
+    user has at most one row per scope, enforced by the uniqueness constraint.
 
     The blob is registered for GDPR Art. 17 erasure in
-    ``user.apps.UserConfig.ready``. It should never carry personal data — the
-    write endpoint rejects anything but a flat map of primitives under
-    setting-shaped keys — but a client is free to name a setting badly, and the
-    audit trail keeps every version of the blob forever, so registering it is
-    the cheaper side of the trade.
+    ``user.apps.UserConfig.ready``. A settings map should never carry personal
+    data, and a document holds what the user typed into it, such as the names
+    of their montages; the audit trail keeps every version of the blob forever,
+    so registering it is the cheaper side of the trade.
     """
 
     user = models.ForeignKey(

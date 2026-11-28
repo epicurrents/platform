@@ -38,7 +38,7 @@ class TestPreferencesAccess:
     def test_unknown_scope_reads_as_empty(self, signed_in):
         response = signed_in.get(URL)
         assert response.status_code == 200
-        assert response.json() == {"scope": "viewer", "settings": {}}
+        assert response.json() == {"revision": "", "scope": "viewer", "settings": {}}
 
     def test_round_trip(self, signed_in):
         assert _put(signed_in, {"settings": {"eeg.defaultMontage": "avg-ous"}}).status_code == 200
@@ -120,7 +120,8 @@ class TestPreferencesValidation:
         _put(signed_in, {"settings": {"eeg.defaultMontage": "avg-ous"}}, scope="viewer")
         response = signed_in.get(f"{URL}?scope=Viewer")
         assert response.status_code == 200
-        assert response.json() == {"scope": "viewer", "settings": {"eeg.defaultMontage": "avg-ous"}}
+        body = response.json()
+        assert (body["scope"], body["settings"]) == ("viewer", {"eeg.defaultMontage": "avg-ous"})
 
     def test_nothing_is_stored_when_validation_fails(self, signed_in, user):
         _put(signed_in, {"settings": {"eeg.defaultMontage": "avg-ous"}})
@@ -143,3 +144,114 @@ class TestPreferencesActivity:
 
         signed_in.get(URL)
         assert Activity.objects.filter(verb="user.preferences.read").exists()
+
+
+MONTAGES = "viewer-montages"
+
+
+def _montage_document(count=1, **extra):
+    montage = {
+        "id": "a1",
+        "setup": "default:10-20",
+        "template": {
+            "groups": [{"channels": [{"active": "fp1", "name": "fp1-avg", "reference": {"type": "average"}}]}],
+            "label": "Mine",
+            "name": "user:a1",
+        },
+    }
+    return {"version": 1, "montages": [montage] * count, "deleted": [], **extra}
+
+
+@pytest.mark.django_db
+class TestPreferenceDocuments:
+    def test_document_round_trip(self, signed_in):
+        document = _montage_document()
+        assert _put(signed_in, {"revision": "", "settings": document}, scope=MONTAGES).status_code == 200
+        assert signed_in.get(f"{URL}?scope={MONTAGES}").json()["settings"] == document
+
+    def test_settings_map_rules_do_not_apply_to_a_document(self, signed_in):
+        # The keys of a document are the client's field names, not setting paths, and its values nest.
+        assert _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).status_code == 200
+        assert _put(signed_in, {"revision": "", "settings": _montage_document()}, scope="viewer").status_code == 400
+
+    @pytest.mark.parametrize("version", [None, 0, -1, "1", True, 1.5])
+    def test_document_must_declare_a_positive_integer_version(self, signed_in, version):
+        document = _montage_document()
+        if version is None:
+            del document["version"]
+        else:
+            document["version"] = version
+        assert _put(signed_in, {"revision": "", "settings": document}, scope=MONTAGES).status_code == 400
+
+    def test_document_size_is_capped(self, signed_in):
+        assert _put(signed_in, {"revision": "", "settings": _montage_document(count=400)}, scope=MONTAGES).status_code == 400
+
+    def test_document_depth_is_capped(self, signed_in):
+        nested = {}
+        for _ in range(12):
+            nested = {"inner": nested}
+        assert _put(signed_in, {"revision": "", "settings": {"version": 1, "nested": nested}}, scope=MONTAGES).status_code == 400
+
+    def test_document_strings_and_lists_are_capped(self, signed_in):
+        long_string = {"version": 1, "label": "x" * 2000}
+        assert _put(signed_in, {"revision": "", "settings": long_string}, scope=MONTAGES).status_code == 400
+        long_list = {"version": 1, "items": [0] * 1001}
+        assert _put(signed_in, {"revision": "", "settings": long_list}, scope=MONTAGES).status_code == 400
+
+
+@pytest.mark.django_db
+class TestPreferenceRevision:
+    def test_read_and_write_report_the_revision(self, signed_in):
+        written = _put(signed_in, {"settings": {"eeg.defaultMontage": "avg"}}).json()
+        assert written["revision"]
+        assert signed_in.get(URL).json()["revision"] == written["revision"]
+
+    def test_write_without_a_revision_is_unconditional_for_a_settings_scope(self, signed_in):
+        _put(signed_in, {"settings": {"eeg.defaultMontage": "avg"}})
+        assert _put(signed_in, {"settings": {"eeg.defaultMontage": "lon"}}).status_code == 200
+
+    def test_write_at_the_stored_revision_succeeds_and_moves_it(self, signed_in):
+        first = _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).json()["revision"]
+        response = _put(signed_in, {"revision": first, "settings": _montage_document(count=2)}, scope=MONTAGES)
+        assert response.status_code == 200
+        assert response.json()["revision"] != first
+
+    def test_write_at_a_stale_revision_is_refused(self, signed_in):
+        first = _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).json()["revision"]
+        _put(signed_in, {"revision": first, "settings": _montage_document(count=2)}, scope=MONTAGES)
+        stale = _put(signed_in, {"revision": first, "settings": _montage_document(count=3)}, scope=MONTAGES)
+        assert stale.status_code == 409
+        assert len(signed_in.get(f"{URL}?scope={MONTAGES}").json()["settings"]["montages"]) == 2
+
+    def test_empty_revision_writes_only_when_nothing_is_stored(self, signed_in, user):
+        assert _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).status_code == 200
+        assert _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).status_code == 409
+        assert UserPreference.objects.filter(user=user, scope=MONTAGES).count() == 1
+
+    def test_a_document_is_written_only_with_a_revision(self, signed_in, user):
+        assert _put(signed_in, {"settings": _montage_document()}, scope=MONTAGES).status_code == 400
+        assert not UserPreference.objects.filter(user=user, scope=MONTAGES).exists()
+
+    def test_a_refused_write_records_no_update(self, signed_in):
+        from activity.models import Activity
+
+        first = _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).json()["revision"]
+        _put(signed_in, {"revision": first, "settings": _montage_document(count=2)}, scope=MONTAGES)
+        updates = Activity.objects.filter(verb="user.preferences.update").count()
+        assert _put(signed_in, {"revision": first, "settings": _montage_document()}, scope=MONTAGES).status_code == 409
+        assert Activity.objects.filter(verb="user.preferences.update").count() == updates
+
+    def test_a_changed_document_is_recorded_in_the_change_log(self, signed_in, user):
+        from django.contrib.contenttypes.models import ContentType
+
+        from activity.models import ObjectChangeLog
+
+        first = _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).json()["revision"]
+        row = UserPreference.objects.get(user=user, scope=MONTAGES)
+        changes = ObjectChangeLog.objects.filter(
+            content_type=ContentType.objects.get_for_model(UserPreference), object_id=str(row.pk),
+        )
+        before = changes.count()
+        _put(signed_in, {"revision": first, "settings": _montage_document(count=2)}, scope=MONTAGES)
+        assert changes.count() == before + 1
+
