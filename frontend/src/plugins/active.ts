@@ -1,5 +1,6 @@
 import type { ViewerPlugin } from '#projects/types'
 import { mergePlugins } from './base'
+import { enabledPlugins } from './enabled'
 import { plugin as dicomPlugin } from './dicom/index'
 import { plugin as hedscorePlugin } from './hedscore/index'
 
@@ -40,11 +41,7 @@ if (__PLUGIN_HEDSCORE__) {
 // would otherwise silently produce a pluginless build (the backend validates
 // its list at boot; this is the frontend analogue, dev-only).
 if (import.meta.env.DEV) {
-    const requested = ((import.meta.env.VITE_PLUGINS as string | undefined) ?? '')
-        .split(',')
-        .map(name => name.trim())
-        .filter(Boolean)
-    for (const name of requested) {
+    for (const name of enabledPlugins()) {
         if (!KNOWN_PLUGINS.includes(name)) {
             console.warn(
                 `VITE_PLUGINS names unknown plugin '${name}' — known plugins: ${KNOWN_PLUGINS.join(', ')}`

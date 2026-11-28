@@ -106,6 +106,8 @@ contributions are merged by `mergePlugins` in [src/plugins/base.ts](src/plugins/
 the same contract as projects, re-exported from [src/plugins/types.ts](src/plugins/types.ts). DICOM is
 a plugin (`VITE_PLUGINS=dicom`), and so is HED-SCORE (`VITE_PLUGINS=hedscore`), which contributes no
 routes, only the policy provider the viewer's finding picker calls ([plugins/hedscore/README.md](../plugins/hedscore/README.md#frontend)).
+A plugin with no frontend half (`seeg`) is listed in `VITE_PLUGINS` too: base UI that depends on it asks
+`isPluginEnabled` in [src/plugins/enabled.ts](src/plugins/enabled.ts), which is how the upload form decides whether to offer `seeg`.
 
 The `extraSetup` of every plugin and of the project are merged by `mergeSetup` in the same file, which
 recurses into plain objects, so a plugin and the project can each configure `modules.eeg` without one

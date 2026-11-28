@@ -21,9 +21,11 @@ from recordings.modalities import (
     ModalityError,
     count_file_gaps,
     ensure_continuous_file,
+    ensure_names_registered,
     normalise_modality,
 )
 from recordings.models import ImportJob, ImportJobFile, Recording
+from recordings.processors import channel_patterns
 from recordings.tasks import process_recording
 from recordings.testing import make_edf_bytes
 from recordings.tests.test_edf_processor import _make_edfplus_file
@@ -107,6 +109,32 @@ class TestContinuity:
     def test_another_format_refuses(self, tmp_path):
         with pytest.raises(ModalityError, match="EDF or BDF"):
             ensure_continuous_file(_written(tmp_path, b"not a recording", "study.csv"))
+
+
+@pytest.fixture
+def seeg_registered(monkeypatch):
+    """A contact pattern registered for ``seeg``, as the seeg plugin's ``ready()`` would, restored after the test."""
+    monkeypatch.setattr(channel_patterns, "_REGISTERED_PATTERNS", {r"[A-Z]{1,4}[0-9]{1,2}": "seeg"})
+
+
+@pytest.fixture
+def no_patterns(monkeypatch):
+    """No contact pattern registered, as on a deployment without the seeg plugin."""
+    monkeypatch.setattr(channel_patterns, "_REGISTERED_PATTERNS", {})
+
+
+class TestNamesRegistered:
+    # Declared without a pattern, every contact is stored as MISC_<n> and the names cannot be recovered.
+    def test_stereo_eeg_without_a_pattern_is_refused(self, no_patterns):
+        with pytest.raises(ModalityError, match="no plugin registering them"):
+            ensure_names_registered("seeg")
+
+    def test_stereo_eeg_with_a_pattern_stands(self, seeg_registered):
+        ensure_names_registered("seeg")
+
+    @pytest.mark.parametrize("modality", ["", "eeg", PSG, "meg", "acc"])
+    def test_other_modalities_need_no_pattern(self, no_patterns, modality):
+        ensure_names_registered(modality)
 
 
 def _stage(user, tmp_path, content, *, modality=""):
@@ -213,6 +241,19 @@ class TestUpload:
         assert not Recording.objects.exists()
         # A staged file with no row is the upload as it arrived, out of reach of every purge and erasure path.
         assert list((tmp_path / "staging").iterdir()) == []
+
+    def test_stereo_eeg_without_a_pattern_writes_nothing(self, auth_client, tmp_path, no_patterns):
+        client, _ = auth_client
+        response = self._upload(client, tmp_path, "?modality=seeg")
+        assert response.status_code == 400
+        assert "no plugin registering them" in response.json()["detail"]
+        assert not Recording.objects.exists()
+        assert list((tmp_path / "staging").iterdir()) == []
+
+    def test_stereo_eeg_with_a_pattern_is_declared(self, auth_client, tmp_path, seeg_registered):
+        client, _ = auth_client
+        assert self._upload(client, tmp_path, "?modality=seeg").status_code == 202
+        assert Recording.objects.get().modality == "seeg"
 
 
 @pytest.mark.django_db
@@ -342,6 +383,11 @@ class TestImport:
         with pytest.raises(CommandError, match="Unknown modality"):
             self._import(user, tmp_path, self._source(tmp_path, _continuous()), modality="polygraph")
 
+    def test_stereo_eeg_without_a_pattern_stops_the_command(self, user, tmp_path, no_patterns):
+        with pytest.raises(CommandError, match="no plugin registering them"):
+            self._import(user, tmp_path, self._source(tmp_path, _continuous()), modality="seeg")
+        assert not ImportJob.objects.exists()
+
     def _leave_job_in_progress(self, user, tmp_path, *, modality):
         job = ImportJob.objects.create(
             owner=user,
@@ -361,6 +407,12 @@ class TestImport:
         self._import(user, tmp_path, tmp_path / "source", resume=True)
         assert Recording.objects.get().modality == PSG
         assert job.pk == ImportJob.objects.get().pk
+
+    def test_a_resumed_stereo_eeg_job_stops_once_its_pattern_is_gone(self, user, tmp_path, no_patterns):
+        self._leave_job_in_progress(user, tmp_path, modality="seeg")
+        with pytest.raises(CommandError, match="no plugin registering them"):
+            self._import(user, tmp_path, tmp_path / "source", resume=True)
+        assert not Recording.objects.exists()
 
     def test_a_resumed_job_refuses_another_modality(self, user, tmp_path):
         self._leave_job_in_progress(user, tmp_path, modality="psg")

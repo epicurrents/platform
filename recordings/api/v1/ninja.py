@@ -111,7 +111,13 @@ from recordings.hypnogram import (
     read_hypnogram,
 )
 from recordings.linked import linked_file_change
-from recordings.modalities import PSG, ModalityError, ensure_continuous_file, normalise_modality
+from recordings.modalities import (
+    PSG,
+    ModalityError,
+    ensure_continuous_file,
+    ensure_names_registered,
+    normalise_modality,
+)
 from recordings.models import Recording, stored_original_name
 from recordings.pipeline import SOURCE_VERSION_ID
 from recordings.pipelines import get_converter
@@ -1565,6 +1571,7 @@ def upload_recording(
     try:
         normalized_public_source = normalise_public_source(public_source)
         declared_modality = normalise_modality(modality)
+        ensure_names_registered(declared_modality)
     except ValueError as exc:
         raise HttpError(400, str(exc))
     if any(target_id == user.pk for target_id, _ in user_assignments):

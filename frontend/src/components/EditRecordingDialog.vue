@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import axios from 'axios'
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { t } from '#i18n'
 import { errorDetail } from '#lib/http'
 import { toastNameWarnings } from '#lib/nameWarnings'
@@ -22,6 +22,9 @@ const emit = defineEmits<{
 }>()
 
 const input = reactive({ name: '', modality: '', publicSource: '' })
+// No recording changes to or from stereo-EEG after ingest (its contact names were stored under the declaration), so
+// the option is there only to show the value of a recording that already holds it.
+const isStereoEeg = computed(() => props.recording?.modality === 'seeg')
 const loading = ref(false)
 const error = ref<string | null>(null)
 
@@ -103,7 +106,7 @@ async function submit () {
                 <wa-option value="eog">{{ t('EOG', SCOPE) }}</wa-option>
                 <wa-option value="meg">{{ t('MEG', SCOPE) }}</wa-option>
                 <wa-option value="ecog">{{ t('ECoG', SCOPE) }}</wa-option>
-                <wa-option value="seeg">{{ t('sEEG', SCOPE) }}</wa-option>
+                <wa-option v-if="isStereoEeg" value="seeg">{{ t('sEEG', SCOPE) }}</wa-option>
                 <wa-option value="acc">{{ t('Accelerometry', SCOPE) }}</wa-option>
             </wa-select>
             <wa-input

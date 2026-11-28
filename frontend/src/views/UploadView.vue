@@ -6,6 +6,7 @@ import { useRecordingsStore } from '#stores/recordings'
 import { listChannelMaps } from '#api/recordings'
 import { pairHypnograms, type HypnogramPairing } from '#lib/hypnogramPairing'
 import { showToast } from '#lib/toast'
+import { isPluginEnabled } from '#plugins/enabled'
 import {
     treeFromInputEvent,
     treeFromDropEvent,
@@ -21,6 +22,9 @@ import FileTreeItem from '#components/FileTreeItem.vue'
 import type { Collection } from '#api/library'
 
 const SCOPE = 'UploadView'
+// A stereo-EEG recording keeps its contact names only through the pattern the seeg plugin registers, and the
+// declaration cannot be made after ingest, so the option is offered only where the plugin is enabled.
+const SEEG_ENABLED = isPluginEnabled('seeg')
 const ACCEPTED_EXTENSIONS = ['.edf', '.bdf', '.csv']
 
 const router = useRouter()
@@ -533,6 +537,7 @@ function phaseIconClass (phase: string | undefined) {
                     <wa-option value="eeg" selected>{{ t('EEG', SCOPE) }}</wa-option>
                     <wa-option value="psg">{{ t('Polysomnography', SCOPE) }}</wa-option>
                     <wa-option value="acc">{{ t('Accelerometry', SCOPE) }}</wa-option>
+                    <wa-option v-if="SEEG_ENABLED" value="seeg">{{ t('sEEG', SCOPE) }}</wa-option>
                 </wa-select>
 
                 <wa-select

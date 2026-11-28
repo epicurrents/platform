@@ -40,6 +40,22 @@ def normalise_modality(value: str | None) -> str:
     return modality
 
 
+def ensure_names_registered(modality: str) -> None:
+    """Raise :class:`ModalityError` when *modality* is read through channel patterns and none is registered for it.
+
+    A stereo-EEG recording keeps its contact names only through a pattern a plugin registers. Declared on a deployment
+    without one, every contact is stored as ``MISC_<n>``, and nothing recovers the names once the pass has run, so the
+    routes that declare a modality at ingest (upload, ``import_recordings``) refuse it here. ``PATCH`` needs no call:
+    it refuses any change to or from a pattern modality whether or not a pattern is registered.
+    """
+    from recordings.processors.channel_patterns import PATTERN_TYPES, registered_channel_patterns
+
+    if modality in PATTERN_TYPES and modality not in registered_channel_patterns().values():
+        raise ModalityError(
+            f"This deployment cannot store {modality} channel names: no plugin registering them is enabled."
+        )
+
+
 def count_file_gaps(path: Path) -> int:
     """How many times the timeline of the EDF/BDF file at *path* jumps, read without loading the signal."""
     from recordings.processors.edf import EdfParseError, parse_edf_header, parse_signal_infos, read_record_gaps

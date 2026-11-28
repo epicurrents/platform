@@ -422,7 +422,9 @@ The historical preservation gap motivated the protocol: when `RECORDINGS_PRESERV
 
 ## Modality
 
-`Recording.modality` says what a recording is, and the viewer opens it with the importer of that name. [modalities.py](modalities.py) is the one place a client's value is accepted: `normalise_modality` for the upload's `modality` query parameter, `PATCH` and `import_recordings --modality`, and `ensure_continuous_file` for the condition `psg` carries.
+`Recording.modality` says what a recording is, and the viewer opens it with the importer of that name. [modalities.py](modalities.py) is the one place a client's value is accepted: `normalise_modality` for the upload's `modality` query parameter, `PATCH` and `import_recordings --modality`, `ensure_continuous_file` for the condition `psg` carries, and `ensure_names_registered` for the one a [pattern modality](#registered-channel-names) carries.
+
+A pattern modality (`seeg`) is refused at upload and import, a resumed import job included, when no plugin has registered a pattern for it. Declared without one, every contact would be stored as `MISC_<n>`, and the names cannot be recovered after the pass has run; `PATCH` refuses any change to or from one anyway. The upload form offers `seeg` only when `seeg` is in `VITE_PLUGINS`, and the edit dialog shows it only on a recording that already holds it.
 
 A polysomnography is declared, never inferred. The channel vote calls most of them `eeg`, and a long EEG with a chin lead and a belt looks like a study to any heuristic.
 
