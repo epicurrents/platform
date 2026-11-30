@@ -99,12 +99,23 @@ export const useRecordingsStore = defineStore('recordings', () => {
         }
     }
 
-    /** Silently refresh the recordings list without showing the loading spinner. */
+    let _refreshing = false
+
+    /**
+     * Silently refresh the recordings list without showing the loading spinner. A poll tick that finds the previous
+     * refresh still waiting skips its turn, so a slow listing is never asked for again before it has answered.
+     */
     async function refresh() {
+        if (_refreshing) {
+            return
+        }
+        _refreshing = true
         try {
             recordings.value = await listRecordings(100)
         } catch {
             // Ignore transient poll errors
+        } finally {
+            _refreshing = false
         }
     }
 

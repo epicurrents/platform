@@ -56,3 +56,16 @@ def can_read_via_attachment(user, obj, share_token: str | None = None):
     if terms.apply_middleware and obj.deidentification_version is None:
         return ReadAccessTerms(granted=False)
     return ReadAccessTerms(granted=True)
+
+
+def attachment_read_candidate_ids(user, content_type):
+    """The listing's batch answer for :func:`can_read_via_attachment`: nothing of another model, no answer for its own.
+
+    The extension grants only a ``DicomStudy``, so a listing of any other model can leave it out; one of its own falls
+    back to checking each row.
+    """
+    from plugins.dicom.models import DicomStudy
+
+    if content_type.model_class() is DicomStudy:
+        return None
+    return set()

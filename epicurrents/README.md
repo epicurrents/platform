@@ -107,7 +107,7 @@ def can_read_via_my_rule(user, obj, share_token=None):
     ...
 
 
-register_read_permission_extension(can_read_via_my_rule)
+register_read_permission_extension(can_read_via_my_rule, candidate_ids=my_rule_candidate_ids)
 ```
 
 Extensions are only consulted when no direct `AccessRight` row matches. Each callable receives `(user, obj, share_token)` and may return:
@@ -115,6 +115,8 @@ Extensions are only consulted when no direct `AccessRight` row matches. Each cal
 - `False` / `None` → no opinion, fall through to the next extension.
 - `True` → grant, with default metadata (`apply_middleware=False`).
 - `ReadAccessTerms(granted=True, apply_middleware=...)` → grant with custom metadata. Use this when the extension's source object has its own middleware setting (e.g. dataset membership carries `apply_middleware` from the dataset's `AccessRight`).
+
+`candidate_ids=` is the extension's answer for a listing: `candidate_ids(user, content_type)` returns the ids of that model it could grant the user (a superset is fine) or `None` when it cannot say. `get_read_candidate_ids` merges these with the user's direct rows so a listing narrows its rows before the per-object check, which still decides each one. An extension registered without it, or answering `None`, puts every listing of that model back on a check of each row, which for the recording listing is several queries per recording in the deployment. An extension that grants only its own model answers `set()` for any other, as the attachment extensions do.
 
 Registration is idempotent. The core production registration lives in [library/apps.py](../library/apps.py): `can_read_via_dataset` (dataset membership). Project plugins can register their own from `apps.py`.
 

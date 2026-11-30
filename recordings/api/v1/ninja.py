@@ -97,6 +97,7 @@ from epicurrents.permissions import (
     get_federated_read_access_result,
     get_federated_visible_ids,
     get_read_access_result,
+    get_read_candidate_ids,
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from federation.audit import log_federation_access
@@ -1986,6 +1987,13 @@ def list_recordings(
         # Trash is personal: only show the caller's own deleted recordings.
         visible = list(queryset.filter(author=user)[offset : offset + limit])
     else:
+        # Narrow to what the caller authored or might read through a grant before the per-object check, which costs
+        # several queries a row and would otherwise run on every recording in the deployment. The check still decides
+        # each candidate, so the gates it applies are unaffected.
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        candidate_ids = get_read_candidate_ids(user, recording_ct)
+        if candidate_ids is not None:
+            queryset = queryset.filter(Q(author=user) | Q(pk__in=[int(i) for i in candidate_ids if i.isdigit()]))
         visible = []
         skipped_visible = 0
         for recording in queryset.iterator():

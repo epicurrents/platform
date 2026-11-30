@@ -19,6 +19,7 @@ class LibraryConfig(AppConfig):
         from library.permissions import (
             can_read_via_dataset,
             can_read_via_dataset_federated,
+            dataset_read_candidate_ids,
             federated_dataset_visible_terms,
         )
         from library.release import dataset_hidden_from_reader, member_hidden_from_reader
@@ -26,7 +27,7 @@ class LibraryConfig(AppConfig):
         # Dataset membership: a can_read AccessRight on a Dataset grants read
         # access to every contained item. This is the platform's only
         # container-share extension — collections are author-private.
-        register_read_permission_extension(can_read_via_dataset)
+        register_read_permission_extension(can_read_via_dataset, candidate_ids=dataset_read_candidate_ids)
 
         # The same rule for a federated peer, which the registry above cannot
         # express: its checkers take a local user, and a peer has none. Both

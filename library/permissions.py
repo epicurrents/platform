@@ -195,6 +195,45 @@ def can_read_via_dataset(user, obj, share_token: str | None = None):
     return ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware)
 
 
+def dataset_read_candidate_ids(user, content_type) -> set[str]:
+    """Ids of *content_type* in a live dataset this user or one of their groups holds a read right on.
+
+    The batch answer registered beside :func:`can_read_via_dataset`, for a listing to narrow its rows before the
+    per-object check: two queries, the dataset rights and then their items. No share token is considered, which is
+    the case where a release-gated dataset conveys nothing, so gated datasets are kept here as the extension keeps them.
+    """
+    from django.contrib.contenttypes.models import ContentType
+    from django.db.models import Q
+
+    from epicurrents.models import AccessRight
+    from library.models import Dataset, DatasetItem
+
+    if getattr(user, "pk", None) is None or not getattr(user, "is_authenticated", False):
+        return set()
+    target_filter = Q(access_target_id=user.pk)
+    group_ids = list(user.groups.values_list("id", flat=True))
+    if group_ids:
+        target_filter |= Q(access_target_group_id__in=group_ids)
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    dataset_ids = {
+        int(object_id)
+        for object_id in AccessRight.objects.active()
+        .filter(content_type=dataset_ct, can_read=True)
+        .filter(target_filter)
+        .values_list("object_id", flat=True)
+        if object_id.isdigit()
+    }
+    if not dataset_ids:
+        return set()
+    return set(
+        DatasetItem.objects.filter(
+            content_type=content_type,
+            dataset_id__in=dataset_ids,
+            dataset__deleted_at__isnull=True,
+        ).values_list("object_id", flat=True)
+    )
+
+
 def can_read_via_dataset_federated(peer, remote_user_id: str, obj):
     """Return ReadAccessTerms when a peer reaches ``obj`` through a shared Dataset.
 

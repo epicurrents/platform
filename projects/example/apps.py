@@ -43,11 +43,13 @@ class ExampleConfig(AppConfig):
         # Register a custom read-permission extension if this project needs
         # access-control logic beyond the built-in AccessRight / Dataset checks.
         # The callable receives (user, obj, share_token) and returns bool.
-        # It is only consulted when no direct AccessRight row matches.
+        # It is only consulted when no direct AccessRight row matches. Pass
+        # candidate_ids, (user, content_type) -> set of ids or None, so listings
+        # can narrow their rows; without it they check every object one by one.
         #
         # from epicurrents.permissions import register_read_permission_extension
-        # from projects.example.permissions import can_read_via_project_rule
-        # register_read_permission_extension(can_read_via_project_rule)
+        # from projects.example.permissions import can_read_via_project_rule, project_rule_candidate_ids
+        # register_read_permission_extension(can_read_via_project_rule, candidate_ids=project_rule_candidate_ids)
 
         # ── GDPR audit-payload handling ────────────────────────────────────────
         # Every project model is audited automatically, so fields that carry

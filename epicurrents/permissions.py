@@ -75,6 +75,11 @@ READ_PERMISSION_MODEL_NAME = "AccessRight"
 # via register_read_permission_extension() to avoid circular imports.
 _READ_PERMISSION_EXTENSIONS: list = []
 
+# Each extension's batch answer for a listing, keyed by its checker: a callable
+# (user, content_type) returning the ids it may grant, or None when it cannot say.
+# An extension registered without one is absent, which reads as None.
+_READ_CANDIDATE_SOURCES: dict = {}
+
 # Registry of federated read extensions: pairs of callables that answer the same
 # question for one object and for a listing. Separate from the registry above
 # because the caller shape differs — a peer holds no local user, no groups and no
@@ -190,7 +195,7 @@ def _refused_under_terms(user: Any, obj: Any, terms: ReadAccessTerms) -> ReadAcc
     return terms
 
 
-def register_read_permission_extension(checker) -> None:
+def register_read_permission_extension(checker, *, candidate_ids=None) -> None:
     """Register an extra callable for can_read_object fallback checks.
 
     Signature: ``checker(user, obj, share_token=None) -> bool``
@@ -198,9 +203,15 @@ def register_read_permission_extension(checker) -> None:
     Checkers are called in registration order after the standard
     AccessRight lookup fails.  Idempotent — registering the same
     callable twice has no effect.
+
+    ``candidate_ids(user, content_type) -> set[str] | None`` is the listing's batch answer: the ids of
+    *content_type* the checker could grant this user, a superset being fine, or ``None`` when it cannot say. An
+    extension registered without one makes every listing that asks :func:`get_read_candidate_ids` check each object.
     """
     if checker not in _READ_PERMISSION_EXTENSIONS:
         _READ_PERMISSION_EXTENSIONS.append(checker)
+    if candidate_ids is not None:
+        _READ_CANDIDATE_SOURCES[checker] = candidate_ids
 
 
 @dataclass(frozen=True)
@@ -490,6 +501,45 @@ def get_direct_read_terms(
         # The first row of an object in this order is the one the per-object check takes.
         found.setdefault(object_id, ReadAccessTerms(granted=True, apply_middleware=apply_middleware))
     return found
+
+
+def get_read_candidate_ids(user: Any, content_type: Any) -> set[str] | None:
+    """The ids of *content_type* this user might read through a grant, or ``None`` when a listing must check all.
+
+    A prefilter for a listing, never a decision: every id returned still goes through :func:`get_read_access_result`,
+    which applies the gates and terms refusals this leaves out, so the set may hold more than the user reads but never
+    less. It is the direct rows targeting the user or their groups, plus each extension's ``candidate_ids``; an
+    extension that has none, or answers ``None``, leaves the listing on a per-object check of every row. Authorship and
+    the superuser fast path are the caller's to add, and a share token is not considered.
+    """
+    if getattr(user, "pk", None) is None or not getattr(user, "is_authenticated", False):
+        return set()
+    sources = []
+    for checker in _READ_PERMISSION_EXTENSIONS:
+        source = _READ_CANDIDATE_SOURCES.get(checker)
+        if source is None:
+            return None
+        sources.append(source)
+    candidates: set[str] = set()
+    for source in sources:
+        found = source(user, content_type)
+        if found is None:
+            return None
+        candidates |= {str(object_id) for object_id in found}
+    permission_model = _resolve_read_permission_model()
+    if permission_model is None:
+        return candidates
+    target_filter = Q(access_target_id=user.pk)
+    group_ids = list(user.groups.values_list("id", flat=True))
+    if group_ids:
+        target_filter |= Q(access_target_group_id__in=group_ids)
+    candidates |= set(
+        permission_model.objects.filter(content_type=content_type, can_read=True)
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+        .filter(target_filter)
+        .values_list("object_id", flat=True)
+    )
+    return candidates
 
 
 def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAccessTerms:

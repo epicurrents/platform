@@ -52,3 +52,16 @@ def can_read_via_attachment(user, obj, share_token: str | None = None):
     if can_read_object(user=user, obj=parent, share_token=share_token):
         return ReadAccessTerms(granted=True)
     return ReadAccessTerms(granted=False)
+
+
+def attachment_read_candidate_ids(user, content_type):
+    """The listing's batch answer for :func:`can_read_via_attachment`: nothing of another model, no answer for its own.
+
+    The extension grants only a ``MediaFile``, so a listing of any other model can leave it out; one of its own falls
+    back to checking each row.
+    """
+    from media.models import MediaFile
+
+    if content_type.model_class() is MediaFile:
+        return None
+    return set()
