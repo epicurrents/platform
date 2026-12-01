@@ -34,6 +34,11 @@ Below them sits a narrower restrictive rule, terms refusals registered via
 declares unable to honour ``apply_middleware`` is denied to a caller whose
 terms carry it. The dicom plugin declares a study stored without its pass.
 
+A listing decides a page of objects at once through
+:func:`get_read_access_results`, the batch form of the same resolution. The
+per-object resolver is the reference and the batch form has to agree with it,
+which ``epicurrents/tests/test_batch_read_parity.py`` asserts.
+
 The README (``epicurrents/README.md`` → *Permissions*) is the long-form
 description of grants, resolution order, and the ``apply_middleware``
 metadata flag; this docstring just sets the orientation for code readers.
@@ -80,6 +85,11 @@ _READ_PERMISSION_EXTENSIONS: list = []
 # An extension registered without one is absent, which reads as None.
 _READ_CANDIDATE_SOURCES: dict = {}
 
+# Each extension's batch form, keyed by its checker: a callable (caller, objects)
+# returning the terms it grants, keyed by object id. An extension registered
+# without one is asked through its checker, once for each object.
+_READ_EXTENSION_BATCH_FORMS: dict = {}
+
 # Registry of federated read extensions: pairs of callables that answer the same
 # question for one object and for a listing. Separate from the registry above
 # because the caller shape differs — a peer holds no local user, no groups and no
@@ -92,6 +102,11 @@ _FEDERATED_READ_EXTENSIONS: list = []
 # object must be treated as invisible to that caller. Register from
 # app.ready() via register_read_visibility_gate() to avoid circular imports.
 _READ_VISIBILITY_GATES: dict = {}
+
+# Each gate's batch form, keyed by the gate: a callable (caller, objects)
+# returning the ids it hides. A gate registered without one is asked once for
+# each object.
+_READ_GATE_BATCH_FORMS: dict = {}
 
 # Registry of terms refusals, keyed by model label ("app.model"). Each rule
 # receives the object and returns True when it cannot be served under terms
@@ -123,7 +138,37 @@ class ReadAccessTerms:
         return self.granted
 
 
-def register_read_visibility_gate(model_label: str, gate) -> None:
+@dataclass(frozen=True)
+class ReadCaller:
+    """Who is asking about a batch of objects, resolved once: the user, their group ids and the share token presented.
+
+    A batch form registered with :func:`register_read_visibility_gate` or :func:`register_read_permission_extension`
+    receives this where the per-object form receives ``user`` and ``share_token``. ``user`` is ``None`` or an
+    unauthenticated user for a caller without an account, and ``group_ids`` is then empty. ``share_token`` is the value
+    as presented, ``None`` when there is none.
+    """
+
+    user: Any
+    group_ids: tuple = ()
+    share_token: str | None = None
+
+    @property
+    def user_id(self) -> Any:
+        """The primary key of a signed-in caller, ``None`` for any other."""
+        if self.user is None or not getattr(self.user, "is_authenticated", False):
+            return None
+        return getattr(self.user, "pk", None)
+
+
+def _read_caller(user: Any, share_token: str | None = None) -> ReadCaller:
+    """The :class:`ReadCaller` for *user* and *share_token*, reading the user's groups once."""
+    caller = ReadCaller(user=user, share_token=share_token)
+    if caller.user_id is None:
+        return caller
+    return ReadCaller(user=user, group_ids=tuple(user.groups.values_list("id", flat=True)), share_token=share_token)
+
+
+def register_read_visibility_gate(model_label: str, gate, *, hidden_ids=None) -> None:
     """Register a restrictive read-visibility gate for one model.
 
     Signature: ``gate(user, obj, share_token=None) -> bool`` — return True when
@@ -138,10 +183,17 @@ def register_read_visibility_gate(model_label: str, gate) -> None:
     hold no local identity. Superusers never reach gates — the resolver's
     fast-path precedes them. Idempotent — registering the same callable twice
     has no effect.
+
+    ``hidden_ids(caller, objects) -> set[str]`` is the gate's batch form for :func:`get_read_access_results`: the ids
+    of *objects*, all of the registered model, that the gate hides from the :class:`ReadCaller`. It has to answer as
+    the gate answers each object. A gate that runs no query needs none, since the batch resolver asks a gate without
+    one for each object.
     """
     gates = _READ_VISIBILITY_GATES.setdefault(model_label.lower(), [])
     if gate not in gates:
         gates.append(gate)
+    if hidden_ids is not None:
+        _READ_GATE_BATCH_FORMS[gate] = hidden_ids
 
 
 def _hidden_by_visibility_gate(user: Any, obj: Any, share_token: str | None = None) -> bool:
@@ -195,7 +247,7 @@ def _refused_under_terms(user: Any, obj: Any, terms: ReadAccessTerms) -> ReadAcc
     return terms
 
 
-def register_read_permission_extension(checker, *, candidate_ids=None) -> None:
+def register_read_permission_extension(checker, *, candidate_ids=None, batch=None) -> None:
     """Register an extra callable for can_read_object fallback checks.
 
     Signature: ``checker(user, obj, share_token=None) -> bool``
@@ -207,11 +259,19 @@ def register_read_permission_extension(checker, *, candidate_ids=None) -> None:
     ``candidate_ids(user, content_type) -> set[str] | None`` is the listing's batch answer: the ids of
     *content_type* the checker could grant this user, a superset being fine, or ``None`` when it cannot say. An
     extension registered without one makes every listing that asks :func:`get_read_candidate_ids` check each object.
+
+    ``batch(caller, objects) -> Mapping[str, ReadAccessTerms]`` is the checker's batch form for
+    :func:`get_read_access_results`: the terms it grants the :class:`ReadCaller` on *objects*, all of one model, keyed
+    by object id, an object it does not grant being absent. It has to answer as the checker answers each object. An
+    extension registered without one is asked through the checker for each object, which is correct and costs the
+    checker's queries a row.
     """
     if checker not in _READ_PERMISSION_EXTENSIONS:
         _READ_PERMISSION_EXTENSIONS.append(checker)
     if candidate_ids is not None:
         _READ_CANDIDATE_SOURCES[checker] = candidate_ids
+    if batch is not None:
+        _READ_EXTENSION_BATCH_FORMS[checker] = batch
 
 
 def read_extensions_without_candidates() -> list:
@@ -482,20 +542,26 @@ def get_direct_read_terms(
     with no direct row is absent, which is where the per-object check goes on to extensions. Gates, extensions and
     terms refusals are not consulted, and a superuser gets what their rows say rather than the fast path.
     """
-    permission_model = _resolve_read_permission_model()
     keys = [str(object_id) for object_id in object_ids]
+    if not keys:
+        return {}
+    return _direct_read_terms(_read_caller(user, share_token), content_type, keys)
+
+
+def _direct_read_terms(caller: ReadCaller, content_type: Any, keys: list) -> dict[str, ReadAccessTerms]:
+    """The direct-row terms of *caller* on the objects of *content_type* named by *keys*, in one query."""
+    permission_model = _resolve_read_permission_model()
     if permission_model is None or not keys:
         return {}
     target_filter = Q()
-    user_id = getattr(user, "pk", None)
-    if user_id is not None and getattr(user, "is_authenticated", False):
-        target_filter |= Q(access_target_id=user_id)
-        group_ids = list(user.groups.values_list("id", flat=True))
-        if group_ids:
-            target_filter |= Q(access_target_group_id__in=group_ids)
-    token_value = (share_token or "").strip()
+    if caller.user_id is not None:
+        target_filter |= Q(access_target_id=caller.user_id)
+        if caller.group_ids:
+            target_filter |= Q(access_target_group_id__in=caller.group_ids)
+    token_value = (caller.share_token or "").strip()
     if token_value:
         target_filter |= Q(public_share_token=token_value)
+    # An empty filter would match every readable row, as in the per-object resolver.
     if not target_filter:
         return {}
     rows = (
@@ -510,6 +576,86 @@ def get_direct_read_terms(
         # The first row of an object in this order is the one the per-object check takes.
         found.setdefault(object_id, ReadAccessTerms(granted=True, apply_middleware=apply_middleware))
     return found
+
+
+def _not_hidden(caller: ReadCaller, pending: dict) -> dict:
+    """The objects of *pending*, keyed by id, that no gate of their model hides from *caller*."""
+    label = getattr(getattr(next(iter(pending.values())), "_meta", None), "label_lower", None)
+    for gate in _READ_VISIBILITY_GATES.get(label, ()):
+        if not pending:
+            break
+        hidden_ids = _READ_GATE_BATCH_FORMS.get(gate)
+        if hidden_ids is not None:
+            hidden = {str(object_id) for object_id in hidden_ids(caller, list(pending.values()))}
+        else:
+            hidden = {
+                key for key, obj in pending.items() if gate(user=caller.user, obj=obj, share_token=caller.share_token)
+            }
+        if hidden:
+            pending = {key: obj for key, obj in pending.items() if key not in hidden}
+    return pending
+
+
+def get_read_access_results(user: Any, objects, share_token: str | None = None) -> dict[str, ReadAccessTerms]:
+    """The terms this caller reads each of *objects* on, keyed by object id, an object they do not read being absent.
+
+    The batch form of :func:`get_read_access_result`, for a listing that decides a page of loaded objects without
+    the per-object queries for each. It runs that function's five steps in its order, each over the objects the step
+    before left undecided, and has to return for every object what that function returns for it:
+    ``epicurrents/tests/test_batch_read_parity.py`` asserts the two agree. A change to either resolver's order, row
+    ranking or handling of an extension's answer is a change to both.
+
+    *objects* are saved instances of one model, loaded with the fields that model's gates and terms refusals read;
+    instances of two models raise ``ValueError``, since their ids are not distinct, and so does an unsaved instance,
+    which has no id to answer under and which the per-object resolver can still grant. A gate or extension registered with a batch form is asked once for the batch, one registered without is
+    asked for each object. Authorship is the caller's to add, as with :func:`can_read_object`.
+    """
+    objects = list(objects)
+    if not objects:
+        return {}
+    if len({type(obj) for obj in objects}) > 1:
+        raise ValueError("get_read_access_results takes objects of one model.")
+    if any(getattr(obj, "pk", None) is None for obj in objects):
+        raise ValueError("get_read_access_results takes saved objects.")
+    pending = {str(obj.pk): obj for obj in objects}
+
+    if user and getattr(user, "is_superuser", False):
+        return {key: ReadAccessTerms(granted=True) for key in pending}
+
+    caller = _read_caller(user, share_token)
+    pending = _not_hidden(caller, pending)
+    if not pending or _resolve_read_permission_model() is None:
+        return {}
+
+    results: dict[str, ReadAccessTerms] = {}
+
+    def decide(key: str, answer: Any) -> None:
+        """Take an object a row or an extension grants out of *pending*, keeping it unless its terms are refused."""
+        obj = pending.pop(key)
+        terms = answer if isinstance(answer, ReadAccessTerms) else ReadAccessTerms(granted=True)
+        terms = _refused_under_terms(user, obj, terms)
+        if terms.granted:
+            results[key] = terms
+
+    content_type = ContentType.objects.get_for_model(next(iter(pending.values())), for_concrete_model=False)
+    for key, terms in _direct_read_terms(caller, content_type, list(pending)).items():
+        decide(key, terms)
+
+    # An object a direct row grants never reaches an extension, including one whose terms were then refused, and
+    # the first extension to grant an object is the last one asked about it.
+    for checker in _READ_PERMISSION_EXTENSIONS:
+        if not pending:
+            break
+        batch = _READ_EXTENSION_BATCH_FORMS.get(checker)
+        if batch is not None:
+            answers = {str(object_id): answer for object_id, answer in batch(caller, list(pending.values())).items()}
+        else:
+            answers = {key: checker(user=user, obj=obj, share_token=share_token) for key, obj in list(pending.items())}
+        for key, answer in answers.items():
+            if key in pending and (answer.granted if isinstance(answer, ReadAccessTerms) else answer):
+                decide(key, answer)
+
+    return results
 
 
 def get_read_candidate_ids(user: Any, content_type: Any) -> set[str] | None:

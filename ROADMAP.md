@@ -394,24 +394,42 @@ The library endpoints have similar per-item N+1 behaviour documented in [library
 
 The annotations list endpoints are a shape-different third case: they don't have the N+1 (a single `can_read_object` check on the parent target gates the whole result set), so the *batched helper* doesn't strictly apply. But they share the **offset-pagination concern**. The defaults were set high (`limit=500`, max `1000`) on the assumption that practical annotation counts on a recording fit in one page; once that assumption breaks — e.g. a long-running clinical EEG with thousands of events, or a project that uses Codes liberally and inflates per-event payload — the same cursor-on-`(created_at, id)` migration applies. The list endpoints to convert: `/annotations/`, `/annotations/mine`, `/events/`, `/events/mine`, `/interruptions/`, `/interruptions/mine`, `/labels/`, `/labels/mine` ([annotations/api/v1/ninja.py](annotations/api/v1/ninja.py)). Same response-shape change (`{items, next_cursor}`) and same frontend coordination required.
 
-**Proposed shape — single helper, used from both apps.**
+**Design (2026-12-01): a batch read resolver.** A single helper answering for direct rows would leave extensions to a per-row call, which is the half that costs. Narrowing to candidates (2026-12-01) fixed which rows are walked, and left three things: each remaining row still costs about four queries, so a reader of a gated dataset pays for every unreleased member on every poll (30 unreleased members took the recording listing from 24 to 144 queries); the tree holds six hand-written batch approximations of the per-object resolver (`get_read_candidate_ids`, `get_federated_access_terms`, `hidden_member_ids`, `dataset_conveys_read`, the dicom plugin's `listed_studies`, `readable_ids` in [library/browse.py](library/browse.py)) and nothing checks that any of them agrees with it; and `listed_studies` already does not, since it reads user rows and no group rows.
 
 ```python
 # epicurrents/permissions.py
-def batched_readable_pks(
-    user,
-    content_type,
-    object_ids: Iterable[str],
-    *,
-    permission: str = "can_read",
-) -> set[str]:
-    """Return the subset of object_ids the user has the named permission on."""
+@dataclass(frozen=True)
+class ReadCaller:
+    """Who is asking, resolved once for a batch: the user, their group ids and a share token."""
+    user: Any
+    group_ids: tuple[int, ...]
+    share_token: str
+
+def get_read_access_results(user, objects, share_token=None) -> dict[str, ReadAccessTerms]:
+    """Terms per string pk for the objects of one model this caller reads, decided as get_read_access_result decides each."""
 ```
 
-- One `AccessRight.objects.filter(content_type=..., object_id__in=..., <permission>=True)` over the page.
-- Returns a `set[str]` for O(1) lookup per row when iterating the page.
-- Caller decides which permission to gate on (`can_read` for library listings, `can_write` for the activity changelog).
-- Extension protocol (see [epicurrents/README.md](epicurrents/README.md#permissions) "register_read_permission_extension") still applies for the per-row decision — the helper covers the direct-row path; extensions handle the rest.
+It takes loaded objects of one model, because gates and terms refusals read fields (`status`, `deleted_at`, `author_id`, `deidentification_version`) and every listing has the rows in hand. Objects the caller does not read are absent from the result. The steps are the per-object resolver's, in its order, each over the objects the step before left:
+
+1. Superuser: every object, default terms.
+2. Read-visibility gates, through each gate's batch form.
+3. Direct rows: one query over the batch, ordered as the per-object query orders it (user row first, then the de-identifying row), first row per object wins.
+4. Extensions in registration order, each asked only for objects no direct row and no earlier extension granted, so the first granting extension wins as it does per object.
+5. Terms refusals, per object in Python as now. They read a field and run no query.
+
+Authorship stays the caller's to add, as with `can_read_object`.
+
+**Batch forms are registered beside the per-object form, and a missing one is slow, never wrong.**
+
+- `register_read_visibility_gate(label, gate, *, hidden_ids=None)` with `hidden_ids(caller, objects) -> set[str]`. The recording and dataset gates read fields only and need none. The release gate registers `hidden_member_ids`, which is already its batch form.
+- `register_read_permission_extension(checker, *, candidate_ids=None, batch=None)` with `batch(caller, objects) -> Mapping[str, ReadAccessTerms]`. Dataset membership: the memberships of the batch in one query, the rights on those datasets in a second, folded per object with the ordering `_dataset_read_right` uses. The attachment extensions: group by parent type, load the parents, resolve them through `get_read_access_results`, then apply the FAILED-parent rule and, for a study, the stored-as-uploaded refusal. A shared helper in [epicurrents/attachments.py](epicurrents/attachments.py) does the grouping, as `attached_read_candidate_ids` does for candidates.
+- Where a gate or extension has no batch form the resolver calls its per-object form for each object. That differs from `candidate_ids`, where a missing answer is `None` and turns narrowing off for every model: here the result is the per-object answer by construction, and only that step costs per row. The system check names it (`epicurrents.W041`, beside `W040`).
+
+**Candidates stay, with a narrower job.** `get_read_candidate_ids` decides which rows a listing loads; the resolver decides them. A listing narrows, walks the queryset in chunks of about 200, resolves each chunk and cuts the page from what was granted, through one helper so the four walks (`list_recordings`, `list_media`, `list_datasets` and the catalogue, `_filter_readable` with the tag reach) stop each spelling the skip-and-fill loop. A chunk costs a fixed number of queries, so the unreleased backlog above costs one chunk per 200 members. Two candidate defects are fixed in the same change: `attached_read_candidate_ids` answers `None` for the whole model when one live row anywhere has an attachment-typed parent, and should keep every row of that parent type as candidates and narrow the others; and the candidate ids are materialised and sent back as literals where a `Cast` subquery, as `narrow_to_read_candidates` uses for authored rows, keeps them in the database.
+
+**Agreement is tested, not reviewed.** One parity module, [epicurrents/tests/test_batch_read_parity.py](epicurrents/tests/test_batch_read_parity.py), runs every caller of the access-matrix cast in [epicurrents/tests/test_access_matrix.py](epicurrents/tests/test_access_matrix.py) against every object and asserts `get_read_access_results` equals `get_read_access_result` object by object, `apply_middleware` included, with and without a share token. Each app that registers a batch form adds its own cases to the same assertion: unreleased, released and third-party-gated members; an expired row; a recording in two datasets on different terms; a user row against a group row; media and studies on FAILED, trashed and de-identified parents; a study stored as uploaded. Each converted listing has a query-count pin asserting the count does not grow with readable rows inside a chunk. [epicurrents/permissions.py](epicurrents/permissions.py) is load-bearing and the batch resolver joins its contract.
+
+**Decided against.** Making `get_read_access_result` call the batch resolver with one object would give agreement by construction, and would also change the query shape of every single-object read in the platform in the same commit that introduces the new code. The per-object resolver stays as written and stays the reference; folding the two is a later question once the batch form has run in production. A write or modify batch (`can_rollback_change` on the activity changelog) is a different rule with no extensions and stays with the pagination half of this entry. The federated resolvers already have this shape with a different caller and are left alone.
 
 **Pagination shape.**
 
@@ -419,13 +437,12 @@ Cursor over `(created_at, id)` (descending). Query param `?before=<iso-timestamp
 
 **Migration order.**
 
-1. Add `batched_readable_pks` in `epicurrents/permissions.py`. Test it against direct AccessRight rows + extension-granted rows.
-2. Switch [library/api/v1/ninja.py](library/api/v1/ninja.py) `_filter_readable` to the helper. Existing tests cover the behaviour; no API contract change.
-3. Switch [activity/api/v1/ninja.py](activity/api/v1/ninja.py) `list_change_logs` to the helper *and* add cursor pagination. Response shape changes from `list[ChangeLogOut]` to `{items, next_cursor}` — coordinated frontend change required.
-4. Apply the helper anywhere else the pattern shows up; grep for `for ... in queryset[:1000]` or per-row `AccessRight` calls.
-5. Convert the annotations list endpoints to the same cursor-pagination response shape, *without* the batched helper (single-target read check already short-circuits the N+1). Same frontend-coordination story as step 3.
+1. ✅ (2026-12-01) `ReadCaller`, `get_read_access_results` with the per-object fallback and the `hidden_ids=` / `batch=` registration, and the parity module against the fallback and test-local batch forms. No batch form is registered and no listing calls the resolver, so nothing a caller sees has changed. The shared assertion for the per-app cases of step 2 is `assert_batch_read_parity` in [epicurrents/tests/read_parity.py](epicurrents/tests/read_parity.py).
+2. Batch forms for the release gate, dataset membership and the two attachment extensions, each with its parity cases, and `epicurrents.W041`.
+3. The chunked page helper, and `list_recordings` onto it first, since the home page polls it. Then `_filter_readable` and the tag reach, `list_media`, `list_datasets` and the catalogue. The two candidate fixes go here.
+4. Replace the hand-written forms: `readable_ids` in [library/browse.py](library/browse.py), the per-row loop in `attachments_of`, and the dicom plugin's `listed_studies`, which gains group grants by it.
+5. Cursor pagination for [activity/api/v1/ninja.py](activity/api/v1/ninja.py) `list_change_logs`, whose response shape changes from `list[ChangeLogOut]` to `{items, next_cursor}` with a coordinated frontend change, and then for the annotations list endpoints. Their tests assert the pagination boundaries: a full walk returns every readable row once and the last page carries a null cursor. The tag items cursor is the entry below.
 
-**Tests to add (new):** helper returns only matching pks; respects the `permission` argument; honours direct-row `apply_middleware=False` correctly (does *not* call extensions for grants that have an explicit AccessRight row). Activity / library tests get rewritten to assert pagination boundaries (last cursor returns empty page) and per-row visibility.
 
 ---
 
