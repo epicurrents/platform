@@ -124,3 +124,41 @@ def attachments_of(parents: Iterable[tuple[str, Model]], user, share_token: str 
                 items.append((order[ref], (item["name"] or "").lower(), item))
     items.sort(key=lambda entry: (entry[0], entry[1]))
     return [item for _, _, item in items]
+
+
+def attached_read_candidate_ids(user, attached: QuerySet) -> set[str] | None:
+    """The ids among *attached*, an attachment model's listable rows, whose parent *user* might read.
+
+    The batch answer an attachment type's read extension registers as ``candidate_ids``: a row is a candidate when its
+    parent is among the parent type's own read candidates (:func:`epicurrents.permissions.get_read_candidate_ids`) or
+    was authored by *user*, one query per parent type. ``None``, so a listing checks every row, when a parent type
+    has no model, cannot name its candidates, or is itself a registered attachment type, whose candidates would be
+    asked for in turn and could lead back here.
+    """
+    from epicurrents.permissions import get_read_candidate_ids
+
+    attachment_labels = {t.model_label.lower() for t in registered_attachment_types()}
+    attachment_labels.add(attached.model._meta.label_lower)
+    parent_ct_ids = (
+        attached.filter(attachment_content_type__isnull=False)
+        .order_by()
+        .values_list("attachment_content_type_id", flat=True)
+        .distinct()
+    )
+    found: set[str] = set()
+    for parent_ct_id in parent_ct_ids:
+        parent_model = ContentType.objects.get_for_id(parent_ct_id).model_class()
+        if parent_model is None or parent_model._meta.label_lower in attachment_labels:
+            return None
+        parent_ids = get_read_candidate_ids(user, ContentType.objects.get_for_id(parent_ct_id))
+        if parent_ids is None:
+            return None
+        if any(field.name == "author" for field in parent_model._meta.get_fields()):
+            parent_ids |= {str(pk) for pk in parent_model.objects.filter(author=user).values_list("pk", flat=True)}
+        found |= {
+            str(pk)
+            for pk in attached.filter(
+                attachment_content_type_id=parent_ct_id, attachment_object_id__in=parent_ids
+            ).values_list("pk", flat=True)
+        }
+    return found
