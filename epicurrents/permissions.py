@@ -214,6 +214,15 @@ def register_read_permission_extension(checker, *, candidate_ids=None) -> None:
         _READ_CANDIDATE_SOURCES[checker] = candidate_ids
 
 
+def read_extensions_without_candidates() -> list:
+    """The registered read extensions that have no ``candidate_ids``, in registration order.
+
+    One such extension is enough to make :func:`get_read_candidate_ids` answer ``None`` for every model, whichever
+    model the extension grants, so the system check in ``epicurrents/checks.py`` names each of them.
+    """
+    return [checker for checker in _READ_PERMISSION_EXTENSIONS if checker not in _READ_CANDIDATE_SOURCES]
+
+
 @dataclass(frozen=True)
 class _FederatedReadExtension:
     """One extension's two answers: for a single object, and for a listing."""

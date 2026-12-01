@@ -1,4 +1,5 @@
-"""Django system checks: the platform pin, the text-hygiene patterns, the anonymisation assessment's age and the backup horizon.
+"""Django system checks: the platform pin, the text-hygiene patterns, the anonymisation assessment's age, the backup
+horizon and the read extensions a listing cannot narrow by.
 
 A project lives in its own repository now, and nothing keeps it in step with the
 platform it is checked out beside. The failure that follows is rarely a clean
@@ -41,6 +42,7 @@ from django.core.checks import Error, Tags, Warning, register
 
 from epicurrents.assessment import assessment_currency
 from epicurrents.backup_horizon import BackupHorizonUnknown, backup_horizon
+from epicurrents.permissions import read_extensions_without_candidates
 from epicurrents.version import InvalidVersion, __version__, compatible_range, satisfies
 
 # Apps that are the platform itself, and so cannot be pinned to it. Everything
@@ -209,4 +211,28 @@ def check_backup_horizon(app_configs, **kwargs):
             ),
             id="epicurrents.W030",
         )
+    ]
+
+
+@register(Tags.compatibility)
+def check_read_extension_candidates(app_configs, **kwargs):
+    """Warn for each read extension registered without ``candidate_ids``.
+
+    Listings narrow their rows to the caller's read candidates before the per-object check, and one extension that
+    cannot name its candidates turns that off for every model, not only the one it grants: each listing then checks
+    every row in the deployment, several queries apiece. Nothing fails while the tables are small, which is why this
+    is reported at ``manage.py check`` instead of being left to a slow home page. A warning, since the listings stay
+    correct and an extension written before the argument existed must still boot.
+    """
+    return [
+        Warning(
+            f"The read extension {checker.__module__}.{getattr(checker, '__qualname__', repr(checker))} is "
+            "registered without candidate_ids, so no listing can narrow its rows before the per-object read check.",
+            hint=(
+                "Pass candidate_ids=(user, content_type) -> set of ids or None to "
+                "register_read_permission_extension. See epicurrents/README.md, Permission extensions."
+            ),
+            id="epicurrents.W040",
+        )
+        for checker in read_extensions_without_candidates()
     ]
