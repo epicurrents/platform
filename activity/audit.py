@@ -1174,8 +1174,11 @@ class RollbackRefused(ValueError):
 # model label (lowercase ``app_label.model_name``) -> guards; see register_rollback_guard.
 _ROLLBACK_GUARDS: dict[str, list] = {}
 
+# guard -> its form for a chunk of entries; see register_rollback_guard.
+_ROLLBACK_GUARD_BATCHES: dict = {}
 
-def register_rollback_guard(model_label: str, guard) -> None:
+
+def register_rollback_guard(model_label: str, guard, *, batch=None) -> None:
     """Register a guard consulted before any rollback of a change on *model_label*.
 
     Signature: ``guard(change, existing_obj) -> str | None``; return a reason to refuse, or
@@ -1184,10 +1187,18 @@ def register_rollback_guard(model_label: str, guard) -> None:
     endpoints enforce (a pool's configuration, a release record) registers a guard from its
     ``AppConfig.ready()`` refusing the rollbacks that would break them. Guards apply to
     superusers too: they protect invariants, not access. Idempotent per callable.
+
+    *batch* is the guard for a chunk of the change listing: ``batch(entries) -> Mapping``, with
+    *entries* a list of ``(change, existing_obj)`` pairs, returning a reason by ``change.pk`` for
+    each entry the guard would refuse. A guard that runs a query registers one, so a page of the
+    listing pays for the query once; a guard without one is asked for each entry, which is slow
+    and never wrong. The single and bulk rollback paths always ask the guard itself.
     """
     guards = _ROLLBACK_GUARDS.setdefault(model_label.lower(), [])
     if guard not in guards:
         guards.append(guard)
+    if batch is not None:
+        _ROLLBACK_GUARD_BATCHES[guard] = batch
 
 
 def rollback_refusal(change: ObjectChangeLog, existing_obj=None) -> str | None:
@@ -1238,8 +1249,9 @@ def rollbackable_change_ids(user, changes) -> set:
     The form a listing uses: it asks what ``can_rollback_change(user, change)`` asks of each entry, with no
     ``existing_obj`` supplied, in a fixed number of queries for each model among *changes* where the per-entry form
     costs up to three an entry. The live rows a CREATE entry's authorship and a guard read are loaded once for
-    each model, and the write rows of every other entry in one query. A change to either form's rule is a change to
-    both; the listing would otherwise offer a rollback that execution refuses, or hide one it allows.
+    each model, and the write rows of every other entry in one query. A guard is asked through the batch form it
+    registered, or for each entry where it registered none. A change to either form's rule is a change to both;
+    the listing would otherwise offer a rollback that execution refuses, or hide one it allows.
     """
     from epicurrents.models import AccessRight
     from epicurrents.permissions import can_modify_object
@@ -1277,19 +1289,43 @@ def rollbackable_change_ids(user, changes) -> set:
             .values_list("content_type_id", "object_id")
         )
 
-    kept = set()
+    allowed = []
     for change in changes:
         ref = (change.content_type_id, change.object_id)
         existing_obj = live.get(ref)
         if superuser:
-            allowed = True
+            by_access = True
         elif change.action == ObjectChangeLog.ACTION_CREATE:
-            allowed = existing_obj is not None and can_modify_object(user=user, obj=existing_obj)
+            by_access = existing_obj is not None and can_modify_object(user=user, obj=existing_obj)
         else:
-            allowed = ref in written
-        if allowed and _first_refusal(guards[change.pk], change, existing_obj) is None:
-            kept.add(change.pk)
-    return kept
+            by_access = ref in written
+        if by_access:
+            allowed.append((change, existing_obj))
+    return {change.pk for change, _obj in allowed} - _refused_change_ids(allowed, guards)
+
+
+def _refused_change_ids(entries: list, guards: dict) -> set:
+    """The primary keys among *entries*, ``(change, existing_obj)`` pairs, that a guard refuses.
+
+    *guards* maps a change's primary key to the guards of its model. Each guard is asked once for the entries it
+    covers through its batch form, or for each of them where it has none, and an entry an earlier guard refused is
+    not put to a later one, as :func:`_first_refusal` stops at the first reason.
+    """
+    covered: dict = {}
+    for change, existing_obj in entries:
+        for guard in guards[change.pk]:
+            covered.setdefault(guard, []).append((change, existing_obj))
+    refused: set = set()
+    for guard, guarded in covered.items():
+        guarded = [entry for entry in guarded if entry[0].pk not in refused]
+        if not guarded:
+            continue
+        batch = _ROLLBACK_GUARD_BATCHES.get(guard)
+        if batch is not None:
+            refused |= {pk for pk, reason in batch(guarded).items() if reason}
+        else:
+            refused |= {change.pk for change, existing_obj in guarded if guard(change, existing_obj)}
+    return refused
 
 
 def _may_rollback_by_access(user, change: ObjectChangeLog, existing_obj=None) -> bool:

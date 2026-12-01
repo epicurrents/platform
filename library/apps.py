@@ -69,10 +69,10 @@ class LibraryConfig(AppConfig):
         # trail restores rows past them, so each pool-related model refuses the
         # rollbacks that would.
         from activity.audit import register_rollback_guard
-        from library.rollback_guards import ROLLBACK_GUARDS
+        from library.rollback_guards import ROLLBACK_GUARD_BATCHES, ROLLBACK_GUARDS
 
         for model_label, guard in ROLLBACK_GUARDS.items():
-            register_rollback_guard(model_label, guard)
+            register_rollback_guard(model_label, guard, batch=ROLLBACK_GUARD_BATCHES.get(guard))
 
         # A member's subject values describe the data subject, and the trail is
         # permanent: it records that they changed, never what they were.

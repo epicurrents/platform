@@ -13,10 +13,18 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 from django.test import Client
 
-from activity.audit import can_rollback_change, register_rollback_guard, rollback_change, rollback_refusal
+from activity.audit import (
+    can_rollback_change,
+    register_rollback_guard,
+    rollback_change,
+    rollback_refusal,
+    rollbackable_change_ids,
+)
 from activity.models import Activity, ObjectChangeLog
 from activity.system_activity import with_system_activity
-from library.models import Dataset, DatasetRelease, MemberApproval
+from epicurrents.system_user import get_system_user
+from library.models import Dataset, DatasetItem, DatasetRelease, MemberApproval
+from library.rollback_guards import ROLLBACK_GUARD_BATCHES, ROLLBACK_GUARDS
 from library.tests.test_release import _add, _gated_dataset, _grant, _recording, _release
 from recordings.models import SubmissionLedger
 from recordings.submissions import IngestProfile, register_ingest_profile, reset_ingest_profiles
@@ -168,6 +176,89 @@ class TestReleaseRecords:
         ledger = self._audited(lambda: SubmissionLedger.objects.create(dataset=dataset, contributor=make_user()))
         change = ObjectChangeLog.objects.get(content_type=ContentType.objects.get_for_model(SubmissionLedger))
         assert ledger.pk and rollback_refusal(change)
+
+
+class TestChunkForms:
+    """A guard's form for a chunk of the change listing refuses what the guard refuses, entry by entry."""
+
+    @pytest.fixture
+    def trail(self, make_user):
+        """Audited rows on both sides of each guard that has a chunk form, one of them since removed."""
+        author = make_user()
+        with with_system_activity("tests.setup", interface=Activity.Interface.COMMAND):
+            own = _recording(author, index=0)
+            pooled = _recording(get_system_user(), index=1)
+            taken_over = _recording(get_system_user(), index=2)
+            taken_over.author = author
+            taken_over.save()
+            own.display_name = "renamed"
+            own.save()
+            ordinary = Dataset.objects.create(author=author, name="ds")
+            kept = _add(ordinary, own)
+            removed = _add(ordinary, pooled)
+            removed.delete()
+            gated, items = _gated_dataset(author, own, pooled)
+            _release(gated, items[0])
+            moved = _add(ordinary, taken_over)
+            DatasetItem.objects.filter(pk=moved.pk).update(dataset=gated)
+        return {"kept": kept, "author": author}
+
+    def _entries(self, model_label):
+        app_label, model = model_label.split(".")
+        ct = ContentType.objects.get(app_label=app_label, model=model)
+        live = {str(obj.pk): obj for obj in ct.model_class()._default_manager.all()}
+        return [(change, live.get(change.object_id)) for change in ObjectChangeLog.objects.filter(content_type=ct)]
+
+    @pytest.mark.parametrize("model_label", ["recordings.recording", "library.datasetitem"])
+    def test_a_chunk_form_refuses_what_its_guard_refuses(self, trail, model_label):
+        guard = ROLLBACK_GUARDS[model_label]
+        entries = self._entries(model_label)
+        per_entry = {change.pk: guard(change, obj) for change, obj in entries}
+        refused = {pk: reason for pk, reason in per_entry.items() if reason}
+        assert ROLLBACK_GUARD_BATCHES[guard](entries) == refused
+        assert refused and len(refused) < len(entries), "the trail has entries on both sides of the guard"
+        assert any(obj is None for _change, obj in entries) or model_label != "library.datasetitem"
+
+    def test_the_chunk_forms_are_registered_with_their_guards(self):
+        from activity.audit import _ROLLBACK_GUARD_BATCHES
+
+        for guard, batch in ROLLBACK_GUARD_BATCHES.items():
+            assert _ROLLBACK_GUARD_BATCHES[guard] is batch
+
+    def test_the_listing_rule_agrees_with_the_per_entry_rule_over_the_trail(self, trail, superuser):
+        changes = list(ObjectChangeLog.objects.select_related("content_type"))
+        for user in (superuser, trail["author"]):
+            per_entry = {change.pk for change in changes if can_rollback_change(user, change)}
+            assert rollbackable_change_ids(user, changes) == per_entry
+        refused = {change.pk for change in changes if rollback_refusal(change)}
+        assert refused and refused < {change.pk for change in changes}
+
+    def test_a_page_of_recording_entries_costs_the_same_as_one(self, make_user, superuser):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        author = make_user()
+        get_system_user()
+        with with_system_activity("tests.setup", interface=Activity.Interface.COMMAND):
+            recording = _recording(author)
+            ordinary = Dataset.objects.create(author=author, name="ds")
+            _add(ordinary, recording)
+        _grant(recording, author, target=author, can_write=True)
+
+        def changes():
+            cts = [ContentType.objects.get_for_model(model) for model in (type(recording), DatasetItem)]
+            return list(ObjectChangeLog.objects.filter(content_type__in=cts).select_related("content_type"))
+
+        with CaptureQueriesContext(connection) as few:
+            assert len(rollbackable_change_ids(superuser, changes())) == 2
+        with with_system_activity("tests.setup", interface=Activity.Interface.COMMAND):
+            for index in range(1, 4):
+                recording.display_name = f"name {index}"
+                recording.save()
+                _add(ordinary, _recording(author, index=index))
+        with CaptureQueriesContext(connection) as many:
+            assert len(rollbackable_change_ids(superuser, changes())) == 11
+        assert len(many) == len(few)
 
 
 class TestRegistry:

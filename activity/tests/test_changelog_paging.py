@@ -122,6 +122,50 @@ class TestBatchRule:
             recordings = {c.pk for c in world["changes"] if c.content_type.model == "recording"}
             assert not per_entry & deletes & recordings
 
+    def test_a_guard_with_a_chunk_form_is_asked_once_for_the_entries_it_covers(self, world, monkeypatch):
+        asked = []
+
+        def first(change, existing_obj):
+            raise AssertionError("a guard with a chunk form is not asked entry by entry")
+
+        def first_batch(entries):
+            asked.append([change.pk for change, _obj in entries])
+            return {c.pk: "refused" for c, _obj in entries if c.action == ObjectChangeLog.ACTION_DELETE}
+
+        seen_by_second = []
+
+        def second(change, existing_obj):
+            seen_by_second.append(change.pk)
+            return "refused" if change.action == ObjectChangeLog.ACTION_ROLLBACK else None
+
+        monkeypatch.setitem(audit._ROLLBACK_GUARDS, "recordings.recording", [first, second])
+        monkeypatch.setitem(audit._ROLLBACK_GUARD_BATCHES, first, first_batch)
+        superuser = world["callers"]["superuser"]
+        recordings = [change for change in world["changes"] if change.content_type.model == "recording"]
+        deletes = {change.pk for change in recordings if change.action == ObjectChangeLog.ACTION_DELETE}
+        rollbacks = {change.pk for change in recordings if change.action == ObjectChangeLog.ACTION_ROLLBACK}
+
+        kept = rollbackable_change_ids(superuser, world["changes"])
+        assert asked == [[change.pk for change in recordings]]
+        assert not kept & (deletes | rollbacks)
+        assert {change.pk for change in recordings} - deletes - rollbacks <= kept
+        assert not set(seen_by_second) & deletes, "an entry one guard refused is not put to the next"
+
+    def test_registering_a_chunk_form_keeps_the_guard_itself_for_a_single_rollback(self, monkeypatch):
+        monkeypatch.setattr(audit, "_ROLLBACK_GUARDS", {})
+        monkeypatch.setattr(audit, "_ROLLBACK_GUARD_BATCHES", {})
+
+        def guard(change, existing_obj):
+            return None
+
+        def batch(entries):
+            return {}
+
+        audit.register_rollback_guard("Recordings.Recording", guard, batch=batch)
+        audit.register_rollback_guard("recordings.recording", guard)
+        assert audit._ROLLBACK_GUARDS == {"recordings.recording": [guard]}
+        assert audit._ROLLBACK_GUARD_BATCHES == {guard: batch}
+
     @pytest.mark.parametrize("name", [name for name in CALLERS if name not in ("superuser", "anonymous")])
     def test_the_candidates_hold_every_entry_the_rule_allows(self, world, name):
         user = world["callers"][name]
