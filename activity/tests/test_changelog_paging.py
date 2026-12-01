@@ -1,0 +1,273 @@
+"""Tests for the change-log listing's paging and for the batch form of the rollback rule it decides a page by.
+
+Two contracts. A walk by cursor returns every entry the caller may roll back exactly once, newest first, and ends
+on a null cursor, at a cost that grows with neither the entries the caller cannot roll back nor those they can.
+And ``rollbackable_change_ids`` answers as ``can_rollback_change`` answers each entry, with the listing's
+candidates a superset of both.
+"""
+
+from datetime import timedelta
+
+import pytest
+from django.contrib.auth.models import AnonymousUser, Group
+from django.contrib.contenttypes.models import ContentType
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+from model_bakery import baker
+
+from activity import audit
+from activity.audit import can_rollback_change, rollbackable_change_ids
+from activity.listing import rollback_candidates
+from activity.models import ObjectChangeLog
+from activity.tests.test_api import CHANGES_URL, _create_change, _grant_write
+from epicurrents.cursors import encode_cursor
+from epicurrents.models import AccessRight
+
+ACTIONS = (
+    ObjectChangeLog.ACTION_CREATE,
+    ObjectChangeLog.ACTION_MODIFY,
+    ObjectChangeLog.ACTION_DELETE,
+    ObjectChangeLog.ACTION_ROLLBACK,
+)
+
+
+def _right(obj, giver, **fields):
+    return AccessRight.objects.create(
+        content_type=ContentType.objects.get_for_model(obj, for_concrete_model=False),
+        object_id=str(obj.pk),
+        access_giver=giver,
+        can_read=True,
+        **fields,
+    )
+
+
+@pytest.fixture
+def world(make_user, make_superuser):
+    """A cast of callers and an entry of every action on objects each of them stands differently to."""
+    author, grantee, member, lapsed, reader, stranger = (make_user() for _ in range(6))
+    group = Group.objects.create(name="changelog-writers")
+    member.groups.add(group)
+
+    shared = baker.make("recordings.Recording", author=author)
+    _grant_write(author, shared)
+    _right(shared, author, access_target=grantee, can_write=True)
+    _right(shared, author, access_target_group=group, can_write=True)
+    _right(shared, author, access_target=lapsed, can_write=True, expires_at=timezone.now() - timedelta(days=1))
+    _right(shared, author, access_target=reader)
+
+    private = baker.make("recordings.Recording", author=author)
+    grantees_own = baker.make("media.MediaFile", author=grantee)
+    removed = baker.make("recordings.Recording", author=author)
+    _grant_write(author, removed)
+    authorless = Group.objects.create(name="changelog-target")
+
+    objects = [shared, private, grantees_own, removed, authorless]
+    changes = [_create_change(author, obj, action=action) for obj in objects for action in ACTIONS]
+    removed.delete()
+    return {
+        "callers": {
+            "author": author,
+            "grantee": grantee,
+            "member": member,
+            "lapsed": lapsed,
+            "reader": reader,
+            "stranger": stranger,
+            "superuser": make_superuser(),
+            "anonymous": AnonymousUser(),
+        },
+        "changes": changes,
+        "shared": shared,
+    }
+
+
+def _per_entry(user, changes):
+    return {change.pk for change in changes if can_rollback_change(user, change)}
+
+
+CALLERS = ("author", "grantee", "member", "lapsed", "reader", "stranger", "superuser", "anonymous")
+
+
+@pytest.mark.django_db
+class TestBatchRule:
+    @pytest.mark.parametrize("name", CALLERS)
+    def test_the_batch_form_answers_as_the_rule_answers_each_entry(self, world, name):
+        user = world["callers"][name]
+        assert rollbackable_change_ids(user, world["changes"]) == _per_entry(user, world["changes"])
+
+    def test_the_cast_exercises_both_answers(self, world):
+        allowed = {name: _per_entry(user, world["changes"]) for name, user in world["callers"].items()}
+        assert allowed["superuser"] == {change.pk for change in world["changes"]}
+        assert allowed["stranger"] == allowed["anonymous"] == allowed["lapsed"] == allowed["reader"] == set()
+        assert allowed["member"] and allowed["member"] < allowed["author"]
+        assert allowed["grantee"] - allowed["member"], "the grantee's own CREATE entry is theirs alone"
+
+    @pytest.mark.parametrize("name", CALLERS)
+    def test_a_guard_refuses_in_both_forms(self, world, name, monkeypatch):
+        seen = []
+
+        def guard(change, existing_obj):
+            seen.append(existing_obj)
+            return "refused" if change.action == ObjectChangeLog.ACTION_DELETE else None
+
+        monkeypatch.setitem(audit._ROLLBACK_GUARDS, "recordings.recording", [guard])
+        user = world["callers"][name]
+        per_entry = _per_entry(user, world["changes"])
+        per_entry_saw = [obj and obj.pk for obj in seen]
+        del seen[:]
+        assert rollbackable_change_ids(user, world["changes"]) == per_entry
+        if name == "superuser":
+            assert [obj and obj.pk for obj in seen] == per_entry_saw
+            deletes = {c.pk for c in world["changes"] if c.action == ObjectChangeLog.ACTION_DELETE}
+            recordings = {c.pk for c in world["changes"] if c.content_type.model == "recording"}
+            assert not per_entry & deletes & recordings
+
+    @pytest.mark.parametrize("name", [name for name in CALLERS if name not in ("superuser", "anonymous")])
+    def test_the_candidates_hold_every_entry_the_rule_allows(self, world, name):
+        user = world["callers"][name]
+        candidates = set(rollback_candidates(user, ObjectChangeLog.objects.all()).values_list("pk", flat=True))
+        assert _per_entry(user, world["changes"]) <= candidates
+
+    def test_the_candidates_leave_out_what_the_caller_has_no_claim_on(self, world):
+        stranger = world["callers"]["stranger"]
+        assert not rollback_candidates(stranger, ObjectChangeLog.objects.all()).exists()
+
+    def test_the_batch_form_costs_the_same_for_one_entry_as_for_many(self, world):
+        # On a model with no guard: a guard is asked for each entry and costs what it costs.
+        grantee = world["callers"]["grantee"]
+        media = baker.make("media.MediaFile", author=world["callers"]["author"])
+        _right(media, world["callers"]["author"], access_target=grantee, can_write=True)
+        one_of_each = [_create_change(grantee, media, action=action) for action in ACTIONS]
+        with CaptureQueriesContext(connection) as few:
+            assert len(rollbackable_change_ids(grantee, one_of_each)) == 3
+        more = [_create_change(grantee, media, action=action) for action in ACTIONS for _ in range(10)]
+        with CaptureQueriesContext(connection) as many:
+            assert len(rollbackable_change_ids(grantee, one_of_each + more)) == 33
+        assert len(many) == len(few)
+
+
+def _walk(client, limit, query=""):
+    pages, cursor = [], None
+    while True:
+        url = f"{CHANGES_URL}?limit={limit}{query}" + (f"&cursor={cursor}" if cursor else "")
+        response = client.get(url)
+        assert response.status_code == 200, response.content
+        body = response.json()
+        pages.append([row["id"] for row in body["items"]])
+        cursor = body["next_cursor"]
+        if cursor is None:
+            return pages
+
+
+def _others_changes(count, make_user):
+    """*count* entries on a recording the caller of the test has no claim on."""
+    other = make_user()
+    recording = baker.make("recordings.Recording", author=other)
+    return [_create_change(other, recording) for _ in range(count)]
+
+
+@pytest.mark.django_db
+class TestWalk:
+    def test_a_walk_returns_every_entry_the_caller_may_roll_back_once_newest_first(self, auth_client, make_user):
+        client, user = auth_client
+        recording = baker.make("recordings.Recording", author=user)
+        _grant_write(user, recording)
+        mine = []
+        for _ in range(5):
+            mine.append(_create_change(user, recording).pk)
+            _others_changes(2, make_user)
+        ObjectChangeLog.objects.filter(pk__in=mine[:3]).update(created_at=timezone.now())
+
+        pages = _walk(client, 2)
+        expected = list(
+            ObjectChangeLog.objects.filter(pk__in=mine).order_by("-created_at", "-pk").values_list("pk", flat=True)
+        )
+        assert [pk for page in pages for pk in page] == expected
+        assert [len(page) for page in pages] == [2, 2, 1]
+
+    def test_a_superuser_walks_every_entry(self, superuser_client, make_user):
+        client, _superuser = superuser_client
+        _others_changes(7, make_user)
+        pages = _walk(client, 3)
+        listed = [pk for page in pages for pk in page]
+        assert listed == list(ObjectChangeLog.objects.order_by("-created_at", "-pk").values_list("pk", flat=True))
+        assert len(listed) == len(set(listed)) >= 7
+
+    def test_filters_hold_across_pages(self, auth_client):
+        client, user = auth_client
+        recording = baker.make("recordings.Recording", author=user)
+        _grant_write(user, recording)
+        modifies = [_create_change(user, recording).pk for _ in range(3)]
+        for _ in range(3):
+            _create_change(user, recording, action=ObjectChangeLog.ACTION_DELETE)
+        pages = _walk(client, 2, "&action=modify")
+        assert sorted(pk for page in pages for pk in page) == sorted(modifies)
+
+    def test_an_entry_under_any_number_of_others_is_reached(self, auth_client, make_user):
+        client, user = auth_client
+        recording = baker.make("recordings.Recording", author=user)
+        _grant_write(user, recording)
+        deep = _create_change(user, recording)
+        other = make_user()
+        theirs = baker.make("recordings.Recording", author=other)
+        template = _create_change(other, theirs)
+        fields = [f.attname for f in ObjectChangeLog._meta.concrete_fields if not f.primary_key]
+        ObjectChangeLog.objects.bulk_create(
+            ObjectChangeLog(**{name: getattr(template, name) for name in fields}) for _ in range(1100)
+        )
+        assert _walk(client, 50) == [[deep.pk]]
+
+    def test_the_cost_grows_with_neither_kind_of_entry(self, auth_client, make_user):
+        # Entries on a model with no rollback guard, since a guard is asked for each entry it covers.
+        client, user = auth_client
+        media = baker.make("media.MediaFile", author=user)
+        _grant_write(user, media)
+        for _ in range(3):
+            _create_change(user, media)
+        _others_changes(5, make_user)
+        client.get(CHANGES_URL)  # the content types the narrowing names are cached from here on
+        with CaptureQueriesContext(connection) as base:
+            assert len(client.get(f"{CHANGES_URL}?limit=200").json()["items"]) == 3
+
+        _others_changes(40, make_user)
+        with CaptureQueriesContext(connection) as more_unreadable:
+            assert len(client.get(f"{CHANGES_URL}?limit=200").json()["items"]) == 3
+        assert len(more_unreadable) == len(base)
+
+        for _ in range(40):
+            _create_change(user, media)
+        with CaptureQueriesContext(connection) as more_readable:
+            assert len(client.get(f"{CHANGES_URL}?limit=200").json()["items"]) == 43
+        assert len(more_readable) == len(base)
+
+
+@pytest.mark.django_db
+class TestCursor:
+    def _first_cursor(self, client, user):
+        recording = baker.make("recordings.Recording", author=user)
+        _grant_write(user, recording)
+        for _ in range(3):
+            _create_change(user, recording)
+        cursor = client.get(f"{CHANGES_URL}?limit=1").json()["next_cursor"]
+        assert cursor
+        return cursor
+
+    def test_the_last_page_carries_a_null_cursor(self, auth_client):
+        client, user = auth_client
+        assert client.get(CHANGES_URL).json() == {"items": [], "next_cursor": None}
+
+    @pytest.mark.parametrize("cursor", ["x", "0", "2026-12-01T00:00:00:5"])
+    def test_a_cursor_that_was_never_issued_answers_400(self, auth_client, cursor):
+        client, _user = auth_client
+        assert client.get(f"{CHANGES_URL}?cursor={cursor}").status_code == 400
+
+    def test_another_callers_cursor_answers_400(self, auth_client, client, make_user):
+        first_client, user = auth_client
+        cursor = self._first_cursor(first_client, user)
+        client.force_login(make_user())
+        assert client.get(f"{CHANGES_URL}?cursor={cursor}").status_code == 400
+
+    def test_another_listings_cursor_answers_400(self, auth_client):
+        client, user = auth_client
+        cursor = encode_cursor("annotations.event", user, [timezone.now().isoformat(), 1])
+        assert client.get(f"{CHANGES_URL}?cursor={cursor}").status_code == 400

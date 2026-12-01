@@ -12,10 +12,17 @@ from activity.audit import (
     can_rollback_change,
     log_activity,
     rollback_change,
+    rollbackable_change_ids,
     verify_change_hash,
 )
+from activity.listing import rollback_candidates
 from activity.models import ObjectChangeLog
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.cursors import InvalidCursor, cut_page, resume_newest_first
+from epicurrents.listings import READ_PAGE_CHUNK, iter_readable
+
+#: The listing a change-log cursor is issued for; see epicurrents/cursors.py.
+_CHANGES_CURSOR = "activity.changes"
 
 api = NinjaAPI(
     title="Activity API",
@@ -71,6 +78,13 @@ class ChangeLogOut(Schema):
     verified: bool  # True when after_hash matches a fresh recompute of the row's contents; False on tamper / corruption
     erased: bool  # True when the row was erased (subject erasure or row scrub); payload is scrubbed, rollback refused
     created_at: datetime
+
+
+class ChangeLogPageOut(Schema):
+    """A page of the change-log listing and the cursor for the page after it."""
+
+    items: list[ChangeLogOut]
+    next_cursor: str | None = None  # null on the last page; otherwise the next request's ``cursor``
 
 
 def _require_auth(request):
@@ -218,18 +232,25 @@ def rollback_change_endpoint(request, change_id: int):
     }
 
 
-@api.get("/changes/", response=list[ChangeLogOut])
+@api.get("/changes/", response=ChangeLogPageOut)
 def list_change_logs(
     request,
     limit: int = Query(50, ge=1, le=200),
+    cursor: str | None = Query(None),
     action: str | None = Query(None),
     model: str | None = Query(None),
     activity_id: int | None = Query(None),
 ):
-    """List recent change logs that the caller is allowed to rollback.
+    """List the change logs the caller is allowed to rollback, newest first, a page at a time.
+
+    A superuser is listed every entry. Any other caller is listed the entries ``can_rollback_change`` allows them,
+    found by narrowing the log to the entries the rule could allow and deciding those in chunks, so a page costs
+    what the caller holds and not the size of the log.
 
     Query parameters:
-        limit: maximum number of entries to return (1-200, default 50).
+        limit: maximum number of entries in the page (1-200, default 50).
+        cursor: the ``next_cursor`` of the page before; omit for the first page. A cursor is good for the caller
+            it was issued to, and any other value answers 400.
         action: filter by change action — one of ``create``, ``modify``,
             ``delete``, ``rollback``. Case-insensitive; omit for no filter.
         model: filter by target model name as stored on ``ContentType.model``
@@ -238,13 +259,13 @@ def list_change_logs(
         activity_id: filter to entries belonging to a single ``Activity`` row.
             Useful for discovering the full set of rows produced by a cascade
             deletion, which all share the same parent ``Activity``.
+
+    The response is ``{"items": [...], "next_cursor": ...}``; a null ``next_cursor`` is the last page.
     """
 
     user = _require_auth(request)
 
-    queryset = ObjectChangeLog.objects.select_related("content_type", "performed_by", "activity").order_by(
-        "-created_at"
-    )
+    queryset = ObjectChangeLog.objects.select_related("content_type", "performed_by", "activity")
     if action:
         normalized_action = action.strip().lower()
         if normalized_action not in {
@@ -265,24 +286,33 @@ def list_change_logs(
     if activity_id is not None:
         queryset = queryset.filter(activity_id=activity_id)
 
-    if not getattr(user, "is_superuser", False):
-        queryset = [change for change in queryset[:1000] if can_rollback_change(user, change)]
-        queryset = queryset[:limit]
+    try:
+        queryset = resume_newest_first(queryset, scope=_CHANGES_CURSOR, user=user, cursor=cursor)
+    except InvalidCursor as error:
+        raise HttpError(400, "Invalid cursor.") from error
+
+    if getattr(user, "is_superuser", False):
+        rows = queryset[: limit + 1]
     else:
-        queryset = list(queryset[:limit])
+        rows = iter_readable(
+            rollback_candidates(user, queryset).iterator(chunk_size=READ_PAGE_CHUNK),
+            lambda chunk: rollbackable_change_ids(user, chunk),
+        )
+    page, next_cursor = cut_page(rows, limit=limit, scope=_CHANGES_CURSOR, user=user)
 
     log_activity(
         verb="activity.changelog.list",
         metadata={
             "limit": limit,
+            "continued": bool(cursor),
             "action_filter": action,
             "model_filter": model,
             "activity_id_filter": activity_id,
-            "returned_count": len(queryset),
+            "returned_count": len(page),
         },
     )
 
-    return [
+    items = [
         {
             "id": change.pk,
             "action": change.action,
@@ -296,5 +326,6 @@ def list_change_logs(
             "erased": change.erased_at is not None,
             "created_at": change.created_at,
         }
-        for change in queryset
+        for change in page
     ]
+    return {"items": items, "next_cursor": next_cursor}

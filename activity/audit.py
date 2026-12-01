@@ -25,6 +25,11 @@ before modifying; the contract tests are
 ``TestChainWrites``, ``TestChainVerification``) and
 ``activity/tests/test_erasure.py`` for the erasure tombstones.
 
+``rollbackable_change_ids`` is the batch form of ``can_rollback_change``
+that the change listing decides a page by. The two answer alike for every
+entry, guards included, and ``activity/tests/test_changelog_paging.py``
+(``TestBatchRule``) holds them to it.
+
 The module hosts four concerns (serialization, recording, permission,
 rollback) in one file; the split is tracked in ROADMAP under *Activity —
 split `audit.py` into focused submodules*.
@@ -1191,14 +1196,23 @@ def rollback_refusal(change: ObjectChangeLog, existing_obj=None) -> str | None:
     ``existing_obj`` is fetched when not supplied, so a pre-flight check and the execution path
     decide on the same row.
     """
-    label = f"{change.content_type.app_label}.{change.content_type.model}".lower()
-    guards = _ROLLBACK_GUARDS.get(label, ())
+    guards = _guards_for(change)
     if not guards:
         return None
     if existing_obj is None:
         model_class = change.content_type.model_class()
         if model_class is not None:
             existing_obj = model_class._default_manager.filter(pk=change.object_id).first()
+    return _first_refusal(guards, change, existing_obj)
+
+
+def _guards_for(change: ObjectChangeLog) -> list:
+    """The guards registered for the model *change* was recorded on."""
+    return _ROLLBACK_GUARDS.get(f"{change.content_type.app_label}.{change.content_type.model}".lower(), [])
+
+
+def _first_refusal(guards, change: ObjectChangeLog, existing_obj) -> str | None:
+    """The first reason one of *guards* gives against *change*, with *existing_obj* the live row or ``None``."""
     for guard in guards:
         reason = guard(change, existing_obj)
         if reason:
@@ -1216,6 +1230,66 @@ def can_rollback_change(user, change: ObjectChangeLog, existing_obj=None) -> boo
     if not _may_rollback_by_access(user, change, existing_obj):
         return False
     return rollback_refusal(change, existing_obj) is None
+
+
+def rollbackable_change_ids(user, changes) -> set:
+    """The primary keys among *changes* that :func:`can_rollback_change` answers True for, decided together.
+
+    The form a listing uses: it asks what ``can_rollback_change(user, change)`` asks of each entry, with no
+    ``existing_obj`` supplied, in a fixed number of queries for each model among *changes* where the per-entry form
+    costs up to three an entry. The live rows a CREATE entry's authorship and a guard read are loaded once for
+    each model, and the write rows of every other entry in one query. A change to either form's rule is a change to
+    both; the listing would otherwise offer a rollback that execution refuses, or hide one it allows.
+    """
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import can_modify_object
+
+    changes = list(changes)
+    superuser = bool(user and getattr(user, "is_superuser", False))
+
+    guards = {change.pk: _guards_for(change) for change in changes}
+    live_refs: dict[int, set[str]] = {}
+    write_refs: dict[int, set[str]] = {}
+    for change in changes:
+        by_authorship = not superuser and change.action == ObjectChangeLog.ACTION_CREATE
+        if by_authorship or guards[change.pk]:
+            live_refs.setdefault(change.content_type_id, set()).add(change.object_id)
+        if not superuser and not by_authorship:
+            write_refs.setdefault(change.content_type_id, set()).add(change.object_id)
+
+    live: dict[tuple[int, str], object] = {}
+    for content_type_id, object_ids in live_refs.items():
+        model_class = ContentType.objects.get_for_id(content_type_id).model_class()
+        if model_class is None:
+            continue
+        for obj in model_class._default_manager.filter(pk__in=object_ids):
+            live[(content_type_id, str(obj.pk))] = obj
+
+    written: set[tuple[int, str]] = set()
+    if write_refs:
+        targets = models.Q()
+        for content_type_id, object_ids in write_refs.items():
+            targets |= models.Q(content_type_id=content_type_id, object_id__in=object_ids)
+        written = set(
+            AccessRight.objects.active()
+            .for_target(user)
+            .filter(targets, can_write=True)
+            .values_list("content_type_id", "object_id")
+        )
+
+    kept = set()
+    for change in changes:
+        ref = (change.content_type_id, change.object_id)
+        existing_obj = live.get(ref)
+        if superuser:
+            allowed = True
+        elif change.action == ObjectChangeLog.ACTION_CREATE:
+            allowed = existing_obj is not None and can_modify_object(user=user, obj=existing_obj)
+        else:
+            allowed = ref in written
+        if allowed and _first_refusal(guards[change.pk], change, existing_obj) is None:
+            kept.add(change.pk)
+    return kept
 
 
 def _may_rollback_by_access(user, change: ObjectChangeLog, existing_obj=None) -> bool:

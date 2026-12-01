@@ -199,9 +199,13 @@ Mounted at `/api/v1/activity/`. All endpoints require an authenticated session.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/changes/` | List recent change entries the caller may roll back. Filters: `action`, `model`, `activity_id`, `limit` (1–200, default 50). The `activity_id` filter returns every row that shares a parent `Activity`, which is how the full set of rows produced by a cascade deletion is discovered. |
+| `GET` | `/changes/` | List the change entries the caller may roll back, newest first, as `{"items": [...], "next_cursor": ...}`. Filters: `action`, `model`, `activity_id`; `limit` (1–200, default 50) and `cursor` page it, as described below. The `activity_id` filter returns every row that shares a parent `Activity`, which is how the full set of rows produced by a cascade deletion is discovered. |
 | `POST` | `/rollback/{change_id}` | Roll back a single entry. |
 | `POST` | `/rollback/bulk` | Roll back a list of entries atomically (all succeed or none do, in a single DB transaction). |
+
+### Paging the change list
+
+A page ends with `next_cursor`, which the next request sends back as `cursor`; null is the last page. The cursor is the position of the page's last row by `created_at` and id, encrypted and issued to one caller ([epicurrents/README.md → Listing cursors](../epicurrents/README.md#permissions)), and anything else answers 400. A superuser is listed every entry. For any other caller the log is first narrowed to the entries the rule below could allow, `rollback_candidates` in [listing.py](listing.py): entries on objects they hold an active write row on, and CREATE entries on objects they authored. Those are decided 200 at a time by `rollbackable_change_ids` in [audit.py](audit.py), the batch form of `can_rollback_change`, so a page costs what the caller holds and reaches entries however many others lie above them. The batch form loads the live rows and the write rows of a chunk once; a rollback guard is still asked for each entry it covers, so a guard that runs a query costs it for each such entry. [tests/test_changelog_paging.py](tests/test_changelog_paging.py) holds the batch form to the per-entry rule for a cast of callers and the candidates to a superset of both.
 
 ### Who can roll back what — `can_rollback_change()`
 
@@ -228,7 +232,7 @@ Soft-delete sets `Recording.deleted_at`, which the auto-signal records as a MODI
 ```bash
 # Find the soft-delete entry:
 GET /api/v1/activity/changes/?model=recording&action=modify
-# response includes `{"id": 142, "changes": {"deleted_at": {"from": null, "to": "2026-05-12T..."}}, ...}`
+# `items` includes `{"id": 142, "action": "modify", "model": "recording", ...}`
 
 # Restore:
 POST /api/v1/activity/rollback/142

@@ -140,7 +140,7 @@ class TestListsUnderASanitisingGrant:
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
         client.force_login(scene["grantee"])
 
-        row = _row(_list(client, EVENTS_URL, scene["recording"]).json(), scene["event"].object_hash)
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["event"].object_hash)
 
         assert row["name"] == ""
         assert row["value"] is None
@@ -151,8 +151,8 @@ class TestListsUnderASanitisingGrant:
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
         client.force_login(scene["grantee"])
 
-        label = _row(_list(client, LABELS_URL, scene["recording"]).json(), scene["label"].object_hash)
-        bundle = _row(_list(client, ANNOTATIONS_URL, scene["recording"]).json(), scene["bundle"].object_hash)
+        label = _row(_list(client, LABELS_URL, scene["recording"]).json()["items"], scene["label"].object_hash)
+        bundle = _row(_list(client, ANNOTATIONS_URL, scene["recording"]).json()["items"], scene["bundle"].object_hash)
 
         assert label["name"] == ""
         assert label["value"] is None
@@ -163,7 +163,7 @@ class TestListsUnderASanitisingGrant:
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
         client.force_login(scene["grantee"])
 
-        row = _row(_list(client, EVENTS_URL, scene["recording"]).json(), scene["own_event"].object_hash)
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["own_event"].object_hash)
 
         assert row["name"] == "My own marker"
         assert row["text_withheld"] is False
@@ -173,7 +173,7 @@ class TestListsUnderASanitisingGrant:
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
         client.force_login(scene["grantee"])
 
-        row = _row(_list(client, EVENTS_URL, scene["recording"]).json(), scene["machine_event"].object_hash)
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["machine_event"].object_hash)
 
         assert row["name"] == "spike"
         assert row["value"] == {"confidence": 0.9}
@@ -184,7 +184,7 @@ class TestListsUnderASanitisingGrant:
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
         client.force_login(scene["grantee"])
 
-        row = _row(_list(client, EVENTS_URL, scene["recording"]).json(), scene["event"].object_hash)
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["event"].object_hash)
 
         assert len(row["codes"]) == 1
         assert row["codes"][0]["standard"] == "hed"
@@ -196,7 +196,9 @@ class TestListsUnderASanitisingGrant:
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
         client.force_login(scene["grantee"])
 
-        row = _row(_list(client, INTERRUPTIONS_URL, scene["recording"]).json(), scene["interruption"].object_hash)
+        row = _row(
+            _list(client, INTERRUPTIONS_URL, scene["recording"]).json()["items"], scene["interruption"].object_hash
+        )
 
         assert row["timestamp"] == 3.0
         assert row["duration"] == 1.0
@@ -211,7 +213,7 @@ class TestCallersWhoSeeEverything:
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=False)
         client.force_login(scene["grantee"])
 
-        row = _row(_list(client, EVENTS_URL, scene["recording"]).json(), scene["event"].object_hash)
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["event"].object_hash)
 
         assert row["name"] == "Seizure onset"
         assert row["value"] == {"note": "left temporal"}
@@ -221,7 +223,7 @@ class TestCallersWhoSeeEverything:
         """The resolver's superuser path carries no de-identification, and nothing adds one."""
         client.force_login(make_superuser(username="text-super"))
 
-        row = _row(_list(client, EVENTS_URL, scene["recording"]).json(), scene["event"].object_hash)
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["event"].object_hash)
 
         assert row["name"] == "Seizure onset"
         assert row["text_withheld"] is False

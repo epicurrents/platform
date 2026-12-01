@@ -81,7 +81,7 @@ class TestListChangeLogs:
         _create_change(user, recording)
         resp = c.get(CHANGES_URL)
         assert resp.status_code == 200
-        assert len(resp.json()) >= 1
+        assert len(resp.json()["items"]) >= 1
 
     def test_regular_user_sees_own_changes(self, auth_client):
         from model_bakery import baker
@@ -92,7 +92,7 @@ class TestListChangeLogs:
         _create_change(user, recording)
         resp = c.get(CHANGES_URL)
         assert resp.status_code == 200
-        assert len(resp.json()) >= 1
+        assert len(resp.json()["items"]) >= 1
 
     def test_filter_by_action(self, superuser_client, user):
         from model_bakery import baker
@@ -103,7 +103,7 @@ class TestListChangeLogs:
         _create_change(user, recording, action=ObjectChangeLog.ACTION_DELETE)
         resp = c.get(f"{CHANGES_URL}?action=modify")
         assert resp.status_code == 200
-        assert all(entry["action"] == "modify" for entry in resp.json())
+        assert all(entry["action"] == "modify" for entry in resp.json()["items"])
 
     def test_invalid_action_filter_returns_400(self, auth_client):
         c, _ = auth_client
@@ -118,7 +118,7 @@ class TestListChangeLogs:
         _create_change(user, recording)
         resp = c.get(f"{CHANGES_URL}?model=recording")
         assert resp.status_code == 200
-        assert all(entry["model"] == "recording" for entry in resp.json())
+        assert all(entry["model"] == "recording" for entry in resp.json()["items"])
 
     def test_response_includes_verified_field(self, superuser_client, user):
         from model_bakery import baker
@@ -128,7 +128,7 @@ class TestListChangeLogs:
         _create_change(user, recording)
         resp = c.get(CHANGES_URL)
         assert resp.status_code == 200
-        rows = resp.json()
+        rows = resp.json()["items"]
         assert rows
         for row in rows:
             assert "verified" in row
@@ -145,7 +145,7 @@ class TestListChangeLogs:
         change.save(update_fields=["before_state"])
 
         resp = c.get(CHANGES_URL)
-        rows = {row["id"]: row for row in resp.json()}
+        rows = {row["id"]: row for row in resp.json()["items"]}
         assert rows[change.pk]["verified"] is False
 
 

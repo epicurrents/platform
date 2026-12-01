@@ -559,7 +559,7 @@ class TestServing:
         ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
         response = client.get(f"{EVENTS_URL}?target_content_type_id={ct.pk}&target_object_id={recording.pk}")
         assert response.status_code == 200, response.content
-        return sorted(response.json(), key=lambda row: row["timestamp"])
+        return sorted(response.json()["items"], key=lambda row: row["timestamp"])
 
     def test_a_de_identifying_reader_receives_the_term_and_no_name(self, client, scene):
         self._grant(scene, apply_middleware=True)

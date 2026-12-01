@@ -89,7 +89,7 @@ class TestPoolConfiguration:
         _unchanged_pool(dataset)
         assert can_rollback_change(superuser, change) is False
         author = Dataset.objects.get(pk=dataset.pk).author
-        listed = _client(author).get("/api/v1/activity/changes/").json()
+        listed = _client(author).get("/api/v1/activity/changes/").json()["items"]
         assert change.pk not in [row["id"] for row in listed]
 
     def test_the_creation_of_a_pool_is_not_rolled_back(self, make_user):
