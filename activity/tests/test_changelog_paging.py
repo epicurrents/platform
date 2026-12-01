@@ -18,9 +18,10 @@ from model_bakery import baker
 
 from activity import audit
 from activity.audit import can_rollback_change, rollbackable_change_ids
-from activity.listing import rollback_candidates
+from activity.listing import iter_rollback_candidates, rollback_candidates
 from activity.models import ObjectChangeLog
 from activity.tests.test_api import CHANGES_URL, _create_change, _grant_write
+from conftest import post_json
 from epicurrents.cursors import encode_cursor
 from epicurrents.models import AccessRight
 
@@ -78,7 +79,13 @@ def world(make_user, make_superuser):
         },
         "changes": changes,
         "shared": shared,
+        "private": private,
     }
+
+
+def _entries_on(world, obj):
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    return [c for c in world["changes"] if c.content_type_id == content_type.pk and c.object_id == str(obj.pk)]
 
 
 def _per_entry(user, changes):
@@ -101,6 +108,21 @@ class TestBatchRule:
         assert allowed["stranger"] == allowed["anonymous"] == allowed["lapsed"] == allowed["reader"] == set()
         assert allowed["member"] and allowed["member"] < allowed["author"]
         assert allowed["grantee"] - allowed["member"], "the grantee's own CREATE entry is theirs alone"
+
+    def test_an_author_holding_no_row_rolls_back_every_entry_on_their_object(self, world):
+        # Nobody shared the recording, so no access row names its author, and execution allows them all the same.
+        author, private = world["callers"]["author"], world["private"]
+        entries = _entries_on(world, private)
+        assert not AccessRight.objects.for_object(private).exists()
+        assert len(entries) == len(ACTIONS)
+        assert rollbackable_change_ids(author, entries) == {change.pk for change in entries}
+        assert all(can_rollback_change(author, change) for change in entries)
+
+    def test_a_writer_who_is_not_the_author_gains_no_create_entry(self, world):
+        created = next(c for c in _entries_on(world, world["shared"]) if c.action == ObjectChangeLog.ACTION_CREATE)
+        for name in ("grantee", "member"):
+            assert not can_rollback_change(world["callers"][name], created)
+            assert created.pk not in rollbackable_change_ids(world["callers"][name], [created])
 
     @pytest.mark.parametrize("name", CALLERS)
     def test_a_guard_refuses_in_both_forms(self, world, name, monkeypatch):
@@ -176,6 +198,32 @@ class TestBatchRule:
         stranger = world["callers"]["stranger"]
         assert not rollback_candidates(stranger, ObjectChangeLog.objects.all()).exists()
 
+    @pytest.mark.parametrize("name", [name for name in CALLERS if name not in ("superuser", "anonymous")])
+    @pytest.mark.parametrize("chunk_size", [1, 3, 200])
+    def test_the_candidates_are_read_whole_and_newest_first_whatever_the_chunk(self, world, name, chunk_size):
+        user = world["callers"][name]
+        # Entries of one instant, so a chunk boundary falls between rows only the primary key tells apart.
+        stamp = timezone.now()
+        ObjectChangeLog.objects.filter(pk__in=[change.pk for change in world["changes"][::2]]).update(created_at=stamp)
+        ordered = ObjectChangeLog.objects.order_by("-created_at", "-pk")
+        held = set(rollback_candidates(user, ObjectChangeLog.objects.all()).values_list("pk", flat=True))
+        expected = [pk for pk in ordered.values_list("pk", flat=True) if pk in held]
+        read = [change.pk for change in iter_rollback_candidates(user, ordered, chunk_size=chunk_size)]
+        assert read == expected
+
+    def test_a_chunk_of_candidates_is_one_query(self, world):
+        author = world["callers"]["author"]
+        ordered = ObjectChangeLog.objects.order_by("-created_at", "-pk")
+        list(iter_rollback_candidates(author, ordered))  # content types cached from here on
+        held = rollback_candidates(author, ObjectChangeLog.objects.all()).count()
+        assert held > 6
+        with CaptureQueriesContext(connection) as whole:
+            list(iter_rollback_candidates(author, ordered, chunk_size=200))
+        with CaptureQueriesContext(connection) as chunked:
+            list(iter_rollback_candidates(author, ordered, chunk_size=3))
+        assert len(whole) == 2  # the caller's groups, and the chunk
+        assert len(chunked) == 2 * (held // 3 + 1)
+
     def test_the_batch_form_costs_the_same_for_one_entry_as_for_many(self, world):
         # On a model with no guard: a guard is asked for each entry and costs what it costs.
         grantee = world["callers"]["grantee"]
@@ -228,6 +276,15 @@ class TestWalk:
         )
         assert [pk for page in pages for pk in page] == expected
         assert [len(page) for page in pages] == [2, 2, 1]
+
+    def test_an_author_holding_no_row_is_listed_and_passes_the_bulk_pre_flight(self, auth_client, make_user):
+        client, user = auth_client
+        collection = baker.make("library.Collection", author=user, name="before")
+        change = _create_change(user, collection, before_state={"id": collection.pk, "name": "earlier"})
+        _others_changes(3, make_user)
+        assert _walk(client, 50) == [[change.pk]]
+        response = post_json(client, "/api/v1/activity/rollback/bulk", {"change_ids": [change.pk]})
+        assert response.status_code == 200, response.content
 
     def test_a_superuser_walks_every_entry(self, superuser_client, make_user):
         client, _superuser = superuser_client

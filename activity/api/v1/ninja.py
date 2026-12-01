@@ -15,11 +15,11 @@ from activity.audit import (
     rollbackable_change_ids,
     verify_change_hash,
 )
-from activity.listing import rollback_candidates
+from activity.listing import iter_rollback_candidates
 from activity.models import ObjectChangeLog
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.cursors import InvalidCursor, cut_page, resume_newest_first
-from epicurrents.listings import READ_PAGE_CHUNK, iter_readable
+from epicurrents.listings import iter_readable
 
 #: The listing a change-log cursor is issued for; see epicurrents/cursors.py.
 _CHANGES_CURSOR = "activity.changes"
@@ -244,8 +244,8 @@ def list_change_logs(
     """List the change logs the caller is allowed to rollback, newest first, a page at a time.
 
     A superuser is listed every entry. Any other caller is listed the entries ``can_rollback_change`` allows them,
-    found by narrowing the log to the entries the rule could allow and deciding those in chunks, so a page costs
-    what the caller holds and not the size of the log.
+    found by reading only the entries the rule could allow and deciding those in chunks, so a page costs what the
+    caller holds and not the size of the log.
 
     Query parameters:
         limit: maximum number of entries in the page (1-200, default 50).
@@ -295,7 +295,7 @@ def list_change_logs(
         rows = queryset[: limit + 1]
     else:
         rows = iter_readable(
-            rollback_candidates(user, queryset).iterator(chunk_size=READ_PAGE_CHUNK),
+            iter_rollback_candidates(user, queryset),
             lambda chunk: rollbackable_change_ids(user, chunk),
         )
     page, next_cursor = cut_page(rows, limit=limit, scope=_CHANGES_CURSOR, user=user)

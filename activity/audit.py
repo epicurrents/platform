@@ -1211,9 +1211,7 @@ def rollback_refusal(change: ObjectChangeLog, existing_obj=None) -> str | None:
     if not guards:
         return None
     if existing_obj is None:
-        model_class = change.content_type.model_class()
-        if model_class is not None:
-            existing_obj = model_class._default_manager.filter(pk=change.object_id).first()
+        existing_obj = _live_object(change)
     return _first_refusal(guards, change, existing_obj)
 
 
@@ -1238,9 +1236,19 @@ def can_rollback_change(user, change: ObjectChangeLog, existing_obj=None) -> boo
     makes the answer False for every caller, superusers included, so a listing of rollbackable
     changes and a bulk pre-flight never offer what execution would refuse.
     """
+    if existing_obj is None:
+        existing_obj = _live_object(change)
     if not _may_rollback_by_access(user, change, existing_obj):
         return False
     return rollback_refusal(change, existing_obj) is None
+
+
+def _live_object(change: ObjectChangeLog):
+    """The row *change* was recorded on as it stands now, ``None`` when it or its model is gone."""
+    model_class = change.content_type.model_class()
+    if model_class is None:
+        return None
+    return model_class._default_manager.filter(pk=change.object_id).first()
 
 
 def rollbackable_change_ids(user, changes) -> set:
@@ -1248,8 +1256,8 @@ def rollbackable_change_ids(user, changes) -> set:
 
     The form a listing uses: it asks what ``can_rollback_change(user, change)`` asks of each entry, with no
     ``existing_obj`` supplied, in a fixed number of queries for each model among *changes* where the per-entry form
-    costs up to three an entry. The live rows a CREATE entry's authorship and a guard read are loaded once for
-    each model, and the write rows of every other entry in one query. A guard is asked through the batch form it
+    costs up to three an entry. The live rows authorship and a guard read are loaded once for each model, and the
+    write rows of every entry but a CREATE in one query. A guard is asked through the batch form it
     registered, or for each entry where it registered none. A change to either form's rule is a change to both;
     the listing would otherwise offer a rollback that execution refuses, or hide one it allows.
     """
@@ -1263,10 +1271,9 @@ def rollbackable_change_ids(user, changes) -> set:
     live_refs: dict[int, set[str]] = {}
     write_refs: dict[int, set[str]] = {}
     for change in changes:
-        by_authorship = not superuser and change.action == ObjectChangeLog.ACTION_CREATE
-        if by_authorship or guards[change.pk]:
+        if not superuser or guards[change.pk]:
             live_refs.setdefault(change.content_type_id, set()).add(change.object_id)
-        if not superuser and not by_authorship:
+        if not superuser and change.action != ObjectChangeLog.ACTION_CREATE:
             write_refs.setdefault(change.content_type_id, set()).add(change.object_id)
 
     live: dict[tuple[int, str], object] = {}
@@ -1293,12 +1300,11 @@ def rollbackable_change_ids(user, changes) -> set:
     for change in changes:
         ref = (change.content_type_id, change.object_id)
         existing_obj = live.get(ref)
-        if superuser:
-            by_access = True
-        elif change.action == ObjectChangeLog.ACTION_CREATE:
-            by_access = existing_obj is not None and can_modify_object(user=user, obj=existing_obj)
-        else:
-            by_access = ref in written
+        by_access = (
+            superuser
+            or (existing_obj is not None and can_modify_object(user=user, obj=existing_obj))
+            or (change.action != ObjectChangeLog.ACTION_CREATE and ref in written)
+        )
         if by_access:
             allowed.append((change, existing_obj))
     return {change.pk for change, _obj in allowed} - _refused_change_ids(allowed, guards)
@@ -1341,17 +1347,15 @@ def _may_rollback_by_access(user, change: ObjectChangeLog, existing_obj=None) ->
        object is fetched here when ``existing_obj`` is not supplied, so
        API pre-flight checks resolve authorship the same way the
        execution path does.
-    3. Object authorship — if ``existing_obj`` is provided and the user is its
-       author (via ``can_modify_object``).
+    3. Object authorship — the user is the author of the object as it
+       stands (via ``can_modify_object``).
     4. Write access right — an active ``AccessRight`` with ``can_write=True``
        on the target object.
 
-    ``existing_obj`` is optional so this function can be used both from within
-    ``rollback_change`` (where the object is already fetched) and from API
-    pre-flight checks (where ``None`` is passed). When ``existing_obj`` is
-    ``None``, the authorship check (step 3) is skipped for non-CREATE
-    entries — only the stored ``AccessRight`` rows for the object are
-    consulted.
+    ``existing_obj`` is the live row, which ``rollback_change`` has already
+    fetched; without one it is fetched here, so a pre-flight check and a
+    listing answer as execution does. An author holds no access row on an
+    object nobody shared, so step 3 is what allows them their own.
     """
 
     from epicurrents.permissions import can_modify_object
@@ -1359,16 +1363,12 @@ def _may_rollback_by_access(user, change: ObjectChangeLog, existing_obj=None) ->
     if user and getattr(user, "is_superuser", False):
         return True
 
-    if change.action == ObjectChangeLog.ACTION_CREATE:
-        if existing_obj is None:
-            model_class = change.content_type.model_class()
-            if model_class is None:
-                return False
-            existing_obj = model_class._default_manager.filter(pk=change.object_id).first()
-        return existing_obj is not None and can_modify_object(user=user, obj=existing_obj)
-
+    if existing_obj is None:
+        existing_obj = _live_object(change)
     if existing_obj is not None and can_modify_object(user=user, obj=existing_obj):
         return True
+    if change.action == ObjectChangeLog.ACTION_CREATE:
+        return False
 
     return _has_write_access_for_ref(user=user, change=change)
 

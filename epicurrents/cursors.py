@@ -71,16 +71,26 @@ def resume_newest_first(queryset: QuerySet, *, scope: str, user: Any, cursor: st
     Raises :class:`InvalidCursor`, which an endpoint answers with 400. The primary key breaks ties between rows of
     one instant, so the order is total and no row can swap across a page boundary.
     """
-    queryset = queryset.order_by("-created_at", "-pk")
     if not cursor:
-        return queryset
+        return queryset.order_by("-created_at", "-pk")
     position = decode_cursor(scope, user, cursor)
     try:
         created_at, key = position
         created_at = datetime.fromisoformat(created_at)
     except (TypeError, ValueError) as error:
         raise InvalidCursor("cursor with a malformed position") from error
-    return queryset.filter(Q(created_at__lt=created_at) | Q(created_at=created_at, pk__lt=key))
+    return newest_first_after(queryset, created_at, key)
+
+
+def newest_first_after(queryset: QuerySet, created_at: datetime, key: Any) -> QuerySet:
+    """Order *queryset* newest first and keep the rows strictly after the one created at *created_at* with *key*.
+
+    The step :func:`resume_newest_first` takes from a cursor, for a listing that reads its own rows a chunk at a
+    time and continues from the last row of each.
+    """
+    return queryset.order_by("-created_at", "-pk").filter(
+        Q(created_at__lt=created_at) | Q(created_at=created_at, pk__lt=key)
+    )
 
 
 def cut_page(rows: Iterable[Any], *, limit: int, scope: str, user: Any) -> tuple[list, str | None]:
