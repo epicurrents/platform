@@ -7,6 +7,9 @@ superuser and author fast paths, soft-deleted and missing targets treated as
 unreadable, and ``can_read_object`` for everything else, so every extension
 registered with the permission layer (dataset membership, attached media)
 applies without this module knowing about it.
+
+The check costs several queries an object, so a walk over a set of rows that grows with the deployment narrows the
+rows first with ``narrow_to_read_candidates`` and checks only what remains.
 """
 
 from __future__ import annotations
@@ -45,3 +48,33 @@ def user_can_read_item(user, ct: ContentType, object_id: str) -> bool:
         return True
 
     return can_read_object(user=user, obj=obj)
+
+
+def narrow_to_read_candidates(user, qs):
+    """Narrow *qs*, rows naming an object by ``content_type`` and ``object_id``, to those *user* might read.
+
+    Per content type in *qs*, a row stays when its object is among the type's read candidates
+    (:func:`epicurrents.permissions.get_read_candidate_ids`) or was authored by *user*; every row of a type whose
+    candidates are ``None`` stays, and a type with no model goes, since no check could pass it. ``user_can_read_item``
+    still decides each remaining row, so a walk grows with what the caller holds rather than with the rows.
+    """
+    from django.db.models import CharField, Q
+    from django.db.models.functions import Cast
+
+    from epicurrents.permissions import get_read_candidate_ids
+
+    kept = Q(pk__in=[])
+    for ct_id in qs.order_by().values_list("content_type_id", flat=True).distinct():
+        ct = ContentType.objects.get_for_id(ct_id)
+        model = ct.model_class()
+        if model is None:
+            continue
+        candidate_ids = get_read_candidate_ids(user, ct)
+        if candidate_ids is None:
+            kept |= Q(content_type_id=ct_id)
+            continue
+        kept |= Q(content_type_id=ct_id, object_id__in=candidate_ids)
+        if any(field.name == "author" for field in model._meta.get_fields()):
+            authored = model.objects.filter(author=user).annotate(key=Cast("pk", CharField())).values("key")
+            kept |= Q(content_type_id=ct_id, object_id__in=authored)
+    return qs.filter(kept)

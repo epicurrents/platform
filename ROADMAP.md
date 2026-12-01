@@ -50,6 +50,7 @@ The two security entries below were gated on the evidence host, which is now in 
 - Additional getting-started scenarios
 - Recordings — contract tests + load-bearing flag for `preservation.write_original` byte integrity
 - Shared batched-permission helper + paginated list endpoints (activity, library, annotations)
+- Library — a tag page, and cursor paging for a tag's items before it is built (design in the entry below)
 - Activity — optional periodic integrity-check Celery task
 - Activity — close the bulk-operations audit-trail gap (the core closure shipped; the optional opt-in registry and lint follow-on did not)
 - Tooling — pre-commit / CI banner when a LOAD-BEARING file is in the diff
@@ -389,7 +390,7 @@ Both the activity changelog list and the library collection / tag item lists cur
 
 The activity endpoint additionally has no cursor or offset — it fetches the top 1000 rows by `created_at`, filters them in Python, and slices to `limit`. A user whose readable rows lie deeper than the top-1000 window will see an artificially short result with no indication that more exists.
 
-The library endpoints have similar per-item N+1 behaviour documented in [library/README.md](library/README.md#gotchas) with a recommended switch to batched checks; this item is the unified treatment.
+The library endpoints have similar per-item N+1 behaviour documented in [library/README.md](library/README.md#gotchas) with a recommended switch to batched checks; this item is the unified treatment. Since 2026-12-01 a tag's item listing and the tag reach narrow to the caller's read candidates before the per-item check (AGENTS.md → Listings narrow before the per-object check), so the rows walked grow with what the caller holds; what is left for this item is the check on the rows that remain, a few queries each, and the offset paging, whose tag-specific design is in the entry below.
 
 The annotations list endpoints are a shape-different third case: they don't have the N+1 (a single `can_read_object` check on the parent target gates the whole result set), so the *batched helper* doesn't strictly apply. But they share the **offset-pagination concern**. The defaults were set high (`limit=500`, max `1000`) on the assumption that practical annotation counts on a recording fit in one page; once that assumption breaks — e.g. a long-running clinical EEG with thousands of events, or a project that uses Codes liberally and inflates per-event payload — the same cursor-on-`(created_at, id)` migration applies. The list endpoints to convert: `/annotations/`, `/annotations/mine`, `/events/`, `/events/mine`, `/interruptions/`, `/interruptions/mine`, `/labels/`, `/labels/mine` ([annotations/api/v1/ninja.py](annotations/api/v1/ninja.py)). Same response-shape change (`{items, next_cursor}`) and same frontend coordination required.
 
@@ -425,6 +426,29 @@ Cursor over `(created_at, id)` (descending). Query param `?before=<iso-timestamp
 5. Convert the annotations list endpoints to the same cursor-pagination response shape, *without* the batched helper (single-target read check already short-circuits the N+1). Same frontend-coordination story as step 3.
 
 **Tests to add (new):** helper returns only matching pks; respects the `permission` argument; honours direct-row `apply_middleware=False` correctly (does *not* call extensions for grants that have an explicit AccessRight row). Activity / library tests get rewritten to assert pagination boundaries (last cursor returns empty page) and per-row visibility.
+
+---
+
+## 🟡 Library — a tag page, and cursor paging for a tag's items
+
+There is no page listing a tag's items yet; `GET /api/v1/library/tags/{id}/items/` has no consumer. Build the cursor below **before** the page, so the page is written against it and offset paging never gets a client to keep compatible.
+
+**Why a cursor.** A tag can hold a whole dataset — a bulk tagging of a 1000-recording dataset as `Normal` is the case that prompted this. The listing narrows to the caller's read candidates before the per-item check (2026-12-01), so a reader who can open none of the items costs a constant handful of queries on every page; measured on the dev stack, 8274 queries and 2 s a page before, 17 after. A reader who can open them all is the remaining cost: page *n* with `offset` runs the per-item check on every candidate before it, so page 20 of 50 checks about 950 rows to return 50, several thousand queries. A cursor starts the walk at the last row served, so every page costs its own rows.
+
+**The sort key.** The listing is ordered by `member_name_ordering(user)` in [library/release.py](library/release.py) plus `tag_id`: `sort_name` (nulls last), `sort_hash` (nulls last), `content_type_id`, `object_id`, `tag_id`. The cursor is the position after the last row of a page, and the next page filters to rows strictly after it, written out as the OR-expansion of the tuple comparison, with the nulls-last terms handled explicitly, since a row-value comparison does not order nulls last.
+
+**What the cursor may carry.** Not that tuple in clear: `object_id` is the member's primary key, which no item listing serves to anyone, and its sequence gives away arrival order ([AGENTS.md → De-identification](AGENTS.md#de-identification)). Two shapes, to choose when building:
+
+1. Encrypt the tuple server-side (for example Fernet under a key derived from `SECRET_KEY`), so the client holds an opaque token. Signing alone is not enough: `django.core.signing` output is readable base64.
+2. Carry only what the row already serves the caller — the name, `object_hash` and tag id — and drop `content_type_id` / `object_id` from the order. That needs every listed row to have a public hash, which holds for the registered item types but not for a type with none, which the listing currently orders last by those two columns.
+
+The first is the smaller change and keeps the order exactly as it is.
+
+**The name is per caller.** `sort_name` comes from `member_name_subquery(user)`, so a cursor is good only for the caller it was issued to; bind it to the user (include the user id in the encrypted payload and refuse a mismatch with 400) rather than let a forwarded cursor skip or repeat rows. A rename between two pages moves that row, which keyset paging tolerates: it can be skipped or repeated once, never loop.
+
+**Response shape.** `{"items": [...], "next_cursor": "..." | null}` with `?cursor=`, the shape the entry above proposes for the activity and annotations lists, so the three agree. `limit` stays; `offset` is removed from this endpoint in the same change, since nothing consumes it.
+
+**Tests.** A full walk by cursor returns every readable row exactly once and ends with `next_cursor: null`; a late page's query count equals the first page's (the counterpart of `TestTagItems` in [library/tests/test_listing_candidates.py](library/tests/test_listing_candidates.py)); the cursor carries no primary key in readable form; another caller's cursor is refused; a rename between pages neither loops nor errors.
 
 ---
 

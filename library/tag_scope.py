@@ -11,8 +11,9 @@ tag endpoints consult before listing, reading or applying a tag:
 
 Reach through a readable object is decided with the same per-item check the
 item listings use, over the distinct objects that carry a tag not already in
-reach. Tagging is manual, so that set is bounded by what people have tagged
-rather than by what the platform holds.
+reach and are among the caller's read candidates, so the walk grows with what
+the caller holds rather than with what has been tagged, which a bulk tagging
+makes as large as a dataset.
 
 A surface that shows the tags on a set of objects, such as the dataset browser,
 asks ``tags_on_objects`` instead, which reads only the tagged objects of that set:
@@ -28,7 +29,7 @@ from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import Q
 
-from library.item_access import user_can_read_item
+from library.item_access import narrow_to_read_candidates, user_can_read_item
 from library.models import Tag, TaggedItem
 
 
@@ -52,7 +53,9 @@ def visible_tag_ids(user) -> set[int] | None:
     visible = set(Tag.objects.filter(Q(author=user) | Q(curated=True)).values_list("pk", flat=True))
 
     by_object: dict[tuple[int, str], set[int]] = {}
-    rows = TaggedItem.objects.exclude(tag_id__in=visible).values_list("tag_id", "content_type_id", "object_id")
+    rows = narrow_to_read_candidates(user, TaggedItem.objects.exclude(tag_id__in=visible)).values_list(
+        "tag_id", "content_type_id", "object_id"
+    )
     for tag_id, ct_id, object_id in rows:
         by_object.setdefault((ct_id, object_id), set()).add(tag_id)
     for (ct_id, object_id), tag_ids in by_object.items():

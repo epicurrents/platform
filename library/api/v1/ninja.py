@@ -78,7 +78,7 @@ from epicurrents.permissions import can_modify_object
 from epicurrents.security_log import log_security_event
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from library import pools
-from library.item_access import user_can_read_item
+from library.item_access import narrow_to_read_candidates, user_can_read_item
 from library.models import (
     Collection,
     CollectionItem,
@@ -4115,10 +4115,10 @@ def list_tagged_items(
     annotations, ordering = member_name_ordering(user)
     # With descendants included one object can carry several of the listed tags, so the tag makes the order total.
     ordering = (*ordering, "tag_id")
-    qs = qs.annotate(**annotations)
     if getattr(user, "is_superuser", False):
-        items = list(qs.order_by(*ordering)[offset : offset + limit])
+        items = list(qs.annotate(**annotations).order_by(*ordering)[offset : offset + limit])
     else:
+        qs = narrow_to_read_candidates(user, qs).annotate(**annotations)
         items = _filter_readable(user, qs, order_by=ordering, offset=offset, limit=limit)
     log_activity(
         verb="library.tag.item.list",
