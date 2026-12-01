@@ -283,6 +283,17 @@ def read_extensions_without_candidates() -> list:
     return [checker for checker in _READ_PERMISSION_EXTENSIONS if checker not in _READ_CANDIDATE_SOURCES]
 
 
+def read_extensions_without_batch() -> list:
+    """The registered read extensions that have no ``batch`` form, in registration order.
+
+    :func:`get_read_access_results` asks such an extension through its per-object form for every object a direct row
+    did not decide, which is correct and costs that form's queries a row. The system check in
+    ``epicurrents/checks.py`` names each of them. Gates are not listed: one that reads fields of the object alone
+    needs no batch form, and nothing here can tell that from one that runs a query.
+    """
+    return [checker for checker in _READ_PERMISSION_EXTENSIONS if checker not in _READ_EXTENSION_BATCH_FORMS]
+
+
 @dataclass(frozen=True)
 class _FederatedReadExtension:
     """One extension's two answers: for a single object, and for a listing."""
@@ -607,8 +618,9 @@ def get_read_access_results(user: Any, objects, share_token: str | None = None) 
 
     *objects* are saved instances of one model, loaded with the fields that model's gates and terms refusals read;
     instances of two models raise ``ValueError``, since their ids are not distinct, and so does an unsaved instance,
-    which has no id to answer under and which the per-object resolver can still grant. A gate or extension registered with a batch form is asked once for the batch, one registered without is
-    asked for each object. Authorship is the caller's to add, as with :func:`can_read_object`.
+    which has no id to answer under and which the per-object resolver can still grant. A gate or extension
+    registered with a batch form is asked once for the batch, one registered without is asked for each object.
+    Authorship is the caller's to add, as with :func:`can_read_object`.
     """
     objects = list(objects)
     if not objects:

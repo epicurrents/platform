@@ -19,6 +19,11 @@ See AGENTS.md → *Load-bearing files* before modifying. Contract tests
 in `library/tests/test_permissions.py` cover all three classes,
 including ``apply_middleware`` propagation for both true and false.
 
+``read_via_dataset_batch`` is the extension for a page of objects and shares all
+three classes. It has to grant what ``can_read_via_dataset`` grants each object,
+on the same terms; `library/tests/test_batch_read_parity.py` holds the two
+together.
+
 Collections are the author's private organisational tree: ``can_read_collection``
 and ``can_write_collection`` grant only the author and superusers, and no
 ``AccessRight`` can target a collection. Datasets are the platform's only
@@ -193,6 +198,76 @@ def can_read_via_dataset(user, obj, share_token: str | None = None):
     if right is None:
         return ReadAccessTerms(granted=False)
     return ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware)
+
+
+def read_via_dataset_batch(caller, objects) -> dict:
+    """The batch form of :func:`can_read_via_dataset`: terms per id of the *objects* the caller reads through a dataset.
+
+    Registered beside the extension for ``get_read_access_results`` and held to it by
+    ``library/tests/test_batch_read_parity.py``. Two queries whatever the batch: the memberships of the objects in
+    live datasets, then the rights on those datasets that target the :class:`epicurrents.permissions.ReadCaller`.
+    An object in several datasets takes the row :func:`_dataset_read_right` returns for it, found by sorting on that
+    query's own keys: the caller's user row before group and token rows, the de-identifying row among equals.
+    """
+    from django.contrib.contenttypes.models import ContentType
+    from django.db.models import Q
+
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import ReadAccessTerms
+    from library.models import Dataset, DatasetItem
+
+    by_key = {str(obj.pk): obj for obj in objects if getattr(obj, "pk", None) is not None}
+    token_value = (caller.share_token or "").strip()
+    target_filter = Q()
+    if caller.user_id is not None:
+        target_filter |= Q(access_target_id=caller.user_id)
+        if caller.group_ids:
+            target_filter |= Q(access_target_group_id__in=list(caller.group_ids))
+    if token_value:
+        target_filter |= Q(public_share_token=token_value)
+    if not by_key or not target_filter:
+        return {}
+
+    obj_ct = ContentType.objects.get_for_model(next(iter(by_key.values())), for_concrete_model=False)
+    memberships = DatasetItem.objects.filter(
+        content_type=obj_ct,
+        object_id__in=list(by_key),
+        dataset__deleted_at__isnull=True,
+    )
+    # A release-gated dataset conveys nothing to a request carrying a share token.
+    if token_value:
+        memberships = memberships.exclude(dataset__release_gated=True)
+    datasets_of: dict[str, set[int]] = {}
+    for object_id, dataset_id in memberships.values_list("object_id", "dataset_id"):
+        datasets_of.setdefault(str(object_id), set()).add(dataset_id)
+    if not datasets_of:
+        return {}
+
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    dataset_ids = set().union(*datasets_of.values())
+    rights = (
+        AccessRight.objects.active()
+        .filter(content_type=dataset_ct, object_id__in=[str(pk) for pk in dataset_ids], can_read=True)
+        .filter(target_filter)
+        .values_list("object_id", "access_target_id", "apply_middleware")
+    )
+    # The sort key of the per-object query: ``access_target_id`` ascending with nulls last, then the de-identifying
+    # row. The smallest key among a dataset's rows, and then among an object's datasets, is that query's first row.
+    best_of_dataset: dict[int, tuple] = {}
+    for object_id, access_target_id, apply_middleware in rights:
+        if not str(object_id).isdigit():
+            continue
+        rank = (access_target_id is None, access_target_id or 0, not apply_middleware)
+        dataset_pk = int(object_id)
+        if dataset_pk not in best_of_dataset or rank < best_of_dataset[dataset_pk]:
+            best_of_dataset[dataset_pk] = rank
+
+    found = {}
+    for key, memberships_of in datasets_of.items():
+        ranks = [best_of_dataset[pk] for pk in memberships_of if pk in best_of_dataset]
+        if ranks:
+            found[key] = ReadAccessTerms(granted=True, apply_middleware=not min(ranks)[2])
+    return found
 
 
 def dataset_read_candidate_ids(user, content_type) -> set[str]:

@@ -21,13 +21,20 @@ class LibraryConfig(AppConfig):
             can_read_via_dataset_federated,
             dataset_read_candidate_ids,
             federated_dataset_visible_terms,
+            read_via_dataset_batch,
         )
-        from library.release import dataset_hidden_from_reader, member_hidden_from_reader
+        from library.release import (
+            dataset_hidden_from_reader,
+            member_hidden_from_reader,
+            members_hidden_from_caller,
+        )
 
         # Dataset membership: a can_read AccessRight on a Dataset grants read
         # access to every contained item. This is the platform's only
         # container-share extension — collections are author-private.
-        register_read_permission_extension(can_read_via_dataset, candidate_ids=dataset_read_candidate_ids)
+        register_read_permission_extension(
+            can_read_via_dataset, candidate_ids=dataset_read_candidate_ids, batch=read_via_dataset_batch
+        )
 
         # The same rule for a federated peer, which the registry above cannot
         # express: its checkers take a local user, and a peer has none. Both
@@ -43,14 +50,20 @@ class LibraryConfig(AppConfig):
         # gate runs before any grant is read, so every surface that resolves
         # through the permission layer honours it. The dataset itself is hidden
         # from share-token callers so a join link lists no members either.
-        register_read_visibility_gate("recordings.recording", member_hidden_from_reader)
+        # The member gate reads memberships, so it answers for a page through its
+        # batch form; the dataset gate reads a field of the row and needs none.
+        register_read_visibility_gate(
+            "recordings.recording", member_hidden_from_reader, hidden_ids=members_hidden_from_caller
+        )
         register_read_visibility_gate("library.dataset", dataset_hidden_from_reader)
         # Media files are members a gated dataset accepts too, under the same
         # rule keyed on the media file's author.
         from django.apps import apps as django_apps
 
         if django_apps.is_installed("media"):
-            register_read_visibility_gate("media.mediafile", member_hidden_from_reader)
+            register_read_visibility_gate(
+                "media.mediafile", member_hidden_from_reader, hidden_ids=members_hidden_from_caller
+            )
 
         # The pool rules are enforced by the endpoints; a rollback of the audit
         # trail restores rows past them, so each pool-related model refuses the

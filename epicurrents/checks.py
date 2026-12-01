@@ -42,7 +42,7 @@ from django.core.checks import Error, Tags, Warning, register
 
 from epicurrents.assessment import assessment_currency
 from epicurrents.backup_horizon import BackupHorizonUnknown, backup_horizon
-from epicurrents.permissions import read_extensions_without_candidates
+from epicurrents.permissions import read_extensions_without_batch, read_extensions_without_candidates
 from epicurrents.version import InvalidVersion, __version__, compatible_range, satisfies
 
 # Apps that are the platform itself, and so cannot be pinned to it. Everything
@@ -235,4 +235,29 @@ def check_read_extension_candidates(app_configs, **kwargs):
             id="epicurrents.W040",
         )
         for checker in read_extensions_without_candidates()
+    ]
+
+
+@register(Tags.compatibility)
+def check_read_extension_batch_forms(app_configs, **kwargs):
+    """Warn for each read extension registered without a ``batch`` form.
+
+    A listing decides a page of rows through ``get_read_access_results``, which asks an extension once for the page
+    where it registered a batch form and once for each row where it did not. The answers are the same either way, so
+    this is a warning about cost: the extension's queries are paid for every row no direct grant decided, on every
+    listing of every model, since an extension is asked before it can say the object is not its kind.
+    """
+    return [
+        Warning(
+            f"The read extension {checker.__module__}.{getattr(checker, '__qualname__', repr(checker))} is "
+            "registered without a batch form, so a listing asks it once for each row instead of once for the page.",
+            hint=(
+                "Pass batch=(caller, objects) -> mapping of object id to ReadAccessTerms to "
+                "register_read_permission_extension, and assert it against the checker with "
+                "epicurrents.tests.read_parity.assert_batch_read_parity. See epicurrents/README.md, Permission "
+                "extensions."
+            ),
+            id="epicurrents.W041",
+        )
+        for checker in read_extensions_without_batch()
     ]

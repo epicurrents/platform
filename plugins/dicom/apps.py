@@ -46,9 +46,15 @@ class DicomConfig(PluginConfig):
         import plugins.dicom.signals  # noqa: F401
         from activity.audit import register_masked_fields
         from epicurrents.permissions import register_read_permission_extension
-        from plugins.dicom.permissions import attachment_read_candidate_ids, can_read_via_attachment
+        from plugins.dicom.permissions import (
+            attachment_read_candidate_ids,
+            can_read_via_attachment,
+            read_via_attachment_batch,
+        )
 
-        register_read_permission_extension(can_read_via_attachment, candidate_ids=attachment_read_candidate_ids)
+        register_read_permission_extension(
+            can_read_via_attachment, candidate_ids=attachment_read_candidate_ids, batch=read_via_attachment_batch
+        )
 
         # A study stored without the header pass holds the patient details a de-identifying grant exists to
         # withhold, and no pipeline applies to DICOM bytes, so any grant carrying apply_middleware conveys nothing

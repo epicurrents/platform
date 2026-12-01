@@ -10,6 +10,8 @@ attachment's bytes; a type that cannot honour one withholds the object through i
 Each owning app registers its type from ``AppConfig.ready()`` with ``register_attachment_type``. ``attachments_of``
 then lists what a caller may read, deciding every row through ``can_read_object``, so each type's own attachment
 extension (the media app's, the dicom plugin's withholding rule) is what decides and this module knows none of them.
+``attached_read_candidate_ids`` and ``attached_parent_terms`` are the parts those extensions share in their listing
+forms: which attached rows a caller might read, and the terms a batch of them inherits from its parents.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from typing import Any
 
 from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ValidationError
 from django.db.models import Model, QuerySet
 
 #: What the platform did to an attachment's content: nothing.
@@ -161,4 +164,49 @@ def attached_read_candidate_ids(user, attached: QuerySet) -> set[str] | None:
                 attachment_content_type_id=parent_ct_id, attachment_object_id__in=parent_ids
             ).values_list("pk", flat=True)
         }
+    return found
+
+
+def attached_parent_terms(caller, attached: Iterable[Model]) -> dict[str, tuple[Model, Any]]:
+    """Per id of *attached*, the parent it is attached to and the terms *caller* reads that parent on.
+
+    The grouping an attachment type's read extension shares in its ``batch`` form: the parents are loaded with one
+    query per parent type and decided through :func:`epicurrents.permissions.get_read_access_results`, so a parent is
+    read from whatever source grants it, as it is when the per-object form asks ``get_read_access_result`` about
+    ``obj.attachment``. An object with no parent, a parent row that is gone, or a parent the caller does not read is
+    absent, and so is one whose parent id no row of the parent type could have, where the generic foreign key raises. *caller* is the :class:`epicurrents.permissions.ReadCaller` the batch form received. What the parent's
+    terms mean for the attached object is the extension's to decide, with the parent in hand for the rules that read it.
+    """
+    from epicurrents.permissions import get_read_access_results
+
+    by_type: dict[int, dict[str, list[Model]]] = {}
+    for obj in attached:
+        if obj.attachment_content_type_id is None or not obj.attachment_object_id:
+            continue
+        by_type.setdefault(obj.attachment_content_type_id, {}).setdefault(obj.attachment_object_id, []).append(obj)
+
+    found: dict[str, tuple[Model, Any]] = {}
+    for ct_id, by_parent in by_type.items():
+        parent_model = ContentType.objects.get_for_id(ct_id).model_class()
+        if parent_model is None:
+            continue
+        # The generic foreign key reads its target through the base manager and by the primary key's own type.
+        # Two spellings of one key ("7" and "007") name one parent, and both rows inherit from it.
+        spellings: dict[Any, list[str]] = {}
+        for object_id in by_parent:
+            try:
+                spellings.setdefault(parent_model._meta.pk.to_python(object_id), []).append(object_id)
+            except (ValidationError, ValueError, TypeError):
+                continue
+        parents = list(parent_model._base_manager.filter(pk__in=list(spellings)))
+        if not parents:
+            continue
+        terms = get_read_access_results(caller.user, parents, share_token=caller.share_token)
+        for parent in parents:
+            parent_terms = terms.get(str(parent.pk))
+            if parent_terms is None:
+                continue
+            for object_id in spellings[parent.pk]:
+                for obj in by_parent[object_id]:
+                    found[str(obj.pk)] = (parent, parent_terms)
     return found

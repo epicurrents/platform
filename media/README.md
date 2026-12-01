@@ -211,6 +211,7 @@ machinery as `Recording`:
 - `can_read_object` / `can_write_object` / `can_annotate_object` all work
   unchanged — the extensions look up GenericFK memberships, so they pick
   up `MediaFile` automatically.
+- Media attached to a parent is read by whoever reads the parent, through `can_read_via_attachment` in [permissions.py](permissions.py), registered from [apps.py](apps.py) with its listing answer `attachment_read_candidate_ids` and its batch form `read_via_attachment_batch` ([epicurrents/README.md → Permission extensions](../epicurrents/README.md#permission-extensions)). The batch form decides a page of media through their parents and has to grant what the extension grants each file; [tests/test_batch_read_parity.py](tests/test_batch_read_parity.py) holds the two together.
 
 ## De-identification
 

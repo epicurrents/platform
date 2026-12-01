@@ -34,7 +34,9 @@ by one as they arrive. Four rules follow, all enforced here and registered from
   the member's own author and superusers (who never reach a gate). Everyone else, a direct
   grantee included, is denied before any grant is read, through the read-visibility gate
   :func:`member_hidden_from_reader` registered for ``recordings.recording`` and
-  ``media.mediafile``.
+  ``media.mediafile``. :func:`hidden_member_ids` is the same decision for many members at once,
+  and :func:`members_hidden_from_caller` registers it as the gate's batch form; a listing decides
+  its page through it, so it has to hide what the gate hides (``library/tests/test_batch_read_parity.py``).
 - **No member resolves for a request carrying a share token**, released or not, whoever holds
   the token. A forwardable link fails the onward-transfer test the gate exists for, and the
   accountability argument needs an individual account. The dataset itself is hidden from
@@ -382,6 +384,19 @@ def hidden_member_ids(user: Any, content_type: ContentType, object_ids, share_to
         for object_id, dataset_id in unreleased
         if dataset_id not in managed and authors.get(object_id) != user.pk
     }
+
+
+def members_hidden_from_caller(caller: Any, objects) -> set[str]:
+    """The gate's batch form for ``get_read_access_results``: ids of *objects*, of one model, hidden from *caller*.
+
+    :func:`hidden_member_ids` asked in the resolver's terms, a :class:`epicurrents.permissions.ReadCaller` and loaded
+    objects, and registered beside :func:`member_hidden_from_reader` for each model that gate is registered for.
+    """
+    objects = list(objects)
+    if not objects:
+        return set()
+    content_type = ContentType.objects.get_for_model(objects[0], for_concrete_model=False)
+    return hidden_member_ids(caller.user, content_type, [obj.pk for obj in objects], caller.share_token)
 
 
 def pooled_ids(content_type: ContentType, object_ids) -> set[str]:

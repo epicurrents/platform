@@ -7,6 +7,8 @@ extension of the same name. A ``DicomStudy`` attached to a parent object
 anyone who can read that parent — from any source: a direct ``AccessRight``
 on the parent, dataset share inheritance, or a share token — except where the
 parent is read under de-identifying terms and the study is stored as uploaded.
+``read_via_attachment_batch`` is the same rule for a page of studies and has to
+grant what the extension grants each one.
 """
 
 from epicurrents.permissions import ReadAccessTerms
@@ -56,6 +58,36 @@ def can_read_via_attachment(user, obj, share_token: str | None = None):
     if terms.apply_middleware and obj.deidentification_version is None:
         return ReadAccessTerms(granted=False)
     return ReadAccessTerms(granted=True)
+
+
+def read_via_attachment_batch(caller, objects) -> dict[str, ReadAccessTerms]:
+    """The batch form of :func:`can_read_via_attachment`: default terms per id of the studies *caller* reads so.
+
+    Registered beside the extension for ``get_read_access_results``, and held to it by
+    ``plugins/dicom/tests/test_batch_read_parity.py``. The parents of the batch are loaded and decided together
+    through :func:`epicurrents.attachments.attached_parent_terms`; the trashed-study, FAILED-parent and
+    stored-as-uploaded rules are then applied as the per-object form applies them.
+    """
+    from epicurrents.attachments import attached_parent_terms
+    from plugins.dicom.models import DicomStudy
+    from recordings.models import Recording
+
+    studies = [obj for obj in objects if isinstance(obj, DicomStudy) and obj.deleted_at is None]
+    if not studies:
+        return {}
+    by_key = {str(study.pk): study for study in studies}
+    user = caller.user
+    is_superuser = bool(user and getattr(user, "is_superuser", False))
+    found = {}
+    for key, (parent, terms) in attached_parent_terms(caller, studies).items():
+        # A FAILED parent conveys nothing to anyone but its author and superusers, whatever grant is still held on it.
+        failed = isinstance(parent, Recording) and parent.status == Recording.Status.FAILED
+        if failed and not (is_superuser or (caller.user_id is not None and parent.author_id == caller.user_id)):
+            continue
+        if terms.apply_middleware and by_key[key].deidentification_version is None:
+            continue
+        found[key] = ReadAccessTerms(granted=True)
+    return found
 
 
 def attachment_read_candidate_ids(user, content_type):

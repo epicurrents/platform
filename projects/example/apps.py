@@ -46,10 +46,21 @@ class ExampleConfig(AppConfig):
         # It is only consulted when no direct AccessRight row matches. Pass
         # candidate_ids, (user, content_type) -> set of ids or None, so listings
         # can narrow their rows; without it they check every object one by one.
+        # Pass batch, (caller, objects) -> {object id: ReadAccessTerms}, so a
+        # listing asks the rule once for a page instead of once for each row, and
+        # hold it to the callable with assert_batch_read_parity from
+        # epicurrents/tests/read_parity.py. manage.py check names a registration
+        # missing either (epicurrents.W040, epicurrents.W041).
         #
         # from epicurrents.permissions import register_read_permission_extension
-        # from projects.example.permissions import can_read_via_project_rule, project_rule_candidate_ids
-        # register_read_permission_extension(can_read_via_project_rule, candidate_ids=project_rule_candidate_ids)
+        # from projects.example.permissions import (
+        #     can_read_via_project_rule,
+        #     project_rule_batch,
+        #     project_rule_candidate_ids,
+        # )
+        # register_read_permission_extension(
+        #     can_read_via_project_rule, candidate_ids=project_rule_candidate_ids, batch=project_rule_batch
+        # )
 
         # ── GDPR audit-payload handling ────────────────────────────────────────
         # Every project model is audited automatically, so fields that carry
