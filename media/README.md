@@ -159,7 +159,7 @@ Mounted at `/media/api/v1/`.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `POST` | `/upload` | Authenticated | Upload a media file. Validates extension against `MEDIA_ALLOWED_UPLOAD_EXTENSIONS`; optional `attached_to_type` + `attached_to_id` attach to a parent object atomically; optional `time_offset` sets the timeline position. Returns `warnings` for a `display_name` that looks like an identifier |
-| `GET` | `/` | Authenticated | List media files visible to the caller. Optional filters: `media_type`, `attached_to_type` + `attached_to_id` |
+| `GET` | `/` | Authenticated | List media files visible to the caller: their own, those granted directly or to their groups, those in a dataset shared with them, and those attached to a parent they can read. Optional filters: `media_type`, `attached_to_type` + `attached_to_id` |
 | `GET` | `/{content_hash}` | Authenticated | Detail. `original_name` is null for non-author / non-superuser callers (PHI policy mirrors `Recording`) |
 | `GET` | `/{content_hash}/file` | Authenticated | Stream the file bytes with HTTP Range support. Video, audio and raster images are served inline so the browser can render and seek them; other types download as an attachment. `410` when the extension is no longer in the live allowlist; `404` for missing on disk. See [Serving and Range requests](#serving-and-range-requests) |
 | `PATCH` | `/{content_hash}` | Author / superuser | Update `display_name`, `media_type`, `attached_to`, or `time_offset`. Pass `attached_to: {"type": "", "id": ""}` to detach; `time_offset: null` to clear the timeline position. Returns `warnings` for a new `display_name` that looks like an identifier; the activity row's metadata names the fields changed, never the new label |

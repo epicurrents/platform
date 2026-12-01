@@ -55,13 +55,40 @@ def can_read_via_attachment(user, obj, share_token: str | None = None):
 
 
 def attachment_read_candidate_ids(user, content_type):
-    """The listing's batch answer for :func:`can_read_via_attachment`: nothing of another model, no answer for its own.
+    """The listing's batch answer for :func:`can_read_via_attachment`: media attached to a parent the user might read.
 
-    The extension grants only a ``MediaFile``, so a listing of any other model can leave it out; one of its own falls
-    back to checking each row.
+    Nothing of another model, since the extension grants only a ``MediaFile``. For media, the parents are each parent
+    type's own candidates (:func:`epicurrents.permissions.get_read_candidate_ids`) plus the parents the user authored,
+    one query per parent type; ``None`` when a parent type cannot answer, or is itself media, which would recurse.
     """
+    from django.contrib.contenttypes.models import ContentType
+
+    from epicurrents.permissions import get_read_candidate_ids
     from media.models import MediaFile
 
-    if content_type.model_class() is MediaFile:
-        return None
-    return set()
+    if content_type.model_class() is not MediaFile:
+        return set()
+    media_ct = ContentType.objects.get_for_model(MediaFile, for_concrete_model=False)
+    parent_ct_ids = (
+        MediaFile.objects.filter(deleted_at__isnull=True, attachment_content_type__isnull=False)
+        .values_list("attachment_content_type_id", flat=True)
+        .distinct()
+    )
+    found: set[str] = set()
+    for parent_ct_id in parent_ct_ids:
+        parent_ct = ContentType.objects.get_for_id(parent_ct_id)
+        parent_model = parent_ct.model_class()
+        if parent_ct.pk == media_ct.pk or parent_model is None:
+            return None
+        parent_ids = get_read_candidate_ids(user, parent_ct)
+        if parent_ids is None:
+            return None
+        if any(field.name == "author" for field in parent_model._meta.get_fields()):
+            parent_ids |= {str(pk) for pk in parent_model.objects.filter(author=user).values_list("pk", flat=True)}
+        found |= {
+            str(pk)
+            for pk in MediaFile.objects.filter(
+                attachment_content_type_id=parent_ct_id, attachment_object_id__in=parent_ids
+            ).values_list("pk", flat=True)
+        }
+    return found

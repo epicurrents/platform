@@ -1694,6 +1694,24 @@ def create_dataset(request, payload: DatasetIn):
     }
 
 
+def _readable_dataset_candidates(user, qs):
+    """Narrow *qs* to the datasets *user* authored or might read through a grant, for the per-object check to decide.
+
+    The check costs several queries a dataset, so a listing that ran it on every dataset in the deployment would grow
+    with the deployment rather than with what the caller holds. *qs* is returned unchanged when an extension cannot
+    name its candidates.
+    """
+    from django.db.models import Q
+
+    from epicurrents.permissions import get_read_candidate_ids
+
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    candidate_ids = get_read_candidate_ids(user, dataset_ct)
+    if candidate_ids is None:
+        return qs
+    return qs.filter(Q(author=user) | Q(pk__in=[int(i) for i in candidate_ids if i.isdigit()]))
+
+
 @api.get("/datasets/", response=list[CollectionOut])
 def list_datasets(
     request,
@@ -1719,9 +1737,9 @@ def list_datasets(
     else:
         visible = []
         skipped = 0
-        for dataset in (
-            Dataset.objects.filter(deleted_at__isnull=True).select_related("meta").order_by("name", "pk").iterator()
-        ):
+        for dataset in _readable_dataset_candidates(
+            user, Dataset.objects.filter(deleted_at__isnull=True).select_related("meta").order_by("name", "pk")
+        ).iterator():
             if dataset.author_id == user.pk or can_read_object(user=user, obj=dataset):
                 if skipped < offset:
                     skipped += 1
@@ -1783,6 +1801,8 @@ def list_catalogue(request, limit: int = Query(50, ge=1, le=200), offset: int = 
         .select_related("meta")
         .order_by("name", "pk")
     )
+    if not superuser:
+        candidates = _readable_dataset_candidates(user, candidates)
     entries = []
     skipped = 0
     for dataset in candidates.iterator():

@@ -66,6 +66,7 @@ from epicurrents.permissions import (
     can_read_object,
     ensure_can_write_object,
     get_federated_read_access_result,
+    get_read_candidate_ids,
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from federation.audit import log_federation_access
@@ -661,29 +662,26 @@ def list_media(
         )
         scoped_to_parent = True
 
-    # Narrow to rows the caller could plausibly see (author, or via a direct or
-    # group AccessRight row) before the per-row ``can_read_object`` check, which
-    # is N+1. Skip this pre-filter when scoped to a single parent's attachments:
-    # that set is already small and is typically readable purely via attachment
-    # inheritance (no direct media AccessRight), so the pre-filter would wrongly
-    # drop it — the per-row gate (which consults the attachment extension) is the
-    # sole authority there.
+    # Narrow to what the caller authored or might read through any grant, a dataset or an attached parent included,
+    # before the per-row check, which costs several queries a row. A listing scoped to one parent is already small.
     if not scoped_to_parent:
         media_ct = ContentType.objects.get_for_model(MediaFile, for_concrete_model=False)
-        # Materialise the object_id list into a Python set rather than leaving it
-        # a subquery: object_id is a CharField, and Postgres rejects bigint pk IN
-        # (varchar subquery) with "operator does not exist: bigint = character
-        # varying". As a set of literals Django coerces each value to the pk type.
-        visible_via_access = set(
-            AccessRight.objects.filter(
-                Q(access_target=user) | Q(access_target_group__in=user.groups.all()),
-                content_type=media_ct,
-                can_read=True,
-            ).values_list("object_id", flat=True)
-        )
-        qs = qs.filter(Q(author=user) | Q(pk__in=visible_via_access))
+        candidate_ids = get_read_candidate_ids(user, media_ct)
+        if candidate_ids is not None:
+            qs = qs.filter(Q(author=user) | Q(pk__in=[int(i) for i in candidate_ids if i.isdigit()]))
 
-    rows = list(qs[offset : offset + limit])
+    # The page is cut from readable rows, so a row the check drops does not shorten it.
+    rows = []
+    skipped = 0
+    for media in qs.iterator():
+        if not can_read_object(user=user, obj=media):
+            continue
+        if skipped < offset:
+            skipped += 1
+            continue
+        rows.append(media)
+        if len(rows) >= limit:
+            break
     filters = {
         k: v
         for k, v in {
@@ -694,7 +692,7 @@ def list_media(
         if v
     }
     log_activity(verb="media.list", metadata=filters or None)
-    return [_serialise(m, user) for m in rows if can_read_object(user=user, obj=m)]
+    return [_serialise(m, user) for m in rows]
 
 
 @api.get("/{content_hash}", response=MediaFileDetailOut)
