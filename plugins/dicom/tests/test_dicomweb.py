@@ -112,6 +112,55 @@ class TestStudySearch:
         assert client.get(f"{ROOT}/studies/{UID}/series/{UID}.1/metadata").status_code == status
         assert client.get(f"{STUDIES_URL}{study.content_hash}/").status_code == status
 
+    @pytest.mark.parametrize(
+        ("version", "group_deidentifies", "own_row", "listed"),
+        [
+            (1, False, None, True),
+            (1, True, None, True),
+            (None, False, None, True),
+            (None, True, None, False),
+            # The caller's own row decides over a group's, in either direction.
+            (None, True, False, True),
+            (None, False, True, False),
+        ],
+    )
+    def test_a_group_grant_lists_a_study_as_the_per_object_check_reads_it(
+        self, auth_client, make_study, make_user, version, group_deidentifies, own_row, listed
+    ):
+        from django.contrib.auth.models import Group
+
+        from epicurrents.permissions import can_read_object
+        from plugins.dicom.tests.conftest import STUDIES_URL
+
+        client, user = auth_client
+        other = make_user()
+        group = Group.objects.create(name="study-readers")
+        user.groups.add(group)
+        study = make_study(other, study_uid=UID, deidentification_version=version)
+        row = {
+            "content_type": ContentType.objects.get_for_model(study, for_concrete_model=False),
+            "object_id": str(study.pk),
+            "access_giver": other,
+            "can_read": True,
+        }
+        AccessRight.objects.create(**row, access_target_group=group, apply_middleware=group_deidentifies)
+        if own_row is not None:
+            AccessRight.objects.create(**row, access_target=user, apply_middleware=own_row)
+        assert can_read_object(user, study) is listed
+        assert bool(_get(client, "/studies")[1]) is listed
+        assert [s["hash"] for s in client.get(STUDIES_URL).json()] == ([study.content_hash] if listed else [])
+        assert client.get(f"{ROOT}/studies/{UID}/series").status_code == (200 if listed else 404)
+
+    def test_an_expired_grant_lists_nothing(self, auth_client, make_study, make_user):
+        from datetime import timedelta
+
+        client, user = auth_client
+        other = make_user()
+        study = make_study(other)
+        _grant_read(study, other, user)
+        AccessRight.objects.filter(object_id=str(study.pk)).update(expires_at=timezone.now() - timedelta(days=1))
+        assert _get(client, "/studies")[1] == []
+
     def test_the_author_lists_a_raw_study_whatever_rows_exist(self, auth_client, make_study):
         client, user = auth_client
         study = make_study(user, deidentification_version=None)
@@ -263,6 +312,34 @@ class TestResolution:
         _grant_read(_copy(make_study, third, "granted"), third, user)
         _, body = _get(client, f"/studies/{UID}/series")
         assert [_value(s, SERIES_UID) for s in body] == [_series_uid("granted")]
+
+    def test_a_superuser_opens_the_copy_the_search_lists(self, superuser_client, make_study, make_user):
+        client, superuser = superuser_client
+        first, second = make_user(), make_user()
+        _copy(make_study, first, "theirs")
+        _grant_read(_copy(make_study, second, "granted"), second, superuser)
+        _, body = _get(client, f"/studies/{UID}/series")
+        assert [_value(s, SERIES_UID) for s in body] == [_series_uid("theirs")]
+
+    def test_a_row_under_another_spelling_of_the_key_lists_no_attached_study(self, auth_client, make_study, make_user):
+        client, user = auth_client
+        other = make_user()
+        study = _copy(make_study, other, "inherited")
+        recording = baker.make(Recording, author=other, status=Recording.Status.READY, content_hash="R" * 64)
+        _grant_read(recording, other, user)
+        DicomStudy.objects.filter(pk=study.pk).update(
+            attachment_content_type=ContentType.objects.get_for_model(Recording),
+            attachment_object_id=str(recording.pk),
+        )
+        AccessRight.objects.create(
+            content_type=ContentType.objects.get_for_model(study, for_concrete_model=False),
+            object_id=f"0{study.pk}",
+            access_giver=other,
+            access_target=user,
+            can_read=True,
+        )
+        assert _get(client, "/studies")[1] == []
+        assert client.get(f"{ROOT}/studies/{UID}/series").status_code == 200
 
     def test_attachment_inherited_copy_is_reachable_but_not_listed(self, auth_client, make_study, make_user):
         client, user = auth_client

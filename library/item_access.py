@@ -85,9 +85,10 @@ def narrow_to_read_candidates(user, qs):
 def readable_item_refs(user, refs) -> set[tuple[int, str]]:
     """The pairs among *refs*, each a content type id and an object id, whose object *user* reads.
 
-    The batch form of :func:`user_can_read_item` and held to it by ``TestItemRefs`` in ``library/tests/test_batch_read_parity.py``: the objects
-    of each type are loaded together and decided through :func:`epicurrents.listings.readable_keys`, a chunk at a
-    time, so a page of rows costs a fixed number of queries for each type on it. A type with no model, an object that
+    The batch form of :func:`user_can_read_item` and held to it by ``TestItemRefs`` in
+    ``library/tests/test_batch_read_parity.py``: the objects of each type are loaded together and decided through
+    :func:`epicurrents.listings.readable_keys`, a chunk at a time, so a page of rows costs a fixed number of queries
+    for each type on it. A type with no model, an object that
     is missing or soft-deleted, and an object id no row of the type could have are unreadable.
     """
     from itertools import batched

@@ -60,6 +60,30 @@ def _grant(obj, giver, **target):
 
 @pytest.mark.django_db
 class TestAttachmentsListing:
+    def test_the_count_does_not_grow_with_the_attachments(self, client, user, make_user):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        reader = make_user()
+        rec = _recording(user)
+        _grant(rec, user, access_target=reader)
+        client.force_login(reader)
+
+        def count():
+            with CaptureQueriesContext(connection) as ctx:
+                items = client.get(URL, {"recordings": "a" * 32}).json()
+            return len(ctx.captured_queries), len(items)
+
+        letters = iter("BCDEFGHIJKLMNOPQRSTUVWXYZ")
+        for _ in range(2):
+            _media(user, rec, letter=next(letters))
+        count()  # The first request warms per-process caches, such as content types.
+        before, listed = count()
+        assert listed == 2
+        for _ in range(20):
+            _media(user, rec, letter=next(letters))
+        assert count() == (before, 22)
+
     def test_author_reads_the_attachments_of_their_recording(self, client, user):
         rec = _recording(user)
         _media(user, rec)

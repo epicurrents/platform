@@ -18,11 +18,12 @@ from django.utils import timezone
 from model_bakery import baker
 
 from epicurrents import permissions
-from epicurrents.permissions import ReadAccessTerms, get_read_access_results
+from epicurrents.permissions import ReadAccessTerms, can_read_object, get_read_access_results
 from epicurrents.system_user import get_system_user
 from epicurrents.tests.read_parity import assert_batch_read_parity
+from library.browse import readable_ids
 from library.item_access import readable_item_refs, user_can_read_item
-from library.models import Dataset
+from library.models import Dataset, DatasetItem
 from library.permissions import can_read_via_dataset, read_via_dataset_batch
 from library.release import (
     is_dataset_manager,
@@ -379,3 +380,61 @@ class TestManagedDatasets:
         with CaptureQueriesContext(connection) as ctx:
             managed_dataset_ids(reader, world["datasets"])
         assert len(ctx.captured_queries) == 1
+
+
+class TestBrowserMembers:
+    """``readable_ids`` against ``can_read_object``, for the members a dataset's browser is handed.
+
+    The browser decides a whole membership at once: by the dataset's own grant where that conveys the read, in one
+    query, and through the batch resolver otherwise. Its rows are the live members no gate hides, so the cases take
+    each dataset's recordings, set aside the ones a gate hides from the caller, and ask both.
+    """
+
+    @pytest.mark.parametrize("token", [None, OPEN_TOKEN, GATED_TOKEN], ids=["no-token", "open-set-token", "gated"])
+    @pytest.mark.parametrize("caller", CALLERS)
+    def test_matches_the_per_object_check(self, world, caller, token):
+        user = world["callers"][caller]
+        user_pk = getattr(user, "pk", None)
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        superuser = bool(getattr(user, "is_superuser", False))
+        decided = 0
+        for dataset in world["datasets"]:
+            keys = DatasetItem.objects.filter(dataset=dataset, content_type=recording_ct).values_list("object_id")
+            members = [
+                recording
+                for recording in Recording.objects.filter(pk__in=[int(key) for (key,) in keys])
+                if not permissions._hidden_by_visibility_gate(user=user, obj=recording, share_token=token)
+            ]
+            expected = {
+                recording.pk
+                for recording in members
+                if superuser
+                or (user_pk is not None and recording.author_id == user_pk)
+                or can_read_object(user=user, obj=recording, share_token=token)
+            }
+            rows = [(recording.pk, recording.author_id) for recording in members]
+            assert readable_ids(rows, dataset=dataset, user=user, share_token=token) == expected, dataset.name
+            decided += len(rows)
+        assert decided
+
+    def test_the_count_does_not_grow_with_the_members_read_one_by_one(self, world):
+        """A caller the dataset conveys nothing to reads its members by their own rows, in chunks."""
+        direct, owner = world["callers"]["direct"], world["callers"]["owner"]
+        dataset = Dataset.objects.create(author=owner, name="parity-browsed")
+
+        def member():
+            recording = _recording(owner)
+            _add(dataset, recording)
+            _grant(recording, owner, target=direct)
+            return (recording.pk, recording.author_id)
+
+        def count(rows):
+            with CaptureQueriesContext(connection) as ctx:
+                found = readable_ids(rows, dataset=dataset, user=direct)
+            return len(ctx.captured_queries), len(found)
+
+        few = [member() for _ in range(2)]
+        count(few)  # The first call warms per-process caches, such as content types.
+        before, readable = count(few)
+        many = few + [member() for _ in range(30)]
+        assert count(many) == (before, readable + 30)

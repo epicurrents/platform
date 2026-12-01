@@ -29,7 +29,7 @@ from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import Q
 
-from library.item_access import narrow_to_read_candidates, readable_item_refs, user_can_read_item
+from library.item_access import narrow_to_read_candidates, readable_item_refs
 from library.models import Tag, TaggedItem
 
 
@@ -83,8 +83,8 @@ def tags_on_objects(user, content_type: ContentType, object_ids, *, readable=Non
     is in display order: curated tags, then the caller's own, then the rest, each by name.
 
     *readable* is the set of ``object_id`` strings a caller has already decided *user* can read, and replaces the
-    per-item check: a listing that has read-checked its whole membership passes it so the check is not run again
-    per tagged object.
+    check here: a listing that has read-checked its whole membership passes it so no tagged object is decided twice.
+    Without it the tagged objects are decided together through :func:`library.item_access.readable_item_refs`.
     """
     tags_by_object: dict[str, dict[int, Tag]] = {}
     rows = TaggedItem.objects.filter(
@@ -92,16 +92,19 @@ def tags_on_objects(user, content_type: ContentType, object_ids, *, readable=Non
     ).select_related("tag")
     for item in rows:
         tags_by_object.setdefault(item.object_id, {})[item.tag_id] = item.tag
-    superuser = getattr(user, "is_superuser", False)
+    if getattr(user, "is_superuser", False):
+        kept = set(tags_by_object)
+    elif readable is not None:
+        kept = {object_id for object_id in tags_by_object if object_id in readable}
+    else:
+        refs = [(content_type.pk, object_id) for object_id in tags_by_object]
+        kept = {object_id for _, object_id in readable_item_refs(user, refs)}
 
     def rank(tag: Tag) -> tuple:
         return (0 if tag.curated else 1 if tag.author_id == user.pk else 2, tag.name.casefold(), tag.pk)
 
     return {
-        object_id: sorted(tags.values(), key=rank)
-        for object_id, tags in tags_by_object.items()
-        if superuser
-        or (object_id in readable if readable is not None else user_can_read_item(user, content_type, object_id))
+        object_id: sorted(tags.values(), key=rank) for object_id, tags in tags_by_object.items() if object_id in kept
     }
 
 

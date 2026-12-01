@@ -8,8 +8,9 @@ attachment's container (the dicom plugin's header pass) that is defence in depth
 attachment's bytes; a type that cannot honour one withholds the object through its own read rule instead.
 
 Each owning app registers its type from ``AppConfig.ready()`` with ``register_attachment_type``. ``attachments_of``
-then lists what a caller may read, deciding every row through ``can_read_object``, so each type's own attachment
-extension (the media app's, the dicom plugin's withholding rule) is what decides and this module knows none of them.
+then lists what a caller may read, deciding the rows of each type together through
+:func:`epicurrents.permissions.get_read_access_results`, so each type's own attachment extension (the media app's, the
+dicom plugin's withholding rule) is what decides and this module knows none of them.
 ``attached_read_candidate_ids`` and ``attached_parent_terms`` are the parts those extensions share in their listing
 forms: which attached rows a caller might read, and the terms a batch of them inherits from its parents.
 """
@@ -80,12 +81,14 @@ def attachments_of(parents: Iterable[tuple[str, Model]], user, share_token: str 
 
     *parents* pairs each parent with the public key it is named by, its hash; the parent's primary key is sequential
     and never leaves this function. The caller is expected to have checked that it may read every parent. Each row is
-    decided by ``can_read_object`` for the caller and *share_token*. A type that serves no share token is decided
-    without the token, since its endpoints take none: it is skipped for a token caller who has no session, and listed
-    to a signed-in caller only where their own access reaches it. Items come in the order of *parents*, and by name within a parent. Each item is
-    a dict with ``parent`` (the parent's public key), ``type``, ``hash``, ``name``, ``platform_pass`` and ``details``.
+    decided as ``can_read_object`` decides it for the caller and *share_token*, the rows of a type a chunk at a time,
+    so the listing costs a fixed number of queries for each type rather than several for each attachment. A type that
+    serves no share token is decided without the token, since its endpoints take none: it is skipped for a token
+    caller who has no session, and listed to a signed-in caller only where their own access reaches it. Items come in
+    the order of *parents*, and by name within a parent. Each item is a dict with ``parent`` (the parent's public
+    key), ``type``, ``hash``, ``name``, ``platform_pass`` and ``details``.
     """
-    from epicurrents.permissions import can_read_object
+    from epicurrents.listings import iter_readable, readable_keys
 
     parents = list(parents)
     if not parents:
@@ -107,13 +110,16 @@ def attachments_of(parents: Iterable[tuple[str, Model]], user, share_token: str 
             continue
         type_token = share_token if attachment_type.serves_share_tokens else None
         model = apps.get_model(attachment_type.model_label)
+
+        def readable(chunk: list, token=type_token) -> set:
+            # Authorship grants nothing here, as it grants nothing in can_read_object.
+            return readable_keys(user, chunk, authored=False, share_token=token)
+
         for ct_id, pks in by_type.items():
             rows = attachment_type.live(
                 model.objects.filter(attachment_content_type_id=ct_id, attachment_object_id__in=pks)
             )
-            for obj in rows:
-                if not can_read_object(user=user, obj=obj, share_token=type_token):
-                    continue
+            for obj in iter_readable(rows, readable):
                 described = attachment_type.describe(obj)
                 ref = (ct_id, obj.attachment_object_id)
                 item = {
@@ -181,8 +187,9 @@ def attached_parent_terms(caller, attached: Iterable[Model]) -> dict[str, tuple[
     query per parent type and decided through :func:`epicurrents.permissions.get_read_access_results`, so a parent is
     read from whatever source grants it, as it is when the per-object form asks ``get_read_access_result`` about
     ``obj.attachment``. An object with no parent, a parent row that is gone, or a parent the caller does not read is
-    absent, and so is one whose parent id no row of the parent type could have, where the generic foreign key raises. *caller* is the :class:`epicurrents.permissions.ReadCaller` the batch form received. What the parent's
-    terms mean for the attached object is the extension's to decide, with the parent in hand for the rules that read it.
+    absent, and so is one whose parent id no row of the parent type could have, where the generic foreign key raises.
+    *caller* is the :class:`epicurrents.permissions.ReadCaller` the batch form received. What the parent's terms mean
+    for the attached object is the extension's to decide, with the parent in hand for the rules that read it.
     """
     from epicurrents.permissions import get_read_access_results
 
