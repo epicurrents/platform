@@ -74,10 +74,14 @@ class TestStudyCandidates:
         assert str(study.pk) in get_read_candidate_ids(reader, _ct(DicomStudy))
         assert can_read_object(reader, study) is False
 
-    def test_a_study_attached_to_another_attachment_falls_back_to_the_full_check(self, make_user, make_study, user):
+    def test_a_study_on_another_attachment_stays_a_candidate_and_the_rest_is_narrowed(
+        self, make_user, make_study, user
+    ):
         reader = make_user()
-        _attach(make_study(user), make_study(user))
-        assert get_read_candidate_ids(reader, _ct(DicomStudy)) is None
+        nested = _attach(make_study(user), make_study(user))
+        _attach(make_study(user), _recording(user))
+        make_study(user)
+        assert get_read_candidate_ids(reader, _ct(DicomStudy)) == {str(nested.pk)}
 
 
 @pytest.mark.django_db

@@ -133,3 +133,57 @@ class TestNarrowedMediaListing:
             _media(user)
             _media(user, attach_to=_recording(user))
         assert count() == before
+
+    def test_query_count_does_not_grow_with_readable_media(self, client, user, make_user):
+        reader = make_user()
+        parent = _recording(user)
+        _right(parent, user, access_target=reader)
+
+        def add(count):
+            for _ in range(count):
+                _right(_media(user), user, access_target=reader)
+                _media(user, attach_to=parent)
+
+        def count(expected):
+            with CaptureQueriesContext(connection) as ctx:
+                assert len(_listed(client, limit=200)) == expected
+            return len(ctx.captured_queries)
+
+        add(2)
+        client.force_login(reader)
+        count(4)  # The first request warms per-process caches, such as content types.
+        before = count(4)
+        add(20)
+        assert count(44) == before
+
+    def test_media_on_another_attachment_stays_a_candidate_and_the_rest_is_narrowed(self, user, make_user):
+        from epicurrents.permissions import get_read_candidate_ids
+
+        reader = make_user()
+        granted = _media(user)
+        _right(granted, user, access_target=reader)
+        nested = _media(user, attach_to=_media(user))
+        _media(user, attach_to=_recording(user))
+        _media(user)
+        media_ct = ContentType.objects.get_for_model(MediaFile, for_concrete_model=False)
+        assert get_read_candidate_ids(reader, media_ct) == {str(granted.pk), str(nested.pk)}
+
+    def test_authorship_alone_lists_nothing_as_it_grants_nothing_per_object(self, client, user):
+        from epicurrents.permissions import can_read_object
+
+        media = _media(user)
+        AccessRight.objects.all().delete()
+        client.force_login(user)
+        assert can_read_object(user, media) is False
+        assert _listed(client) == []
+
+    def test_a_file_with_a_parent_type_and_no_parent_id_is_listed_as_detached(self, client, user):
+        media = _media(user)
+        MediaFile.objects.filter(pk=media.pk).update(
+            attachment_content_type=ContentType.objects.get_for_model(Recording, for_concrete_model=False),
+            attachment_object_id="",
+        )
+        client.force_login(user)
+        response = client.get(LIST_URL)
+        assert response.status_code == 200
+        assert [row["attached_to"] for row in response.json()] == [None]

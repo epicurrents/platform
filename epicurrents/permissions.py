@@ -256,9 +256,11 @@ def register_read_permission_extension(checker, *, candidate_ids=None, batch=Non
     AccessRight lookup fails.  Idempotent — registering the same
     callable twice has no effect.
 
-    ``candidate_ids(user, content_type) -> set[str] | None`` is the listing's batch answer: the ids of
-    *content_type* the checker could grant this user, a superset being fine, or ``None`` when it cannot say. An
-    extension registered without one makes every listing that asks :func:`get_read_candidate_ids` check each object.
+    ``candidate_ids(user, content_type) -> set[str] | QuerySet | None`` is the listing's batch answer: the ids of
+    *content_type* the checker could grant this user, a superset being fine, or ``None`` when it cannot say. A
+    queryset of the ids as text, one column, is used as a subquery by :func:`read_candidate_filter` and is the form
+    to return when the ids can number in the thousands. An extension registered without one makes every listing that
+    asks :func:`get_read_candidate_ids` check each object.
 
     ``batch(caller, objects) -> Mapping[str, ReadAccessTerms]`` is the checker's batch form for
     :func:`get_read_access_results`: the terms it grants the :class:`ReadCaller` on *objects*, all of one model, keyed
@@ -670,6 +672,40 @@ def get_read_access_results(user: Any, objects, share_token: str | None = None) 
     return results
 
 
+def get_read_candidate_parts(user: Any, content_type: Any) -> list | None:
+    """The parts whose union is :func:`get_read_candidate_ids`, unevaluated, or ``None`` when a listing must check all.
+
+    Each part is a set of id strings or a queryset of them, as its source answered: the direct rows targeting the user
+    or their groups are a queryset, and an extension's ``candidate_ids`` is whichever it returned. A listing filters by
+    them through :func:`read_candidate_filter`, so a queryset part stays a subquery and no id list crosses to Python
+    and back. Empty for a caller who is not signed in.
+    """
+    if getattr(user, "pk", None) is None or not getattr(user, "is_authenticated", False):
+        return []
+    sources = []
+    for checker in _READ_PERMISSION_EXTENSIONS:
+        source = _READ_CANDIDATE_SOURCES.get(checker)
+        if source is None:
+            return None
+        sources.append(source)
+    parts: list = []
+    for source in sources:
+        found = source(user, content_type)
+        if found is None:
+            return None
+        parts.append(found)
+    permission_model = _resolve_read_permission_model()
+    if permission_model is None:
+        return parts
+    parts.append(
+        permission_model.objects.filter(content_type=content_type, can_read=True)
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+        .filter(Q(access_target_id=user.pk) | Q(access_target_group_id__in=user.groups.values("id")))
+        .values_list("object_id", flat=True)
+    )
+    return parts
+
+
 def get_read_candidate_ids(user: Any, content_type: Any) -> set[str] | None:
     """The ids of *content_type* this user might read through a grant, or ``None`` when a listing must check all.
 
@@ -677,36 +713,36 @@ def get_read_candidate_ids(user: Any, content_type: Any) -> set[str] | None:
     which applies the gates and terms refusals this leaves out, so the set may hold more than the user reads but never
     less. It is the direct rows targeting the user or their groups, plus each extension's ``candidate_ids``; an
     extension that has none, or answers ``None``, leaves the listing on a per-object check of every row. Authorship and
-    the superuser fast path are the caller's to add, and a share token is not considered.
+    the superuser fast path are the caller's to add, and a share token is not considered. This form evaluates every
+    part; a listing that only filters by the candidates uses :func:`read_candidate_filter`.
     """
-    if getattr(user, "pk", None) is None or not getattr(user, "is_authenticated", False):
-        return set()
-    sources = []
-    for checker in _READ_PERMISSION_EXTENSIONS:
-        source = _READ_CANDIDATE_SOURCES.get(checker)
-        if source is None:
-            return None
-        sources.append(source)
+    parts = get_read_candidate_parts(user, content_type)
+    if parts is None:
+        return None
     candidates: set[str] = set()
-    for source in sources:
-        found = source(user, content_type)
-        if found is None:
-            return None
-        candidates |= {str(object_id) for object_id in found}
-    permission_model = _resolve_read_permission_model()
-    if permission_model is None:
-        return candidates
-    target_filter = Q(access_target_id=user.pk)
-    group_ids = list(user.groups.values_list("id", flat=True))
-    if group_ids:
-        target_filter |= Q(access_target_group_id__in=group_ids)
-    candidates |= set(
-        permission_model.objects.filter(content_type=content_type, can_read=True)
-        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
-        .filter(target_filter)
-        .values_list("object_id", flat=True)
-    )
+    for part in parts:
+        candidates |= {str(object_id) for object_id in part}
     return candidates
+
+
+def read_candidate_filter(user: Any, content_type: Any, field: str) -> Q | None:
+    """A filter keeping the rows whose text *field* names a read candidate of *content_type*, or ``None`` for all rows.
+
+    The queryset form of :func:`get_read_candidate_ids`, with the same meaning and the same ``None``. *field* holds an
+    object id as text: a generic key's ``object_id``, or an alias casting a model's primary key. The candidates are
+    compared as text because that is how a grant row stores them.
+    """
+    parts = get_read_candidate_parts(user, content_type)
+    if parts is None:
+        return None
+    kept = Q(pk__in=[])
+    for part in parts:
+        if isinstance(part, (set, frozenset, list, tuple)):
+            if not part:
+                continue
+            part = [str(object_id) for object_id in part]
+        kept |= Q(**{f"{field}__in": part})
+    return kept
 
 
 def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAccessTerms:

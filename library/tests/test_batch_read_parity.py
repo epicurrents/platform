@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 from django.contrib.auth.models import AnonymousUser, Group
+from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -20,9 +21,15 @@ from epicurrents import permissions
 from epicurrents.permissions import ReadAccessTerms, get_read_access_results
 from epicurrents.system_user import get_system_user
 from epicurrents.tests.read_parity import assert_batch_read_parity
+from library.item_access import readable_item_refs, user_can_read_item
 from library.models import Dataset
 from library.permissions import can_read_via_dataset, read_via_dataset_batch
-from library.release import member_hidden_from_reader, members_hidden_from_caller
+from library.release import (
+    is_dataset_manager,
+    managed_dataset_ids,
+    member_hidden_from_reader,
+    members_hidden_from_caller,
+)
 from library.tests.test_release import _add, _gated_dataset, _grant, _release
 from media.models import MediaFile
 from recordings.models import Recording
@@ -290,3 +297,85 @@ class TestQueryCount:
         after, found = count(many)
         assert len(found) == 16
         assert after == before
+
+
+SIGNED_IN = [caller for caller in CALLERS if caller not in ("anonymous", "nobody")]
+
+
+class TestItemRefs:
+    """``readable_item_refs`` against ``user_can_read_item``, the same decision for one item."""
+
+    @pytest.mark.parametrize("caller", SIGNED_IN)
+    def test_matches_the_per_item_check(self, world, caller):
+        user = world["callers"][caller]
+        trashed = _recording(world["callers"]["reader"], deleted_at=timezone.now())
+        refs = set()
+        for objects in (world["recordings"].values(), world["media"].values(), world["datasets"], [trashed]):
+            for obj in objects:
+                ct = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+                refs.add((ct.pk, str(obj.pk)))
+                refs.add((ct.pk, f"00{obj.pk}"))
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        refs.add((recording_ct.pk, "999999999"))
+        modelless = ContentType.objects.create(app_label="gone", model="gone")
+        refs.add((modelless.pk, "1"))
+
+        expected = {
+            (ct_id, object_id)
+            for ct_id, object_id in refs
+            if user_can_read_item(user, ContentType.objects.get_for_id(ct_id), object_id)
+        }
+        assert readable_item_refs(user, refs) == expected
+
+    def test_an_id_no_row_could_have_is_unreadable(self, world):
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        refs = {(recording_ct.pk, "not-a-key"), (recording_ct.pk, "")}
+        assert readable_item_refs(world["callers"]["reader"], refs) == set()
+
+    def test_the_count_does_not_grow_with_the_objects_of_a_type(self, world):
+        reader, owner = world["callers"]["reader"], world["callers"]["owner"]
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+
+        def count(recordings):
+            refs = {(recording_ct.pk, str(recording.pk)) for recording in recordings}
+            with CaptureQueriesContext(connection) as ctx:
+                found = readable_item_refs(reader, refs)
+            return len(ctx.captured_queries), len(found)
+
+        few = list(world["recordings"].values())
+        count(few)  # The first call warms per-process caches, such as content types.
+        before, readable = count(few)
+        many = list(few)
+        for _ in range(30):
+            recording = _recording(owner)
+            _grant(recording, owner, target=reader)
+            many.append(recording)
+        assert count(many) == (before, readable + 30)
+
+
+class TestManagedDatasets:
+    """``managed_dataset_ids`` against ``is_dataset_manager``, the same answer for one dataset."""
+
+    @pytest.mark.parametrize("caller", CALLERS)
+    def test_matches_the_per_dataset_answer(self, world, caller):
+        user = world["callers"][caller]
+        datasets = world["datasets"]
+        group = Group.objects.create(name="parity-set-writers")
+        for member in ("reader", "direct"):
+            world["callers"][member].groups.add(group)
+        _grant(datasets[3], world["callers"]["owner"], group=group, can_write=True)
+        _grant(
+            datasets[4],
+            world["callers"]["owner"],
+            target=world["callers"]["direct"],
+            can_write=True,
+            expires_at=timezone.now() - timedelta(days=1),
+        )
+        expected = {dataset.pk for dataset in datasets if is_dataset_manager(user, dataset)}
+        assert managed_dataset_ids(user, datasets) == expected
+
+    def test_one_query_whatever_the_number_of_datasets(self, world):
+        reader = world["callers"]["reader"]
+        with CaptureQueriesContext(connection) as ctx:
+            managed_dataset_ids(reader, world["datasets"])
+        assert len(ctx.captured_queries) == 1

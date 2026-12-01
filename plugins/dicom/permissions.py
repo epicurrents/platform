@@ -95,8 +95,9 @@ def attachment_read_candidate_ids(user, content_type):
 
     Nothing of another model, since the extension grants only a ``DicomStudy``. For studies, the live studies whose
     parent is a candidate of its own type or authored by the user, through
-    :func:`epicurrents.attachments.attached_read_candidate_ids`; ``None`` when a parent type cannot answer. The
-    failed-parent and stored-as-uploaded refusals are left to the per-row check, which a candidate still meets.
+    :func:`epicurrents.attachments.attached_read_candidate_ids`, which keeps every study on a parent type it cannot
+    narrow and answers with a queryset. The failed-parent and stored-as-uploaded refusals are left to the per-row
+    check, which a candidate still meets.
     """
     from epicurrents.attachments import attached_read_candidate_ids
     from plugins.dicom.models import DicomStudy

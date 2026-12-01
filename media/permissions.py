@@ -88,7 +88,8 @@ def attachment_read_candidate_ids(user, content_type):
 
     Nothing of another model, since the extension grants only a ``MediaFile``. For media, the live files whose parent
     is a candidate of its own type or authored by the user, through
-    :func:`epicurrents.attachments.attached_read_candidate_ids`; ``None`` when a parent type cannot answer.
+    :func:`epicurrents.attachments.attached_read_candidate_ids`, which keeps every file on a parent type it cannot
+    narrow and answers with a queryset.
     """
     from epicurrents.attachments import attached_read_candidate_ids
     from media.models import MediaFile

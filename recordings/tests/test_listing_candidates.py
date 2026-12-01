@@ -1,12 +1,12 @@
-"""The recording listing narrows to its candidates before the per-object read check.
+"""The recording listing narrows to its candidates and decides the rows that remain a chunk at a time.
 
-A reader holding a few grants among many recordings must not cost a per-object check of every row, several queries
-each, on a listing the home page polls. These tests pin that the narrowed listing
-returns what the per-object check grants, that its query count does not grow with the recordings the caller cannot
-read, and that an extension with no batch answer still lists what it grants.
+A reader holding a few grants among many recordings must not cost a check of every row on a listing the home page
+polls, and a reader holding many must not cost several queries for each. These tests pin that the listing returns
+what the per-object check grants, page by page, that its query count grows neither with the recordings the caller
+cannot read nor with those they can, and that an extension with no batch answer still lists what it grants.
 """
 
-from datetime import timedelta
+from datetime import date, timedelta
 from uuid import uuid4
 
 import pytest
@@ -17,9 +17,11 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from epicurrents import permissions
+from epicurrents.listings import READ_PAGE_CHUNK
 from epicurrents.models import AccessRight
-from epicurrents.permissions import get_read_candidate_ids, register_read_permission_extension
-from library.models import Dataset, DatasetItem
+from epicurrents.permissions import can_read_object, get_read_candidate_ids, register_read_permission_extension
+from library.models import Dataset, DatasetItem, DatasetRelease
+from recordings.api.v1.ninja import _with_listing_order
 from recordings.models import Recording
 
 LIST_URL = "/recordings/api/v1/"
@@ -77,6 +79,14 @@ class TestNarrowedListing:
             object_id=str(via_dataset.pk),
         )
         _right(dataset, user, access_target=reader)
+        via_group_dataset = _recording(user)
+        group_dataset = Dataset.objects.create(author=user, name="shared with the group")
+        DatasetItem.objects.create(
+            dataset=group_dataset,
+            content_type=ContentType.objects.get_for_model(Recording, for_concrete_model=False),
+            object_id=str(via_group_dataset.pk),
+        )
+        _right(group_dataset, user, access_target_group=group)
         expired = _recording(user)
         _right(expired, user, access_target=reader, expires_at=timezone.now() - timedelta(days=1))
         failed = _recording(user, status=Recording.Status.FAILED)
@@ -84,7 +94,8 @@ class TestNarrowedListing:
         _recording(user)
 
         client.force_login(reader)
-        assert _hashes(client.get(LIST_URL)) == {_hash(r) for r in (own, direct, via_group, via_dataset)}
+        listed = (own, direct, via_group, via_dataset, via_group_dataset)
+        assert _hashes(client.get(LIST_URL)) == {_hash(r) for r in listed}
 
     def test_query_count_does_not_grow_with_unreadable_recordings(self, client, user, make_user):
         reader = make_user()
@@ -102,6 +113,91 @@ class TestNarrowedListing:
         for _ in range(30):
             _recording(user)
         assert count() == before
+
+    def test_query_count_does_not_grow_with_readable_recordings(self, client, user, make_user):
+        reader = make_user()
+        dataset = Dataset.objects.create(author=user, name="shared")
+        _right(dataset, user, access_target=reader)
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+
+        def add(count):
+            for _ in range(count):
+                _right(_recording(user), user, access_target=reader)
+                DatasetItem.objects.create(
+                    dataset=dataset, content_type=recording_ct, object_id=str(_recording(user).pk)
+                )
+
+        def count(expected):
+            with CaptureQueriesContext(connection) as ctx:
+                assert len(_hashes(client.get(LIST_URL, {"limit": 200}))) == expected
+            return len(ctx.captured_queries)
+
+        add(2)
+        client.force_login(reader)
+        count(4)  # The first request warms per-process caches, such as content types.
+        before = count(4)
+        add(30)
+        assert count(64) == before
+
+    def test_query_count_does_not_grow_with_unreleased_members_of_a_set_the_reader_holds(self, client, user, make_user):
+        reader = make_user()
+        dataset = Dataset.objects.create(author=user, name="pool", release_gated=True)
+        _right(dataset, user, access_target=reader)
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        released = _recording(user)
+        item = DatasetItem.objects.create(dataset=dataset, content_type=recording_ct, object_id=str(released.pk))
+        item.release = DatasetRelease.objects.create(dataset=dataset, released_on=date(2026, 10, 1), member_count=1)
+        item.save(update_fields=["release"])
+
+        def add_unreleased(count):
+            for _ in range(count):
+                DatasetItem.objects.create(
+                    dataset=dataset, content_type=recording_ct, object_id=str(_recording(user).pk)
+                )
+
+        add_unreleased(1)
+        client.force_login(reader)
+
+        def count():
+            with CaptureQueriesContext(connection) as ctx:
+                assert _hashes(client.get(LIST_URL)) == {_hash(released)}
+            return len(ctx.captured_queries)
+
+        count()  # The first request warms per-process caches, such as content types.
+        before = count()
+        add_unreleased(30)
+        assert count() == before
+
+    def test_pages_past_one_chunk_are_cut_from_the_rows_the_per_object_check_grants(self, client, user, make_user):
+        reader = make_user()
+        dataset = Dataset.objects.create(author=user, name="pool", release_gated=True)
+        _right(dataset, user, access_target=reader)
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        release = DatasetRelease.objects.create(dataset=dataset, released_on=date(2026, 10, 1), member_count=0)
+        recordings = [_recording(user) for _ in range(READ_PAGE_CHUNK + 40)]
+        DatasetItem.objects.bulk_create(
+            DatasetItem(
+                dataset=dataset,
+                content_type=recording_ct,
+                object_id=str(recording.pk),
+                release=release if index % 3 == 0 else None,
+            )
+            for index, recording in enumerate(recordings)
+        )
+        client.force_login(reader)
+
+        listed = _with_listing_order(Recording.objects.filter(pk__in=[r.pk for r in recordings]))
+        expected = [_hash(r) for r in listed if can_read_object(reader, r)]
+        assert len(expected) == len(recordings[::3])
+
+        def page(offset, limit):
+            response = client.get(LIST_URL, {"offset": offset, "limit": limit})
+            assert response.status_code == 200
+            return [row["hash"] for row in response.json()]
+
+        assert page(0, 200) == expected
+        assert page(60, 15) == expected[60:75]
+        assert page(len(expected) - 2, 10) == expected[-2:]
 
     def test_extension_without_a_batch_answer_falls_back_to_the_full_check(self, client, user, make_user):
         reader = make_user()

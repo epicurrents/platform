@@ -9,8 +9,8 @@ tag endpoints consult before listing, reading or applying a tag:
   vocabulary), the tags they authored, the tags on objects they can read, and
   the ancestors of all of those, so the tree stays browsable from its root.
 
-Reach through a readable object is decided with the same per-item check the
-item listings use, over the distinct objects that carry a tag not already in
+Reach through a readable object is decided as the item listings decide their
+rows, in batches, over the distinct objects that carry a tag not already in
 reach and are among the caller's read candidates, so the walk grows with what
 the caller holds rather than with what has been tagged, which a bulk tagging
 makes as large as a dataset.
@@ -29,7 +29,7 @@ from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import Q
 
-from library.item_access import narrow_to_read_candidates, user_can_read_item
+from library.item_access import narrow_to_read_candidates, readable_item_refs, user_can_read_item
 from library.models import Tag, TaggedItem
 
 
@@ -58,10 +58,8 @@ def visible_tag_ids(user) -> set[int] | None:
     )
     for tag_id, ct_id, object_id in rows:
         by_object.setdefault((ct_id, object_id), set()).add(tag_id)
-    for (ct_id, object_id), tag_ids in by_object.items():
-        ct = ContentType.objects.get_for_id(ct_id)
-        if user_can_read_item(user, ct, object_id):
-            visible |= tag_ids
+    for ref in readable_item_refs(user, by_object):
+        visible |= by_object[ref]
 
     if not visible:
         return visible

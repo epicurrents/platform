@@ -52,7 +52,7 @@ from pathlib import Path
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import prefetch_related_objects
 from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from django.utils import timezone
 from django.utils.http import content_disposition_header
@@ -61,12 +61,12 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.permissions import (
     can_read_object,
     ensure_can_write_object,
     get_federated_read_access_result,
-    get_read_candidate_ids,
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from federation.audit import log_federation_access
@@ -322,12 +322,24 @@ _ATTACHMENT_TARGETS: dict[str, dict] = {
 }
 
 
-def _attachment_payload(media: MediaFile) -> dict | None:
-    """Serialise the attachment back to a ``{type, id}`` pair, or None."""
+def _attachment_type_key(media: MediaFile) -> str | None:
+    """The key in ``_ATTACHMENT_TARGETS`` of the type *media* is attached to, or None when it names no parent."""
     if media.attachment_content_type_id is None or not media.attachment_object_id:
         return None
-    ct = media.attachment_content_type
-    type_key = (ct.model or "").lower()
+    ct = ContentType.objects.get_for_id(media.attachment_content_type_id)
+    return (ct.model or "").lower()
+
+
+def _names_its_parent(media: MediaFile) -> bool:
+    """Whether the serialiser reads *media*'s parent: it is attached to an object of a type the API names."""
+    return _attachment_type_key(media) in _ATTACHMENT_TARGETS
+
+
+def _attachment_payload(media: MediaFile) -> dict | None:
+    """Serialise the attachment back to a ``{type, id}`` pair, or None."""
+    type_key = _attachment_type_key(media)
+    if type_key is None:
+        return None
     spec = _ATTACHMENT_TARGETS.get(type_key)
     if spec is None:
         # Registered ContentType exists but no resolver — treat as detached
@@ -663,25 +675,19 @@ def list_media(
         scoped_to_parent = True
 
     # Narrow to what the caller authored or might read through any grant, a dataset or an attached parent included,
-    # before the per-row check, which costs several queries a row. A listing scoped to one parent is already small.
+    # before the rows are decided. A listing scoped to one parent is already small.
     if not scoped_to_parent:
-        media_ct = ContentType.objects.get_for_model(MediaFile, for_concrete_model=False)
-        candidate_ids = get_read_candidate_ids(user, media_ct)
-        if candidate_ids is not None:
-            qs = qs.filter(Q(author=user) | Q(pk__in=[int(i) for i in candidate_ids if i.isdigit()]))
+        qs = narrow_to_candidates(user, qs)
 
-    # The page is cut from readable rows, so a row the check drops does not shorten it.
-    rows = []
-    skipped = 0
-    for media in qs.iterator():
-        if not can_read_object(user=user, obj=media):
-            continue
-        if skipped < offset:
-            skipped += 1
-            continue
-        rows.append(media)
-        if len(rows) >= limit:
-            break
+    # Decided a chunk at a time, and the page is cut from readable rows, so a row the check drops does not shorten it.
+    # Authorship alone lists nothing here, as it grants nothing in the per-object check: an upload writes its author
+    # a row.
+    rows = read_page(
+        qs.iterator(), lambda chunk: readable_keys(user, chunk, authored=False), offset=offset, limit=limit
+    )
+    # The serialiser names each file's parent, which is otherwise fetched a row at a time. Only the rows it would
+    # fetch one for: a parent of a type it does not name, or a row with no parent id, is serialised as detached.
+    prefetch_related_objects([media for media in rows if _names_its_parent(media)], "attachment")
     filters = {
         k: v
         for k, v in {

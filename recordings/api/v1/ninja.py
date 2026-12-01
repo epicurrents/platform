@@ -87,6 +87,7 @@ from epicurrents.api.schemas import AccessRightOut, AssessmentIn, access_right_o
 from epicurrents.assessment import assessment_visible, ensure_can_assess
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.granting import held_grant_ids
+from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
 from epicurrents.permissions import (
@@ -97,7 +98,6 @@ from epicurrents.permissions import (
     get_federated_read_access_result,
     get_federated_visible_ids,
     get_read_access_result,
-    get_read_candidate_ids,
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from federation.audit import log_federation_access
@@ -1987,28 +1987,17 @@ def list_recordings(
         # Trash is personal: only show the caller's own deleted recordings.
         visible = list(queryset.filter(author=user)[offset : offset + limit])
     else:
-        # Narrow to what the caller authored or might read through a grant before the per-object check, which costs
-        # several queries a row and would otherwise run on every recording in the deployment. The check still decides
-        # each candidate, so the gates it applies are unaffected.
-        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
-        candidate_ids = get_read_candidate_ids(user, recording_ct)
-        if candidate_ids is not None:
-            queryset = queryset.filter(Q(author=user) | Q(pk__in=[int(i) for i in candidate_ids if i.isdigit()]))
-        visible = []
-        skipped_visible = 0
-        for recording in queryset.iterator():
-            is_author = recording.author_id == user.pk
-            # FAILED uploads are hidden from grantees so processing-failure
-            # surface area does not leak to anyone but the author and superusers.
-            if not is_author and recording.status == Recording.Status.FAILED:
-                continue
-            if is_author or can_read_object(user=user, obj=recording):
-                if skipped_visible < offset:
-                    skipped_visible += 1
-                    continue
-                visible.append(recording)
-            if len(visible) >= limit:
-                break
+        # Narrow to what the caller authored or might read through a grant, so the walk grows with what they hold and
+        # not with the deployment, then decide the rows a chunk at a time and cut the page from those that passed.
+        # The resolver decides each candidate as the per-object check does, so the gates it applies are unaffected.
+        def readable(chunk):
+            # FAILED uploads are hidden from grantees so processing-failure surface area does not leak to anyone but
+            # the author and superusers. The read-visibility gate denies them as well; this is the endpoint's own layer.
+            return readable_keys(
+                user, [r for r in chunk if r.author_id == user.pk or r.status != Recording.Status.FAILED]
+            )
+
+        visible = read_page(narrow_to_candidates(user, queryset).iterator(), readable, offset=offset, limit=limit)
 
     prefetch_related_objects(visible, "events", "interruptions", "labels")
 

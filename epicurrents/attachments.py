@@ -129,16 +129,21 @@ def attachments_of(parents: Iterable[tuple[str, Model]], user, share_token: str 
     return [item for _, _, item in items]
 
 
-def attached_read_candidate_ids(user, attached: QuerySet) -> set[str] | None:
+def attached_read_candidate_ids(user, attached: QuerySet) -> QuerySet:
     """The ids among *attached*, an attachment model's listable rows, whose parent *user* might read.
 
     The batch answer an attachment type's read extension registers as ``candidate_ids``: a row is a candidate when its
-    parent is among the parent type's own read candidates (:func:`epicurrents.permissions.get_read_candidate_ids`) or
-    was authored by *user*, one query per parent type. ``None``, so a listing checks every row, when a parent type
-    has no model, cannot name its candidates, or is itself a registered attachment type, whose candidates would be
-    asked for in turn and could lead back here.
+    parent is among the parent type's own read candidates (:func:`epicurrents.permissions.read_candidate_filter`) or
+    was authored by *user*. Every row of a parent type that cannot be narrowed is a candidate: a type whose candidates
+    are ``None``, and a type that is itself a registered attachment type, whose candidates would be asked for in turn
+    and could lead back here. A parent type with no model has no candidates, since no row of it can be loaded. The
+    answer is a queryset of the ids as text, run only by the listing that filters by it, after one query here for the
+    parent types in use.
     """
-    from epicurrents.permissions import get_read_candidate_ids
+    from django.db.models import CharField, Q
+    from django.db.models.functions import Cast
+
+    from epicurrents.permissions import read_candidate_filter
 
     attachment_labels = {t.model_label.lower() for t in registered_attachment_types()}
     attachment_labels.add(attached.model._meta.label_lower)
@@ -148,23 +153,25 @@ def attached_read_candidate_ids(user, attached: QuerySet) -> set[str] | None:
         .values_list("attachment_content_type_id", flat=True)
         .distinct()
     )
-    found: set[str] = set()
+    kept = Q(pk__in=[])
     for parent_ct_id in parent_ct_ids:
-        parent_model = ContentType.objects.get_for_id(parent_ct_id).model_class()
-        if parent_model is None or parent_model._meta.label_lower in attachment_labels:
-            return None
-        parent_ids = get_read_candidate_ids(user, ContentType.objects.get_for_id(parent_ct_id))
-        if parent_ids is None:
-            return None
+        parent_ct = ContentType.objects.get_for_id(parent_ct_id)
+        parent_model = parent_ct.model_class()
+        if parent_model is None:
+            continue
+        of_type = Q(attachment_content_type_id=parent_ct_id)
+        if parent_model._meta.label_lower in attachment_labels:
+            kept |= of_type
+            continue
+        parents = read_candidate_filter(user, parent_ct, "attachment_object_id")
+        if parents is None:
+            kept |= of_type
+            continue
         if any(field.name == "author" for field in parent_model._meta.get_fields()):
-            parent_ids |= {str(pk) for pk in parent_model.objects.filter(author=user).values_list("pk", flat=True)}
-        found |= {
-            str(pk)
-            for pk in attached.filter(
-                attachment_content_type_id=parent_ct_id, attachment_object_id__in=parent_ids
-            ).values_list("pk", flat=True)
-        }
-    return found
+            authored = parent_model.objects.filter(author=user).annotate(key=Cast("pk", CharField())).values("key")
+            parents |= Q(attachment_object_id__in=authored)
+        kept |= of_type & parents
+    return attached.filter(kept).annotate(key=Cast("pk", CharField())).values_list("key", flat=True)
 
 
 def attached_parent_terms(caller, attached: Iterable[Model]) -> dict[str, tuple[Model, Any]]:

@@ -66,6 +66,19 @@ class TestDatasetListing:
             Dataset.objects.create(author=user, name=f"unshared {index}")
         assert _query_count(client, DATASETS, ["shared"]) == before
 
+    def test_query_count_does_not_grow_with_shared_datasets(self, client, user, make_user):
+        reader = make_user()
+        names = ["shared 00", "shared 01"]
+        for name in names:
+            _grant(Dataset.objects.create(author=user, name=name), user, target=reader)
+        client.force_login(reader)
+        _query_count(client, DATASETS, names)  # The first request warms per-process caches.
+        before = _query_count(client, DATASETS, names)
+        for index in range(2, 22):
+            names.append(f"shared {index:02d}")
+            _grant(Dataset.objects.create(author=user, name=names[-1]), user, target=reader)
+        assert _query_count(client, DATASETS, names) == before
+
 
 class TestCatalogue:
     def test_query_count_does_not_grow_with_unshared_released_datasets(self, client, user, make_user):
@@ -144,6 +157,31 @@ class TestTagItems:
         for index in range(1, 21):
             _tagged(user, tag, index)
         assert (count(), count(offset=50)) == (before, before_late)
+
+    def test_query_count_does_not_grow_with_readable_items(self, client, user, make_user):
+        reader = make_user()
+        tag = Tag.objects.create(author=user, name="normal", curated=True)
+        dataset = Dataset.objects.create(author=user, name="shared")
+        _grant(dataset, user, target=reader)
+
+        def add(start, stop):
+            for index in range(start, stop, 2):
+                _grant(_tagged(user, tag, index), user, target=reader)
+                _member(dataset, _tagged(user, tag, index + 1))
+
+        def count(expected):
+            with CaptureQueriesContext(connection) as ctx:
+                response = client.get(_tag_items_url(tag), {"limit": 200})
+                assert response.status_code == 200, response.content
+                assert len(response.json()) == expected
+            return len(ctx.captured_queries)
+
+        add(0, 4)
+        client.force_login(reader)
+        count(4)  # The first request warms per-process caches, such as content types.
+        before = count(4)
+        add(4, 44)
+        assert count(44) == before
 
     def test_extension_without_a_batch_answer_keeps_the_full_check(self, client, user, make_user):
         reader = make_user()

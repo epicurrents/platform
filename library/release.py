@@ -147,6 +147,33 @@ def is_dataset_manager(user: Any, dataset: Dataset) -> bool:
     )
 
 
+def managed_dataset_ids(user: Any, datasets) -> set[int]:
+    """The batch form of :func:`is_dataset_manager`: the primary keys of *datasets* this user manages.
+
+    One query for the write grants on all of them, where asking dataset by dataset costs two each. The gate's batch
+    form decides a page by it, so it has to answer as :func:`is_dataset_manager` answers each dataset.
+    """
+    datasets = list(datasets)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return set()
+    if getattr(user, "is_superuser", False):
+        return {dataset.pk for dataset in datasets}
+    managed = {dataset.pk for dataset in datasets if dataset.author_id == user.pk}
+    by_key = {str(dataset.pk): dataset.pk for dataset in datasets if dataset.pk not in managed}
+    if not by_key:
+        return managed
+    from epicurrents.models import AccessRight
+
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    held = (
+        AccessRight.objects.active()
+        .filter(content_type=dataset_ct, object_id__in=list(by_key), can_write=True)
+        .filter(Q(access_target_id=user.pk) | Q(access_target_group_id__in=user.groups.values("id")))
+        .values_list("object_id", flat=True)
+    )
+    return managed | {by_key[object_id] for object_id in held}
+
+
 #: The date served in place of a pooled recording's upload time when no release has ever published it.
 #: A pooled recording that is not a live released member is dated by its latest release; one never
 #: released has no date a reader may see, and the ingest month would be the arrival time the pool hides.
@@ -378,7 +405,7 @@ def hidden_member_ids(user: Any, content_type: ContentType, object_ids, share_to
         return set()
     authors = _author_ids(content_type, {object_id for object_id, _dataset_id in unreleased})
     datasets = Dataset.objects.in_bulk({dataset_id for _object_id, dataset_id in unreleased})
-    managed = {pk for pk, dataset in datasets.items() if is_dataset_manager(user, dataset)}
+    managed = managed_dataset_ids(user, datasets.values())
     return {
         object_id
         for object_id, dataset_id in unreleased
