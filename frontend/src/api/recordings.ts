@@ -365,6 +365,33 @@ export async function listChannelMaps(): Promise<string[]> {
     return response.data
 }
 
+/** How many of a file's channels the server would store unnamed under a declared modality. */
+export interface ChannelCheck {
+    /** The file's signal channels, annotation channels left out. */
+    channels: number
+    /** A modality under which most of the channels would keep their names, when one exists. */
+    suggested_modality: string | null
+    /** The channels that would be stored as `MISC_<n>`. */
+    unnamed: number
+    /** Whether the unnamed share is large enough to warn about. */
+    warn: boolean
+}
+
+/**
+ * Ask what the de-identification pass would make of a file's channel labels, before uploading it.
+ * @param labels - The labels as the file's header states them.
+ * @param modality - The modality the upload would declare.
+ * @param channelMap - The channel map the upload would name, or an empty string for none.
+ */
+export async function checkChannels(labels: string[], modality: string, channelMap = ''): Promise<ChannelCheck> {
+    const response = await http.post<ChannelCheck>('/recordings/api/v1/channel-check', {
+        channel_map: channelMap || null,
+        labels,
+        modality,
+    })
+    return response.data
+}
+
 /** Every ingest profile the deployment registers, for choosing one when configuring a pool. */
 export async function listSubmissionProfiles(): Promise<SubmissionProfile[]> {
     const response = await http.get<SubmissionProfile[]>('/recordings/api/v1/submissions/profiles')

@@ -524,6 +524,23 @@ The `debug_mode` context processor already survives with no consumer ([epicurren
 
 Removing `createadmin` / `createsuperuser`. Bootstrap must not depend on a UI that requires an account to reach.
 
+## 🟢 Recordings — mark a derived copy in metadata and retire the `_orig` label suffix (designed, not started)
+
+A derived copy is a channel a project's signal-repair stage keeps beside the corrected one. It is marked by `DERIVED_COPY_SUFFIX` (`_orig`) on its label, which costs every registered name five of the sixteen bytes of an EDF label: `register_channel_names` refuses a name longer than eleven characters, the [seeg plugin](plugins/seeg/README.md)'s contact pattern is sized around it, and the [acc plugin](plugins/acc/README.md) abbreviates `upperarm` to fit. The suffix was a quick way to show original channels in one project and nothing else writes it.
+
+Intended end state, decided 2026-12-02:
+
+- A derived copy carries no suffix in the EDF header. It is labelled with an increasing integer, so two copies never clash, and the recording's metadata says which channel's data each one holds.
+- A caller that does not read that metadata treats the channel as unknown data, which is what the de-identification pass already does with a label it cannot name.
+- An export, if one is built, writes either the original signals or the derived ones under the correct channel label, never both.
+
+To settle before building:
+
+- Where the marker lives. A copy sits in a reconstructed version file, which can carry channels the stored `SignalInfo` rows do not describe, so the version's own manifest is the likely home.
+- The viewer reads the marker in place of `correctedChannelSuffix`, and the project stage that writes the suffix writes the marker.
+- The `_orig` branch of `classify_channel`, the room rule in `_registered_name_problem` and the suffix handling in the channel layout leave the pass, which is a `DEIDENTIFICATION_VERSION` bump. Versions already in the artifact cache are rebuilt, since the cache is rebuildable by design.
+- Whether the freed room is then used: longer contact names, and `upperarm` spelled out.
+
 ## 🟡 Recordings — linked recordings: re-acceptance and a stronger change check
 
 Linked recordings shipped 2026-10-08 ([recordings/README.md → Linked recordings](recordings/README.md#linked-recordings)): `import_recordings --link --source-deidentified` registers files in place, and every reader is refused a file whose size differs or whose modification time is after `linked_at`. Two gaps remain.

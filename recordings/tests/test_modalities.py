@@ -132,7 +132,7 @@ class TestNamesRegistered:
     def test_stereo_eeg_with_a_pattern_stands(self, seeg_registered):
         ensure_names_registered("seeg")
 
-    @pytest.mark.parametrize("modality", ["", "eeg", PSG, "meg", "acc"])
+    @pytest.mark.parametrize("modality", ["", "eeg", PSG, "meg"])
     def test_other_modalities_need_no_pattern(self, no_patterns, modality):
         ensure_names_registered(modality)
 
@@ -331,6 +331,39 @@ class TestPatch:
         assert "upload it again" in response.json()["detail"]
         recording.refresh_from_db()
         assert recording.modality == stored
+
+    @pytest.mark.parametrize(("stored", "declared"), [("eeg", "acc"), ("acc", "eeg"), ("acc", ""), ("", "acc")])
+    def test_a_recording_changes_to_and_from_accelerometry(self, auth_client, tmp_path, stored, declared):
+        # An axis is named by the vocabulary in any recording, so nothing stored depends on the declaration.
+        client, user = auth_client
+        recording = self._recording(user, tmp_path, _continuous(), modality=stored)
+        assert self._patch(client, declared).status_code == 200
+        recording.refresh_from_db()
+        assert recording.modality == declared
+
+    def test_the_refusal_names_the_modality_by_name(self, auth_client, tmp_path):
+        client, user = auth_client
+        self._recording(user, tmp_path, _continuous(), modality="seeg")
+        assert "to or from stereo-EEG after ingest" in self._patch(client, "eeg").json()["detail"]
+
+    def test_the_refusal_names_every_modality_a_change_crosses_in_one_order(self, monkeypatch):
+        from recordings import modalities
+        from recordings.processors import channel_patterns
+
+        monkeypatch.setattr(channel_patterns, "PATTERN_TYPES", frozenset({"seeg", "meg"}))
+        messages = set()
+        for stored, declared in (("seeg", "meg"), ("meg", "seeg")):
+            with pytest.raises(ModalityError) as refusal:
+                modalities.ensure_declared_names_keep(stored, declared)
+            messages.add(str(refusal.value))
+        assert len(messages) == 1
+        assert "to or from meg or stereo-EEG after ingest" in messages.pop()
+
+    def test_a_change_between_other_modalities_is_not_refused(self):
+        from recordings.modalities import ensure_declared_names_keep
+
+        ensure_declared_names_keep("eeg", "acc")
+        ensure_declared_names_keep("seeg", "seeg")
 
     def test_a_stereo_eeg_recording_can_send_its_modality_back(self, auth_client, tmp_path):
         client, user = auth_client

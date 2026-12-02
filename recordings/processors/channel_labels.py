@@ -193,6 +193,10 @@ DERIVED_COPY_SUFFIX = "_orig"
 # The bytes of an EDF signal label, which every name written to a stored file has to fit.
 _EDF_LABEL_WIDTH = 16
 
+#: The signal type of an accelerometer axis. No shipped name carries it: a deployment holding such recordings
+#: registers its axis names, as the acc plugin does.
+ACC_TYPE = "acc"
+
 # The electrophysiological modalities: signals from tissue, with a montage.
 PRIMARY_TYPES: frozenset[str] = frozenset({"eeg", "eog", "emg", "ekg"})
 
@@ -757,7 +761,7 @@ _REGISTERED_NAMES: dict[str, str] = {}
 # What a registered name may look like: one token the label parser keeps whole, short
 # enough to be stored with the derived-copy suffix appended.
 _REGISTRABLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
-_REGISTRABLE_TYPES = frozenset({"eeg"}) | AUXILIARY_TYPES
+_REGISTRABLE_TYPES = frozenset({"eeg", ACC_TYPE}) | AUXILIARY_TYPES
 
 
 def _registered_name_problem(name: object, signal_type: object) -> str | None:
@@ -805,7 +809,9 @@ def register_channel_names(names: dict[str, str]) -> None:
     (``EEG Xy1-Ref`` → ``Xy1``) and inside a derivation (``F7-Xy1``). A channel whose primary
     electrode is a registered name is stored after the ranked electrodes, because the canonical
     order has no place for it. An auxiliary-typed name resolves as a shipped auxiliary name does.
-    *names* maps each name to ``"eeg"`` or one of ``AUXILIARY_TYPES``. Site tables and channel maps
+    *names* maps each name to ``"eeg"``, ``"acc"`` or one of ``AUXILIARY_TYPES``. An ``acc`` name is an
+    accelerometer axis: it is matched as an auxiliary name is, so in any case and with or without its
+    separators (``Wrist_X``, ``wristx``), and two channels never store one. Site tables and channel maps
     may name a registered name as their ``canonical``. Registering a name again under the same
     type does nothing.
 

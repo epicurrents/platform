@@ -25,6 +25,9 @@ RECORDING_MODALITIES: frozenset[str] = frozenset(
     {"acc", "ecg", "ecog", "eeg", "ekg", "emg", "eog", "meg", "misc", "ncs", PSG, "seeg", "trig"}
 )
 
+#: How a refusal names a modality whose channel names are read only under the declaration.
+_DECLARED_NAME_LABELS: dict[str, str] = {"seeg": "stereo-EEG"}
+
 _CONTINUOUS_EXTENSIONS: frozenset[str] = frozenset({".bdf", ".edf"})
 
 
@@ -41,18 +44,44 @@ def normalise_modality(value: str | None) -> str:
 
 
 def ensure_names_registered(modality: str) -> None:
-    """Raise :class:`ModalityError` when *modality* is read through channel patterns and none is registered for it.
+    """Raise :class:`ModalityError` when *modality* is read through names the deployment registers and none is.
 
-    A stereo-EEG recording keeps its contact names only through a pattern a plugin registers. Declared on a deployment
-    without one, every contact is stored as ``MISC_<n>``, and nothing recovers the names once the pass has run, so the
-    routes that declare a modality at ingest (upload, ``import_recordings``) refuse it here. ``PATCH`` needs no call:
-    it refuses any change to or from a pattern modality whether or not a pattern is registered.
+    A stereo-EEG recording keeps its contact names only through a pattern a plugin registers, and an accelerometry
+    recording its axis names only through names one registers. Declared on a deployment without them, every such
+    channel is stored as ``MISC_<n>``, and nothing recovers the names once the pass has run, so the routes that
+    declare a modality at ingest (upload, ``import_recordings``) refuse it here. ``PATCH`` needs no call: it refuses
+    any change to or from a pattern modality whether or not a pattern is registered, and a change to ``acc`` stores
+    nothing.
     """
+    from recordings.processors.channel_labels import ACC_TYPE, registered_channel_names
     from recordings.processors.channel_patterns import PATTERN_TYPES, registered_channel_patterns
 
-    if modality in PATTERN_TYPES and modality not in registered_channel_patterns().values():
+    if modality in PATTERN_TYPES:
+        registered = modality in registered_channel_patterns().values()
+    elif modality == ACC_TYPE:
+        registered = ACC_TYPE in registered_channel_names().values()
+    else:
+        return
+    if not registered:
         raise ModalityError(
             f"This deployment cannot store {modality} channel names: no plugin registering them is enabled."
+        )
+
+
+def ensure_declared_names_keep(stored: str, declared: str) -> None:
+    """Raise :class:`ModalityError` when a change from *stored* to *declared* crosses a modality read by a pattern.
+
+    The stored names were written under the declaration and are read back under it: a contact is renamed
+    on the way out once the declaration is gone, and a file stored without it has already lost the names it would
+    declare. The message names every such modality the change touches, in a fixed order.
+    """
+    from recordings.processors.channel_patterns import PATTERN_TYPES
+
+    crossed = sorted(PATTERN_TYPES & {stored, declared})
+    if stored != declared and crossed:
+        names = " or ".join(_DECLARED_NAME_LABELS.get(modality, modality) for modality in crossed)
+        raise ModalityError(
+            f"A recording cannot change to or from {names} after ingest; upload it again with the modality declared."
         )
 
 

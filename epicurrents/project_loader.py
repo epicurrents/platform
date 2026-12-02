@@ -58,6 +58,8 @@ _LIST_KEYS: frozenset[str] = frozenset(
         "AUTH_PASSWORD_VALIDATORS",
         "AUTHENTICATION_BACKENDS",
         "PASSWORD_HASHERS",
+        # A plugin ships the spellings of the names it registers as a table of its own, beside the deployment's.
+        "RECORDING_CHANNEL_RULES",
     }
 )
 _DICT_KEYS: frozenset[str] = frozenset({"CELERY_BEAT_SCHEDULE", "TEXT_HYGIENE_PATTERNS"})

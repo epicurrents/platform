@@ -104,6 +104,7 @@ from federation.audit import log_federation_access
 from federation.auth import try_federation_auth
 from federation.limits import QuotaExceeded, check_peer_download_limits
 from recordings import lifecycle
+from recordings.channel_check import MAX_LABEL_LENGTH, MAX_LABELS, check_channel_labels
 from recordings.hypnogram import (
     MAX_HYPNOGRAM_BYTES,
     HypnogramError,
@@ -116,14 +117,14 @@ from recordings.modalities import (
     PSG,
     ModalityError,
     ensure_continuous_file,
+    ensure_declared_names_keep,
     ensure_names_registered,
     normalise_modality,
 )
 from recordings.models import Recording, stored_original_name
 from recordings.pipeline import SOURCE_VERSION_ID
 from recordings.pipelines import get_converter
-from recordings.processors.channel_labels import channel_map_paths
-from recordings.processors.channel_patterns import PATTERN_TYPES
+from recordings.processors.channel_labels import channel_map_paths, get_channel_map
 from recordings.public_source import normalise_public_source
 
 logger = logging.getLogger(__name__)
@@ -1877,6 +1878,58 @@ def recording_status(request, hash: str):
     return {"status": recording.status}
 
 
+class ChannelCheckIn(Schema):
+    """The channel labels of a file about to be uploaded, with the declaration it would be uploaded under."""
+
+    labels: list[str]
+    modality: str = ""
+    channel_map: str | None = None
+
+
+class ChannelCheckOut(Schema):
+    """How many of the file's signal channels would be stored unnamed, and whether that is worth a warning."""
+
+    channels: int
+    unnamed: int
+    warn: bool
+    suggested_modality: str | None = None
+
+
+@api.post("/channel-check", response=ChannelCheckOut)
+def check_channels(request, payload: ChannelCheckIn):
+    """Say how many of a file's channels the de-identification pass would leave unnamed under a declared modality.
+
+    The upload page reads the labels from the file's header and asks before uploading: a recording declared as
+    something it is not loses its channel names to ``MISC_<n>`` for good. Nothing is written, and the labels are
+    counted and not kept (``recordings.channel_check``). ``modality`` is read as the upload reads it, an empty
+    value as ``eeg``, and a modality this deployment cannot declare is answered 400 as the upload answers it.
+    """
+    _require_auth(request)
+    if len(payload.labels) > MAX_LABELS or any(len(label) > MAX_LABEL_LENGTH for label in payload.labels):
+        raise HttpError(400, "Too many channel labels, or a label too long to be one.")
+    try:
+        modality = normalise_modality(payload.modality) or "eeg"
+        ensure_names_registered(modality)
+    except ModalityError as exc:
+        raise HttpError(400, str(exc)) from exc
+    channel_map = None
+    if payload.channel_map:
+        if payload.channel_map not in channel_map_paths():
+            raise HttpError(400, "channel_map names no map on this deployment.")
+        channel_map = get_channel_map(payload.channel_map)
+    result = check_channel_labels(payload.labels, modality=modality, channel_map=channel_map)
+    log_activity(
+        verb="recordings.channel.check",
+        metadata={"modality": modality, "channel_count": result.channels, "unnamed_count": result.unnamed},
+    )
+    return {
+        "channels": result.channels,
+        "unnamed": result.unnamed,
+        "warn": result.warn,
+        "suggested_modality": result.suggested_modality,
+    }
+
+
 @api.get("/channel-maps", response=list[str])
 def list_channel_maps(request):
     """The keys of the channel maps an upload may name, for choosing one when a source's labels need it."""
@@ -3485,15 +3538,7 @@ def update_recording(request, hash: str, payload: RecordingPatchIn):
                 if recording.storage == recording.Storage.LINKED and PSG in (declared, recording.modality):
                     # Its labels were worked out at import from this value, and the file holds no others.
                     raise ModalityError("A linked recording cannot change to or from a polysomnography.")
-                pattern_type = next(iter(PATTERN_TYPES & {declared, recording.modality}), None)
-                if pattern_type:
-                    # The stored names were written under the declaration and are read back under it: a
-                    # contact is renamed on the way out once it is gone, and a file stored without it has
-                    # already lost the names it would declare.
-                    raise ModalityError(
-                        f"A recording cannot change to or from {pattern_type} after ingest; "
-                        "upload it again with the modality declared."
-                    )
+                ensure_declared_names_keep(recording.modality, declared)
                 if declared == PSG:
                     changed = linked_file_change(recording)
                     if changed:

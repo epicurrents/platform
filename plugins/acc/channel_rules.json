@@ -1,0 +1,174 @@
+{
+    "version": 1,
+    "description": "Spellings of the accelerometer axis names the acc plugin registers. Generated from plugins/acc/axes.py; a test holds the two together.",
+    "rules": [
+        {
+            "canonical": "d_ankle_x",
+            "label": [
+                "rightankle_x"
+            ]
+        },
+        {
+            "canonical": "d_ankle_y",
+            "label": [
+                "rightankle_y"
+            ]
+        },
+        {
+            "canonical": "d_ankle_z",
+            "label": [
+                "rightankle_z"
+            ]
+        },
+        {
+            "canonical": "s_ankle_x",
+            "label": [
+                "leftankle_x"
+            ]
+        },
+        {
+            "canonical": "s_ankle_y",
+            "label": [
+                "leftankle_y"
+            ]
+        },
+        {
+            "canonical": "s_ankle_z",
+            "label": [
+                "leftankle_z"
+            ]
+        },
+        {
+            "canonical": "d_thigh_x",
+            "label": [
+                "rightthigh_x"
+            ]
+        },
+        {
+            "canonical": "d_thigh_y",
+            "label": [
+                "rightthigh_y"
+            ]
+        },
+        {
+            "canonical": "d_thigh_z",
+            "label": [
+                "rightthigh_z"
+            ]
+        },
+        {
+            "canonical": "s_thigh_x",
+            "label": [
+                "leftthigh_x"
+            ]
+        },
+        {
+            "canonical": "s_thigh_y",
+            "label": [
+                "leftthigh_y"
+            ]
+        },
+        {
+            "canonical": "s_thigh_z",
+            "label": [
+                "leftthigh_z"
+            ]
+        },
+        {
+            "canonical": "uparm_x",
+            "label": [
+                "upperarm_x"
+            ]
+        },
+        {
+            "canonical": "uparm_y",
+            "label": [
+                "upperarm_y"
+            ]
+        },
+        {
+            "canonical": "uparm_z",
+            "label": [
+                "upperarm_z"
+            ]
+        },
+        {
+            "canonical": "d_uparm_x",
+            "label": [
+                "rightuparm_x",
+                "rightupperarm_x"
+            ]
+        },
+        {
+            "canonical": "d_uparm_y",
+            "label": [
+                "rightuparm_y",
+                "rightupperarm_y"
+            ]
+        },
+        {
+            "canonical": "d_uparm_z",
+            "label": [
+                "rightuparm_z",
+                "rightupperarm_z"
+            ]
+        },
+        {
+            "canonical": "s_uparm_x",
+            "label": [
+                "leftuparm_x",
+                "leftupperarm_x"
+            ]
+        },
+        {
+            "canonical": "s_uparm_y",
+            "label": [
+                "leftuparm_y",
+                "leftupperarm_y"
+            ]
+        },
+        {
+            "canonical": "s_uparm_z",
+            "label": [
+                "leftuparm_z",
+                "leftupperarm_z"
+            ]
+        },
+        {
+            "canonical": "d_wrist_x",
+            "label": [
+                "rightwrist_x"
+            ]
+        },
+        {
+            "canonical": "d_wrist_y",
+            "label": [
+                "rightwrist_y"
+            ]
+        },
+        {
+            "canonical": "d_wrist_z",
+            "label": [
+                "rightwrist_z"
+            ]
+        },
+        {
+            "canonical": "s_wrist_x",
+            "label": [
+                "leftwrist_x"
+            ]
+        },
+        {
+            "canonical": "s_wrist_y",
+            "label": [
+                "leftwrist_y"
+            ]
+        },
+        {
+            "canonical": "s_wrist_z",
+            "label": [
+                "leftwrist_z"
+            ]
+        }
+    ]
+}

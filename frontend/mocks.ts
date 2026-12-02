@@ -49,6 +49,7 @@
  *
  *   GET    /recordings/api/v1/
  *   POST   /recordings/api/v1/upload
+ *   POST   /recordings/api/v1/channel-check
  *   GET    /recordings/api/v1/channel-maps
  *   GET    /recordings/api/v1/status/{hash}
  *   GET    /recordings/api/v1/{hash}
@@ -2571,6 +2572,19 @@ export async function handleMock(
         }
         recs.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
         return send(res, 200, recs.slice(offset, offset + limit).map(recordingOut))
+    }
+
+    if (path === '/recordings/api/v1/channel-check' && method === 'POST') {
+        // Stands in for the pass: a label of letters and digits alone is one it would name.
+        const labels = ((await readBody(req)).labels ?? []) as string[]
+        const signals = labels.filter(label => !/annotations$/i.test(label.trim()))
+        const unnamed = signals.filter(label => !/^[A-Za-z]{1,3}\d{0,2}$/.test(label.trim())).length
+        return send(res, 200, {
+            channels: signals.length,
+            suggested_modality: null,
+            unnamed,
+            warn: signals.length > 0 && unnamed > 0.8*signals.length,
+        })
     }
 
     if (path === '/recordings/api/v1/channel-maps' && method === 'GET') {

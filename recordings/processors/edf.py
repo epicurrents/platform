@@ -321,7 +321,10 @@ def wall_clock_to_data_position(onset: float, gaps: GapMap) -> float:
 # ``channel_labels.channel_order_rank``, which ``CHANNEL_ORDER_VERSION`` versions, and gives stereo-EEG
 # contacts a group of their own; the labels it writes are what 8 wrote, since the ``MISC_<n>`` group
 # keeps its relative order.
-DEIDENTIFICATION_VERSION = 9
+# Version 10 lets a deployment register a channel name typed ``acc``, an accelerometer axis, and stores one
+# axis once: a second channel resolving to it is ``MISC_<n>``. With no such name registered it writes what
+# 9 wrote.
+DEIDENTIFICATION_VERSION = 10
 
 # Label the de-identification pass writes for a channel that resolved to no
 # canonical name, numbered ``MISC_1``, ``MISC_2``… in stored order.
@@ -1480,6 +1483,7 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, modality: str,
     the pattern already keeps one of two contacts, and joins the EEG channels in the uniqueness
     sweep, so two channels never store one contact's name. A caller re-reading a stored file
     passes the modality the file was written under, or its contacts are renamed on the way out.
+    A registered accelerometer axis joins the sweep too, so two channels never store one axis.
 
     Originals land in the ``source_*`` attributes before being overwritten.
     Idempotent, including over the stored file read back: canonical labels
@@ -1488,7 +1492,7 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, modality: str,
     the serving middleware runs on every de-identified download — reproduces the
     same header.
     """
-    from recordings.processors.channel_labels import canonicalise_label_keep_reference, derivation_label
+    from recordings.processors.channel_labels import ACC_TYPE, canonicalise_label_keep_reference, derivation_label
     from recordings.processors.channel_patterns import PATTERN_TYPES, pattern_name
 
     for info in signal_infos:
@@ -1527,13 +1531,13 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, modality: str,
         if _same_primary(with_reference, cleaned[i]):
             cleaned[i] = with_reference
 
-    # Uniqueness sweep: an EEG label or contact still duplicated (true duplicate channels
+    # Uniqueness sweep: an EEG label, contact or accelerometer axis still duplicated (true duplicate channels
     # in the source) keeps its first occurrence; the rest get MISC names.
     seen: set[str] = set()
     for i, info in enumerate(signal_infos):
         if info.is_annotation_channel or not cleaned[i]:
             continue
-        if info.signal_type == "eeg" or info.signal_type in PATTERN_TYPES:
+        if info.signal_type in ("eeg", ACC_TYPE) or info.signal_type in PATTERN_TYPES:
             if cleaned[i] in seen:
                 cleaned[i] = None
             else:
