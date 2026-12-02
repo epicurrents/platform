@@ -524,7 +524,7 @@ The `debug_mode` context processor already survives with no consumer ([epicurren
 
 Removing `createadmin` / `createsuperuser`. Bootstrap must not depend on a UI that requires an account to reach.
 
-## 🟢 Recordings — mark a kept variant in the version record and retire the `_orig` label suffix (platform marker built, rest open)
+## 🟢 Recordings — mark a kept variant in the version record and retire the `_orig` label suffix (platform marker and viewer built, rest open)
 
 A kept variant is a channel a project's signal-repair stage keeps as it read it, beside the corrected one. It was marked by `DERIVED_COPY_SUFFIX` (`_orig`) on its label, which costs every registered name five of the sixteen bytes of an EDF label: `register_channel_names` refuses a name longer than eleven characters, the [seeg plugin](plugins/seeg/README.md)'s contact pattern is sized around it, and the [acc plugin](plugins/acc/README.md) abbreviates `upperarm` to fit. The suffix was a quick way to show original channels in one project and nothing else writes it.
 
@@ -534,13 +534,12 @@ Decided 2026-12-02:
 - The version's channel list says what it holds: `variant_of`, the channel and the version its samples come from.
 - An export, if one is built, writes either the original signals or the corrected ones under the correct channel label, never both.
 
-Built: `keep_variants` in [recordings/pipeline/variants.py](recordings/pipeline/variants.py), the third value of a stage's `transform`, and `variant_of` in the version's audit record and in `GET /{hash}/versions` ([compute/README.md → Recording lifecycle](compute/README.md#recording-lifecycle)).
+Built: `keep_variants` in [recordings/pipeline/variants.py](recordings/pipeline/variants.py), the third value of a stage's `transform`, and `variant_of` in the version's audit record and in `GET /{hash}/versions` ([compute/README.md → Recording lifecycle](compute/README.md#recording-lifecycle)). The viewer pairs by the marker: a host names a study's kept variants in the `channelVariants` loader option, a map from each kept signal's name to its channel's, and the channel setup, the montage mapping and the EEG and accelerometry plots read the `variantOf` it puts on the channel. `correctedChannelSuffix` is gone from the viewer, which reads nothing from a channel name. The viewer packages carry this unreleased, so [frontend/viewer-pin.json](frontend/viewer-pin.json) moves with the edition release that includes it.
 
 Open, in this order:
 
-1. **The viewer pairs by the marker.** Core reads a per-recording map of kept channel to its channel in place of `correctedChannelSuffix`, in the channel setup, the montage mapping and the channel class, and the EEG and accelerometry plots drop their `_orig` pattern. The setting goes outright, with no release that reads both.
-2. **The project stage writes the marker.** The stage that appends `<label>_orig` calls `keep_variants` and bumps its `code_version`, so every version is rebuilt under the new labels, and the project's frontend hands the viewer the map from the versions listing.
-3. **The suffix leaves the pass.** The `_orig` branch of `classify_channel`, the room rule in `_registered_name_problem` and in the pattern registration, and its probe go, so a registered name may fill the sixteen bytes and an uploaded `Fp1_orig` is stored as `MISC_<n>`. This is a `DEIDENTIFICATION_VERSION` bump. In the same change the acc plugin spells `uparm` out as `upperarm`, while no deployment holds accelerometry; the seeg contact pattern stays as it is.
+1. **The project stage writes the marker.** The stage that appends `<label>_orig` calls `keep_variants` and bumps its `code_version`, so every version is rebuilt under the new labels. The project's frontend builds the map from the versions listing, `{row.name: row.variant_of.channel}` over the channels of the version it opens, and passes it as `channelVariants` in the options of `loadStudy` or of the listing it gives `listStudy`. It also drops `correctedChannelSuffix` from its viewer settings and setups, where the key is now ignored.
+2. **The suffix leaves the pass.** The `_orig` branch of `classify_channel`, the room rule in `_registered_name_problem` and in the pattern registration, and its probe go, so a registered name may fill the sixteen bytes and an uploaded `Fp1_orig` is stored as `MISC_<n>`. This is a `DEIDENTIFICATION_VERSION` bump. In the same change the acc plugin spells `uparm` out as `upperarm`, while no deployment holds accelerometry; the seeg contact pattern stays as it is.
 
 ## 🟡 Recordings — linked recordings: re-acceptance and a stronger change check
 
