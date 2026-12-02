@@ -25,7 +25,6 @@ from recordings.processors.channel_labels import (
     _REFERENCE_SUFFIXES,
     _REGISTRABLE_NAME,
     _STORED_MISC,
-    DERIVED_COPY_SUFFIX,
     ChannelRuleError,
     _label_parts,
 )
@@ -38,7 +37,7 @@ _COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {}
 
 # Names no pattern may admit: the empty name, the forms the platform writes itself, and the words
 # the label parser removes. A pattern that matches one of these is too wide to be about contacts.
-_PROBES: tuple[str, ...] = ("", "MISC_1", "EEG", "Ref", f"A1{DERIVED_COPY_SUFFIX}")
+_PROBES: tuple[str, ...] = ("", "MISC_1", "EEG", "Ref")
 
 
 def _admissible(name: str) -> bool:
@@ -49,9 +48,9 @@ def _admissible(name: str) -> bool:
     """
     if not _REGISTRABLE_NAME.fullmatch(name):
         return False
-    if len(name) + len(DERIVED_COPY_SUFFIX) > _EDF_LABEL_WIDTH:
+    if len(name) > _EDF_LABEL_WIDTH:
         return False
-    if name.lower().endswith(DERIVED_COPY_SUFFIX) or _STORED_MISC.fullmatch(name.upper()):
+    if _STORED_MISC.fullmatch(name.upper()):
         return False
     # A stored name is read again from its text, and the label parser removes a leading ``EEG``.
     return not name.upper().startswith("EEG")
@@ -85,14 +84,14 @@ def register_channel_patterns(patterns: dict[str, str]) -> None:
     ``re.ASCII`` and is case-sensitive, so it decides the case a name is stored in. A match is
     stored only when it could be read back as itself: one ASCII token of letters, digits and
     ``_`` starting with a letter, without a leading ``EEG``, not in a form the platform writes,
-    and short enough for the 16-byte label field with ``_orig`` appended. Registering a pattern
+    and short enough for the 16-byte label field. Registering a pattern
     again under the same type does nothing.
 
     Raises :class:`~recordings.processors.channel_labels.ChannelRuleError` for a pattern that
     does not compile, a type outside ``PATTERN_TYPES``, or a pattern that admits a name the
-    platform writes or removes itself (``MISC_1``, ``EEG``, ``Ref``, an ``_orig`` copy, the empty
-    name), and ``RuntimeError`` once the app registry is ready, because a pattern added under a
-    running worker would make one process store a name another renames on the way out.
+    platform writes or removes itself (``MISC_1``, ``EEG``, ``Ref``, the empty name), and
+    ``RuntimeError`` once the app registry is ready, because a pattern added under a running worker
+    would make one process store a name another renames on the way out.
     """
     from django.apps import apps
 

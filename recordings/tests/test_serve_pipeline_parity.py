@@ -265,7 +265,7 @@ class TestVersionWithItsOwnLayout:
         recording, *_ = _make_recording_with_meta(user, tmp_path)
         signals = [
             {"label": "EEG Fp1", "sample_count": 8},
-            {"label": "Fp1_orig", "sample_count": 8},
+            {"label": "MISC_1", "sample_count": 8},
             {"label": "EDF Annotations", "sample_count": _ANNO_SAMPLE_COUNT},
         ]
         header = _make_edf_header(reserved="EDF+C", signals=signals, n_records=1)

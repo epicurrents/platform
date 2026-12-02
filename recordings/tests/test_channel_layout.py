@@ -1,8 +1,8 @@
 """Contract tests for the ingest-time montage-shape assessment.
 
-Detection keys on the parsed channel structure, never raw label strings — the platform's own
-``<label>_orig`` derived-copy convention (a project's signal repair) and re-uploaded platform-processed
-files must not read as duplicate electrodes or vendor junk. The assessment is re-derivable from a
+Detection keys on the parsed channel structure, never raw label strings, so a kept variant, stored as
+``MISC_<n>`` beside the channel a stage corrected, does not read as a duplicate electrode. The assessment is
+re-derivable from a
 cleaned file, so ``refresh_signal_metadata`` keeps it in sync with the bytes on disk. Design in
 docs/engineering-notes/channel-deidentification-plan.md (Phase 1b).
 """
@@ -11,7 +11,6 @@ import pytest
 
 from recordings.models import RecordingMeta
 from recordings.processors.channel_labels import (
-    DERIVED_COPY_SUFFIX,
     assess_channel_layout,
     classify_channel,
 )
@@ -24,22 +23,10 @@ from recordings.tests.test_channel_deidentification import (
 from recordings.tests.test_edf_processor import _make_edf_data, _make_edf_header
 
 
-class TestDerivedCopyClassification:
-    def test_resolved_base_keeps_suffixed_canonical(self):
-        assert classify_channel("Fp1_orig") == ("misc", "Fp1_orig")
-
-    def test_referential_base_collapses_before_suffixing(self):
-        assert classify_channel("EEG Fp1-Cz_orig") == ("misc", "Fp1_orig")
-
-    def test_unresolved_base_stays_fail_closed(self):
-        assert classify_channel("XYZ99_orig") == ("misc", "")
-
-    def test_classification_is_idempotent(self):
-        first = classify_channel("Fp1_orig")
-        assert classify_channel(first[1], first[0]) == first
-
-    def test_suffix_constant_matches_repair_convention(self):
-        assert DERIVED_COPY_SUFFIX == "_orig"
+class TestSuffixedLabels:
+    @pytest.mark.parametrize("label", ["Fp1_orig", "EEG Fp1-Cz_orig", "XYZ99_orig"])
+    def test_a_suffixed_label_is_not_read_as_its_base(self, label):
+        assert classify_channel(label)[1] == ""
 
 
 class TestAssessChannelLayout:
@@ -101,15 +88,15 @@ class TestAssessChannelLayout:
         )
         assert (layout, unresolved) == ("referential", 1)
 
-    def test_derived_copies_do_not_distort_layout(self):
-        """Fp1 + Fp1_orig is a repaired referential recording, not a duplicate-electrode export."""
-        layout, unresolved = self._assess(
+    def test_a_kept_variant_does_not_distort_layout(self):
+        """Fp1 + MISC_1 is a repaired referential recording, not a duplicate-electrode export."""
+        layout, _ = self._assess(
             [
                 {"label": "Fp1", "sample_count": 16},
-                {"label": "Fp1_orig", "sample_count": 16},
+                {"label": "MISC_1", "sample_count": 16},
             ]
         )
-        assert (layout, unresolved) == ("referential", 0)
+        assert layout == "referential"
 
 
 @pytest.mark.django_db
@@ -134,8 +121,8 @@ class TestLayoutPersistence:
         assert meta.channel_layout == "referential"
         assert meta.unresolved_channel_count == 1
 
-    def test_derived_copy_label_survives_cleaning_on_disk(self, user, tmp_path):
-        """A re-uploaded platform-processed file keeps its _orig pairing through ingest."""
+    def test_a_suffixed_label_is_stored_unnamed(self, user, tmp_path):
+        """An uploaded ``Fp1_orig`` is an unresolved label like any other."""
         from recordings.processors.edf import process_edf_file
 
         signals = [
@@ -147,7 +134,7 @@ class TestLayoutPersistence:
         process_edf_file(path, modality="")
         on_disk = path.read_bytes()
         disk_infos = parse_signal_infos(on_disk, parse_edf_header(on_disk))
-        assert [s.label for s in disk_infos] == ["Fp1", "Fp1_orig"]
+        assert [s.label for s in disk_infos] == ["Fp1", "MISC_1"]
 
     def test_assessment_served_to_grantee(self, client, user, make_user):
         import json

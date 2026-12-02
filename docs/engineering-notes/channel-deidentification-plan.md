@@ -74,10 +74,10 @@ As implemented:
 - `assess_channel_layout` in [recordings/processors/channel_labels.py](../../recordings/processors/channel_labels.py) — pure, duck-typed over parsed infos and model rows alike, and fully re-derivable from a *cleaned* file: kept-reference collision forms re-strip to duplicate bares (`mixed` survives a reprocess) and `MISC_<n>` labels stay unresolved.
 - `RecordingMeta.channel_layout` — `referential` / `bipolar` / `mixed` / `unknown`, written at ingest and recomputed by `refresh_signal_metadata`.
 - `RecordingMeta.unresolved_channel_count` — how many non-annotation channels fell back to `MISC_<n>`; `0` means the cleaner fully normalised the recording. Denormalised so re-sweeps after vocabulary improvements and capability gates need no `SignalInfo` join; both fields are content-free and served to every reader.
-- `DERIVED_COPY_SUFFIX = "_orig"` registered in `channel_labels`, referenced by a project's derived-channel writer and detector code. `classify_channel` types `<label>_orig` as `misc` with the suffixed canonical (`Fp1_orig`) when the base resolves — so the pairing convention survives re-ingest through the de-identification pass — and fail-closed `MISC_<n>` when it does not. The base is resolved under biological-modality priors only, keeping re-classification idempotent. (The viewer's `correctedChannelSuffix` constant is the same convention on the frontend side; it stays literal there.)
+- A channel a project's repair stage keeps beside the corrected one is labelled `MISC_<n>` and marked in the version's record ([recordings/pipeline/variants.py](../../recordings/pipeline/variants.py)), so it is typed `misc` and stays out of the layout verdict. The pass reads nothing from a label suffix: an uploaded `Fp1_orig` is unresolved.
 - A shape-incompatible recording is **not** FAILED — it parses, views, and serves fine. FAILED-hiding semantics (invisible to grantees) would be wrong for a viewable file; instead, capability gates on the consumers that need a referential layout check `channel_layout` and refuse with a clear message. The gates themselves land with their consumers, not here.
 
-Contract tests: [recordings/tests/test_channel_layout.py](../../recordings/tests/test_channel_layout.py) — derived-copy classification (resolution, fail-closed base, idempotency, constant value), the layout verdicts per shape, ingest persistence, refresh re-derivation, `_orig` survival through the cleaning pass, and grantee-visible serving.
+Contract tests: [recordings/tests/test_channel_layout.py](../../recordings/tests/test_channel_layout.py) — a suffixed label read as unresolved, the layout verdicts per shape, ingest persistence, refresh re-derivation, and grantee-visible serving.
 
 ## Phase 2 — federation middleware parity (defense-in-depth)
 
@@ -97,7 +97,7 @@ Implemented as `reorder_edf_channels` ([recordings/processors/edf.py](../../reco
 
 1. EEG channels in the fixed 10-10 homologous-pair sequence (anterior→posterior, pairs adjacent, lateral before medial, midline after its row's pairs), keyed by `eeg_order_rank` — a bare electrode sorts immediately before its derivations, so kept-reference and bipolar forms stay next to their primary.
 2. EOG, then EMG, then EKG (each keeping original relative order internally).
-3. Everything else — aux, trigger, unresolved `MISC_<n>`, derived `_orig` copies — in original relative order. A `MISC_<n>` channel sorts here whatever its parsed type (from `CHANNEL_ORDER_VERSION` 2), since it is untyped when read back.
+3. Everything else — aux, trigger, unresolved `MISC_<n>`, kept variants — in original relative order. A `MISC_<n>` channel sorts here whatever its parsed type (from `CHANNEL_ORDER_VERSION` 2), since it is untyped when read back.
 4. Annotation channels last.
 
 `RecordingMeta.channel_order_version` records which spec a file was written under (`0` = unordered), so downstream code (viewer montage setup, compute caching, future spec revisions) never has to guess the layout. It is stamped at ingest and deliberately not touched by `refresh_signal_metadata` — a refresh cannot know which spec wrote the bytes.
@@ -126,7 +126,7 @@ Deferred because the right fix (canonical channel-name substitution inside event
 ## Sequencing
 
 1. **Phase 1** — transform + collision fallback + `source_*` capture + persistence + API gating + contract tests. No dependencies. **Implemented.**
-2. **Phase 1b** — `channel_layout` + `unresolved_channel_count` + `_orig` suffix registration. **Implemented.**
+2. **Phase 1b** — `channel_layout` + `unresolved_channel_count`. **Implemented.**
 3. **Phase 2** — one-line middleware parity + contract-test extension. **Implemented.**
 4. **Phase 3** — reordering + `source_index` + `channel_order_version`. **Implemented.**
 5. **Phase 4** — deferred; carried as a documented limitation and a ROADMAP entry.

@@ -35,12 +35,12 @@ class TestNames:
         assert classify_channel(name) == ("acc", name)
 
     def test_a_limb_site_stands_alone_and_with_either_side(self):
-        for site in ("wrist", "ankle", "thigh", "uparm"):
+        for site in ("wrist", "ankle", "thigh", "upperarm"):
             assert {site, f"d_{site}", f"s_{site}"} <= set(SITES)
         assert not {"d_chest", "s_head", "d_waist"} & set(SITES)
 
-    def test_every_name_leaves_room_for_a_derived_copy(self):
-        assert max(len(name) for name in AXIS_NAMES) + len("_orig") <= 16
+    def test_every_name_fits_the_label_field(self):
+        assert max(len(name) for name in AXIS_NAMES) <= 16
 
     @pytest.mark.parametrize(
         ("label", "stored"),
@@ -53,9 +53,10 @@ class TestNames:
             ("RightWrist_Z", "d_wrist_z"),
             ("left ankle y", "s_ankle_y"),
             ("rightthigh_x", "d_thigh_x"),
-            ("upperarm_x", "uparm_x"),
-            ("leftupperarm_y", "s_uparm_y"),
-            ("rightuparm_z", "d_uparm_z"),
+            ("UpperArm_X", "upperarm_x"),
+            ("uparm_x", "upperarm_x"),
+            ("leftupperarm_y", "s_upperarm_y"),
+            ("rightuparm_z", "d_upperarm_z"),
         ],
     )
     def test_a_spelling_is_stored_under_its_name(self, label, stored):
@@ -85,8 +86,8 @@ class TestNames:
         assert table["rules"] == axes.spelling_rules()
         assert {rule["canonical"] for rule in table["rules"]} <= set(AXIS_NAMES)
 
-    def test_a_derived_copy_of_an_axis_is_not_an_axis(self):
-        assert classify_channel("d_wrist_x_orig") == ("misc", "d_wrist_x_orig")
+    def test_a_suffixed_axis_is_not_an_axis(self):
+        assert classify_channel("d_wrist_x_orig")[0] != "acc"
 
     def test_a_channel_map_decides_before_the_registered_names(self):
         class Map:

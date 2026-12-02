@@ -30,13 +30,13 @@ class TestRegistration:
         assert classify_channel("qsite_x") == ("acc", "qsite_x")
 
     @pytest.mark.parametrize("signal_type", ["acc", "eeg", "misc"])
-    def test_a_name_of_any_type_leaves_room_for_a_derived_copy(self, register, signal_type):  # noqa: F811
-        with pytest.raises(ChannelRuleError, match="_orig"):
-            register({"Qsitelongname": signal_type})
+    def test_a_name_of_any_type_fits_the_label_field(self, register, signal_type):  # noqa: F811
+        with pytest.raises(ChannelRuleError, match="16 bytes"):
+            register({"Qsitelongnamepast": signal_type})
 
     @pytest.mark.usefixtures("axes")
-    def test_a_derived_copy_of_an_axis_is_typed_misc(self):
-        assert classify_channel("qsite_x_orig") == ("misc", "qsite_x_orig")
+    def test_a_suffixed_axis_is_not_an_axis(self):
+        assert classify_channel("qsite_x_orig") == ("", "")
 
 
 @pytest.mark.usefixtures("axes")

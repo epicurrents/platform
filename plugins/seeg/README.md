@@ -6,7 +6,7 @@ The plugin has no models, settings, endpoints or frontend half, so it adds nothi
 
 ## The pattern
 
-`CONTACT_PATTERN` in [contacts.py](contacts.py) admits a shaft name and a contact number: a capital letter, up to seven more letters of either case, then 1 to 99 with no leading zero (`LA1`, `RHc12`, `LINM3`). Ten characters are the most it admits, which leaves room for `_orig` in the 16-byte label field. A derivation of two contacts (`LA1-LA2`) and a contact against a reference (`EEG LA1-Ref`, stored as `LA1`) are read by core.
+`CONTACT_PATTERN` in [contacts.py](contacts.py) admits a shaft name and a contact number: a capital letter, up to seven more letters of either case, then 1 to 99 with no leading zero (`LA1`, `RHc12`, `LINM3`). Ten characters are the most it admits. A derivation of two contacts (`LA1-LA2`) and a contact against a reference (`EEG LA1-Ref`, stored as `LA1`) are read by core.
 
 In a declared recording the pattern decides before the shipped vocabulary does, so it leaves out the numbered channels a stereo-EEG file records beside its contacts: `ECG`, `EKG`, `EMG` and `EOG` leads, `DC` and `AUX` inputs and `SpO2`, in any case. An auxiliary channel named otherwise with a number after its letters (`Chin1`, `Pleth2`) is read as a contact. A recording with scalp electrodes as well as contacts is out of scope: under the declaration `C3` is shaft `C` contact 3.
 
@@ -17,7 +17,7 @@ Not admitted, and stored as `MISC_<n>`:
 | Prime notation for a left-hemisphere shaft | `A'1` | A stored name holds letters, digits and `_` only. Kept out by decision; admitting it needs a stored spelling for the prime, a pass change ([plan → Decided limitations](../../docs/engineering-notes/seeg-contact-linking-plan.md#decided-limitations)) |
 | Zero-padded number | `LA01` | One spelling per contact |
 | Lower-case first letter | `la1` | The pattern decides the case a name is stored in |
-| Shaft of nine letters or more | `ABCDEFGHI1` | Too long for the label field with `_orig` at two-digit contacts |
+| Shaft of nine letters or more | `ABCDEFGHI1` | A shaft name is eight letters at most |
 | Contact 100 or more | `LA100` | No shaft carries that many contacts, so the number is not a contact's |
 
 ## Privacy

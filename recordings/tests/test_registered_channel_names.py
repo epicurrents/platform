@@ -85,7 +85,7 @@ class TestResolution:
             ("Xq1 Ref", "", ("eeg", "Xq1")),
             ("F7-Xq1", "", ("eeg", "F7-Xq1")),
             ("Xq1-Xq2", "eeg", ("eeg", "Xq1-Xq2")),
-            ("Xq1_orig", "", ("misc", "Xq1_orig")),
+            ("Xq1_orig", "", ("", "")),
             ("Zqmark", "", ("trig", "Zqmark")),
             ("EEG Zqmark-Ref", "eeg", ("trig", "Zqmark")),
         ],
@@ -94,7 +94,7 @@ class TestResolution:
         assert classify_channel(label, prior) == expected
 
     @pytest.mark.usefixtures("registered")
-    @pytest.mark.parametrize("name", ["Xq1", "Xq2", "F7-Xq1", "Zqmark", "Xq1_orig"])
+    @pytest.mark.parametrize("name", ["Xq1", "Xq2", "F7-Xq1", "Zqmark"])
     def test_a_stored_name_reads_back_as_itself(self, name):
         # Typed the way ingest and the serving middleware type a label: from its text.
         signal_type, canonical = classify_channel(name, extract_signal_type(name))
@@ -132,12 +132,11 @@ class TestRegistration:
             ("E1", "eeg"),
             ("Chin", "eeg"),
             ("MISC_4", "eeg"),
-            ("Xq1_orig", "eeg"),
             ("EEGx", "eeg"),
             ("Xq-1", "eeg"),
             ("Xq 1", "eeg"),
             ("1Xq", "eeg"),
-            ("Xqabcdefghij", "eeg"),
+            ("Xqabcdefghijklmno", "eeg"),
             ("", "eeg"),
             ("Xq1", "eog"),
             ("Xq1", "ecg"),
@@ -155,9 +154,9 @@ class TestRegistration:
             register({name: signal_type})
         assert name not in channel_labels.registered_channel_names()
 
-    def test_the_longest_name_that_fits_with_the_copy_suffix_is_accepted(self, register):
-        register({"Xqabcdefghi": "eeg"})
-        assert classify_channel("Xqabcdefghi_orig") == ("misc", "Xqabcdefghi_orig")
+    def test_a_name_filling_the_label_field_is_accepted(self, register):
+        register({"Xqabcdefghijklmn": "eeg"})
+        assert classify_channel("Xqabcdefghijklmn") == ("eeg", "Xqabcdefghijklmn")
 
     def test_registering_the_same_name_again_is_a_no_op(self, register):
         register({"Xq1": "eeg"})

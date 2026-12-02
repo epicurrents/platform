@@ -2,8 +2,7 @@
 
 A contact is a shaft name followed by the contact's number along the shaft: ``LA1``, ``RHc12``,
 ``LINM3``. The shaft starts with a capital letter, then up to seven letters of either case, and the
-number runs from 1 to 99 with no leading zero. Eight letters and two digits are the most a name can
-hold and still fit the 16-byte label field with ``_orig`` appended.
+number runs from 1 to 99 with no leading zero, so a stored contact is ten characters at most.
 
 The pattern is read before the shipped vocabulary in a recording declared ``seeg``, so it leaves out
 the numbered channels a stereo-EEG file records beside its contacts and the vocabulary names: an

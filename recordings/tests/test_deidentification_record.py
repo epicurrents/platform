@@ -64,7 +64,8 @@ from recordings.tests.test_edf_processor import _make_edfplus_file
 # ``processors/channel_patterns.py`` is inside it; the patterns themselves are deployment data,
 # sealed per recording as a map is. Version 9 moves the within-group order keys out to
 # ``channel_labels.channel_order_rank``, outside the pass with the rest of the channel order. Version 10
-# lets a name be registered as an accelerometer axis, in ``channel_labels``, already inside the pass.
+# lets a name be registered as an accelerometer axis, in ``channel_labels``, already inside the pass, and
+# reads nothing from an ``_orig`` suffix, so a registered name may fill the label field.
 PINNED_SOURCE_DIGESTS = {
     1: "0a9d581ddfab1a3f05ffd1f7b024feff1ae13a4a38302c6173b2f3707d67b4a0",
     2: "742540826cb2490ebfb2dbcd4677ccc1223a14c0eb44270b770e013736d5b79c",
@@ -75,7 +76,7 @@ PINNED_SOURCE_DIGESTS = {
     7: "d218e236128506e561934399abff3664bccb8353b86e43eaec4cab8f545f23a2",
     8: "39ecc141b1ca7cb098b527ec37b1ed5e075a372673e1aa9d4df8c5a289c8b5cb",
     9: "8f8b73b9cc4778b343808f276c223f4f88f5ec03c5323ecf9554fff53e7fe25a",
-    10: "0474df9b82fd51d6411afc990d8c6ba4004d03e69fb80fc29cd9d8e1bd3c2759",
+    10: "67999a2588c2b85e6c481cf2aedb4c4a516d529b1fb42ebd512dbd9dc6dfb157",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 

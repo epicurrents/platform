@@ -181,15 +181,6 @@ _REFERENCE_SUFFIXES: frozenset[str] = frozenset(
     {"REF", "AVG", "AVE", "AV", "LE", "CAR", "A1", "A2", "M1", "M2", "CZ", "G2", "GND", "COM", "RE", "0"}
 )
 
-# Suffix marking a platform-written derived copy of another channel: a signal-repair
-# stage writes the corrected signal under the original label and preserves the
-# pristine source as ``<label>_orig`` in the same file (a project's signal-repair
-# middleware writes it; ``correctedChannelSuffix`` in the viewer reads it).
-# Registered here so the classifier and any montage-shape detector treat these as
-# derived copies by construction — a re-uploaded platform-processed file must not
-# have its ``_orig`` channels mistaken for duplicate electrodes or vendor junk.
-DERIVED_COPY_SUFFIX = "_orig"
-
 # The bytes of an EDF signal label, which every name written to a stored file has to fit.
 _EDF_LABEL_WIDTH = 16
 
@@ -759,7 +750,7 @@ _NUMBERED_AUX = re.compile(r"^(DC|AUX)(\d{1,2})$")
 _REGISTERED_NAMES: dict[str, str] = {}
 
 # What a registered name may look like: one token the label parser keeps whole, short
-# enough to be stored with the derived-copy suffix appended.
+# enough for the label field.
 _REGISTRABLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 _REGISTRABLE_TYPES = frozenset({"eeg", ACC_TYPE}) | AUXILIARY_TYPES
 
@@ -770,9 +761,9 @@ def _registered_name_problem(name: object, signal_type: object) -> str | None:
         return "a name is one token of ASCII letters, digits and '_', starting with a letter"
     if signal_type not in _REGISTRABLE_TYPES:
         return f"the type must be one of {sorted(_REGISTRABLE_TYPES)}"
-    if len(name) + len(DERIVED_COPY_SUFFIX) > _EDF_LABEL_WIDTH:
-        return f"a stored name has to fit {_EDF_LABEL_WIDTH} bytes with {DERIVED_COPY_SUFFIX!r} appended"
-    if name.lower().endswith(DERIVED_COPY_SUFFIX) or _STORED_MISC.fullmatch(name.upper()):
+    if len(name) > _EDF_LABEL_WIDTH:
+        return f"a stored name has to fit {_EDF_LABEL_WIDTH} bytes"
+    if _STORED_MISC.fullmatch(name.upper()):
         return "the name has the form of a name the platform generates"
     key = _compact(name)
     if key.startswith("EEG"):
@@ -1118,23 +1109,6 @@ def classify_channel(
         if mapped is not None:
             return mapped
 
-    if label.rstrip().endswith(DERIVED_COPY_SUFFIX):
-        # Platform-written derived copy (see DERIVED_COPY_SUFFIX): classify the base
-        # label and, when it resolves, keep the suffixed form as the canonical name so
-        # the pairing convention survives re-ingest. Typed ``misc`` — a copy is not a
-        # montage member and must not feed detectors or layout assessment as one.
-        base = label.rstrip()[: -len(DERIVED_COPY_SUFFIX)]
-        # Resolve the base under a biological-modality prior only: the copy itself is
-        # typed ``misc``, and feeding that (or ``trig``) back in would short-circuit the
-        # vocabulary lookup and break re-classification idempotency.
-        base_prior = prior_type if prior_type.lower() in _MODALITY_PRIORS else ""
-        _, base_canonical = classify_channel(base, base_prior, unit=unit, transducer=transducer)
-        derived = f"{base_canonical}{DERIVED_COPY_SUFFIX}"
-        # A name past the label field is cut when stored and no longer reads back as itself.
-        if base_canonical and len(derived) <= _EDF_LABEL_WIDTH:
-            return "misc", derived
-        return "misc", ""
-
     if canonical_unit(unit) in _IMPEDANCE_UNITS and not _is_stored_name(label):
         return "misc", "Impedance"
 
@@ -1195,8 +1169,7 @@ def assess_channel_layout(channels) -> tuple[str, int]:
 
     The layout verdict is computed from the resolved EEG canonicals only —
     detection keys on the parsed structure, never on raw label strings, so
-    platform-written derived copies (classified ``misc`` via
-    ``DERIVED_COPY_SUFFIX``) and auxiliary channels cannot distort it:
+    kept variants (stored as ``MISC_<n>``) and auxiliary channels cannot distort it:
 
     - ``referential`` — every resolved EEG canonical is a unique bare electrode.
     - ``bipolar`` — every resolved EEG canonical is an ``A-B`` pair.

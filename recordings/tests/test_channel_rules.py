@@ -226,13 +226,9 @@ class TestTable:
     def test_a_name_fits_the_label_field(self, canonical):
         assert len(canonical) <= _SW_LABEL
 
-    def test_a_derived_copy_keeps_its_name_where_the_name_fits(self):
-        assert _classified("Thorax_orig") == ("misc", "Thorax_orig")
-
-    @pytest.mark.parametrize("label", ["Thermistor_orig", "PAP pressure_orig"])
-    def test_a_derived_copy_too_long_to_store_stays_unnamed(self, label):
-        # Stored cut short, the name would come back as something else on the next pass.
-        assert _classified(label) == ("misc", "")
+    @pytest.mark.parametrize("label", ["Thorax_orig", "Thermistor_orig", "PAP pressure_orig"])
+    def test_a_suffixed_name_is_not_read_as_the_name(self, label):
+        assert _classified(label)[1] == ""
 
     def test_a_conditional_rule_precedes_the_unconditional_one_for_its_label(self):
         seen: set[str] = set()

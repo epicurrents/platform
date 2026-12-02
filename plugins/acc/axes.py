@@ -16,7 +16,7 @@ generates the content of (:func:`spelling_rules`) and a test holds the file to.
 LIMB_SITES: dict[str, tuple[str, ...]] = {
     "ankle": (),
     "thigh": (),
-    "uparm": ("upperarm",),
+    "upperarm": ("uparm",),
     "wrist": (),
 }
 

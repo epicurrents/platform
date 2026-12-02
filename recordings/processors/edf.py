@@ -322,8 +322,9 @@ def wall_clock_to_data_position(onset: float, gaps: GapMap) -> float:
 # contacts a group of their own; the labels it writes are what 8 wrote, since the ``MISC_<n>`` group
 # keeps its relative order.
 # Version 10 lets a deployment register a channel name typed ``acc``, an accelerometer axis, and stores one
-# axis once: a second channel resolving to it is ``MISC_<n>``. With no such name registered it writes what
-# 9 wrote.
+# axis once: a second channel resolving to it is ``MISC_<n>``. It reads nothing from an ``_orig`` suffix, so a
+# label ending in one is unresolved and a registered name may fill the label field. With no ``acc`` name
+# registered it writes every other file as 9 wrote it.
 DEIDENTIFICATION_VERSION = 10
 
 # Label the de-identification pass writes for a channel that resolved to no
@@ -1562,7 +1563,7 @@ def compute_channel_order(signal_infos: list[EdfSignalInfo]) -> list[int]:
     ``processors.channel_labels``): EEG first, in the fixed homologous-pair
     sequence keyed by ``eeg_order_rank``; then stereo-EEG contacts, by shaft and
     then by contact number (``contact_order_rank``); then EOG, EMG, EKG; then
-    everything else (aux, trigger, unresolved, derived copies) in original
+    everything else (aux, trigger, unresolved, kept variants) in original
     relative order; annotation channels last. Groups without an internal spec
     keep their original relative order — the sort is stable by original index,
     so the result is deterministic for any input. The within-group keys come from

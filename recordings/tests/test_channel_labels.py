@@ -378,7 +378,7 @@ _INPUT_CONVENTION_CASES = [
     ("ECG lead II", ("ekg", "II")),
     ("ECG LA", ("ekg", "ECG")),
     ("ECG+", ("ekg", "ECG")),
-    ("ECG L_orig", ("misc", "ECGL_orig")),
+    ("ECG L_orig", ("", "")),
     # EOG and EMG decided on the primary electrode of a derivation.
     ("E1-M2", ("eog", "LOC")),
     ("LOC-A2", ("eog", "LOC")),

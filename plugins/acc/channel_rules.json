@@ -75,63 +75,63 @@
             ]
         },
         {
-            "canonical": "uparm_x",
+            "canonical": "upperarm_x",
             "label": [
-                "upperarm_x"
+                "uparm_x"
             ]
         },
         {
-            "canonical": "uparm_y",
+            "canonical": "upperarm_y",
             "label": [
-                "upperarm_y"
+                "uparm_y"
             ]
         },
         {
-            "canonical": "uparm_z",
+            "canonical": "upperarm_z",
             "label": [
-                "upperarm_z"
+                "uparm_z"
             ]
         },
         {
-            "canonical": "d_uparm_x",
+            "canonical": "d_upperarm_x",
             "label": [
-                "rightuparm_x",
-                "rightupperarm_x"
+                "rightupperarm_x",
+                "rightuparm_x"
             ]
         },
         {
-            "canonical": "d_uparm_y",
+            "canonical": "d_upperarm_y",
             "label": [
-                "rightuparm_y",
-                "rightupperarm_y"
+                "rightupperarm_y",
+                "rightuparm_y"
             ]
         },
         {
-            "canonical": "d_uparm_z",
+            "canonical": "d_upperarm_z",
             "label": [
-                "rightuparm_z",
-                "rightupperarm_z"
+                "rightupperarm_z",
+                "rightuparm_z"
             ]
         },
         {
-            "canonical": "s_uparm_x",
+            "canonical": "s_upperarm_x",
             "label": [
-                "leftuparm_x",
-                "leftupperarm_x"
+                "leftupperarm_x",
+                "leftuparm_x"
             ]
         },
         {
-            "canonical": "s_uparm_y",
+            "canonical": "s_upperarm_y",
             "label": [
-                "leftuparm_y",
-                "leftupperarm_y"
+                "leftupperarm_y",
+                "leftuparm_y"
             ]
         },
         {
-            "canonical": "s_uparm_z",
+            "canonical": "s_upperarm_z",
             "label": [
-                "leftuparm_z",
-                "leftupperarm_z"
+                "leftupperarm_z",
+                "leftuparm_z"
             ]
         },
         {

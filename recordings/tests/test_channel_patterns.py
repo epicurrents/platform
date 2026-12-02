@@ -94,10 +94,10 @@ class TestReading:
 
 
 class TestAdmissibility:
-    def test_a_match_too_long_for_the_label_field_with_the_copy_suffix_is_not_stored(self, register):
+    def test_a_match_too_long_for_the_label_field_is_not_stored(self, register):
         register({r"[A-Z]+[0-9]+": "seeg"})
-        assert pattern_name("ABCDEFGHIJ1", "seeg") == ("seeg", "ABCDEFGHIJ1")
-        assert pattern_name("ABCDEFGHIJK1", "seeg") is None
+        assert pattern_name("ABCDEFGHIJKLMNO1", "seeg") == ("seeg", "ABCDEFGHIJKLMNO1")
+        assert pattern_name("ABCDEFGHIJKLMNOP1", "seeg") is None
 
     def test_a_match_the_parser_would_strip_is_not_stored(self, register):
         register({r"[A-Z]+[0-9]+": "seeg"})
