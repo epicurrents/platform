@@ -300,7 +300,7 @@ class ComputeLifecycle:
             record = _version_record(entry)
             if not path.is_file() or record is None:
                 continue
-            provenance = {channel["name"]: channel["modified_by"] for channel in record.get("channels", [])}
+            recorded = {channel["name"]: channel for channel in record.get("channels", [])}
             _geometry, channels = _file_channels(path)
             listed.append(
                 {
@@ -308,7 +308,7 @@ class ComputeLifecycle:
                     "label": _version_label(record["version_manifest"]),
                     "state": "ready",
                     "manifest": _wire_manifest(record["version_manifest"]),
-                    "channels": [dict(c, modified_by=provenance.get(c["name"], [])) for c in channels],
+                    "channels": [_listed_channel(c, recorded.get(c["name"], {})) for c in channels],
                 }
             )
 
@@ -387,6 +387,14 @@ def _file_channels(path: Path) -> tuple[dict, list[dict]]:
         "record_duration_sec": duration,
     }
     return geometry, channels
+
+
+def _listed_channel(channel: dict, recorded: dict) -> dict:
+    """*channel* as the listing gives it: its provenance, and what it is a variant of where it is a kept one."""
+    listed = dict(channel, modified_by=recorded.get("modified_by", []))
+    if recorded.get("variant_of"):
+        listed["variant_of"] = recorded["variant_of"]
+    return listed
 
 
 def _version_record(entry) -> dict | None:
@@ -479,6 +487,7 @@ def _reconstruct(recording) -> dict:
         _fail_phase(recording, queued, _error_text(exc))
         return {"status": "failed"}
     modified_by: dict[str, list[str]] = {label: [] for label in digests}
+    variants: dict[str, dict] = {}
 
     for row in rows:
         if not row.enabled or row.state == RecordingJob.State.SKIPPED:
@@ -499,8 +508,9 @@ def _reconstruct(recording) -> dict:
             return {"status": "busy"}
         input_digest = hashlib.sha256(data).hexdigest()
         try:
-            data = _apply_stage(stage, data)
+            data, kept = _apply_stage(stage, data)
             after = channel_digests(data)
+            _check_kept_variants(kept, digests, after)
         except Exception as exc:
             logger.exception("compute: stage %s failed on recording %d", row.stage_name, recording.pk)
             RecordingJob.objects.filter(pk=row.pk).update(
@@ -513,8 +523,18 @@ def _reconstruct(recording) -> dict:
             return {"status": "failed", "stage": row.stage_name}
         # Per-channel provenance (``version-fetch-contract.md`` §2.1): a channel this stage added or whose samples it
         # changed is modified by it. Taken here, where both sides are in memory, so no reader ever diffs two files.
+        # A kept variant holds what the stage read, so it carries the provenance its channel had on the way in. An
+        # earlier one a stage has since changed or dropped, or whose channel is gone, is a variant no longer.
+        variants = {
+            label: variant
+            for label, variant in variants.items()
+            if after.get(label) == digests[label] and variant["channel"] in after
+        }
+        variants.update({label: {"channel": name, "version": manifest.version_id} for label, name in kept.items()})
         modified_by = {
-            label: modified_by.get(label, []) + ([stage.name] if digests.get(label) != digest else [])
+            label: list(modified_by[kept[label]])
+            if label in kept
+            else modified_by.get(label, []) + ([stage.name] if digests.get(label) != digest else [])
             for label, digest in after.items()
         }
         digests = after
@@ -528,7 +548,10 @@ def _reconstruct(recording) -> dict:
 
     if not manifest.is_source():
         reproducible = all(getattr(stages[name], "reproducible", True) for name in manifest.stage_names())
-        channels = [{"name": label, "modified_by": stages_} for label, stages_ in modified_by.items()]
+        channels = [
+            {"name": label, "modified_by": stages_, **({"variant_of": variants[label]} if label in variants else {})}
+            for label, stages_ in modified_by.items()
+        ]
         materialise_version(recording, manifest, data, reproducible=reproducible, channels=channels)
     # A plan made against other stage settings than the ones that ran points its jobs at a version nobody built.
     DeriveJob.objects.filter(recording=recording, state=DeriveJob.State.QUEUED).exclude(
@@ -592,12 +615,26 @@ def channel_digests(data: bytes) -> dict[str, str]:
     return digests
 
 
-def _apply_stage(stage, data: bytes) -> bytes:
+def _apply_stage(stage, data: bytes) -> tuple[bytes, dict[str, str]]:
+    """The file *stage* makes of *data*, and the variants it kept: each new label and the channel it holds."""
     from recordings.processors.edf import parse_edf_header
 
     header_size = parse_edf_header(data).header_record_bytes
-    header, signals = stage.transform(data[:header_size], data[header_size:])
-    return header + signals
+    header, signals, *rest = stage.transform(data[:header_size], data[header_size:])
+    return header + signals, dict(rest[0]) if rest else {}
+
+
+def _check_kept_variants(kept: dict[str, str], before: dict[str, str], after: dict[str, str]) -> None:
+    """Raise ``ValueError`` unless each kept channel is new and holds the samples its channel had on the way in.
+
+    The version's record says what a kept channel holds, and a reader draws it as that, so the claim is checked
+    where both sides are in memory rather than taken from the stage.
+    """
+    for label, name in kept.items():
+        if label in before or label not in after:
+            raise ValueError(f"The stage reports a kept variant {label!r} that it did not add.")
+        if name not in before or after[label] != before[name]:
+            raise ValueError(f"The kept variant {label!r} does not hold the samples {name!r} had before the stage.")
 
 
 def _fail_phase(recording, rows, reason: str) -> None:

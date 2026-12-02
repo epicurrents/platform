@@ -67,7 +67,9 @@ GET /recordings/{hash}/versions
         {"name": "F7",  "fs": 250.0,  "sample_count": 1798000, "modified_by": ["eog_regression"]},
         {"name": "T9",  "fs": 250.0,  "sample_count": 1798000, "modified_by": ["eog_regression", "wqn_repair"]},
         {"name": "Fp1", "fs": 250.0,  "sample_count": 1798000, "modified_by": []},
-        {"name": "ECG", "fs": 1000.0, "sample_count": 7192000, "modified_by": []}
+        {"name": "ECG", "fs": 1000.0, "sample_count": 7192000, "modified_by": []},
+        {"name": "MISC_1", "fs": 250.0, "sample_count": 1798000, "modified_by": [],
+         "variant_of": {"channel": "F7", "version": "source"}}
       ]
     }
   ]
@@ -77,6 +79,12 @@ GET /recordings/{hash}/versions
 `modified_by` is the per-channel provenance the viewer needs (§8.3 of the plan): an empty
 list means the channel is byte-identical to source in this version, so the viewer draws no
 overlay for it and never fetches its original.
+
+`variant_of` marks a **kept variant**: a channel a stage kept as it read it, beside the one it changed. It names
+the channel whose samples these are and the version they come from, `source` or the version id of an earlier
+manifest state, and the channel's `modified_by` is the one that channel has in that version. The label of a kept
+variant carries no meaning (`MISC_<n>`); a reader that pairs it with its channel does so from `variant_of`, and
+one that does not reads it as unknown data. A channel without the key is not a variant.
 
 `fs` and `sample_count` are **per channel**, because EDF permits different rates per signal
 (an EEG bank at 250 Hz alongside an ECG at 1000 Hz). `source_hash` and `duration_seconds` at

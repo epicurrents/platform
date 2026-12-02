@@ -524,22 +524,23 @@ The `debug_mode` context processor already survives with no consumer ([epicurren
 
 Removing `createadmin` / `createsuperuser`. Bootstrap must not depend on a UI that requires an account to reach.
 
-## 🟢 Recordings — mark a derived copy in metadata and retire the `_orig` label suffix (designed, not started)
+## 🟢 Recordings — mark a kept variant in the version record and retire the `_orig` label suffix (platform marker built, rest open)
 
-A derived copy is a channel a project's signal-repair stage keeps beside the corrected one. It is marked by `DERIVED_COPY_SUFFIX` (`_orig`) on its label, which costs every registered name five of the sixteen bytes of an EDF label: `register_channel_names` refuses a name longer than eleven characters, the [seeg plugin](plugins/seeg/README.md)'s contact pattern is sized around it, and the [acc plugin](plugins/acc/README.md) abbreviates `upperarm` to fit. The suffix was a quick way to show original channels in one project and nothing else writes it.
+A kept variant is a channel a project's signal-repair stage keeps as it read it, beside the corrected one. It was marked by `DERIVED_COPY_SUFFIX` (`_orig`) on its label, which costs every registered name five of the sixteen bytes of an EDF label: `register_channel_names` refuses a name longer than eleven characters, the [seeg plugin](plugins/seeg/README.md)'s contact pattern is sized around it, and the [acc plugin](plugins/acc/README.md) abbreviates `upperarm` to fit. The suffix was a quick way to show original channels in one project and nothing else writes it.
 
-Intended end state, decided 2026-12-02:
+Decided 2026-12-02:
 
-- A derived copy carries no suffix in the EDF header. It is labelled with an increasing integer, so two copies never clash, and the recording's metadata says which channel's data each one holds.
-- A caller that does not read that metadata treats the channel as unknown data, which is what the de-identification pass already does with a label it cannot name.
-- An export, if one is built, writes either the original signals or the derived ones under the correct channel label, never both.
+- A kept variant carries no suffix. It is labelled `MISC_<n>`, numbered on from the file's own, so the header pass over a version served de-identified leaves the label as it is and a caller that reads no further takes it for unknown data.
+- The version's channel list says what it holds: `variant_of`, the channel and the version its samples come from.
+- An export, if one is built, writes either the original signals or the corrected ones under the correct channel label, never both.
 
-To settle before building:
+Built: `keep_variants` in [recordings/pipeline/variants.py](recordings/pipeline/variants.py), the third value of a stage's `transform`, and `variant_of` in the version's audit record and in `GET /{hash}/versions` ([compute/README.md → Recording lifecycle](compute/README.md#recording-lifecycle)).
 
-- Where the marker lives. A copy sits in a reconstructed version file, which can carry channels the stored `SignalInfo` rows do not describe, so the version's own manifest is the likely home.
-- The viewer reads the marker in place of `correctedChannelSuffix`, and the project stage that writes the suffix writes the marker.
-- The `_orig` branch of `classify_channel`, the room rule in `_registered_name_problem` and the suffix handling in the channel layout leave the pass, which is a `DEIDENTIFICATION_VERSION` bump. Versions already in the artifact cache are rebuilt, since the cache is rebuildable by design.
-- Whether the freed room is then used: longer contact names, and `upperarm` spelled out.
+Open, in this order:
+
+1. **The viewer pairs by the marker.** Core reads a per-recording map of kept channel to its channel in place of `correctedChannelSuffix`, in the channel setup, the montage mapping and the channel class, and the EEG and accelerometry plots drop their `_orig` pattern. The setting goes outright, with no release that reads both.
+2. **The project stage writes the marker.** The stage that appends `<label>_orig` calls `keep_variants` and bumps its `code_version`, so every version is rebuilt under the new labels, and the project's frontend hands the viewer the map from the versions listing.
+3. **The suffix leaves the pass.** The `_orig` branch of `classify_channel`, the room rule in `_registered_name_problem` and in the pattern registration, and its probe go, so a registered name may fill the sixteen bytes and an uploaded `Fp1_orig` is stored as `MISC_<n>`. This is a `DEIDENTIFICATION_VERSION` bump. In the same change the acc plugin spells `uparm` out as `upperarm`, while no deployment holds accelerometry; the seeg contact pattern stays as it is.
 
 ## 🟡 Recordings — linked recordings: re-acceptance and a stronger change check
 
