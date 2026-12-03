@@ -9,9 +9,17 @@ list of subconverters, each of which knows one export layout.
 
 The first subconverter whose :meth:`detect` accepts the parsed document wins;
 its :meth:`build` maps columns to :class:`~recordings.processors.edf.EdfChannel`
-objects (label, physical unit, sampling rate, float samples). If none match,
-:class:`CsvConvertError` is raised and the recording lands FAILED with a
-message naming the known formats.
+objects (label, physical unit, sampling rate, float samples).
+
+A file none of them accepts, including one the generic parse cannot read (a
+semicolon-separated export with decimal commas, say), goes to the converter
+``RECORDING_CSV_FALLBACK`` names, in any form ``RECORDING_CONVERTERS`` accepts.
+That is how a vendor's CSV reaches an external converter while the formats read
+here stay here: registering the external program for ``.csv`` itself would
+replace this module. Without a fallback, or with one that declines the file as
+none of its formats either, the error is this module's own and the recording
+lands FAILED with it: the cell the parse stopped at, or a message naming the
+known formats.
 
 Projects inject their own subconverters with :func:`register_csv_subconverter`
 from their ``AppConfig.ready()``; registered subconverters are tried before the
@@ -29,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from recordings.converters.command import ConverterDeclined
 from recordings.processors.edf import EdfChannel, write_edf
 
 
@@ -173,15 +182,54 @@ def convert(input_path: Path, output_dir: Path) -> tuple[Path, dict | None]:
 
     Parses the document, dispatches to the first matching subconverter, and
     writes the channels to a de-identified EDF. Returns ``(edf_path, None)``;
-    the sidecar slot stays None until a format needs to surface events.
+    the sidecar slot stays None until a format needs to surface events. A
+    document no subconverter accepts, or one the parse refuses, is handed to
+    ``RECORDING_CSV_FALLBACK`` when it is set, and its result returned. When the
+    fallback declines the file as none of its formats, the error raised is this
+    module's own.
     """
-    document = _read_csv_document(input_path)
-    for subconverter in _subconverters():
-        if subconverter.detect(document):
-            channels = subconverter.build(document)
-            edf_path = output_dir / f"{input_path.stem}.edf"
-            write_edf(edf_path, channels)
-            return edf_path, None
-    raise CsvConvertError(
-        f"No CSV subconverter recognised {input_path.name!r}. Known formats: {[s.name for s in _subconverters()]}."
-    )
+    refusal: Exception | None = None
+    try:
+        document = _read_csv_document(input_path)
+    except (CsvConvertError, UnicodeDecodeError) as error:
+        if not _fallback_configured():
+            raise
+        document, refusal = None, error
+    if document is not None:
+        for subconverter in _subconverters():
+            if subconverter.detect(document):
+                channels = subconverter.build(document)
+                edf_path = output_dir / f"{input_path.stem}.edf"
+                write_edf(edf_path, channels)
+                return edf_path, None
+        refusal = CsvConvertError(
+            f"No CSV subconverter recognised {input_path.name!r}. Known formats: {[s.name for s in _subconverters()]}."
+        )
+    # Resolved only for a file that needs it, so a fallback that cannot be resolved fails that file alone and not
+    # every CSV a built-in format reads.
+    fallback = _fallback()
+    if fallback is None:
+        raise refusal
+    try:
+        result = fallback(input_path, output_dir)
+    except ConverterDeclined as declined:
+        # The file is not the fallback's either, so what this module made of it is the error worth reading: a
+        # built-in format with one bad cell is reported as that, not as a file the other program does not know.
+        raise refusal from declined
+    return result if isinstance(result, tuple) else (result, None)
+
+
+def _fallback_configured() -> bool:
+    """Whether ``RECORDING_CSV_FALLBACK`` names a converter, without resolving it."""
+    from django.conf import settings
+
+    return getattr(settings, "RECORDING_CSV_FALLBACK", None) is not None
+
+
+def _fallback():
+    """The converter ``RECORDING_CSV_FALLBACK`` names, or ``None`` when the setting is unset."""
+    from django.conf import settings
+
+    from recordings.pipelines import resolve_converter
+
+    return resolve_converter(getattr(settings, "RECORDING_CSV_FALLBACK", None))

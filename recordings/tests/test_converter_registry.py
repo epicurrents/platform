@@ -224,3 +224,58 @@ class TestVendoredCheckoutsStayOutOfTheImage:
             f"{sorted(set(packages) & tracked_dirs)} is a tracked package under converters/; "
             "add it to the .dockerignore re-include or it will be missing from the image"
         )
+
+
+class TestRegistryChecks:
+    """``manage.py check`` refuses a registry that would quietly lose a converter or fail on first use."""
+
+    @staticmethod
+    def _ids():
+        from recordings.checks import check_recording_converters
+
+        return [error.id for error in check_recording_converters(None)]
+
+    @override_settings(RECORDING_CONVERTERS={".wav": {"command": ["x"]}, ".zip": "os.path.join"})
+    def test_a_sound_registry_passes(self):
+        assert self._ids() == []
+
+    @override_settings(RECORDING_CONVERTERS={".WAV": {"command": ["x"]}, "wav": {"command": ["y"]}})
+    def test_two_spellings_of_one_extension_are_refused(self):
+        assert self._ids() == ["recordings.E006"]
+
+    @override_settings(RECORDING_CONVERTERS={".wav": {"command": "not a list"}})
+    def test_a_malformed_spec_is_refused(self):
+        assert self._ids() == ["recordings.E007"]
+
+    @override_settings(RECORDING_CONVERTERS={}, RECORDING_CSV_FALLBACK={"command": ["x"], "modality": "telepathy"})
+    def test_the_csv_fallback_is_checked_too(self):
+        assert self._ids() == ["recordings.E007"]
+
+
+@pytest.mark.django_db
+class TestImportPassesOverDeclinedFiles:
+    """A converter registered for ``.txt`` meets every text file under the tree, and most are not its format."""
+
+    def test_a_declined_file_is_skipped_and_not_failed(self, user, tmp_path, capsys):
+        from django.core.management import call_command
+
+        from recordings.models import ImportJobFile, Recording
+
+        script = tmp_path / "declining_converter.py"
+        script.write_text("import sys\nprint('not one of mine', file=sys.stderr)\nsys.exit(3)\n")
+        spec = {"command": ["{python}", str(script), "--in", "{input}", "--out", "{output}"], "declined_status": 3}
+        source = tmp_path / "incoming"
+        source.mkdir()
+        (source / "notes.txt").write_text("read me")
+        (tmp_path / "uploads").mkdir()
+
+        with override_settings(RECORDING_CONVERTERS={".txt": spec}, RECORDINGS_UPLOAD_PATH=str(tmp_path / "uploads")):
+            call_command("import_recordings", str(source), "--username", user.get_username())
+
+        job_file = ImportJobFile.objects.get()
+        assert job_file.status == ImportJobFile.Status.SKIPPED
+        assert job_file.error == "The file is not one of the converter's formats."
+        assert not Recording.objects.exists()
+        output = capsys.readouterr().out
+        assert "SKIPPED  notes.txt" in output
+        assert "0 imported, 1 skipped, 0 failed" in output

@@ -1939,6 +1939,30 @@ def list_channel_maps(request):
     return keys
 
 
+class UploadExtensionOut(Schema):
+    """One extension an upload is accepted with."""
+
+    extension: str
+    #: The modality its converter says it writes; ``None`` for EDF, BDF and a converter that says nothing.
+    modality: str | None = None
+
+
+@api.get("/upload-extensions", response=list[UploadExtensionOut])
+def list_upload_extensions(request):
+    """The file extensions an upload is accepted with: EDF and BDF, and each extension whose converter is installed.
+
+    A converter registered but not installed is left out, since every file of its format would fail at processing.
+    Each carries the modality its converter declares, so the upload page can say when a selection is declared as
+    something else.
+    """
+    from recordings.pipelines import converter_extensions, converter_modality
+
+    _require_auth(request)
+    extensions = sorted(_EDF_EXTENSIONS | converter_extensions(available_only=True))
+    log_activity(verb="recordings.upload_extension.list", metadata={"returned_count": len(extensions)})
+    return [{"extension": extension, "modality": converter_modality(extension)} for extension in extensions]
+
+
 @api.get("/", response=list[RecordingOut])
 def list_recordings(
     request,

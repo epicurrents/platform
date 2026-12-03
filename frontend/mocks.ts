@@ -51,6 +51,7 @@
  *   POST   /recordings/api/v1/upload
  *   POST   /recordings/api/v1/channel-check
  *   GET    /recordings/api/v1/channel-maps
+ *   GET    /recordings/api/v1/upload-extensions
  *   GET    /recordings/api/v1/status/{hash}
  *   GET    /recordings/api/v1/{hash}
  *   PATCH  /recordings/api/v1/{hash}
@@ -2589,6 +2590,16 @@ export async function handleMock(
 
     if (path === '/recordings/api/v1/channel-maps' && method === 'GET') {
         return send(res, 200, ['example-source'])
+    }
+
+    if (path === '/recordings/api/v1/upload-extensions' && method === 'GET') {
+        return send(res, 200, [
+            { extension: '.bdf', modality: null },
+            { extension: '.csv', modality: null },
+            { extension: '.edf', modality: null },
+            { extension: '.txt', modality: 'emg' },
+            { extension: '.wav', modality: 'emg' },
+        ])
     }
 
     if (path === '/recordings/api/v1/upload' && method === 'POST') {

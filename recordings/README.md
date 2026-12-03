@@ -259,7 +259,7 @@ RECORDING_CONVERTERS = {
 2. Built-in registry (`.csv` at present).
 3. Returns `None` — no conversion, pass through to EDF processing.
 
-Extensions are normalised to lowercase with a leading dot before lookup.
+Extensions are normalised to lowercase with a leading dot before lookup, the keys of `RECORDING_CONVERTERS` included, so `.WAV`, `wav` and `.wav` register the same format.
 
 `converter_extensions()` answers the same question as a set: which extensions a converter is registered for, honouring a `None` disable exactly as `get_converter` does. File discovery in [import_recordings](management/commands/import_recordings.py) calls it instead of holding its own list, so registering a converter makes its format bulk-importable with no second edit. Resolve it at call time — `RECORDING_CONVERTERS` is assembled by the plugin loader from `common < plugins < project < .env`, so a set captured at import misses every converter a project or plugin registers.
 
@@ -278,7 +278,7 @@ RECORDING_CONVERTERS = {
 }
 ```
 
-`{python}` is the interpreter running the platform, `{input}` the source file, `{output}` a scratch directory. `requires` names an importable module whose absence means the converter is not installed; `timeout` bounds the run, defaulting to an hour.
+`{python}` is the interpreter running the platform, `{input}` the source file, `{output}` a scratch directory. `requires` names an importable module whose absence means the converter is not installed; `timeout` bounds the run, defaulting to an hour. Two optional keys describe a program registered for an extension other formats share. `declined_status` is the exit status the program gives a file that is none of its formats: the run raises `ConverterDeclined`, which `import_recordings` records as a skipped file and the [CSV converter](#format-converters) answers with its own error. `modality` is the modality of what the program writes, which the upload page compares with the declared one. `manage.py check` refuses two keys that spell one extension (`recordings.E006`) and a malformed spec (`recordings.E007`), the fallback's included.
 
 The contract the command must meet is small: write exactly one `.edf` into the output directory, and, if it emits events, a `.json` sidecar beside it under the same stem in the shape [sidecar.py](converters/sidecar.py) validates. Two EDFs is refused rather than guessed at — a multi-segment recording has to be split deliberately, not reduced to whichever file sorted first.
 
@@ -303,6 +303,24 @@ Two converters are known to work this way, neither required and neither named by
 |---|---|---|
 | Natus / Xltek NeuroWorks studies | [converter-natus2edf](https://github.com/epicurrents/converter-natus2edf) | Apache-2.0 |
 | Nicolet / Nervus `.e` | [e2edfconverter](https://github.com/urh92/e2edfconverter) | **GPLv3** |
+| Single-channel EMG exports: 16-bit WAV, Synergy text, Sierra CSV, KeyPoint curves | `converter-emg2edf` | Apache-2.0 |
+
+The EMG converter recognises its formats from their contents, so one program serves three extensions. Two of them share an extension with other formats: `.txt` covers both the Synergy and KeyPoint exports, and `.csv` is already the [CSV converter's](#format-converters), which hands it a CSV no built-in format reads:
+
+```python
+EMG2EDF = {
+    "command": ["{python}", "-m", "emg2edf", "--in", "{input}", "--out", "{output}"],
+    "requires": "emg2edf",
+    "declined_status": 3,
+    "modality": "emg",
+}
+RECORDING_CONVERTERS = {".wav": EMG2EDF, ".txt": EMG2EDF}
+RECORDING_CSV_FALLBACK = EMG2EDF
+```
+
+A WAV states no calibration, and the converter reads one at ±50,000 µV full scale, the scale Synergy's WAV export states; `--full-scale-uv` in the command changes it. A KeyPoint curve states no rate, and the converter reads one at 24 kHz, the rate KeyPoint.net writes EMG curves at; `--rate` changes it. A command takes its arguments from settings, so either applies to every file of that extension. The converter labels the channel `EMG`, a stored name, and drops the muscle a Sierra export names. It writes no patient, test, date or export-file field of the source into the EDF, and the [de-identification pass](#lifecycle-of-a-recording) runs over what it writes as over any upload.
+
+Registering `.txt` and `.wav` makes every such file a candidate. A bulk import collects each one under its tree and skips those the converter declines, a notes file or the `Header.txt` of a KeyPoint folder. Two cases it cannot tell apart are the operator's to sort before the run: a text file holding whole numbers and nothing else is read as a KeyPoint curve, and a recording exported both as WAV and as text becomes two recordings, of which the text export is the more exact. On the upload page a selection of these files declared as another modality is flagged before it is sent, and the declaration still stands if the uploader keeps it.
 
 **Getting a converter into a container.** A converter checkout is excluded from the Docker build context as well as from git, so the image never carries one by default — which keeps a copyleft converter out of every image build, and out of the distribution obligations that would come with it.
 
@@ -353,6 +371,8 @@ register_csv_subconverter(MyDeviceConverter())
 ```
 
 Registered subconverters are tried before the built-ins, so a project may override a built-in format.
+
+A CSV no subconverter accepts, or one the shared parse cannot read, such as a semicolon-separated export with decimal commas, goes to the converter `RECORDING_CSV_FALLBACK` names, which takes any form `RECORDING_CONVERTERS` does. That is how a vendor's CSV reaches an [external converter](#format-converters) without displacing the formats read in-process: registering the program for `.csv` itself would replace this module. Without a fallback the recording fails as before, naming the known formats, and so it does when the fallback declines the file with its `declined_status`: the error is then the one this module raised, the cell the parse stopped at for a built-in format with a bad row.
 
 **Built-in format — `tremsys_acc`.** A wrist-accelerometer export: a `time` column followed by `label[unit]` signal columns (e.g. `leftwrist_x[m/s2]`), with the integer sampling rate declared in a `# resampled_fs:` comment. Each non-time column becomes an EDF signal at that rate.
 
@@ -525,6 +545,7 @@ Mounted at `/recordings/api/v1/`. Full request/response detail in [api/v1/ninja.
 | `PATCH` | `/{hash}` | Update mutable metadata (`display_name`, `modality`, `public_source`). `original_name` is immutable — sending it is silently ignored. A changed `modality` must be one [the platform knows](#modality), and `psg` must pass the continuity check; either refusal is 400 and nothing is written. Returns `warnings` for a label that looks like an identifier; the rename happens either way. A `public_source` that is neither a DOI nor a plain URL is 400 and nothing is written; an accepted one is checked by `name_warnings` too. |
 | `POST` | `/channel-check` | How many of a file's channels would be stored unnamed under a declared modality, asked before upload. See [Registered channel names](#registered-channel-names). |
 | `GET` | `/channel-maps` | Keys of the [channel maps](#channel-maps) an upload may name. |
+| `GET` | `/upload-extensions` | The extensions an upload is accepted with, as `{extension, modality}` rows: `.edf`, `.bdf` and each extension whose [converter](#format-converters) is installed, with the modality a command spec declares or `null`. The upload page filters a selection by it and flags one declared as another modality. |
 | `POST` | `/set-mains` | Batch-set (or clear, with `null`) `power_line_frequency` across a list of recording hashes. Skips invalid hashes and recordings the caller cannot write; returns `{updated, skipped}`. |
 | `DELETE` | `/{hash}` | Soft-delete (sets `deleted_at`). |
 | `GET` | `/{hash}/access/` | List the access rights granted on a recording. See [Access management](#access-management). |
@@ -817,6 +838,7 @@ What happens at ingest, in order:
 | `RECORDINGS_MAX_UPLOAD_SIZE` | `2 * 1024 * 1024 * 1024` (2 GiB) | Hard cap, enforced by the upload endpoint as it streams chunks to disk. Nothing in Django enforces it: Ninja streams a file part straight to disk, and `DATA_UPLOAD_MAX_MEMORY_SIZE` bounds form fields rather than files. |
 | `RECORDING_PIPELINES` | `{}` | Override / extend named ingest pipelines. |
 | `RECORDING_CONVERTERS` | `{}` | Override / extend the converter registry. `None` value disables a built-in. |
+| `RECORDING_CSV_FALLBACK` | unset | The converter a `.csv` no built-in format reads is handed to, in any form `RECORDING_CONVERTERS` takes. See [CSV subconverters](#format-converters). |
 | `RECORDING_EVENT_TRANSLATIONS` | [translations/sleep-stages.json](translations/sleep-stages.json) | Translation tables for the events a file arrives with, JSON files read at `manage.py check`. A deployment extending it keeps the shipped entry. See [Event translation](#event-translation). |
 | `RECORDING_CHANNEL_RULES` | `[]` | Site channel tables, JSON files read at `manage.py check` and tried before the shipped rules. See [Channel rules](#channel-rules). |
 | `RECORDING_CHANNEL_MAPS` | `{}` | Channel maps by key, JSON files an upload or import can name. See [Channel maps](#channel-maps). |

@@ -3,7 +3,7 @@ import { reactive, ref, computed, shallowRef, onMounted, onUnmounted, watch } fr
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { t } from '#i18n'
 import { useRecordingsStore } from '#stores/recordings'
-import { checkChannels, listChannelMaps } from '#api/recordings'
+import { checkChannels, listChannelMaps, listUploadExtensions } from '#api/recordings'
 import { firstFiles, readChannelLabels } from '#lib/channelLabels'
 import { pairHypnograms, type HypnogramPairing } from '#lib/hypnogramPairing'
 import { showToast } from '#lib/toast'
@@ -31,7 +31,18 @@ const SEEG_ENABLED = isPluginEnabled('seeg')
 const ACC_ENABLED = isPluginEnabled('acc')
 // The channel check reads this many files of a selection; a batch from one source is told apart by its first files.
 const CHANNEL_CHECK_FILES = 10
-const ACCEPTED_EXTENSIONS = ['.edf', '.bdf', '.csv']
+// What the server converts is deployment configuration, read on mount; until then, what every deployment takes.
+const acceptedExtensions = ref(['.edf', '.bdf', '.csv'])
+// The formats as the page names them: EDF and BDF with their annotated forms, anything else by its extension.
+const supportedFormats = computed(() => {
+    const plus = new Set(['EDF', 'BDF'])
+    return acceptedExtensions.value
+        .map(extension => extension.replace(/^\./, '').toUpperCase())
+        .flatMap(name => plus.has(name) ? [name, `${name}+`] : [name])
+        .join(', ')
+})
+// The modality each converter says it writes, by extension; empty until the list is read.
+const converterModalities = ref<Record<string, string>>({})
 
 const router = useRouter()
 const store = useRecordingsStore()
@@ -176,6 +187,28 @@ watch([uploadable, () => input.modality, () => input.channelMap], async ([select
     const [only] = suggestions
     suggestedModality.value = suggestions.size === 1 ? only ?? null : null
 })
+
+// A converter writes one modality whatever the upload declares, and a converted file has no labels for the channel
+// check to read, so a selection made up of one converter's files is compared with the declaration here.
+const convertedModality = computed(() => {
+    const files = firstFiles(uploadable.value, totalFiles.value)
+    const modalities = new Set(files.map((file) => {
+        const dot = file.name.lastIndexOf('.')
+        return dot < 0 ? undefined : converterModalities.value[file.name.slice(dot).toLowerCase()]
+    }))
+    const [only] = modalities
+    return modalities.size === 1 && only && only !== input.modality ? only : null
+})
+const convertedModalityName = computed(() => {
+    const names: Record<string, string> = {
+        acc: t('Accelerometry', SCOPE),
+        eeg: t('EEG', SCOPE),
+        emg: t('EMG', SCOPE),
+        psg: t('Polysomnography', SCOPE),
+        seeg: t('sEEG', SCOPE),
+    }
+    return convertedModality.value ? names[convertedModality.value] ?? convertedModality.value : ''
+})
 const willCreateCollections = computed(() => hasFolders(uploadable.value))
 
 // A display name is offered only for a lone recording; a batch names each file
@@ -232,7 +265,7 @@ const filePhases = computed<Map<string, string>>(() => {
 // ---------------------------------------------------------------------------
 
 function applyTree (raw: UploadTree) {
-    const { filtered, rejectedCount: n } = filterByExtension(raw, ACCEPTED_EXTENSIONS)
+    const { filtered, rejectedCount: n } = filterByExtension(raw, acceptedExtensions.value)
     const pruned = pruneEmptyFolders(filtered)
     tree.value = pruned
     rejectedCount.value = n
@@ -455,6 +488,15 @@ onMounted(async () => {
         // Uploading works without one, and the shipped rules still apply.
         channelMaps.value = []
     }
+    try {
+        const extensions = await listUploadExtensions()
+        acceptedExtensions.value = extensions.map(entry => entry.extension)
+        converterModalities.value = Object.fromEntries(
+            extensions.flatMap(entry => entry.modality ? [[entry.extension, entry.modality]] : [])
+        )
+    } catch {
+        // The defaults stand; the server still refuses what it cannot convert.
+    }
 })
 
 onUnmounted(() => {
@@ -534,7 +576,7 @@ function phaseIconClass (phase: string | undefined) {
                 >
                     <wa-icon name="cloud-arrow-up" class="drop-zone__icon"></wa-icon>
                     <p class="drop-zone__label">{{ t('Drop files or folders here', SCOPE) }}</p>
-                    <p class="drop-zone__hint">{{ t('Supported formats: EDF, EDF+, BDF, BDF+, CSV', SCOPE) }}</p>
+                    <p class="drop-zone__hint">{{ t('Supported formats: {formats}', SCOPE, { formats: supportedFormats }) }}</p>
                     <div class="drop-zone__buttons">
                         <wa-button appearance="filled-outlined" variant="brand" @click="triggerFileSelect">
                             <wa-icon name="files" slot="start"></wa-icon>
@@ -551,7 +593,7 @@ function phaseIconClass (phase: string | undefined) {
                     ref="filesInputRef"
                     type="file"
                     multiple
-                    accept=".edf,.bdf,.csv"
+                    :accept="acceptedExtensions.join(',')"
                     class="hidden-input"
                     @change="onFilesChange"
                 />
@@ -570,7 +612,7 @@ function phaseIconClass (phase: string | undefined) {
             <template v-else-if="stage === 'preview'">
                 <wa-callout v-if="rejectedCount > 0" variant="warning" class="gap">
                     <wa-icon name="triangle-exclamation" slot="icon"></wa-icon>
-                    {{ t('{count} file(s) skipped — only EDF, BDF, and CSV files are supported.', SCOPE, { count: rejectedCount }) }}
+                    {{ t('{count} file(s) skipped. Supported formats: {formats}', SCOPE, { count: rejectedCount, formats: supportedFormats }) }}
                 </wa-callout>
 
                 <wa-input
@@ -593,6 +635,7 @@ function phaseIconClass (phase: string | undefined) {
                 >
                     <wa-option value="eeg" selected>{{ t('EEG', SCOPE) }}</wa-option>
                     <wa-option value="psg">{{ t('Polysomnography', SCOPE) }}</wa-option>
+                    <wa-option value="emg">{{ t('EMG', SCOPE) }}</wa-option>
                     <wa-option v-if="ACC_ENABLED" value="acc">{{ t('Accelerometry', SCOPE) }}</wa-option>
                     <wa-option v-if="SEEG_ENABLED" value="seeg">{{ t('sEEG', SCOPE) }}</wa-option>
                 </wa-select>
@@ -603,6 +646,11 @@ function phaseIconClass (phase: string | undefined) {
                     <template v-if="suggestedModalityName">
                         {{ t('The names read as {modality} channels.', SCOPE, { modality: suggestedModalityName }) }}
                     </template>
+                </wa-callout>
+
+                <wa-callout v-if="convertedModality" variant="warning" class="gap">
+                    <wa-icon name="triangle-exclamation" slot="icon"></wa-icon>
+                    {{ t('The selected files are converted to {modality} recordings. Check the modality before uploading.', SCOPE, { modality: convertedModalityName }) }}
                 </wa-callout>
 
                 <wa-select

@@ -96,6 +96,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 
+from recordings.converters.command import ConverterDeclined
 from recordings.hypnogram import pair_hypnograms, read_header_block, read_hypnogram
 from recordings.modalities import (
     PSG,
@@ -462,6 +463,15 @@ class Command(BaseCommand):
                 job_file.save(update_fields=["status", "recording", "error", "processed_at"])
                 done += 1
                 self.stdout.write(f"  OK       {job_file.relative_path}")
+            except ConverterDeclined as exc:
+                # A converter registered for an extension other files share, a text file say, met one that is
+                # not its format. That is a file the run has no business with, not one that failed.
+                job_file.status = ImportJobFile.Status.SKIPPED
+                job_file.error = str(exc)
+                job_file.processed_at = timezone.now()
+                job_file.save(update_fields=["status", "error", "processed_at"])
+                skipped += 1
+                self.stdout.write(self.style.WARNING(f"  SKIPPED  {job_file.relative_path}: {exc}"))
             except Exception as exc:
                 job_file.status = ImportJobFile.Status.FAILED
                 job_file.error = str(exc)

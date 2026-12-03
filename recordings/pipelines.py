@@ -230,6 +230,17 @@ def normalise_extension(ext: str) -> str:
     return ext.lower() if ext.startswith(".") else f".{ext.lower()}"
 
 
+def _configured_converters() -> dict:
+    """``RECORDING_CONVERTERS`` with its keys normalised, so ``.WAV`` and ``wav`` register ``.wav``.
+
+    Two keys that normalise alike leave the later one standing; ``manage.py check`` refuses them
+    (``recordings.E006``).
+    """
+    from django.conf import settings
+
+    return {normalise_extension(key): value for key, value in getattr(settings, "RECORDING_CONVERTERS", {}).items()}
+
+
 def converter_extensions(*, available_only: bool = False) -> set[str]:
     """Return every file extension a converter is currently registered for.
 
@@ -244,16 +255,13 @@ def converter_extensions(*, available_only: bool = False) -> set[str]:
     the plugin loader from ``common < plugins < project < .env``, so a set captured at module
     import would miss every converter a project or plugin registers.
     """
-    from django.conf import settings
 
-    configured = getattr(settings, "RECORDING_CONVERTERS", {})
     extensions = set(_BUILTIN_CONVERTERS)
-    for key, value in configured.items():
-        normalised = normalise_extension(key)
+    for key, value in _configured_converters().items():
         if value is None:
-            extensions.discard(normalised)
+            extensions.discard(key)
         else:
-            extensions.add(normalised)
+            extensions.add(key)
     if not available_only:
         return extensions
     return {extension for extension in extensions if converter_available(extension)}
@@ -270,12 +278,11 @@ def converter_available(ext: str) -> bool:
     Only a command spec can answer; a dotted-path converter is assumed available, since it
     was resolved by importing it.
     """
-    from django.conf import settings
 
     from recordings.converters import command
 
     key = normalise_extension(ext)
-    value = getattr(settings, "RECORDING_CONVERTERS", {}).get(key)
+    value = _configured_converters().get(key)
     if isinstance(value, dict):
         return command.is_available(value)
     try:
@@ -286,6 +293,16 @@ def converter_available(ext: str) -> bool:
         # of that format still fails loudly through get_converter.
         logger.warning("Converter registered for %s cannot be imported: %s", key, error)
         return False
+
+
+def converter_modality(ext: str) -> str | None:
+    """The modality the converter registered for *ext* says it writes, or ``None`` where it says nothing.
+
+    Only a command spec can say, through its ``modality`` key; a format whose files may be of several modalities,
+    as a CSV is, has none.
+    """
+    value = _configured_converters().get(normalise_extension(ext))
+    return value.get("modality") if isinstance(value, dict) else None
 
 
 def get_converter(ext: str):
@@ -303,11 +320,10 @@ def get_converter(ext: str):
     and return either the converted EDF :class:`~pathlib.Path` alone, or a
     two-tuple ``(edf_path, sidecar_data: dict | None)``.
     """
-    from django.conf import settings
 
     key = normalise_extension(ext)
 
-    configured: dict = getattr(settings, "RECORDING_CONVERTERS", {})
+    configured = _configured_converters()
     if key in configured:
         value = configured[key]
     elif key in _BUILTIN_CONVERTERS:
@@ -315,6 +331,16 @@ def get_converter(ext: str):
     else:
         return None
 
+    return resolve_converter(value)
+
+
+def resolve_converter(value):
+    """Return the converter callable a registry *value* names, or ``None`` for ``None``.
+
+    *value* takes any form ``RECORDING_CONVERTERS`` accepts: a command spec dict, a dotted import path or a
+    callable. Settings that name one converter outside the extension registry, such as
+    ``RECORDING_CSV_FALLBACK``, resolve through here too, so every form means the same everywhere.
+    """
     if value is None:
         return None
 

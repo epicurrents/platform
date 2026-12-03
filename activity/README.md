@@ -628,6 +628,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `recordings.trash` | `delete_recording` |
 | `recordings.update` | `update_recording` |
 | `recordings.upload` | `upload_recording` |
+| `recordings.upload_extension.list` | `list_upload_extensions` |
 | `recordings.variant.list` | `list_recording_variants` |
 | `recordings.version.list` | `list_recording_versions` |
 

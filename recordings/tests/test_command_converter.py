@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 from django.test import override_settings
 
-from recordings.converters.command import CommandConverterError, build, is_available
-from recordings.pipelines import converter_available, converter_extensions, get_converter
+from recordings.converters.command import CommandConverterError, ConverterDeclined, build, is_available
+from recordings.pipelines import converter_available, converter_extensions, converter_modality, get_converter
 
 PATIENT_FILENAME = "Testperson Given_2021.study"
 
@@ -68,6 +68,38 @@ class TestSpecValidation:
     def test_non_dict_is_refused(self):
         with pytest.raises(CommandConverterError, match="must be a dict"):
             build(["not", "a", "spec"])
+
+    @pytest.mark.parametrize("status", [0, True, "3", 1.5])
+    def test_a_declined_status_that_is_not_a_non_zero_integer_is_refused(self, status):
+        with pytest.raises(CommandConverterError, match="declined_status"):
+            build({"command": ["x"], "declined_status": status})
+
+    def test_an_unknown_modality_is_refused(self):
+        with pytest.raises(CommandConverterError, match="unknown modality"):
+            build({"command": ["x"], "modality": "telepathy"})
+
+
+class TestDeclining:
+    """A program registered for an extension other formats share says which files are not its own."""
+
+    def test_the_declined_status_raises_declined(self, tmp_path, source):
+        script = _stub(tmp_path, "print('not one of mine', file=sys.stderr); sys.exit(3)")
+        with pytest.raises(ConverterDeclined) as raised:
+            build(_spec(script, declined_status=3))(source, tmp_path / "out")
+        # The program's own words are not stored for a file it merely passes over.
+        assert str(raised.value) == "The file is not one of the converter's formats."
+
+    def test_any_other_status_is_a_failure(self, tmp_path, source):
+        script = _stub(tmp_path, "sys.exit(1)")
+        with pytest.raises(CommandConverterError) as raised:
+            build(_spec(script, declined_status=3))(source, tmp_path / "out")
+        assert not isinstance(raised.value, ConverterDeclined)
+
+    def test_a_spec_without_one_never_declines(self, tmp_path, source):
+        script = _stub(tmp_path, "sys.exit(3)")
+        with pytest.raises(CommandConverterError) as raised:
+            build(_spec(script))(source, tmp_path / "out")
+        assert not isinstance(raised.value, ConverterDeclined)
 
 
 class TestAvailability:
@@ -222,3 +254,9 @@ class TestRegistryIntegration:
         # It resolved by import, which is as much as the platform can check.
         assert converter_available(".csv") is True
         assert ".csv" in converter_extensions(available_only=True)
+
+    @override_settings(RECORDING_CONVERTERS={".WAV": {"command": ["x"], "modality": "emg"}, ".zip": {"command": ["x"]}})
+    def test_a_spec_says_what_modality_it_writes(self):
+        assert converter_modality("wav") == "emg"
+        assert converter_modality(".zip") is None
+        assert converter_modality(".csv") is None

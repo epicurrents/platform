@@ -19,6 +19,13 @@ it without knowing what format it reads.
 which lets file discovery leave those files alone instead of collecting them and failing
 each one. ``timeout`` bounds the run in seconds, defaulting to an hour.
 
+Two more keys describe a program registered for an extension it shares with other formats.
+``declined_status`` is the exit status the program gives a file that is not one of its
+formats, as opposed to one of them it could not convert: that run raises
+:class:`ConverterDeclined`, which a caller holding files of several kinds passes over
+instead of reporting. ``modality`` is the modality of what the program writes, which the
+upload page checks the declared one against.
+
 The contract the command must meet is small: write exactly one ``.edf`` into the output
 directory, and, if it emits events, a ``.json`` sidecar beside it under the same stem.
 Anything else is refused rather than guessed at — two EDFs means a multi-segment recording
@@ -56,11 +63,15 @@ _OUTPUT_EXCERPT = 500
 
 # Keys a command spec may carry.
 _REQUIRED_KEYS = {"command"}
-_OPTIONAL_KEYS = {"requires", "timeout"}
+_OPTIONAL_KEYS = {"declined_status", "modality", "requires", "timeout"}
 
 
 class CommandConverterError(Exception):
     """Raised when an external converter fails or produces unexpected output."""
+
+
+class ConverterDeclined(CommandConverterError):
+    """Raised when a converter exits with its ``declined_status``: the file is not one of its formats."""
 
 
 def is_available(spec: dict) -> bool:
@@ -98,6 +109,14 @@ def build(spec: dict):
     command = spec["command"]
     if not isinstance(command, (list, tuple)) or not command or not all(isinstance(p, str) for p in command):
         raise CommandConverterError("A command converter spec needs a non-empty list of string arguments.")
+    declined = spec.get("declined_status")
+    if declined is not None and (isinstance(declined, bool) or not isinstance(declined, int) or declined == 0):
+        raise CommandConverterError("A command converter's declined_status must be a non-zero integer.")
+    if spec.get("modality") is not None:
+        from recordings.modalities import RECORDING_MODALITIES
+
+        if spec["modality"] not in RECORDING_MODALITIES:
+            raise CommandConverterError(f"A command converter spec names an unknown modality {spec['modality']!r}.")
 
     def convert(input_path: Path, output_dir: Path) -> tuple[Path, dict | None]:
         return run_command(spec, Path(input_path), Path(output_dir))
@@ -122,6 +141,10 @@ def run_command(spec: dict, input_path: Path, output_dir: Path) -> tuple[Path, d
     except OSError as error:
         raise CommandConverterError(f"Could not run the converter: {error.strerror or error}") from error
 
+    if result.returncode == spec.get("declined_status"):
+        # A fixed message: a decline needs no diagnosis, and the program's own words would be stored for every
+        # file it passes over.
+        raise ConverterDeclined("The file is not one of the converter's formats.")
     if result.returncode != 0:
         raise CommandConverterError(f"The converter failed: {_clean_output(result, input_path)}")
 

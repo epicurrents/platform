@@ -100,3 +100,119 @@ def test_registered_subconverter_takes_precedence(tmp_path, clean_registry):
     sigs = parse_signal_infos(data, parse_edf_header(data))
     # The registered dummy runs before the built-in tremsys_acc.
     assert [s.label for s in sigs] == ["dummy"]
+
+
+# ── RECORDING_CSV_FALLBACK ───────────────────────────────────────────────────
+
+
+class _FallbackRecorder:
+    """A fallback converter that records what it was handed and writes a stand-in EDF."""
+
+    def __init__(self):
+        self.calls: list[Path] = []
+
+    def __call__(self, input_path: Path, output_dir: Path):
+        self.calls.append(input_path)
+        edf_path = output_dir / "fallback.edf"
+        edf_path.write_bytes(b"0")
+        return edf_path, {"events": []}
+
+
+# A vendor export the generic parse refuses: key;value rows and decimal commas.
+_SEMICOLON_EXPORT = "Test Name;EMG+\r\nms/Sample;0,015625\r\nSamples;2\r\nTrace Data (µV);1,5\r\n;-2,25\r\n"
+
+
+def test_a_csv_the_parse_refuses_goes_to_the_fallback(tmp_path, settings):
+    fallback = _FallbackRecorder()
+    settings.RECORDING_CSV_FALLBACK = fallback
+    path = _write(tmp_path, _SEMICOLON_EXPORT, name="export.csv")
+    edf_path, sidecar = convert(path, tmp_path)
+    assert fallback.calls == [path]
+    assert edf_path.name == "fallback.edf"
+    assert sidecar == {"events": []}
+
+
+def test_a_csv_no_subconverter_accepts_goes_to_the_fallback(tmp_path, settings):
+    fallback = _FallbackRecorder()
+    settings.RECORDING_CSV_FALLBACK = fallback
+    path = _write(tmp_path, "alpha,beta\n1,2\n3,4\n", name="weird.csv")
+    convert(path, tmp_path)
+    assert fallback.calls == [path]
+
+
+def test_a_known_format_stays_in_process_with_a_fallback_set(tmp_path, settings):
+    fallback = _FallbackRecorder()
+    settings.RECORDING_CSV_FALLBACK = fallback
+    edf_path, sidecar = convert(_write(tmp_path, _tremsys_csv()), tmp_path)
+    assert fallback.calls == []
+    assert sidecar is None
+    data = edf_path.read_bytes()
+    assert parse_signal_infos(data, parse_edf_header(data))[0].label == "leftwrist_x"
+
+
+def test_a_fallback_returning_a_path_alone_has_no_sidecar(tmp_path, settings):
+    def fallback(input_path: Path, output_dir: Path) -> Path:
+        edf_path = output_dir / "fallback.edf"
+        edf_path.write_bytes(b"0")
+        return edf_path
+
+    settings.RECORDING_CSV_FALLBACK = fallback
+    assert convert(_write(tmp_path, _SEMICOLON_EXPORT, name="export.csv"), tmp_path)[1] is None
+
+
+def test_without_a_fallback_the_parse_error_stands(tmp_path, settings):
+    settings.RECORDING_CSV_FALLBACK = None
+    with pytest.raises(CsvConvertError, match="Non-numeric"):
+        convert(_write(tmp_path, _SEMICOLON_EXPORT, name="export.csv"), tmp_path)
+
+
+def test_a_command_spec_fallback_runs_the_program(tmp_path, settings):
+    script = tmp_path / "fake_converter.py"
+    script.write_text(
+        "import sys, pathlib\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'recording.edf').write_bytes(b'0')\n"
+    )
+    settings.RECORDING_CSV_FALLBACK = {"command": ["{python}", str(script), "--in", "{input}", "--out", "{output}"]}
+    edf_path, sidecar = convert(_write(tmp_path, _SEMICOLON_EXPORT, name="export.csv"), tmp_path / "out")
+    assert edf_path.name == "recording.edf"
+    assert sidecar is None
+
+
+def test_a_fallback_that_cannot_be_resolved_leaves_a_known_format_alone(tmp_path, settings):
+    settings.RECORDING_CSV_FALLBACK = {"command": "not a list"}
+    edf_path, _ = convert(_write(tmp_path, _tremsys_csv()), tmp_path)
+    data = edf_path.read_bytes()
+    assert parse_signal_infos(data, parse_edf_header(data))[0].label == "leftwrist_x"
+
+
+def _declining_fallback(tmp_path: Path) -> dict:
+    """A command spec whose program declines every file with status 3."""
+    script = tmp_path / "declining_converter.py"
+    script.write_text("import sys\nprint('not one of mine', file=sys.stderr)\nsys.exit(3)\n")
+    return {"command": ["{python}", str(script), "--in", "{input}", "--out", "{output}"], "declined_status": 3}
+
+
+def test_a_declining_fallback_leaves_the_parse_error_standing(tmp_path, settings):
+    """A built-in format with one bad cell is reported as that, not as a file the other program does not know."""
+    settings.RECORDING_CSV_FALLBACK = _declining_fallback(tmp_path)
+    broken = _tremsys_csv() + "0.5,oops,1,1\r\n"
+    with pytest.raises(CsvConvertError, match="Non-numeric value 'oops'"):
+        convert(_write(tmp_path, broken), tmp_path / "out")
+
+
+def test_a_declining_fallback_leaves_the_unrecognised_error_standing(tmp_path, settings):
+    settings.RECORDING_CSV_FALLBACK = _declining_fallback(tmp_path)
+    with pytest.raises(CsvConvertError, match="No CSV subconverter recognised"):
+        convert(_write(tmp_path, "alpha,beta\n1,2\n3,4\n", name="weird.csv"), tmp_path / "out")
+
+
+def test_a_fallback_that_fails_on_its_own_format_reports_its_own_error(tmp_path, settings):
+    from recordings.converters.command import CommandConverterError
+
+    spec = _declining_fallback(tmp_path)
+    spec["declined_status"] = 4
+    settings.RECORDING_CSV_FALLBACK = spec
+    with pytest.raises(CommandConverterError, match="not one of mine"):
+        convert(_write(tmp_path, _SEMICOLON_EXPORT, name="export.csv"), tmp_path / "out")

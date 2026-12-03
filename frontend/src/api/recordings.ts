@@ -378,6 +378,20 @@ export async function listChannelMaps(): Promise<string[]> {
     return response.data
 }
 
+/** One file extension an upload is accepted with. */
+export interface UploadExtension {
+    /** Lower-case with a leading dot. */
+    extension: string
+    /** The modality the extension's converter writes, or null for EDF, BDF and a converter that states none. */
+    modality: string | null
+}
+
+/** The file extensions an upload is accepted with: EDF, BDF and each installed converter. */
+export async function listUploadExtensions(): Promise<UploadExtension[]> {
+    const response = await http.get<UploadExtension[]>('/recordings/api/v1/upload-extensions')
+    return response.data
+}
+
 /** How many of a file's channels the server would store unnamed under a declared modality. */
 export interface ChannelCheck {
     /** The file's signal channels, annotation channels left out. */

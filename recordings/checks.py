@@ -1,4 +1,5 @@
-"""Django system checks for the data tables ingest reads: event translation, channel rules and registered names.
+"""Django system checks for what ingest reads from settings: event translation, channel rules, registered names
+and the converter registry.
 
 A translation table is data a deployment points at from settings, and every way of getting it wrong is quiet at
 runtime: a file that is missing or malformed is skipped with a log line, and a rule whose code no vocabulary has
@@ -7,6 +8,9 @@ the table does not cover. So the tables are read at ``manage.py check``, which D
 and ``migrate``, and a malformed one or a literal code outside the pinned vocabularies stops the deployment. A
 channel rule table is the same hazard: one that cannot be used leaves its channels as ``MISC_<n>``, which reads as
 labels nobody wrote a rule for.
+
+The converter registry is checked for the same reason. Two keys that spell one extension leave only the later
+converter registered, and a malformed command spec fails the first upload of its format and nothing before it.
 """
 
 from django.core.checks import Error, Tags, register
@@ -108,4 +112,40 @@ def check_registered_channel_names(app_configs, **kwargs):
                     id="recordings.E005",
                 )
             )
+    return errors
+
+
+@register(Tags.compatibility)
+def check_recording_converters(app_configs, **kwargs):
+    """No two ``RECORDING_CONVERTERS`` keys name one extension, and every command spec is one the platform can run."""
+    from collections import defaultdict
+
+    from django.conf import settings
+
+    from recordings.converters.command import CommandConverterError, build
+    from recordings.pipelines import normalise_extension
+
+    configured = getattr(settings, "RECORDING_CONVERTERS", {})
+    errors = []
+    spellings = defaultdict(list)
+    for key in configured:
+        spellings[normalise_extension(key)].append(key)
+    for extension, keys in sorted(spellings.items()):
+        if len(keys) > 1:
+            errors.append(
+                Error(
+                    f"RECORDING_CONVERTERS registers {extension} more than once, as {sorted(keys)}.",
+                    hint="Extensions are matched without regard to case or a leading dot; keep one key.",
+                    id="recordings.E006",
+                )
+            )
+    specs = [(f"RECORDING_CONVERTERS[{key!r}]", value) for key, value in configured.items()]
+    specs.append(("RECORDING_CSV_FALLBACK", getattr(settings, "RECORDING_CSV_FALLBACK", None)))
+    for name, value in specs:
+        if not isinstance(value, dict):
+            continue
+        try:
+            build(value)
+        except CommandConverterError as error:
+            errors.append(Error(f"{name} is not a command the platform can run: {error}", id="recordings.E007"))
     return errors
