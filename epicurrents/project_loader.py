@@ -62,7 +62,14 @@ _LIST_KEYS: frozenset[str] = frozenset(
         "RECORDING_CHANNEL_RULES",
     }
 )
-_DICT_KEYS: frozenset[str] = frozenset({"CELERY_BEAT_SCHEDULE", "TEXT_HYGIENE_PATTERNS"})
+_DICT_KEYS: frozenset[str] = frozenset(
+    {
+        "CELERY_BEAT_SCHEDULE",
+        # Each plugin registers the formats of its own converter; a project drops one by mapping it to None.
+        "RECORDING_CONVERTERS",
+        "TEXT_HYGIENE_PATTERNS",
+    }
+)
 
 
 def get_active_project() -> str:

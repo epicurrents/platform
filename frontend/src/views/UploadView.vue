@@ -29,6 +29,8 @@ const SEEG_ENABLED = isPluginEnabled('seeg')
 // Accelerometer axes keep their names only where the acc plugin registers them, and the upload endpoint refuses the
 // modality without it.
 const ACC_ENABLED = isPluginEnabled('acc')
+// EMG is a deployment's choice to hold, made by enabling the emg plugin, which also registers the export converter.
+const EMG_ENABLED = isPluginEnabled('emg')
 // The channel check reads this many files of a selection; a batch from one source is told apart by its first files.
 const CHANNEL_CHECK_FILES = 10
 // What the server converts is deployment configuration, read on mount; until then, what every deployment takes.
@@ -635,7 +637,7 @@ function phaseIconClass (phase: string | undefined) {
                 >
                     <wa-option value="eeg" selected>{{ t('EEG', SCOPE) }}</wa-option>
                     <wa-option value="psg">{{ t('Polysomnography', SCOPE) }}</wa-option>
-                    <wa-option value="emg">{{ t('EMG', SCOPE) }}</wa-option>
+                    <wa-option v-if="EMG_ENABLED" value="emg">{{ t('EMG', SCOPE) }}</wa-option>
                     <wa-option v-if="ACC_ENABLED" value="acc">{{ t('Accelerometry', SCOPE) }}</wa-option>
                     <wa-option v-if="SEEG_ENABLED" value="seeg">{{ t('sEEG', SCOPE) }}</wa-option>
                 </wa-select>

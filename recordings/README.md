@@ -222,7 +222,7 @@ After conversion, `Recording.stored_name`, `file_extension`, `file_hash`, `file_
 |---|---|---|
 | `.csv` | Tabular signal data to EDF via a registry of per-format subconverters | [converters/csv2edf.py](converters/csv2edf.py) |
 
-Converters for vendor formats are separate programs the deployment describes in `RECORDING_CONVERTERS`; the platform carries no vendor-specific conversion code at all, and names no vendor package. See External converters below. A converter that emits a JSON sidecar has each item saved as an `Event` through the [event translation](#event-translation) and the whole saved as an `Annotation` named `"Source events"` (the generic name used for sidecar-derived events from any converter). A converter that would emit more than one EDF for one input should raise `ConversionError` and fail the task rather than pick a segment.
+Converters for vendor formats are separate programs the deployment describes in `RECORDING_CONVERTERS`; the platform carries no vendor-specific conversion code at all, and core names no vendor package. See External converters below. A converter that emits a JSON sidecar has each item saved as an `Event` through the [event translation](#event-translation) and the whole saved as an `Annotation` named `"Source events"` (the generic name used for sidecar-derived events from any converter). A converter that would emit more than one EDF for one input should raise `ConversionError` and fail the task rather than pick a segment.
 
 ### Registering or disabling converters
 
@@ -261,7 +261,7 @@ RECORDING_CONVERTERS = {
 
 Extensions are normalised to lowercase with a leading dot before lookup, the keys of `RECORDING_CONVERTERS` included, so `.WAV`, `wav` and `.wav` register the same format.
 
-`converter_extensions()` answers the same question as a set: which extensions a converter is registered for, honouring a `None` disable exactly as `get_converter` does. File discovery in [import_recordings](management/commands/import_recordings.py) calls it instead of holding its own list, so registering a converter makes its format bulk-importable with no second edit. Resolve it at call time — `RECORDING_CONVERTERS` is assembled by the plugin loader from `common < plugins < project < .env`, so a set captured at import misses every converter a project or plugin registers.
+`converter_extensions()` answers the same question as a set: which extensions a converter is registered for, honouring a `None` disable exactly as `get_converter` does. File discovery in [import_recordings](management/commands/import_recordings.py) calls it instead of holding its own list, so registering a converter makes its format bulk-importable with no second edit. Resolve it at call time — `RECORDING_CONVERTERS` is assembled by the plugin loader from `common < plugins < project < .env`, so a set captured at import misses every converter a project or plugin registers. The loaders merge the setting key by key, so each plugin registers its own formats beside the others', and a project drops one a plugin registered by mapping it to `None`.
 
 The two lists were maintained separately once and drifted in both directions: `.csv` had a working converter that bulk import never reached, while `.e` was collected for a converter the platform does not ship, failing per file. `converter_extensions(available_only=True)` narrows it further to converters whose program is actually installed, which is what discovery uses. Files it passes over are reported by extension and count, separating "the converter is not installed" from "nothing handles this", so an operator never sees a bare "0 files".
 
@@ -297,7 +297,7 @@ pip install ./recordings/converters/natus2edf
 
 Name the target directory explicitly: the repository and the package are not always called the same thing, and the install path has to match what the directory is called.
 
-Two converters are known to work this way, neither required and neither named by the platform:
+Three converters are known to work this way, none required and none named by core:
 
 | Format | Converter | Licence |
 |---|---|---|
@@ -305,18 +305,7 @@ Two converters are known to work this way, neither required and neither named by
 | Nicolet / Nervus `.e` | [e2edfconverter](https://github.com/urh92/e2edfconverter) | **GPLv3** |
 | Single-channel EMG exports: 16-bit WAV, Synergy text, Sierra CSV, KeyPoint curves | `converter-emg2edf` | Apache-2.0 |
 
-The EMG converter recognises its formats from their contents, so one program serves three extensions. Two of them share an extension with other formats: `.txt` covers both the Synergy and KeyPoint exports, and `.csv` is already the [CSV converter's](#format-converters), which hands it a CSV no built-in format reads:
-
-```python
-EMG2EDF = {
-    "command": ["{python}", "-m", "emg2edf", "--in", "{input}", "--out", "{output}"],
-    "requires": "emg2edf",
-    "declined_status": 3,
-    "modality": "emg",
-}
-RECORDING_CONVERTERS = {".wav": EMG2EDF, ".txt": EMG2EDF}
-RECORDING_CSV_FALLBACK = EMG2EDF
-```
+The EMG converter recognises its formats from their contents, so one program serves three extensions. Two of them share an extension with other formats: `.txt` covers both the Synergy and KeyPoint exports, and `.csv` is already the [CSV converter's](#format-converters), which hands it a CSV no built-in format reads. The [emg plugin](../plugins/emg/README.md) registers it for `.wav` and `.txt` and as `RECORDING_CSV_FALLBACK`, so a deployment enables the plugin instead of writing the spec.
 
 A WAV states no calibration, and the converter reads one at ±50,000 µV full scale, the scale Synergy's WAV export states; `--full-scale-uv` in the command changes it. A KeyPoint curve states no rate, and the converter reads one at 24 kHz, the rate KeyPoint.net writes EMG curves at; `--rate` changes it. A command takes its arguments from settings, so either applies to every file of that extension. The converter labels the channel `EMG`, a stored name, and drops the muscle a Sierra export names. It writes no patient, test, date or export-file field of the source into the EDF, and the [de-identification pass](#lifecycle-of-a-recording) runs over what it writes as over any upload.
 
@@ -837,7 +826,7 @@ What happens at ingest, in order:
 | `RECORDINGS_TRASH_RETENTION_DAYS` | `30` | Days before soft-deleted READY recordings are hard-purged. Also used for orphaned PENDING/PROCESSING rows. |
 | `RECORDINGS_MAX_UPLOAD_SIZE` | `2 * 1024 * 1024 * 1024` (2 GiB) | Hard cap, enforced by the upload endpoint as it streams chunks to disk. Nothing in Django enforces it: Ninja streams a file part straight to disk, and `DATA_UPLOAD_MAX_MEMORY_SIZE` bounds form fields rather than files. |
 | `RECORDING_PIPELINES` | `{}` | Override / extend named ingest pipelines. |
-| `RECORDING_CONVERTERS` | `{}` | Override / extend the converter registry. `None` value disables a built-in. |
+| `RECORDING_CONVERTERS` | `{}` | Override / extend the converter registry. Merged key by key across plugin and project settings. A `None` value disables a built-in or a plugin's registration. |
 | `RECORDING_CSV_FALLBACK` | unset | The converter a `.csv` no built-in format reads is handed to, in any form `RECORDING_CONVERTERS` takes. See [CSV subconverters](#format-converters). |
 | `RECORDING_EVENT_TRANSLATIONS` | [translations/sleep-stages.json](translations/sleep-stages.json) | Translation tables for the events a file arrives with, JSON files read at `manage.py check`. A deployment extending it keeps the shipped entry. See [Event translation](#event-translation). |
 | `RECORDING_CHANNEL_RULES` | `[]` | Site channel tables, JSON files read at `manage.py check` and tried before the shipped rules. See [Channel rules](#channel-rules). |

@@ -13,18 +13,12 @@ from pathlib import Path
 
 import pytest
 
+from plugins.emg.converter import EMG2EDF
 from recordings.converters import csv2edf
 from recordings.converters.command import ConverterDeclined, build
 from recordings.processors.edf import parse_edf_header, parse_signal_infos, process_edf_file
 
 pytest.importorskip("emg2edf")
-
-EMG2EDF = {
-    "command": ["{python}", "-m", "emg2edf", "--in", "{input}", "--out", "{output}"],
-    "requires": "emg2edf",
-    "declined_status": 3,
-    "modality": "emg",
-}
 
 # A vendor header as an export writes it, patient fields included.
 _SIERRA = (
@@ -57,8 +51,7 @@ def test_a_converted_wav_is_ingested_with_its_channel_named(tmp_path):
     assert b"Testperson" not in data
 
 
-def test_a_vendor_csv_reaches_the_converter_through_the_fallback(tmp_path, settings):
-    settings.RECORDING_CSV_FALLBACK = EMG2EDF
+def test_a_vendor_csv_reaches_the_converter_through_the_fallback(tmp_path):
     source = tmp_path / "export.csv"
     source.write_text(_SIERRA, encoding="utf-8")
     edf_path, _ = csv2edf.convert(source, tmp_path / "out")

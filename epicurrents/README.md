@@ -246,7 +246,7 @@ Three modules under [settings/](settings/):
 | `BACKUP_HORIZON_REQUIRED` | `False` | Set by a project that dates pooled files by the horizon. `manage.py check` then refuses a deployment whose horizon cannot be computed (`epicurrents.E030`); otherwise a remote without an attested compaction interval is a warning (`epicurrents.W030`). |
 | `PUBLIC_VIEWER_MODES` | one `public` mode | Per-mode viewer lib + SETUP for the public viewer; project-overridable. See [Public viewer](#public-viewer). |
 
-Project plugins extend the settings via `projects/<name>/settings.py`. The merge rules — list-append for `INSTALLED_APPS` / `MIDDLEWARE` / `RECORDING_CHANNEL_RULES` / a few other named lists, dict-merge for `CELERY_BEAT_SCHEDULE` and `TEXT_HYGIENE_PATTERNS`, replace for everything else — are defined in [project_loader.py](project_loader.py).
+Project plugins extend the settings via `projects/<name>/settings.py`. The merge rules — list-append for `INSTALLED_APPS` / `MIDDLEWARE` / `RECORDING_CHANNEL_RULES` / a few other named lists, dict-merge for `CELERY_BEAT_SCHEDULE`, `RECORDING_CONVERTERS` and `TEXT_HYGIENE_PATTERNS`, replace for everything else — are defined in [project_loader.py](project_loader.py).
 
 ## Project loader
 
