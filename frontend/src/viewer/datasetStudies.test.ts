@@ -120,6 +120,9 @@ describe('describing a recording', () => {
     it('names the importer by modality and a lower-case extension', () => {
         expect(describeRecording(listedFromRecording(recording())).loader).toBe('eeg/edf-file')
     })
+    it('names the importer the full edition registers for accelerometry', () => {
+        expect(describeRecording(listedFromRecording(recording({ modality: 'acc' }))).loader).toBe('acc/edf-file')
+    })
     it('lists it under its name without the extension', () => {
         expect(describeRecording(listedFromRecording(recording())).name).toBe('upload-20261119T082015Z')
     })
