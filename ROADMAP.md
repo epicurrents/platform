@@ -524,9 +524,9 @@ The `debug_mode` context processor already survives with no consumer ([epicurren
 
 Removing `createadmin` / `createsuperuser`. Bootstrap must not depend on a UI that requires an account to reach.
 
-## 🟢 Recordings — mark a kept variant in the version record and retire the `_orig` label suffix (platform and viewer built, project stage open)
+## 🟢 Recordings — mark a kept variant in the version record and retire the `_orig` label suffix (platform, viewer and project stage built, the viewer view's map open)
 
-A kept variant is a channel a project's signal-repair stage keeps as it read it, beside the corrected one. One project marks it with an `_orig` suffix on the label, which the platform and the viewer no longer read.
+A kept variant is a channel a project's signal-repair stage keeps as it read it, beside the corrected one. It was once marked with an `_orig` suffix on the label, which nothing reads or writes now.
 
 Decided 2026-12-02:
 
@@ -536,7 +536,9 @@ Decided 2026-12-02:
 
 Built: `keep_variants` in [recordings/pipeline/variants.py](recordings/pipeline/variants.py), the third value of a stage's `transform`, and `variant_of` in the version's audit record and in `GET /{hash}/versions` ([compute/README.md → Recording lifecycle](compute/README.md#recording-lifecycle)). The viewer pairs by the marker: a host names a study's kept variants in the `channelVariants` loader option, a map from each kept signal's name to its channel's, and the channel setup, the montage mapping and the EEG and accelerometry plots read the `variantOf` it puts on the channel. `correctedChannelSuffix` is gone from the viewer, which reads nothing from a channel name. The viewer packages carry this unreleased, so [frontend/viewer-pin.json](frontend/viewer-pin.json) moves with the edition release that includes it. The de-identification pass reads nothing from the suffix either, from version 10: a registered name or a pattern's match may fill the sixteen bytes of the label field, an uploaded `Fp1_orig` is stored as `MISC_<n>`, and the [acc plugin](plugins/acc/README.md) stores the upper arm as `upperarm`. The [seeg plugin](plugins/seeg/README.md)'s contact pattern keeps its eight-letter shaft.
 
-Open: **the project stage writes the marker.** The stage that appends `<label>_orig` calls `keep_variants` and bumps its `code_version`, so every version is rebuilt under the new labels; until it does, the header pass renames its `_orig` channels to `MISC_<n>` in a version served de-identified, and nothing pairs them. The project's frontend builds the map from the versions listing, `{row.name: row.variant_of.channel}` over the channels of the version it opens, and passes it as `channelVariants` in the options of `loadStudy` or of the listing it gives `listStudy`. It also drops `correctedChannelSuffix` from its viewer settings and setups, where the key is now ignored.
+The one project that wrote the suffix writes the marker, in its own repository: its correction stage calls `keep_variants` and writes each corrected channel over its own samples, both its stages carry a new `code_version` so every version is rebuilt, and its offline before/after commands take the original and the corrected file as two inputs, in line with the export decision above.
+
+Open: **nothing passes `channelVariants` yet, so a kept variant opens as an unpaired `MISC_<n>` channel.** A project's frontend cannot pass it: [ViewerView.vue](frontend/src/views/ViewerView.vue) lists and opens every recording, and a project hands the viewer no study. The map is the platform's to build, `{row.name: row.variant_of.channel}` over the channels of the default version in `GET /{hash}/versions`, and two things stand in the way. A listed study takes its loader options when it is listed, before anything is known of its versions, and a request for every listed member is what listing exists to avoid, so the viewer's listing needs a way to resolve options when the study loads (undecided: a resolver on the listing, or the map carried on the recording row the listing already holds). And a reader under a de-identifying grant is refused the version surfaces, so gets no map from that endpoint.
 
 ## 🟡 Recordings — linked recordings: re-acceptance and a stronger change check
 
