@@ -399,9 +399,11 @@ The annotations list endpoints were a shape-different third case: no N+1, since 
 @dataclass(frozen=True)
 class ReadCaller:
     """Who is asking, resolved once for a batch: the user, their group ids and a share token."""
+
     user: Any
     group_ids: tuple[int, ...]
     share_token: str
+
 
 def get_read_access_results(user, objects, share_token=None) -> dict[str, ReadAccessTerms]:
     """Terms per string pk for the objects of one model this caller reads, decided as get_read_access_result decides each."""

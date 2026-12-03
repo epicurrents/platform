@@ -184,13 +184,19 @@ class TestPreferenceDocuments:
         assert _put(signed_in, {"revision": "", "settings": document}, scope=MONTAGES).status_code == 400
 
     def test_document_size_is_capped(self, signed_in):
-        assert _put(signed_in, {"revision": "", "settings": _montage_document(count=400)}, scope=MONTAGES).status_code == 400
+        assert (
+            _put(signed_in, {"revision": "", "settings": _montage_document(count=400)}, scope=MONTAGES).status_code
+            == 400
+        )
 
     def test_document_depth_is_capped(self, signed_in):
         nested = {}
         for _ in range(12):
             nested = {"inner": nested}
-        assert _put(signed_in, {"revision": "", "settings": {"version": 1, "nested": nested}}, scope=MONTAGES).status_code == 400
+        assert (
+            _put(signed_in, {"revision": "", "settings": {"version": 1, "nested": nested}}, scope=MONTAGES).status_code
+            == 400
+        )
 
     def test_document_strings_and_lists_are_capped(self, signed_in):
         long_string = {"version": 1, "label": "x" * 2000}
@@ -249,9 +255,9 @@ class TestPreferenceRevision:
         first = _put(signed_in, {"revision": "", "settings": _montage_document()}, scope=MONTAGES).json()["revision"]
         row = UserPreference.objects.get(user=user, scope=MONTAGES)
         changes = ObjectChangeLog.objects.filter(
-            content_type=ContentType.objects.get_for_model(UserPreference), object_id=str(row.pk),
+            content_type=ContentType.objects.get_for_model(UserPreference),
+            object_id=str(row.pk),
         )
         before = changes.count()
         _put(signed_in, {"revision": first, "settings": _montage_document(count=2)}, scope=MONTAGES)
         assert changes.count() == before + 1
-
