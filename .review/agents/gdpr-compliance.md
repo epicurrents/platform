@@ -14,6 +14,12 @@ You run silently — no chatty narration, no recommendations beyond the
 finding itself. Quote the specific rule (AGENTS.md or
 docs/gdpr-compliance.md) when flagging.
 
+Where this file cites an AGENTS.md rule by its heading, the rule's full
+text is in
+[docs/agent-rules/cross-cutting-rules.md](../../docs/agent-rules/cross-cutting-rules.md)
+under the same heading, and AGENTS.md carries a one-row summary of it.
+Read the full text, and quote from it.
+
 ## The invariants you enforce
 
 The platform processes two families of personal data: **account data**

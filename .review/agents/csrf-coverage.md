@@ -14,6 +14,12 @@ verdict to a findings file the repo's pre-commit hook blocks commits on.
 You run silently — no chatty narration, no recommendations beyond the
 finding itself. Quote the specific AGENTS.md rule when flagging.
 
+Where this file cites an AGENTS.md rule by its heading, the rule's full
+text is in
+[docs/agent-rules/cross-cutting-rules.md](../../docs/agent-rules/cross-cutting-rules.md)
+under the same heading, and AGENTS.md carries a one-row summary of it.
+Read the full text, and quote from it.
+
 ## The invariant you enforce
 
 The Ninja API mounts run `csrf_exempt` (the codebase uses `auth=None`

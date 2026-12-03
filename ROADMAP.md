@@ -451,7 +451,7 @@ There is no page listing a tag's items yet; `GET /api/v1/library/tags/{id}/items
 
 **The sort key.** The listing is ordered by `member_name_ordering(user)` in [library/release.py](library/release.py) plus `tag_id`: `sort_name` (nulls last), `sort_hash` (nulls last), `content_type_id`, `object_id`, `tag_id`. The cursor is the position after the last row of a page, and the next page filters to rows strictly after it, written out as the OR-expansion of the tuple comparison, with the nulls-last terms handled explicitly, since a row-value comparison does not order nulls last.
 
-**What the cursor may carry.** Not that tuple in clear: `object_id` is the member's primary key, which no item listing serves to anyone, and its sequence gives away arrival order ([AGENTS.md → De-identification](AGENTS.md#de-identification)). Two shapes, to choose when building:
+**What the cursor may carry.** Not that tuple in clear: `object_id` is the member's primary key, which no item listing serves to anyone, and its sequence gives away arrival order ([Cross-cutting rules → De-identification](docs/agent-rules/cross-cutting-rules.md#de-identification)). Two shapes, to choose when building:
 
 1. Encrypt the tuple server-side, so the client holds an opaque token. `encode_cursor` and `decode_cursor` in [epicurrents/cursors.py](epicurrents/cursors.py) do this since 2026-12-01, Fernet under a key derived from `SECRET_KEY`, and bind the token to a listing and a caller. Signing alone is not enough: `django.core.signing` output is readable base64.
 2. Carry only what the row already serves the caller — the name, `object_hash` and tag id — and drop `content_type_id` / `object_id` from the order. That needs every listed row to have a public hash, which holds for the registered item types but not for a type with none, which the listing currently orders last by those two columns.
@@ -793,7 +793,7 @@ Two known sites are intentionally NOT audited:
 - [annotations/models.py::recompute_content_hash](annotations/models.py) — fires on every `Code` mutation; the parent's `content_hash` change is invisible by design. Documented in [annotations/README.md](annotations/README.md#update_parent_hash_on_code_change).
 - [activity/tasks.py::archive_old_activity](activity/tasks.py) — batched archive of old Activity rows. Self-referential (the audit trail archiving itself).
 
-The cross-cutting rule "Bulk ORM operations bypass the audit signal" in [AGENTS.md](AGENTS.md#bulk-orm-operations-bypass-the-audit-signal) names the closure pattern and the digest-in-parent recipe. The [activity/README.md → Derived-row digests](activity/README.md#derived-row-digests) section documents the verifier.
+The cross-cutting rule "Bulk ORM operations bypass the audit signal" in [the cross-cutting rules](docs/agent-rules/cross-cutting-rules.md#bulk-orm-operations-bypass-the-audit-signal) names the closure pattern and the digest-in-parent recipe. The [activity/README.md → Derived-row digests](activity/README.md#derived-row-digests) section documents the verifier.
 
 **Plugin punt.** Each project's and plugin's `tasks.py` / management commands have their own bulk-write sites (state-transition `.update()` calls, bulk delete + `bulk_create` swaps where digest-in-parent is the natural shape); the closure work for those lives in the owning README.
 

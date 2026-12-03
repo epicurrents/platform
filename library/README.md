@@ -40,7 +40,7 @@ A folder-like container with `author`, `name`, `description`, `parent` FK to sel
 
 Collections are the author's private organisational tree: `can_read_collection` / `can_write_collection` in [permissions.py](permissions.py) grant only the author and superusers, no `AccessRight` may target a collection, and collection membership grants nothing on the items. Sharing what a collection organises goes through the [Collection → Dataset export](#api) — datasets are the platform's only sharing unit.
 
-`Collection` declares reverse `GenericRelation` fields for `TaggedItem` and the four annotation types so that hard-deleting a collection cascades through every row that targets it — but not for `AccessRight`, which cannot target a collection. Soft-delete does not cascade. See [AGENTS.md → GenericFK target cascade pattern](../AGENTS.md#genericfk-target-cascade-pattern).
+`Collection` declares reverse `GenericRelation` fields for `TaggedItem` and the four annotation types so that hard-deleting a collection cascades through every row that targets it — but not for `AccessRight`, which cannot target a collection. Soft-delete does not cascade. See [Cross-cutting rules → GenericFK target cascade pattern](../docs/agent-rules/cross-cutting-rules.md#genericfk-target-cascade-pattern).
 
 ### `CollectionItem`
 

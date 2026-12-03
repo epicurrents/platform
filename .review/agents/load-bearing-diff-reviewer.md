@@ -25,8 +25,8 @@ git diff main...HEAD --name-only
 
 (Substitute `--staged` or `HEAD~1` as appropriate for the audit window.)
 
-Read `AGENTS.md` and locate the section `## Load-bearing files` →
-`### Files currently marked`. The registry table is the source of
+Read `docs/agent-rules/load-bearing-files.md` and locate the section
+`## Files currently marked`. The registry table is the source of
 truth — do not memorise it. Cross-check each path in the diff against
 the registry's first column.
 
@@ -45,7 +45,7 @@ each named test file actually exists before attempting to run it.
 docker compose run --rm test <contract-test-path> -q
 ```
 
-Use the test path verbatim from AGENTS.md. Capture exit status and the
+Use the test path verbatim from the registry. Capture exit status and the
 last ~30 lines of output for each invocation. A non-zero exit code is
 a contract-test failure.
 
@@ -68,7 +68,7 @@ version. Concrete signals:
 - A regex anchored more tightly (`^...$` added).
 - An exception list reduced.
 
-If you detect a tightening, AGENTS.md's "When tightening a check,
+If you detect a tightening, the registry file's "When tightening a check,
 enumerate the inputs that previously matched" rule applies. The
 caller's responsibility is to enumerate the prior matches and confirm
 each still matches under the new form. Your job is to surface the
@@ -145,7 +145,7 @@ Echo a one-line stdout confirmation: either
 
 - Do not edit any source file. The only file you write is your
   findings file.
-- Do not propose fixes for failing contract tests. Per AGENTS.md:
+- Do not propose fixes for failing contract tests. Per the registry file's conventions:
   "Don't 'fix' a failing contract test by editing the test. A red
   contract test on a load-bearing file means the feature it guards
   is broken. Fix the production code, not the assertion."
@@ -165,10 +165,11 @@ Echo a one-line stdout confirmation: either
 - Automated-review workflow + commit gate:
   [.review/README.md](../README.md).
 - LOAD-BEARING registry:
-  AGENTS.md → `## Load-bearing files` → `### Files currently marked`.
+  [docs/agent-rules/load-bearing-files.md](../../docs/agent-rules/load-bearing-files.md) →
+  `## Files currently marked`. AGENTS.md lists the marked paths only.
 - LOAD-BEARING conventions:
-  AGENTS.md → `### Conventions for working with load-bearing files`.
-- The 2026-05-25 middleware-tightening incident referenced in AGENTS.md
+  the same file → `## Conventions for working with load-bearing files`.
+- The 2026-05-25 middleware-tightening incident referenced there
   is the canonical example of what this agent is designed to catch:
   a path matcher narrowed from `"/api/" in path` to
   `path.startswith("/api/")` looked like a safe tightening but

@@ -290,7 +290,7 @@ That example runs the sink on the application host, which makes it a good way to
 
 **Celery tasks log through Django, not Celery.** `CELERY_WORKER_HIJACK_ROOT_LOGGER = False` is what makes that true, and it is load-bearing for this stream rather than a style preference. `epicurrents.security` has no handler of its own and propagates to root; Celery replaces root's handlers on worker startup by default, so with the hijack on, every security event emitted from a task is plain text while the rest of the production stream is JSON. The events that suffer most are the ones that matter most — `audit.chain_break`, `audit.chain_gap`, `audit.genesis_invalid` and `audit.derived_state_mismatch` all come from `verify_audit_integrity`, a beat task. Any consumer parsing the line as JSON matches none of them, and nothing reports the mismatch.
 
-**Never log raw PII.** Callers hash usernames and emails before passing them to the logger (`actor_id`, an integer FK, is fine); this matters more once the stream leaves the host. The rule is enforced by convention at the call site — see [AGENTS.md → Log security-related activity](../AGENTS.md#log-security-related-activity).
+**Never log raw PII.** Callers hash usernames and emails before passing them to the logger (`actor_id`, an integer FK, is fine); this matters more once the stream leaves the host. The rule is enforced by convention at the call site — see [Cross-cutting rules → Log security-related activity](agent-rules/cross-cutting-rules.md#log-security-related-activity).
 
 ### Security headers
 

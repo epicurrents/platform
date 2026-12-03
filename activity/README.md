@@ -144,7 +144,7 @@ The surviving ContentType row is load-bearing, which is why `ObjectChangeLog.con
 - **One record per shard, naming no object.** The run appends a chained `erase` row on each content type it scrubbed, all with one random run id as their object id, carrying the row counts, the field names and the reason. The objects are what the scrub exists to stop joining, so the record does not list them.
 - **Deleting and scrubbing together.** A delete record's state is outside its seal, so deleting the objects and scrubbing their trail in one transaction leaves nothing readable a moment later; the run is atomic and nests inside the caller's transaction.
 
-Activity metadata is not touched: by [the metadata rule](../AGENTS.md#activity-metadata-carries-identifiers-never-names) it carries identifiers, and a deleted object's id resolves to nothing.
+Activity metadata is not touched: by [the metadata rule](../docs/agent-rules/cross-cutting-rules.md#activity-metadata-carries-identifiers-never-names) it carries identifiers, and a deleted object's id resolves to nothing.
 
 The operator-facing entry point is the [`erase_user` management command](../user/README.md#account-erasure-gdpr-art-17) in the user app, which handles the account row, owned files, and sessions before calling `erase_subject`. Calling `erase_subject(user_pk)` directly covers the audit trail only.
 
@@ -158,7 +158,7 @@ Session rows are excluded from audit tracking entirely (`EXCLUDED_MODELS` in [si
 
 ## Derived-row digests
 
-Some operations bulk-create dependent rows that don't fit the per-row chain pattern — typically because the rows are deterministic functions of an external input (e.g. `SignalInfo` derived from an EDF header) or are too numerous to be worth a chain entry each. The cross-cutting rule in [AGENTS.md](../AGENTS.md#bulk-orm-operations-bypass-the-audit-signal) calls for a single audit row on the *parent* transition that embeds a digest of the dependent rows. The digest rides on `ObjectChangeLog.extra_payload` and is mixed into the row's `after_hash`.
+Some operations bulk-create dependent rows that don't fit the per-row chain pattern — typically because the rows are deterministic functions of an external input (e.g. `SignalInfo` derived from an EDF header) or are too numerous to be worth a chain entry each. The cross-cutting rule in [the cross-cutting rules](../docs/agent-rules/cross-cutting-rules.md#bulk-orm-operations-bypass-the-audit-signal) calls for a single audit row on the *parent* transition that embeds a digest of the dependent rows. The digest rides on `ObjectChangeLog.extra_payload` and is mixed into the row's `after_hash`.
 
 **How writers attach a digest.** Pass `extra_payload={"<key>": "<hex digest>"}` to `record_modify_change` (or `record_create_change` / `record_delete_change`) when computing a state transition:
 
@@ -256,7 +256,7 @@ The user must satisfy the same permission rules as the API. Errors raise `Comman
 
 The auto-signal trail is **not** a complete record of every destructive change in the database. Two gaps share the same root cause: the signal handlers in [signals.py](signals.py) only run when (a) the underlying write fires `pre_save` / `post_save` / `pre_delete` and (b) `is_audited_context()` returns `True`.
 
-**Gap A — Bulk DML on tracked models.** Django's `Model.objects.filter(...).update(...)`, `bulk_create`, `bulk_update`, and raw SQL do not fire the relevant signals. Any of these on a tracked model leaves no `ObjectChangeLog` entry, even within an audited scope. The cross-cutting "Bulk ORM operations bypass the audit signal" rule in [AGENTS.md](../AGENTS.md#bulk-orm-operations-bypass-the-audit-signal) covers the closure pattern: load the affected rows, iterate the explicit `record_*_change` helpers inside `transaction.atomic()`, then bulk-write. Known in-tree sites that rely on this deliberately:
+**Gap A — Bulk DML on tracked models.** Django's `Model.objects.filter(...).update(...)`, `bulk_create`, `bulk_update`, and raw SQL do not fire the relevant signals. Any of these on a tracked model leaves no `ObjectChangeLog` entry, even within an audited scope. The cross-cutting "Bulk ORM operations bypass the audit signal" rule in [the cross-cutting rules](../docs/agent-rules/cross-cutting-rules.md#bulk-orm-operations-bypass-the-audit-signal) covers the closure pattern: load the affected rows, iterate the explicit `record_*_change` helpers inside `transaction.atomic()`, then bulk-write. Known in-tree sites that rely on this deliberately:
 
 - `annotations.models.AnnotationBase.recompute_content_hash` — uses `.update()` so a parent annotation's `content_hash` change from a Code mutation is invisible. See [annotations/README.md](../annotations/README.md#update_parent_hash_on_code_change) for the full context.
 - `activity.tasks.archive_old_activity` — batched archive of old Activity rows; self-referential (the audit trail archiving itself).

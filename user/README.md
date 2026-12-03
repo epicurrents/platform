@@ -429,7 +429,7 @@ docker compose run --rm web python manage.py export_user --username <name> --for
 
 The default output is a plain-text document with a section per kind of data, because the recipient is a person exercising a right rather than a system consuming a feed — a JSON tree asks the subject to parse it before they can judge whether it is complete. `--format json` remains for an Art. 20 portability request. Both render the same classified payload, so the two cannot describe different sets of data.
 
-The document names what it left out, so a reader can tell a deliberate omission from a gap, and empty sections say "Nothing held" rather than disappearing — an absent heading and an empty one mean different things to someone checking. The run is audited under `user.export` with the subject's id — never their name, per the [activity metadata rule](../AGENTS.md#activity-metadata-carries-identifiers-never-names).
+The document names what it left out, so a reader can tell a deliberate omission from a gap, and empty sections say "Nothing held" rather than disappearing — an absent heading and an empty one mean different things to someone checking. The run is audited under `user.export` with the subject's id — never their name, per the [activity metadata rule](../docs/agent-rules/cross-cutting-rules.md#activity-metadata-carries-identifiers-never-names).
 
 ### What decides the contents
 
