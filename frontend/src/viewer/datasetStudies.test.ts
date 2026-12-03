@@ -6,9 +6,9 @@
  * metadata is listed by name and loaded up front, so the null return is what routes it there.
  */
 
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MediaFileDetail } from '#api/media'
-import type { Recording, RecordingAttachment } from '#api/recordings'
+import { getRecordingVariants, type Recording, type RecordingAttachment } from '#api/recordings'
 import type { DatasetBrowseRow } from '#api/library'
 import {
     describeMedia,
@@ -19,12 +19,18 @@ import {
     listedFromRecording,
     loadsUpFront,
     mergeAttachments,
+    recordingLoadOptions,
     recordingProperties,
     videoAttachments,
     type BundleItem,
     type StudyDescription,
 } from './datasetStudies'
 import type { EpicurrentsApp } from '@epicurrents/core/dist/types'
+
+vi.mock('#api/recordings', async importOriginal => ({
+    ...await importOriginal<typeof import('#api/recordings')>(),
+    getRecordingVariants: vi.fn(),
+}))
 
 const recording = (overrides: Partial<Recording> = {}): Recording => ({
     content_hash: '',
@@ -313,5 +319,30 @@ describe('describeMediaAttachment', () => {
         expect(describeMediaAttachment(attachment({ media_type: 'document', file_extension: '.pdf',
             is_supported: false }))).toBeNull()
         expect(describeMediaAttachment(attachment({}, 'dicomstudy'))).toBeNull()
+    })
+})
+
+describe('recordingLoadOptions', () => {
+    const hash = 'b'.repeat(32)
+
+    afterEach(() => {
+        vi.restoreAllMocks()
+    })
+
+    it('gives the viewer the kept variants of the version the recording opens in', async () => {
+        vi.mocked(getRecordingVariants).mockResolvedValueOnce({ MISC_1: 'Fp1' })
+        expect(await recordingLoadOptions(hash, 'token')).toEqual({ channelVariants: { MISC_1: 'Fp1' } })
+        expect(getRecordingVariants).toHaveBeenLastCalledWith(hash, 'token')
+    })
+
+    it('resolves nothing for a recording that keeps no variant', async () => {
+        vi.mocked(getRecordingVariants).mockResolvedValueOnce({})
+        expect(await recordingLoadOptions(hash)).toBeNull()
+    })
+
+    it('resolves nothing, and does not reject, when the variants cannot be read', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {})
+        vi.mocked(getRecordingVariants).mockRejectedValueOnce(new Error('403'))
+        expect(await recordingLoadOptions(hash)).toBeNull()
     })
 })

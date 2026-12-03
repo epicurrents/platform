@@ -3167,6 +3167,12 @@ class RecordingJobsOut(Schema):
     jobs: list[RecordingJobOut]
 
 
+class RecordingVariantsOut(Schema):
+    """The kept variants of the version a recording opens in: each kept channel's name, and the channel it holds."""
+
+    variants: dict[str, str]
+
+
 class RecordingJobChangeIn(Schema):
     """One stage's per-recording enable override."""
 
@@ -3340,6 +3346,75 @@ def list_recording_versions(request, hash: str, share_token: str | None = None):
     if listing is None:
         raise HttpError(404, "This recording has no versions to list.")
     return {"recording": recording.stored_name.split(".", 1)[0], **listing}
+
+
+def _default_version_variants(recording, *, apply_middleware: bool) -> dict[str, str]:
+    """The kept variants of *recording*'s default version, named as ``/file?version=default`` names them to the caller.
+
+    Each key is a kept channel and its value the channel it is a variant of. Under middleware both are read through
+    ``_build_serve_pipeline``, the pipeline the file is served through, so the map names the channels the caller
+    receives: a linked file's labels are worked out on the way out, and its version carries them as the source had
+    them. A variant whose served names cannot be worked out is left out.
+    """
+    listing = lifecycle.versions(recording)
+    if listing is None:
+        return {}
+    default = next((v for v in listing["versions"] if v["version_id"] == listing["default_version"]), None)
+    if default is None or default["state"] != "ready":
+        return {}
+    variants = {
+        channel["name"]: channel["variant_of"]["channel"]
+        for channel in default["channels"]
+        if channel.get("variant_of", {}).get("channel")
+    }
+    if not variants or not apply_middleware:
+        return variants
+    from recordings.processors.edf import parse_edf_header, parse_signal_infos
+    from recordings.processors.edf_window import read_header
+
+    path = lifecycle.version_file(recording, default["version_id"])
+    if path is None or not path.is_file():
+        return {}
+    try:
+        header_size = read_header(path)[0].header_record_bytes
+        with path.open("rb") as handle:
+            raw_header = handle.read(header_size)
+        served_header = _build_serve_pipeline(recording).apply_header(raw_header)
+        stored = parse_signal_infos(raw_header, parse_edf_header(raw_header))
+        served = parse_signal_infos(served_header, parse_edf_header(served_header))
+    except Exception:
+        logger.exception("Could not read the served channel names of a default version")
+        return {}
+    if len(stored) != len(served):
+        return {}
+    served_name: dict[str, str] = {}
+    for before, after in zip(stored, served, strict=True):
+        served_name.setdefault(before.label.strip(), after.label.strip())
+    return {
+        served_name[kept]: served_name[channel]
+        for kept, channel in variants.items()
+        if kept in served_name and channel in served_name
+    }
+
+
+@api.get("/{hash}/variants", response=RecordingVariantsOut)
+def list_recording_variants(request, hash: str, share_token: str | None = None):
+    """The kept variants of the version the recording opens in, the one ``/file?version=default`` serves.
+
+    A stage can keep a channel as it read it beside the corrected one; the kept channel is stored as ``MISC_<n>`` and
+    this names the channel it is a variant of, both as the caller's file names them. It carries no version id, so it
+    is served to every reader of the recording, including those ``/versions`` refuses. A recording with no kept
+    variant, no versions, or a default version that is not built answers an empty map.
+    """
+    recording, _user, apply_middleware, _author_view = _require_reader(request, hash, share_token)
+    log_activity(
+        verb="recordings.variant.list",
+        target=recording,
+        metadata={"apply_middleware": apply_middleware},
+    )
+    if recording.ingested_at is None or recording.status == Recording.Status.FAILED:
+        return {"variants": {}}
+    return {"variants": _default_version_variants(recording, apply_middleware=apply_middleware)}
 
 
 @api.get("/{hash}/versions/{version_id}/signal")

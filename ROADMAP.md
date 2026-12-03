@@ -524,7 +524,7 @@ The `debug_mode` context processor already survives with no consumer ([epicurren
 
 Removing `createadmin` / `createsuperuser`. Bootstrap must not depend on a UI that requires an account to reach.
 
-## 🟢 Recordings — mark a kept variant in the version record and retire the `_orig` label suffix (platform, viewer and project stage built, the viewer view's map open)
+## 🟢 Recordings — mark a kept variant in the version record and retire the `_orig` label suffix (built; the releases that carry it open)
 
 A kept variant is a channel a project's signal-repair stage keeps as it read it, beside the corrected one. It was once marked with an `_orig` suffix on the label, which nothing reads or writes now.
 
@@ -538,7 +538,9 @@ Built: `keep_variants` in [recordings/pipeline/variants.py](recordings/pipeline/
 
 The one project that wrote the suffix writes the marker, in its own repository: its correction stage calls `keep_variants` and writes each corrected channel over its own samples, both its stages carry a new `code_version` so every version is rebuilt, and its offline before/after commands take the original and the corrected file as two inputs, in line with the export decision above.
 
-Open: **nothing passes `channelVariants` yet, so a kept variant opens as an unpaired `MISC_<n>` channel.** A project's frontend cannot pass it: [ViewerView.vue](frontend/src/views/ViewerView.vue) lists and opens every recording, and a project hands the viewer no study. The map is the platform's to build, `{row.name: row.variant_of.channel}` over the channels of the default version in `GET /{hash}/versions`, and two things stand in the way. A listed study takes its loader options when it is listed, before anything is known of its versions, and a request for every listed member is what listing exists to avoid, so the viewer's listing needs a way to resolve options when the study loads (undecided: a resolver on the listing, or the map carried on the recording row the listing already holds). And a reader under a de-identifying grant is refused the version surfaces, so gets no map from that endpoint.
+The viewer view passes the map. A listed study takes its loader options when it is listed, before anything is known of its versions, so the viewer's study listing takes `resolveOptions`, called as a study's load reads it and merged over the listed options, and [ViewerView.vue](frontend/src/views/ViewerView.vue) reads `GET /{hash}/variants` there: one request for each recording opened, none for one only listed. That route serves the default version's kept channels to every reader, by the names their own download carries and with no version id, so a share-token holder and a reader under a de-identifying grant are served it where the version listing refuses them ([recordings/README.md → Jobs and versions](recordings/README.md#jobs-and-versions)). A project's frontend does nothing for this.
+
+Open: **the releases.** The resolver and the marker are in the viewer packages unreleased, so [frontend/viewer-pin.json](frontend/viewer-pin.json) moves with the edition release that includes them; until then a deployment on a pinned edition opens a kept variant as an unpaired `MISC_<n>` channel, since an edition without `resolveOptions` ignores it. The project's `requires_platform` floor rises to the platform release that carries `keep_variants`. The viewer opens the default version only, so the route answers for that one; a view that opens or compares other versions asks for theirs through the same hook, by a route that names a version without handing a digest-denied reader its id, which is not designed.
 
 ## 🟡 Recordings — linked recordings: re-acceptance and a stronger change check
 

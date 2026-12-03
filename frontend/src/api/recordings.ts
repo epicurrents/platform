@@ -109,6 +109,19 @@ export async function getRecordingDetail(hash: string, shareToken?: string): Pro
 }
 
 /**
+ * The kept variants of the version a recording opens in: each kept channel's name, and the name of the channel it is
+ * a variant of, both as the caller's file carries them. Empty for a recording that keeps none.
+ * @param hash - The recording's hash.
+ * @param shareToken - Share token the recording is read with, if any.
+ */
+export async function getRecordingVariants(hash: string, shareToken?: string): Promise<Record<string, string>> {
+    const response = await http.get<{ variants: Record<string, string> }>(`/recordings/api/v1/${hash}/variants`, {
+        params: shareToken ? { share_token: shareToken } : undefined,
+    })
+    return response.data.variants
+}
+
+/**
  * One object attached to a recording: a media file, or a type a plugin registers such as a DICOM study.
  * @remarks
  * An attachment's content is its submitter's to answer for. `platform_pass` records the pass the platform applied to

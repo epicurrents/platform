@@ -45,6 +45,7 @@ import {
     listedFromRecording,
     loadsUpFront,
     mergeAttachments,
+    recordingLoadOptions,
     videoAttachments,
     type AttachedVideo,
     type BundleItem,
@@ -716,6 +717,9 @@ onMounted(async () => {
                         onLoad: resource => studyLoading(resource, item, bundle.shareToken),
                         options: { isValidated: true, name: description.name },
                         properties: description.properties ?? undefined,
+                        resolveOptions: item.kind === 'recording'
+                            ? () => recordingLoadOptions(item.listed.hash, bundle.shareToken)
+                            : undefined,
                         source: description.source,
                     }, parent ? { parent } : { dataset: viewerDataset })
                     if (!listed) {
