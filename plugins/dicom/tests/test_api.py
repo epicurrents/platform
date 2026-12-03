@@ -616,6 +616,61 @@ class TestStudyListingAndDetail:
 
 
 @pytest.mark.django_db
+class TestStudyViewer:
+    """The study's viewer address redirects to OHIF's DICOMweb source by UID, framed like the OHIF mount."""
+
+    def test_redirects_to_the_platform_source_by_uid(self, auth_client, make_study):
+        from urllib.parse import parse_qs, urlsplit
+
+        client, user = auth_client
+        study = make_study(user)
+        response = client.get(f"{STUDIES_URL}{study.content_hash}/viewer/")
+        assert response.status_code == 302
+        location = urlsplit(response["Location"])
+        assert location.path == "/plugin/dicom/ohif/viewer"
+        assert parse_qs(location.query) == {"StudyInstanceUIDs": [study.study_instance_uid]}
+
+    def test_may_be_framed_by_the_platform_only(self, auth_client, make_study):
+        client, user = auth_client
+        study = make_study(user)
+        response = client.get(f"{STUDIES_URL}{study.content_hash}/viewer/")
+        assert response["X-Frame-Options"] == "SAMEORIGIN"
+
+    def test_unknown_trashed_and_unreadable_studies_are_a_404(self, auth_client, make_user, make_study):
+        from django.utils import timezone
+
+        client, user = auth_client
+        assert client.get(f"{STUDIES_URL}{'0' * 64}/viewer/").status_code == 404
+        trashed = make_study(user, deleted_at=timezone.now())
+        assert client.get(f"{STUDIES_URL}{trashed.content_hash}/viewer/").status_code == 404
+        foreign = make_study(make_user())
+        assert client.get(f"{STUDIES_URL}{foreign.content_hash}/viewer/").status_code == 404
+
+    def test_a_reader_of_the_parent_recording_is_redirected(self, auth_client, make_user, make_study):
+        from model_bakery import baker
+
+        from recordings.models import Recording
+
+        client, user = auth_client
+        author = make_user()
+        recording = baker.make(Recording, author=author, status=Recording.Status.READY, content_hash="R" * 64)
+        ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        for target in (author, user):
+            AccessRight.objects.create(
+                content_type=ct, object_id=str(recording.pk), access_giver=author, access_target=target, can_read=True
+            )
+        study = make_study(author)
+        DicomStudy.objects.filter(pk=study.pk).update(
+            attachment_content_type=ct, attachment_object_id=str(recording.pk)
+        )
+        assert client.get(f"{STUDIES_URL}{study.content_hash}/viewer/").status_code == 302
+
+    def test_unauthenticated_is_refused(self, make_user, make_study):
+        study = make_study(make_user())
+        assert Client().get(f"{STUDIES_URL}{study.content_hash}/viewer/").status_code == 401
+
+
+@pytest.mark.django_db
 class TestDeleteStudy:
     def test_author_soft_deletes(self, auth_client, make_study):
         client, user = auth_client
@@ -867,6 +922,12 @@ class TestDicomAuditTrail:
         study = make_study(user)
         client.get(f"{STUDIES_URL}{study.content_hash}/ohif-json/")
         assert self._last_verb() == "dicom.study.read.ohif_json"
+
+    def test_viewer_verb(self, auth_client, make_study):
+        client, user = auth_client
+        study = make_study(user)
+        client.get(f"{STUDIES_URL}{study.content_hash}/viewer/")
+        assert self._last_verb() == "dicom.study.read.viewer"
 
     def test_trash_verb(self, auth_client, make_study):
         client, user = auth_client

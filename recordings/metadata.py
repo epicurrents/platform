@@ -28,6 +28,7 @@ from activity.request_context import (
     set_change_logging_suppressed,
 )
 from recordings.processors.channel_labels import assess_channel_layout
+from recordings.processors.channel_patterns import pattern_name
 
 EDF_EXTENSIONS = (".edf", ".bdf")
 
@@ -199,6 +200,12 @@ def refresh_signal_metadata(recording, *, dry_run: bool = False) -> MetadataRefr
         raise MetadataRefreshError(f"Only EDF and BDF recordings carry parseable signal metadata, not {extension!r}.")
 
     header, signal_infos = _parse_file(recording)
+    # The file holds the names the pass wrote, and a contact reads as one only under the declaration it was
+    # written under, as the serving pipeline reads it; without this a refresh would type the contacts as nothing.
+    for info in signal_infos:
+        found = None if info.is_annotation_channel else pattern_name(info.label, recording.modality)
+        if found is not None:
+            info.signal_type, info.canonical_label = found
     digest = stored_hash_of(recording.file_path)
     hash_in_sync = recording.stored_hash == digest
     recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)

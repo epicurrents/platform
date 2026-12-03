@@ -87,6 +87,7 @@ from epicurrents.api.schemas import AccessRightOut, AssessmentIn, access_right_o
 from epicurrents.assessment import assessment_visible, ensure_can_assess
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.granting import held_grant_ids
+from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
 from epicurrents.permissions import (
@@ -103,6 +104,7 @@ from federation.audit import log_federation_access
 from federation.auth import try_federation_auth
 from federation.limits import QuotaExceeded, check_peer_download_limits
 from recordings import lifecycle
+from recordings.channel_check import MAX_LABEL_LENGTH, MAX_LABELS, check_channel_labels
 from recordings.hypnogram import (
     MAX_HYPNOGRAM_BYTES,
     HypnogramError,
@@ -111,11 +113,18 @@ from recordings.hypnogram import (
     read_hypnogram,
 )
 from recordings.linked import linked_file_change
-from recordings.modalities import PSG, ModalityError, ensure_continuous_file, normalise_modality
+from recordings.modalities import (
+    PSG,
+    ModalityError,
+    ensure_continuous_file,
+    ensure_declared_names_keep,
+    ensure_names_registered,
+    normalise_modality,
+)
 from recordings.models import Recording, stored_original_name
 from recordings.pipeline import SOURCE_VERSION_ID
 from recordings.pipelines import get_converter
-from recordings.processors.channel_labels import channel_map_paths
+from recordings.processors.channel_labels import channel_map_paths, get_channel_map
 from recordings.public_source import normalise_public_source
 
 logger = logging.getLogger(__name__)
@@ -927,8 +936,10 @@ def _build_serve_pipeline(recording):
     which a montage then references a second time. A file this platform wrote already holds the
     labels it should have, so the pass keeps them, whatever the modality says now: it can change
     after the file was written. A linked file was never rewritten, so its labels are worked out
-    here, and its modality cannot change to or from ``psg``. The size computation passes ``None``,
-    since the pass is isometric.
+    here, and its modality cannot change to or from ``psg``. The declared modality is passed as it
+    stands, since it cannot change to or from a type a channel pattern reads either: a stored
+    contact is read back as itself only under it. The size computation passes ``None``, since the
+    pass is isometric.
     """
     from federation.middleware import (
         DeidentifyEDFHeader,
@@ -939,8 +950,9 @@ def _build_serve_pipeline(recording):
     keep_reference = recording is not None and (
         recording.storage != recording.Storage.LINKED or recording.modality == PSG
     )
+    modality = recording.modality if recording is not None else ""
     return MiddlewarePipeline(
-        [DeidentifyEDFHeader(keep_reference=keep_reference), StripAnnotationTextMiddleware()]
+        [DeidentifyEDFHeader(modality=modality, keep_reference=keep_reference), StripAnnotationTextMiddleware()]
     ).for_scope("api")
 
 
@@ -1561,6 +1573,7 @@ def upload_recording(
     try:
         normalized_public_source = normalise_public_source(public_source)
         declared_modality = normalise_modality(modality)
+        ensure_names_registered(declared_modality)
     except ValueError as exc:
         raise HttpError(400, str(exc))
     if any(target_id == user.pk for target_id, _ in user_assignments):
@@ -1865,6 +1878,58 @@ def recording_status(request, hash: str):
     return {"status": recording.status}
 
 
+class ChannelCheckIn(Schema):
+    """The channel labels of a file about to be uploaded, with the declaration it would be uploaded under."""
+
+    labels: list[str]
+    modality: str = ""
+    channel_map: str | None = None
+
+
+class ChannelCheckOut(Schema):
+    """How many of the file's signal channels would be stored unnamed, and whether that is worth a warning."""
+
+    channels: int
+    unnamed: int
+    warn: bool
+    suggested_modality: str | None = None
+
+
+@api.post("/channel-check", response=ChannelCheckOut)
+def check_channels(request, payload: ChannelCheckIn):
+    """Say how many of a file's channels the de-identification pass would leave unnamed under a declared modality.
+
+    The upload page reads the labels from the file's header and asks before uploading: a recording declared as
+    something it is not loses its channel names to ``MISC_<n>`` for good. Nothing is written, and the labels are
+    counted and not kept (``recordings.channel_check``). ``modality`` is read as the upload reads it, an empty
+    value as ``eeg``, and a modality this deployment cannot declare is answered 400 as the upload answers it.
+    """
+    _require_auth(request)
+    if len(payload.labels) > MAX_LABELS or any(len(label) > MAX_LABEL_LENGTH for label in payload.labels):
+        raise HttpError(400, "Too many channel labels, or a label too long to be one.")
+    try:
+        modality = normalise_modality(payload.modality) or "eeg"
+        ensure_names_registered(modality)
+    except ModalityError as exc:
+        raise HttpError(400, str(exc)) from exc
+    channel_map = None
+    if payload.channel_map:
+        if payload.channel_map not in channel_map_paths():
+            raise HttpError(400, "channel_map names no map on this deployment.")
+        channel_map = get_channel_map(payload.channel_map)
+    result = check_channel_labels(payload.labels, modality=modality, channel_map=channel_map)
+    log_activity(
+        verb="recordings.channel.check",
+        metadata={"modality": modality, "channel_count": result.channels, "unnamed_count": result.unnamed},
+    )
+    return {
+        "channels": result.channels,
+        "unnamed": result.unnamed,
+        "warn": result.warn,
+        "suggested_modality": result.suggested_modality,
+    }
+
+
 @api.get("/channel-maps", response=list[str])
 def list_channel_maps(request):
     """The keys of the channel maps an upload may name, for choosing one when a source's labels need it."""
@@ -1975,21 +2040,17 @@ def list_recordings(
         # Trash is personal: only show the caller's own deleted recordings.
         visible = list(queryset.filter(author=user)[offset : offset + limit])
     else:
-        visible = []
-        skipped_visible = 0
-        for recording in queryset.iterator():
-            is_author = recording.author_id == user.pk
-            # FAILED uploads are hidden from grantees so processing-failure
-            # surface area does not leak to anyone but the author and superusers.
-            if not is_author and recording.status == Recording.Status.FAILED:
-                continue
-            if is_author or can_read_object(user=user, obj=recording):
-                if skipped_visible < offset:
-                    skipped_visible += 1
-                    continue
-                visible.append(recording)
-            if len(visible) >= limit:
-                break
+        # Narrow to what the caller authored or might read through a grant, so the walk grows with what they hold and
+        # not with the deployment, then decide the rows a chunk at a time and cut the page from those that passed.
+        # The resolver decides each candidate as the per-object check does, so the gates it applies are unaffected.
+        def readable(chunk):
+            # FAILED uploads are hidden from grantees so processing-failure surface area does not leak to anyone but
+            # the author and superusers. The read-visibility gate denies them as well; this is the endpoint's own layer.
+            return readable_keys(
+                user, [r for r in chunk if r.author_id == user.pk or r.status != Recording.Status.FAILED]
+            )
+
+        visible = read_page(narrow_to_candidates(user, queryset).iterator(), readable, offset=offset, limit=limit)
 
     prefetch_related_objects(visible, "events", "interruptions", "labels")
 
@@ -3106,6 +3167,12 @@ class RecordingJobsOut(Schema):
     jobs: list[RecordingJobOut]
 
 
+class RecordingVariantsOut(Schema):
+    """The kept variants of the version a recording opens in: each kept channel's name, and the channel it holds."""
+
+    variants: dict[str, str]
+
+
 class RecordingJobChangeIn(Schema):
     """One stage's per-recording enable override."""
 
@@ -3279,6 +3346,75 @@ def list_recording_versions(request, hash: str, share_token: str | None = None):
     if listing is None:
         raise HttpError(404, "This recording has no versions to list.")
     return {"recording": recording.stored_name.split(".", 1)[0], **listing}
+
+
+def _default_version_variants(recording, *, apply_middleware: bool) -> dict[str, str]:
+    """The kept variants of *recording*'s default version, named as ``/file?version=default`` names them to the caller.
+
+    Each key is a kept channel and its value the channel it is a variant of. Under middleware both are read through
+    ``_build_serve_pipeline``, the pipeline the file is served through, so the map names the channels the caller
+    receives: a linked file's labels are worked out on the way out, and its version carries them as the source had
+    them. A variant whose served names cannot be worked out is left out.
+    """
+    listing = lifecycle.versions(recording)
+    if listing is None:
+        return {}
+    default = next((v for v in listing["versions"] if v["version_id"] == listing["default_version"]), None)
+    if default is None or default["state"] != "ready":
+        return {}
+    variants = {
+        channel["name"]: channel["variant_of"]["channel"]
+        for channel in default["channels"]
+        if channel.get("variant_of", {}).get("channel")
+    }
+    if not variants or not apply_middleware:
+        return variants
+    from recordings.processors.edf import parse_edf_header, parse_signal_infos
+    from recordings.processors.edf_window import read_header
+
+    path = lifecycle.version_file(recording, default["version_id"])
+    if path is None or not path.is_file():
+        return {}
+    try:
+        header_size = read_header(path)[0].header_record_bytes
+        with path.open("rb") as handle:
+            raw_header = handle.read(header_size)
+        served_header = _build_serve_pipeline(recording).apply_header(raw_header)
+        stored = parse_signal_infos(raw_header, parse_edf_header(raw_header))
+        served = parse_signal_infos(served_header, parse_edf_header(served_header))
+    except Exception:
+        logger.exception("Could not read the served channel names of a default version")
+        return {}
+    if len(stored) != len(served):
+        return {}
+    served_name: dict[str, str] = {}
+    for before, after in zip(stored, served, strict=True):
+        served_name.setdefault(before.label.strip(), after.label.strip())
+    return {
+        served_name[kept]: served_name[channel]
+        for kept, channel in variants.items()
+        if kept in served_name and channel in served_name
+    }
+
+
+@api.get("/{hash}/variants", response=RecordingVariantsOut)
+def list_recording_variants(request, hash: str, share_token: str | None = None):
+    """The kept variants of the version the recording opens in, the one ``/file?version=default`` serves.
+
+    A stage can keep a channel as it read it beside the corrected one; the kept channel is stored as ``MISC_<n>`` and
+    this names the channel it is a variant of, both as the caller's file names them. It carries no version id, so it
+    is served to every reader of the recording, including those ``/versions`` refuses. A recording with no kept
+    variant, no versions, or a default version that is not built answers an empty map.
+    """
+    recording, _user, apply_middleware, _author_view = _require_reader(request, hash, share_token)
+    log_activity(
+        verb="recordings.variant.list",
+        target=recording,
+        metadata={"apply_middleware": apply_middleware},
+    )
+    if recording.ingested_at is None or recording.status == Recording.Status.FAILED:
+        return {"variants": {}}
+    return {"variants": _default_version_variants(recording, apply_middleware=apply_middleware)}
 
 
 @api.get("/{hash}/versions/{version_id}/signal")
@@ -3477,6 +3613,7 @@ def update_recording(request, hash: str, payload: RecordingPatchIn):
                 if recording.storage == recording.Storage.LINKED and PSG in (declared, recording.modality):
                     # Its labels were worked out at import from this value, and the file holds no others.
                     raise ModalityError("A linked recording cannot change to or from a polysomnography.")
+                ensure_declared_names_keep(recording.modality, declared)
                 if declared == PSG:
                     changed = linked_file_change(recording)
                     if changed:

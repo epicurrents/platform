@@ -331,6 +331,22 @@ class TestUnlistedAttributes:
         assert 0x00089123 not in ds
         assert 0x00181200 not in ds  # Date of Last Calibration: its X action removes it whatever the VR
 
+    def test_a_segment_label_is_kept_and_its_description_emptied(self):
+        # The viewer highlights a stereo-EEG event's contacts by matching electrode names to segment labels, so a pass
+        # that empties this long string leaves every study unlinkable with nothing failing anywhere else.
+        ds = _dataset()
+        segments = []
+        for number, label in enumerate(["LA1", "LA2"], start=1):
+            item = Dataset()
+            item.SegmentNumber = number
+            item.SegmentLabel = label
+            item.SegmentDescription = "Jane Doe, St Example Hospital"
+            segments.append(item)
+        ds.SegmentSequence = Sequence(segments)
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+        assert [segment.SegmentLabel for segment in ds.SegmentSequence] == ["LA1", "LA2"]
+        assert [segment.SegmentDescription for segment in ds.SegmentSequence] == ["", ""]
+
     def test_unlisted_codes_strings_and_numbers_are_kept(self):
         ds = self._clean_with(SoftwareVersions="1.2.3", WindowCenterWidthExplanation="BRAIN", SliceThickness="5.0")
         assert (ds.SoftwareVersions, ds.WindowCenterWidthExplanation, ds.SliceThickness) == ("1.2.3", "BRAIN", 5.0)

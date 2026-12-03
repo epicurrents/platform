@@ -87,5 +87,7 @@ See [docs/plugins.md](../docs/plugins.md) for the operator-facing walkthrough.
 
 | Plugin | README | Summary |
 |---|---|---|
+| `acc` | [acc/README.md](acc/README.md) | Accelerometer axis names over a closed list of body sites, so a sensor's channels keep their names. |
 | `dicom` | [dicom/README.md](dicom/README.md) | DICOM upload / WADO / QIDO surface plus an OHIF viewer. |
 | `hedscore` | [hedscore/README.md](hedscore/README.md) | HED with the SCORE library as the `hed` annotation-code vocabulary: the vendored schema and its validator. |
+| `seeg` | [seeg/README.md](seeg/README.md) | The stereo-EEG contact pattern, so a recording declared `seeg` keeps its contact names. |

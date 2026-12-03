@@ -15,7 +15,7 @@
 
 import type { DatasetBrowseRow } from '#api/library'
 import type { MediaFileDetail } from '#api/media'
-import { recordingName, type Recording, type RecordingAttachment } from '#api/recordings'
+import { getRecordingVariants, recordingName, type Recording, type RecordingAttachment } from '#api/recordings'
 import type { DataResource, EpicurrentsApp, VideoAttachment } from '@epicurrents/core/dist/types'
 
 /** A property a study is listed with: its duration in seconds, or its number of signal channels. */
@@ -72,6 +72,12 @@ export type ListedResource = DataResource & {
     load (): Promise<boolean>
 }
 
+/** The options the platform resolves for a study when it is opened; see `recordingLoadOptions`. */
+export type ResolvedLoadOptions = {
+    /** The kept variants among the recording's signals: each kept signal's name, and the name of its channel. */
+    channelVariants?: Record<string, string>
+}
+
 /**
  * The part of the viewer's listing API the platform calls. The application the platform runs is the viewer edition
  * built from source, which has it; the `@epicurrents/core` dev dependency the SPA takes its types from predates it, so
@@ -85,6 +91,9 @@ export type ListingStudyApp = EpicurrentsApp & {
             onLoad?: (resource: DataResource) => void | Promise<void>
             options?: { isValidated?: boolean, name?: string }
             properties?: ListedProperty[]
+            resolveOptions?: (
+                resource: DataResource,
+            ) => ResolvedLoadOptions | null | Promise<ResolvedLoadOptions | null>
             source: string
         },
         options?: { dataset?: unknown, parent?: DataResource },
@@ -184,6 +193,24 @@ export function describeRecording(recording: ListedRecording, shareToken?: strin
         name: nameWithoutExtension(recording),
         properties: recordingProperties(recording),
         source: new URL(relativePath, import.meta.url).toString(),
+    }
+}
+
+/**
+ * The options a recording's study is read with that the platform can only give once it is opened: the kept variants
+ * of the version it opens in, so the viewer draws each with its channel. A recording that keeps none resolves null.
+ * So does one whose variants cannot be read; its study is then read as listed, and a kept channel shows under the
+ * name it is stored by.
+ * @param hash - The recording's hash.
+ * @param shareToken - Share token the recording is read with, if any.
+ */
+export async function recordingLoadOptions(hash: string, shareToken?: string): Promise<ResolvedLoadOptions | null> {
+    try {
+        const channelVariants = await getRecordingVariants(hash, shareToken)
+        return Object.keys(channelVariants).length ? { channelVariants } : null
+    } catch (e) {
+        console.warn(`[Epicurrents] Could not read the kept variants of ${hash}.`, e)
+        return null
     }
 }
 

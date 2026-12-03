@@ -1,6 +1,6 @@
 /**
- * The dicom plugin's API client: the study link it hands to OHIF, which must name a mode route and the dicomjson
- * data source or OHIF opens its worklist instead of the study, and the upload's burned-in confirmation flag.
+ * The dicom plugin's API client: the study link it hands the viewer, which names the study by hash at the endpoint
+ * that redirects into OHIF, the upload's burned-in confirmation flag, and the contact file it places on a study.
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -10,6 +10,7 @@ vi.mock('#lib/http', () => ({
         delete: vi.fn(),
         get: vi.fn(),
         post: vi.fn(),
+        put: vi.fn(),
     },
 }))
 
@@ -20,21 +21,21 @@ import { http } from '#lib/http'
 const mockDelete = vi.mocked(http.delete)
 const mockGet = vi.mocked(http.get)
 const mockPost = vi.mocked(http.post)
+const mockPut = vi.mocked(http.put)
 
 beforeEach(() => {
     mockDelete.mockReset()
     mockGet.mockReset()
     mockPost.mockReset()
+    mockPut.mockReset()
     mockPost.mockResolvedValue({ data: { studies: [], files: [], accepted: 0, rejected: 0 } })
 })
 
 describe('ohifViewerUrl', () => {
-    it('opens the longitudinal mode on the dicomjson source with the study JSON as url', () => {
+    it('names the study by hash at the endpoint that redirects into the viewer', () => {
         const url = new URL(dicomApi.ohifViewerUrl('abc123'), window.location.origin)
-        expect(url.pathname).toBe('/plugin/dicom/ohif/viewer/dicomjson')
-        expect(url.searchParams.get('url')).toBe(
-            `${window.location.origin}/plugin/dicom/api/v1/dicom/studies/abc123/ohif-json/`
-        )
+        expect(url.pathname).toBe('/plugin/dicom/api/v1/dicom/studies/abc123/viewer/')
+        expect(url.search).toBe('')
     })
 })
 
@@ -60,10 +61,9 @@ describe('study paths', () => {
         expect(mockPost.mock.calls[0][0]).toBe(`/plugin/dicom/api/v1/dicom/studies/${escaped}/access/`)
     })
 
-    it('hand OHIF a study JSON address that stays under the studies route', () => {
+    it('hand the viewer a study address that stays under the studies route', () => {
         const url = new URL(dicomApi.ohifViewerUrl(hostile), window.location.origin)
-        const json = new URL(url.searchParams.get('url')!)
-        expect(json.pathname).toBe(`/plugin/dicom/api/v1/dicom/studies/${encodeURIComponent(hostile)}/ohif-json/`)
+        expect(url.pathname).toBe(`/plugin/dicom/api/v1/dicom/studies/${encodeURIComponent(hostile)}/viewer/`)
     })
 })
 
@@ -81,5 +81,30 @@ describe('uploadFiles', () => {
     it('sends the burned-in confirmation as a query parameter', async () => {
         await dicomApi.uploadFiles(files, true)
         expect(mockPost.mock.calls[0][2]?.params).toEqual({ confirm_burned_in: true })
+    })
+})
+
+describe('contact positions', () => {
+    const file = new File(['{"markups": []}'], 'implant.mrk.json', { type: 'application/json' })
+
+    it('sends the markups file as the body, as JSON, to the study\'s contacts', async () => {
+        mockPut.mockResolvedValue({ data: { contacts: [{ name: 'LA1' }] } })
+        expect(await dicomApi.setContacts('abc', file)).toEqual([{ name: 'LA1' }])
+        expect(mockPut).toHaveBeenCalledWith(
+            '/plugin/dicom/api/v1/dicom/studies/abc/contacts/',
+            '{"markups": []}',
+            { headers: { 'Content-Type': 'application/json' }, params: {} },
+        )
+    })
+
+    it('sends the type and radius given every contact as query parameters', async () => {
+        mockPut.mockResolvedValue({ data: { contacts: [] } })
+        await dicomApi.setContacts('abc', file, { radius: 5, type: 'eeg' })
+        expect(mockPut.mock.calls[0][2]).toMatchObject({ params: { radius: 5, type: 'eeg' } })
+    })
+
+    it('removes them at the same address', async () => {
+        await dicomApi.clearContacts('abc')
+        expect(mockDelete).toHaveBeenCalledWith('/plugin/dicom/api/v1/dicom/studies/abc/contacts/')
     })
 })

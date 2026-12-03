@@ -3,9 +3,11 @@ import { reactive, ref, computed, shallowRef, onMounted, onUnmounted, watch } fr
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { t } from '#i18n'
 import { useRecordingsStore } from '#stores/recordings'
-import { listChannelMaps } from '#api/recordings'
+import { checkChannels, listChannelMaps } from '#api/recordings'
+import { firstFiles, readChannelLabels } from '#lib/channelLabels'
 import { pairHypnograms, type HypnogramPairing } from '#lib/hypnogramPairing'
 import { showToast } from '#lib/toast'
+import { isPluginEnabled } from '#plugins/enabled'
 import {
     treeFromInputEvent,
     treeFromDropEvent,
@@ -21,6 +23,14 @@ import FileTreeItem from '#components/FileTreeItem.vue'
 import type { Collection } from '#api/library'
 
 const SCOPE = 'UploadView'
+// A stereo-EEG recording keeps its contact names only through the pattern the seeg plugin registers, and the
+// declaration cannot be made after ingest, so the option is offered only where the plugin is enabled.
+const SEEG_ENABLED = isPluginEnabled('seeg')
+// Accelerometer axes keep their names only where the acc plugin registers them, and the upload endpoint refuses the
+// modality without it.
+const ACC_ENABLED = isPluginEnabled('acc')
+// The channel check reads this many files of a selection; a batch from one source is told apart by its first files.
+const CHANNEL_CHECK_FILES = 10
 const ACCEPTED_EXTENSIONS = ['.edf', '.bdf', '.csv']
 
 const router = useRouter()
@@ -115,6 +125,57 @@ watch([tree, () => input.modality], async ([selection, modality]) => {
 })
 
 const totalFiles = computed(() => countFiles(uploadable.value))
+
+// ---------------------------------------------------------------------------
+// Channel check
+// ---------------------------------------------------------------------------
+
+// A channel the server cannot name under the declared modality is stored unnamed for good, so the labels of the
+// selection are read here and the server is asked what it would make of them while the modality can still be
+// changed. Advisory: a file that cannot be read, or a check that fails, warns about nothing.
+const unnamedFileCount = ref(0)
+const suggestedModality = ref<string | null>(null)
+let channelCheckRun = 0
+
+const suggestedModalityName = computed(() => {
+    if (!suggestedModality.value) {
+        return ''
+    }
+    return suggestedModality.value === 'seeg' ? t('sEEG', SCOPE) : suggestedModality.value
+})
+
+watch([uploadable, () => input.modality, () => input.channelMap], async ([selection, modality, channelMap]) => {
+    const run = ++channelCheckRun
+    unnamedFileCount.value = 0
+    suggestedModality.value = null
+    let warned = 0
+    const suggestions = new Set<string | null>()
+    for (const file of firstFiles(selection, CHANNEL_CHECK_FILES)) {
+        const labels = await readChannelLabels(file)
+        if (!labels) {
+            continue
+        }
+        try {
+            const result = await checkChannels(labels, modality, channelMap)
+            if (result.warn) {
+                warned++
+                suggestions.add(result.suggested_modality)
+            }
+        } catch {
+            return
+        }
+        // A newer selection or modality may have overtaken this one.
+        if (run !== channelCheckRun) {
+            return
+        }
+    }
+    if (run !== channelCheckRun) {
+        return
+    }
+    unnamedFileCount.value = warned
+    const [only] = suggestions
+    suggestedModality.value = suggestions.size === 1 ? only ?? null : null
+})
 const willCreateCollections = computed(() => hasFolders(uploadable.value))
 
 // A display name is offered only for a lone recording; a batch names each file
@@ -532,8 +593,17 @@ function phaseIconClass (phase: string | undefined) {
                 >
                     <wa-option value="eeg" selected>{{ t('EEG', SCOPE) }}</wa-option>
                     <wa-option value="psg">{{ t('Polysomnography', SCOPE) }}</wa-option>
-                    <wa-option value="acc">{{ t('Accelerometry', SCOPE) }}</wa-option>
+                    <wa-option v-if="ACC_ENABLED" value="acc">{{ t('Accelerometry', SCOPE) }}</wa-option>
+                    <wa-option v-if="SEEG_ENABLED" value="seeg">{{ t('sEEG', SCOPE) }}</wa-option>
                 </wa-select>
+
+                <wa-callout v-if="unnamedFileCount > 0" variant="warning" class="gap">
+                    <wa-icon name="triangle-exclamation" slot="icon"></wa-icon>
+                    {{ t('Most channels in {count} file(s) have names that are not stored under this modality. They will be stored unnamed, and the names cannot be recovered after the upload. Check the modality before uploading.', SCOPE, { count: unnamedFileCount }) }}
+                    <template v-if="suggestedModalityName">
+                        {{ t('The names read as {modality} channels.', SCOPE, { modality: suggestedModalityName }) }}
+                    </template>
+                </wa-callout>
 
                 <wa-select
                     v-if="channelMaps.length > 0"

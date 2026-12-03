@@ -21,9 +21,11 @@ from recordings.modalities import (
     ModalityError,
     count_file_gaps,
     ensure_continuous_file,
+    ensure_names_registered,
     normalise_modality,
 )
 from recordings.models import ImportJob, ImportJobFile, Recording
+from recordings.processors import channel_patterns
 from recordings.tasks import process_recording
 from recordings.testing import make_edf_bytes
 from recordings.tests.test_edf_processor import _make_edfplus_file
@@ -107,6 +109,32 @@ class TestContinuity:
     def test_another_format_refuses(self, tmp_path):
         with pytest.raises(ModalityError, match="EDF or BDF"):
             ensure_continuous_file(_written(tmp_path, b"not a recording", "study.csv"))
+
+
+@pytest.fixture
+def seeg_registered(monkeypatch):
+    """A contact pattern registered for ``seeg``, as the seeg plugin's ``ready()`` would, restored after the test."""
+    monkeypatch.setattr(channel_patterns, "_REGISTERED_PATTERNS", {r"[A-Z]{1,4}[0-9]{1,2}": "seeg"})
+
+
+@pytest.fixture
+def no_patterns(monkeypatch):
+    """No contact pattern registered, as on a deployment without the seeg plugin."""
+    monkeypatch.setattr(channel_patterns, "_REGISTERED_PATTERNS", {})
+
+
+class TestNamesRegistered:
+    # Declared without a pattern, every contact is stored as MISC_<n> and the names cannot be recovered.
+    def test_stereo_eeg_without_a_pattern_is_refused(self, no_patterns):
+        with pytest.raises(ModalityError, match="no plugin registering them"):
+            ensure_names_registered("seeg")
+
+    def test_stereo_eeg_with_a_pattern_stands(self, seeg_registered):
+        ensure_names_registered("seeg")
+
+    @pytest.mark.parametrize("modality", ["", "eeg", PSG, "meg"])
+    def test_other_modalities_need_no_pattern(self, no_patterns, modality):
+        ensure_names_registered(modality)
 
 
 def _stage(user, tmp_path, content, *, modality=""):
@@ -214,6 +242,19 @@ class TestUpload:
         # A staged file with no row is the upload as it arrived, out of reach of every purge and erasure path.
         assert list((tmp_path / "staging").iterdir()) == []
 
+    def test_stereo_eeg_without_a_pattern_writes_nothing(self, auth_client, tmp_path, no_patterns):
+        client, _ = auth_client
+        response = self._upload(client, tmp_path, "?modality=seeg")
+        assert response.status_code == 400
+        assert "no plugin registering them" in response.json()["detail"]
+        assert not Recording.objects.exists()
+        assert list((tmp_path / "staging").iterdir()) == []
+
+    def test_stereo_eeg_with_a_pattern_is_declared(self, auth_client, tmp_path, seeg_registered):
+        client, _ = auth_client
+        assert self._upload(client, tmp_path, "?modality=seeg").status_code == 202
+        assert Recording.objects.get().modality == "seeg"
+
 
 @pytest.mark.django_db
 class TestPatch:
@@ -280,6 +321,55 @@ class TestPatch:
         Recording.objects.filter(pk=recording.pk).update(storage=Recording.Storage.LINKED)
         assert self._patch(client, "emg").status_code == 200
 
+    @pytest.mark.parametrize(("stored", "declared"), [("eeg", "seeg"), ("seeg", "eeg"), ("seeg", ""), ("", "seeg")])
+    def test_no_recording_changes_to_or_from_stereo_eeg(self, auth_client, tmp_path, stored, declared):
+        # Its contacts were stored under the declaration and are read back under it.
+        client, user = auth_client
+        recording = self._recording(user, tmp_path, _continuous(), modality=stored)
+        response = self._patch(client, declared)
+        assert response.status_code == 400
+        assert "upload it again" in response.json()["detail"]
+        recording.refresh_from_db()
+        assert recording.modality == stored
+
+    @pytest.mark.parametrize(("stored", "declared"), [("eeg", "acc"), ("acc", "eeg"), ("acc", ""), ("", "acc")])
+    def test_a_recording_changes_to_and_from_accelerometry(self, auth_client, tmp_path, stored, declared):
+        # An axis is named by the vocabulary in any recording, so nothing stored depends on the declaration.
+        client, user = auth_client
+        recording = self._recording(user, tmp_path, _continuous(), modality=stored)
+        assert self._patch(client, declared).status_code == 200
+        recording.refresh_from_db()
+        assert recording.modality == declared
+
+    def test_the_refusal_names_the_modality_by_name(self, auth_client, tmp_path):
+        client, user = auth_client
+        self._recording(user, tmp_path, _continuous(), modality="seeg")
+        assert "to or from stereo-EEG after ingest" in self._patch(client, "eeg").json()["detail"]
+
+    def test_the_refusal_names_every_modality_a_change_crosses_in_one_order(self, monkeypatch):
+        from recordings import modalities
+        from recordings.processors import channel_patterns
+
+        monkeypatch.setattr(channel_patterns, "PATTERN_TYPES", frozenset({"seeg", "meg"}))
+        messages = set()
+        for stored, declared in (("seeg", "meg"), ("meg", "seeg")):
+            with pytest.raises(ModalityError) as refusal:
+                modalities.ensure_declared_names_keep(stored, declared)
+            messages.add(str(refusal.value))
+        assert len(messages) == 1
+        assert "to or from meg or stereo-EEG after ingest" in messages.pop()
+
+    def test_a_change_between_other_modalities_is_not_refused(self):
+        from recordings.modalities import ensure_declared_names_keep
+
+        ensure_declared_names_keep("eeg", "acc")
+        ensure_declared_names_keep("seeg", "seeg")
+
+    def test_a_stereo_eeg_recording_can_send_its_modality_back(self, auth_client, tmp_path):
+        client, user = auth_client
+        self._recording(user, tmp_path, _continuous(), modality="seeg")
+        assert self._patch(client, "seeg").status_code == 200
+
     def test_a_stored_value_outside_the_list_can_be_sent_back(self, auth_client, tmp_path):
         # The edit dialog sends the field whether or not it was touched.
         client, user = auth_client
@@ -326,6 +416,11 @@ class TestImport:
         with pytest.raises(CommandError, match="Unknown modality"):
             self._import(user, tmp_path, self._source(tmp_path, _continuous()), modality="polygraph")
 
+    def test_stereo_eeg_without_a_pattern_stops_the_command(self, user, tmp_path, no_patterns):
+        with pytest.raises(CommandError, match="no plugin registering them"):
+            self._import(user, tmp_path, self._source(tmp_path, _continuous()), modality="seeg")
+        assert not ImportJob.objects.exists()
+
     def _leave_job_in_progress(self, user, tmp_path, *, modality):
         job = ImportJob.objects.create(
             owner=user,
@@ -345,6 +440,12 @@ class TestImport:
         self._import(user, tmp_path, tmp_path / "source", resume=True)
         assert Recording.objects.get().modality == PSG
         assert job.pk == ImportJob.objects.get().pk
+
+    def test_a_resumed_stereo_eeg_job_stops_once_its_pattern_is_gone(self, user, tmp_path, no_patterns):
+        self._leave_job_in_progress(user, tmp_path, modality="seeg")
+        with pytest.raises(CommandError, match="no plugin registering them"):
+            self._import(user, tmp_path, tmp_path / "source", resume=True)
+        assert not Recording.objects.exists()
 
     def test_a_resumed_job_refuses_another_modality(self, user, tmp_path):
         self._leave_job_in_progress(user, tmp_path, modality="psg")

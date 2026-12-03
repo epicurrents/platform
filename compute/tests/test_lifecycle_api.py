@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -10,7 +11,14 @@ from django.test import Client
 
 from compute import derive
 from compute.models import ArtifactCacheEntry, RecordingJob
-from compute.tests.test_lifecycle import _ingest, _RecordingJob, _XorStage, isolated  # noqa: F401
+from compute.tests.test_lifecycle import (  # noqa: F401
+    _distinct_channels,
+    _ingest,
+    _KeepStage,
+    _RecordingJob,
+    _XorStage,
+    isolated,
+)
 from epicurrents.models import AccessRight
 from recordings.models import Recording
 from recordings.pipeline import SOURCE_VERSION_ID, registry
@@ -300,6 +308,128 @@ class TestDigestWithheld:
     def test_the_author_still_lists_versions(self, user, built):
         self._text_preserved(built)
         assert _client(user).get(f"/recordings/api/v1/{_handle(built)}/versions").status_code == 200
+
+
+def _served_labels(client, recording, **params) -> list[str]:
+    """The channel labels of the default version as *client* downloads it."""
+    from recordings.processors.edf import parse_edf_header, parse_signal_infos
+
+    resp = client.get(f"/recordings/api/v1/{_handle(recording)}/file", {"version": "default", **params})
+    assert resp.status_code == 200
+    content = b"".join(resp.streaming_content)
+    return [info.label.strip() for info in parse_signal_infos(content, parse_edf_header(content))]
+
+
+@pytest.mark.django_db
+class TestVariants:
+    """The kept variants of the default version, named as the caller's file names them and by no version id."""
+
+    @pytest.fixture
+    def kept(self, user, tmp_path, django_capture_on_commit_callbacks):
+        registry.register_reconstruction_stage(_KeepStage())
+        recording, _push = _distinct_channels(user, tmp_path, django_capture_on_commit_callbacks)
+        return recording
+
+    def _variants(self, client, recording, **params):
+        resp = client.get(f"/recordings/api/v1/{_handle(recording)}/variants", params)
+        assert resp.status_code == 200
+        assert "no-store" in resp["Cache-Control"]
+        return resp.json()
+
+    def test_the_author_reads_the_kept_channel_and_what_it_is_a_variant_of(self, user, kept):
+        assert self._variants(_client(user), kept) == {"variants": {"MISC_1": "Fp1"}}
+
+    def test_a_version_that_keeps_nothing_answers_an_empty_map(self, user, built):
+        assert self._variants(_client(user), built) == {"variants": {}}
+
+    def test_a_de_identifying_grant_reads_the_names_its_file_carries(self, user, make_user, kept):
+        reader = make_user()
+        _grant(kept, reader)
+        client = _client(reader)
+        variants = self._variants(client, kept)["variants"]
+        assert variants == {"MISC_1": "Fp1"}
+        assert set(variants) | set(variants.values()) <= set(_served_labels(client, kept))
+
+    def test_a_reader_refused_the_versions_still_reads_the_variants_and_no_version_id(self, user, make_user, kept):
+        from recordings.models import RecordingMeta
+
+        reader = make_user()
+        _grant(kept, reader)
+        RecordingMeta.objects.filter(
+            content_type=ContentType.objects.get_for_model(kept, for_concrete_model=False),
+            object_id=str(kept.pk),
+        ).update(annotation_text_preserved=True)
+        client = _client(reader)
+        assert client.get(f"/recordings/api/v1/{_handle(kept)}/versions").status_code == 403
+        resp = client.get(f"/recordings/api/v1/{_handle(kept)}/variants")
+        assert resp.json() == {"variants": {"MISC_1": "Fp1"}}
+        entry = ArtifactCacheEntry.objects.get(recording=kept)
+        assert entry.version_id not in resp.content.decode()
+        assert kept.stored_hash not in resp.content.decode()
+
+    def test_a_share_token_reads_the_variants(self, user, kept):
+        AccessRight.objects.create(
+            content_type=ContentType.objects.get_for_model(kept, for_concrete_model=False),
+            object_id=str(kept.pk),
+            access_giver=user,
+            public_share_token="variants-token",
+            can_read=True,
+            apply_middleware=True,
+        )
+        variants = self._variants(Client(), kept, share_token="variants-token")["variants"]
+        assert variants == {"MISC_1": "Fp1"}
+        assert set(variants) | set(variants.values()) <= set(
+            _served_labels(Client(), kept, share_token="variants-token")
+        )
+
+    def test_names_the_header_pass_rewrites_are_given_as_served(self, user, make_user, kept):
+        """A linked file's labels are worked out on the way out, so its map is read through the same pass."""
+        reader = make_user()
+        _grant(kept, reader)
+        entry = ArtifactCacheEntry.objects.get(recording=kept)
+        path = Path(entry.storage_path)
+        content = bytearray(path.read_bytes())
+        content[256:272] = b"EEG Fp1-Ref".ljust(16)
+        path.write_bytes(bytes(content))
+        Recording.objects.filter(pk=kept.pk).update(storage=Recording.Storage.LINKED)
+        listing = {
+            "default_version": entry.version_id,
+            "versions": [
+                {
+                    "version_id": entry.version_id,
+                    "state": "ready",
+                    "channels": [
+                        {"name": "EEG Fp1-Ref"},
+                        {"name": "Fp2"},
+                        {"name": "MISC_1", "variant_of": {"channel": "EEG Fp1-Ref", "version": "source"}},
+                    ],
+                }
+            ],
+        }
+        with patch("recordings.lifecycle.versions", return_value=listing):
+            assert self._variants(_client(reader), kept)["variants"] == {"MISC_1": "Fp1"}
+            # A reader of the raw file is given the labels it carries.
+            assert self._variants(_client(user), kept)["variants"] == {"MISC_1": "EEG Fp1-Ref"}
+
+    def test_a_recording_whose_default_is_not_built_answers_an_empty_map(
+        self, user, tmp_path, django_capture_on_commit_callbacks
+    ):
+        registry.register_reconstruction_stage(_KeepStage())
+        recording, _push = _distinct_channels(user, tmp_path, django_capture_on_commit_callbacks)
+        ArtifactCacheEntry.objects.filter(recording=recording).delete()
+        assert self._variants(_client(user), recording) == {"variants": {}}
+
+    def test_a_stranger_and_an_anonymous_caller_are_refused(self, make_user, kept):
+        assert _client(make_user()).get(f"/recordings/api/v1/{_handle(kept)}/variants").status_code == 403
+        assert Client().get(f"/recordings/api/v1/{_handle(kept)}/variants").status_code == 401
+
+    def test_the_read_is_audited_against_the_recording(self, user, kept):
+        from activity.models import Activity
+
+        self._variants(_client(user), kept)
+        row = Activity.objects.filter(verb="recordings.variant.list").latest("pk")
+        assert row.target_object_id == str(kept.pk)
+        assert row.metadata == {"apply_middleware": False}
 
 
 @pytest.mark.django_db

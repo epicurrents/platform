@@ -26,6 +26,12 @@ allow framing by the platform's own pages: ``frame-ancestors 'self'`` in place
 of whatever the platform policy names, and ``X-Frame-Options: SAMEORIGIN``,
 which ``XFrameOptionsMiddleware`` leaves standing because the header is already
 set. Every other response keeps ``frame-ancestors 'none'`` and ``DENY``.
+
+The page's ``connect-src`` also takes ``blob:``: the framed viewer loads each
+contact marker's sphere through Cornerstone's mesh loader, which requests the
+mesh by address, from a blob address of text the page wrote itself. A blob
+address belongs to the origin that made it, so this reaches nothing outside
+the page.
 """
 
 import mimetypes
@@ -87,6 +93,7 @@ def _ohif_csp() -> tuple[str, str] | None:
         return None
     directives = [d.strip() for d in policy.split(";") if d.strip()]
     _extend(directives, "script-src", "'unsafe-eval'")
+    _extend(directives, "connect-src", "blob:")
     _replace(directives, "frame-ancestors", "'self'")
     if demo_data_enabled():
         _extend(directives, "connect-src", DEMO_ORIGIN)
@@ -102,6 +109,15 @@ def _with_csp(response):
         response[csp[0]] = csp[1]
     response["X-Frame-Options"] = "SAMEORIGIN"
     return response
+
+
+def frameable(response):
+    """Let the platform's own pages frame *response* as they frame the OHIF mount.
+
+    For a response served outside the mount that a frame passes through on its way into it, the study viewer
+    redirect in ``urls.py``: with the platform's ``DENY`` it could be refused before the frame reaches the page.
+    """
+    return _with_csp(response)
 
 
 def _ohif_dist_path() -> str:

@@ -211,7 +211,7 @@ class TestAnnotationCRUD:
         self._make_annotation(user, recording)
         resp = c.get(_list_url(ANNOTATIONS_URL, recording))
         assert resp.status_code == 200
-        assert len(resp.json()) >= 1
+        assert len(resp.json()["items"]) >= 1
 
     def test_owner_can_update(self, auth_client):
         from model_bakery import baker
@@ -282,7 +282,7 @@ class TestAnnotationCRUD:
         client.force_login(user)
         resp = client.get(f"{ANNOTATIONS_URL}mine")
         assert resp.status_code == 200
-        hashes = [a["object_hash"] for a in resp.json()]
+        hashes = [a["object_hash"] for a in resp.json()["items"]]
         assert mine.object_hash in hashes
         assert theirs.object_hash not in hashes
 
@@ -334,7 +334,7 @@ class TestEventCRUD:
         _grant_read(user, recording, giver=user)
         resp = c.get(_list_url(EVENTS_URL, recording))
         assert resp.status_code == 200
-        events = resp.json()
+        events = resp.json()["items"]
         assert len(events) == 1
         assert len(events[0]["codes"]) == 1
         assert events[0]["codes"][0]["standard"] == "ICD10"
@@ -478,7 +478,7 @@ class TestLabelCRUD:
         label = self._make_label(user, recording, name="mine")
         resp = c.get(f"{LABELS_URL}mine")
         assert resp.status_code == 200
-        hashes = [lbl["object_hash"] for lbl in resp.json()]
+        hashes = [lbl["object_hash"] for lbl in resp.json()["items"]]
         assert label.object_hash in hashes
 
 
@@ -1026,7 +1026,7 @@ class TestTargetsAreNamedByHash:
             _base_payload(recording, name="Spike", timestamp=1.0, duration=0.5, codes={"hed": {"value": "Spike"}}),
         )
         assert resp.status_code in (200, 201), resp.content
-        for row in (resp.json(), *c.get(_list_url(EVENTS_URL, recording)).json()):
+        for row in (resp.json(), *c.get(_list_url(EVENTS_URL, recording)).json()["items"]):
             assert row["target_type"] == "recordings.recording"
             assert row["target_hash"] == "ABCDEF1234567890ABCDEF1234567890"
             assert "target_object_id" not in row and "target_content_type_id" not in row
@@ -1038,6 +1038,6 @@ class TestTargetsAreNamedByHash:
         recording = self._recording(user)
         _grant_read(user, recording, user)
         assert post_json(c, LABELS_URL, _base_payload(recording, name="Routine", value="yes")).status_code in (200, 201)
-        rows = c.get(f"{LABELS_URL}mine").json()
+        rows = c.get(f"{LABELS_URL}mine").json()["items"]
         assert rows and rows[0]["target_hash"] == "ABCDEF1234567890ABCDEF1234567890"
         assert "target_object_id" not in rows[0]

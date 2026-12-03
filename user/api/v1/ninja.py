@@ -37,7 +37,7 @@ from django.contrib.auth.tokens import default_token_generator
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import HttpResponseRedirect
 from django.utils import timezone
@@ -144,6 +144,19 @@ _PREFERENCE_SCOPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 # Setting names are `<module>.<field>` paths (`eeg.defaultMontage`, `app.userName`). Restricting
 # keys to that shape is what keeps the blob a settings map rather than free-form storage.
 _PREFERENCE_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+# Scopes that hold one structured, versioned document instead of a settings map, each with the
+# size it may grow to. A client setting that needs structure — a list of the user's own montage
+# definitions — becomes a scope here rather than a model of its own. The cap is the same trade
+# as the settings map's: every version is written to the audit trail twice and kept, so a
+# document scope is admitted only for data the user creates deliberately and saves rarely.
+_PREFERENCE_DOCUMENT_SCOPES = {
+    "viewer-montages": 64 * 1024,
+}
+# Shape bounds of a document. A document is the client's own data structure, so these only
+# keep it finite: nesting deep enough for a list of objects holding lists of objects, and
+# strings and keys no longer than a setting's.
+_PREFERENCE_DOCUMENT_MAX_DEPTH = 10
+_PREFERENCE_DOCUMENT_MAX_ITEMS = 1000
 
 
 class LoginIn(Schema):
@@ -1222,16 +1235,31 @@ def oidc_callback(request, provider: str, code: str = "", state: str = "", error
 
 
 class PreferencesOut(Schema):
-    """A user's stored settings for one client scope."""
+    """A user's stored settings for one client scope, and the revision they were stored at."""
 
+    revision: str
     scope: str
     settings: dict[str, bool | float | int | str | list | dict | None]
 
 
 class PreferencesIn(Schema):
-    """Replacement settings map for one client scope."""
+    """Replacement settings for one client scope.
 
+    ``revision``, when given, makes the write conditional: it is refused with 409
+    unless the stored settings are still at that revision, the empty string
+    standing for none stored yet. A client that edits a document in several tabs
+    sends the revision it read, so one tab cannot silently overwrite what another
+    saved.
+    """
+
+    revision: str | None = None
     settings: dict[str, bool | float | int | str | list | dict | None]
+
+
+def _preference_revision(row: UserPreference | None) -> str:
+    """Return the opaque revision of a stored preference row, or the empty string for none."""
+
+    return row.modified_at.isoformat() if row else ""
 
 
 def _validate_scope(scope: str) -> str:
@@ -1266,6 +1294,48 @@ def _validate_preference_value(key: str, value) -> None:
                 raise HttpError(400, f"Preference '{key}' contains a value that is too long.")
         return
     raise HttpError(400, f"Preference '{key}' must be a primitive value or a list of them.")
+
+
+def _validate_preference_document(scope: str, document: dict) -> dict:
+    """Return *document* unchanged after checking it is a bounded, versioned document.
+
+    A document scope holds the client's own data structure, so its content is
+    not interpreted; only its shape is bounded. It must name the positive
+    integer ``version`` of its format, so a client reading a document written by
+    a newer client can tell it apart instead of misreading it.
+    """
+
+    version = document.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise HttpError(400, "A preference document must declare a positive integer version.")
+
+    def check(value, depth: int) -> None:
+        if depth > _PREFERENCE_DOCUMENT_MAX_DEPTH:
+            raise HttpError(400, "The preference document is nested too deeply.")
+        if isinstance(value, str):
+            if len(value) > _PREFERENCE_MAX_VALUE_LENGTH:
+                raise HttpError(400, "The preference document contains a value that is too long.")
+        elif isinstance(value, dict):
+            if len(value) > _PREFERENCE_DOCUMENT_MAX_ITEMS:
+                raise HttpError(400, "The preference document has an object with too many keys.")
+            for key, item in value.items():
+                if len(key) > _PREFERENCE_MAX_KEY_LENGTH:
+                    raise HttpError(400, "The preference document has a key that is too long.")
+                check(item, depth + 1)
+        elif isinstance(value, list):
+            if len(value) > _PREFERENCE_DOCUMENT_MAX_ITEMS:
+                raise HttpError(400, "The preference document has a list with too many items.")
+            for item in value:
+                check(item, depth + 1)
+
+    check(document, 0)
+    try:
+        size = len(json.dumps(document, separators=(",", ":"), allow_nan=False))
+    except ValueError as exc:
+        raise HttpError(400, "The preference document contains a number JSON cannot hold.") from exc
+    if size > _PREFERENCE_DOCUMENT_SCOPES[scope]:
+        raise HttpError(400, "The preference document is too large.")
+    return document
 
 
 def _validate_preferences(values: dict) -> dict:
@@ -1305,7 +1375,7 @@ def get_preferences(request, scope: str = "viewer"):
         target=row or user,
         metadata={"scope": scope, "setting_count": len(row.values) if row else 0},
     )
-    return PreferencesOut(scope=scope, settings=row.values if row else {})
+    return PreferencesOut(revision=_preference_revision(row), scope=scope, settings=row.values if row else {})
 
 
 @api.put("/preferences", response=PreferencesOut)
@@ -1314,21 +1384,38 @@ def put_preferences(request, payload: PreferencesIn, scope: str = "viewer"):
 
     The whole map is replaced rather than merged: the client owns the settings
     and sends a complete snapshot, so a merge would resurrect settings the user
-    has since cleared.
+    has since cleared. A document scope takes one versioned document in place of
+    the map. A write naming a ``revision`` is refused with 409 when the stored
+    settings have moved on from it; a document scope requires one.
     """
 
     user = _require_auth(request)
     scope = _validate_scope(scope)
-    values = _validate_preferences(payload.settings)
-    with transaction.atomic():
-        row, created = UserPreference.objects.update_or_create(
-            user=user,
-            scope=scope,
-            defaults={"values": values},
-        )
-        log_activity(
-            verb="user.preferences.update",
-            target=row,
-            metadata={"scope": scope, "created": created, "setting_count": len(values)},
-        )
-    return PreferencesOut(scope=scope, settings=row.values)
+    if scope in _PREFERENCE_DOCUMENT_SCOPES:
+        # Every accepted version of a document reaches the audit trail twice, so a client that rewrites it blindly
+        # inflates the trail; a document is only written on top of the revision the client read.
+        if payload.revision is None:
+            raise HttpError(400, "A preference document is written only with the revision it was read at.")
+        values = _validate_preference_document(scope, payload.settings)
+    else:
+        values = _validate_preferences(payload.settings)
+    try:
+        with transaction.atomic():
+            row = UserPreference.objects.select_for_update().filter(user=user, scope=scope).first()
+            if payload.revision is not None and payload.revision != _preference_revision(row):
+                raise HttpError(409, "The preferences have changed since they were read.")
+            created = row is None
+            if created:
+                row = UserPreference.objects.create(user=user, scope=scope, values=values)
+            else:
+                row.values = values
+                row.save(update_fields=["values", "modified_at"])
+            log_activity(
+                verb="user.preferences.update",
+                target=row,
+                metadata={"scope": scope, "created": created, "setting_count": len(values)},
+            )
+    except IntegrityError as exc:
+        # Another request created the row between the read and the insert; this write read a state that is gone.
+        raise HttpError(409, "The preferences have changed since they were read.") from exc
+    return PreferencesOut(revision=_preference_revision(row), scope=scope, settings=row.values)

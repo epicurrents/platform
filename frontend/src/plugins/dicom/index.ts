@@ -18,10 +18,10 @@ import { dicomViewerItems } from './viewerItems'
  * `rad/viewer-url` importer with the address of its OHIF page; a viewer URL
  * names studies with `?dicom=<hash>` (see viewerItems.ts).
  *
- * OHIF's ``dicomjson`` data source (plugins/dicom/ohif-app-config.js) loads the
- * study from the platform's /plugin/dicom/api/v1/dicom/studies/{hash}/ohif-json/
- * endpoint, whose instance URLs point at the WADO-URI endpoint
- * /plugin/dicom/api/v1/dicom/wado/.
+ * A study's address is /plugin/dicom/api/v1/dicom/studies/{hash}/viewer/,
+ * which redirects to OHIF's longitudinal mode on the ``platform`` DICOMweb
+ * data source (plugins/dicom/ohif-app-config.js) with the study's UID; pixels
+ * come from the WADO-URI endpoint /plugin/dicom/api/v1/dicom/wado/.
  */
 export const plugin: ViewerPlugin = {
     icons,

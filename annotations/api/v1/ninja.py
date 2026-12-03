@@ -56,6 +56,7 @@ from annotations.models import Annotation, Code, Event, Interruption, Label
 from annotations.redaction import withheld_row_ids
 from annotations.vocabularies import registered_vocabularies, validate_code
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.cursors import InvalidCursor, cut_page, resume_newest_first
 from epicurrents.permissions import (
     can_annotate_object,
     can_modify_object,
@@ -164,6 +165,23 @@ def _recording_hidden(target, user) -> bool:
     return _hidden_for_caller(target, user, None)
 
 
+def _newest_page(queryset, user, limit: int, cursor: str | None, *, listing: str) -> tuple[list, str | None]:
+    """The page of *queryset* after *cursor*, newest first, and the cursor for the page after it.
+
+    *listing* names what is listed, a target's rows or the caller's own, and a cursor not issued to *user* for that
+    listing of this annotation type answers 400: a position carried from one target to another would say which of
+    the second's rows are older than a row of the first. The cursor is opaque because a row's position is its
+    creation time and primary key, and an annotation response serves neither; see
+    [epicurrents/cursors.py](../../../epicurrents/cursors.py).
+    """
+    scope = f"annotations.{queryset.model._meta.model_name}:{listing}"
+    try:
+        rows = resume_newest_first(queryset, scope=scope, user=user, cursor=cursor)
+    except InvalidCursor as error:
+        raise HttpError(400, "Invalid cursor.") from error
+    return cut_page(rows[: limit + 1], limit=limit, scope=scope, user=user)
+
+
 def _list_for_target(
     request,
     model_class,
@@ -171,9 +189,9 @@ def _list_for_target(
     object_id: str,
     author_id,
     limit: int,
-    offset: int,
+    cursor: str | None,
 ):
-    """Return ``(rows, target, terms)`` for the requested parent and annotation type.
+    """Return ``(rows, next_cursor, target, terms)`` for the requested parent and annotation type.
 
     The caller uses ``target`` to populate ``log_activity(target=...)`` since
     the parent — not the annotation list — is the audit-trail subject, and
@@ -198,8 +216,8 @@ def _list_for_target(
     if hasattr(model_class, "codes"):
         queryset = queryset.prefetch_related("codes")
 
-    rows = list(queryset.order_by("-created_at")[offset : offset + limit])
-    return rows, target, terms
+    rows, next_cursor = _newest_page(queryset, user, limit, cursor, listing=f"target:{content_type.pk}:{target.pk}")
+    return rows, next_cursor, target, terms
 
 
 def _resolve_codeable_parent_or_400(content_type_id: int, object_id: str):
@@ -634,16 +652,16 @@ def list_annotations(
     target_object_id: str,
     author_id: int | None = None,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
-    rows, target, terms = _list_for_target(
+    rows, next_cursor, target, terms = _list_for_target(
         request,
         Annotation,
         target_content_type_id,
         target_object_id,
         author_id,
         limit,
-        offset,
+        cursor,
     )
     log_activity(
         verb="annotations.annotation.list",
@@ -651,32 +669,37 @@ def list_annotations(
         metadata={
             "author_id_filter": author_id,
             "limit": limit,
-            "offset": offset,
+            "continued": bool(cursor),
             "returned_count": len(rows),
         },
     )
     withheld = withheld_row_ids(rows, caller=request.user, terms=terms)
-    return [_serialize_annotation(row, withhold_text=row.pk in withheld, target=target) for row in rows]
+    return {
+        "items": [_serialize_annotation(row, withhold_text=row.pk in withheld, target=target) for row in rows],
+        "next_cursor": next_cursor,
+    }
 
 
 @annotations_router.get("/mine", auth=None)
 def list_my_annotations(
     request,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
     user = _require_auth(request)
-    rows = list(
-        Annotation.objects.filter(author=user)
-        .prefetch_related("target_object")
-        .order_by("-created_at")[offset : offset + limit]
+    rows, next_cursor = _newest_page(
+        Annotation.objects.filter(author=user).prefetch_related("target_object"),
+        user,
+        limit,
+        cursor,
+        listing="mine",
     )
     log_activity(
         verb="annotations.annotation.mine",
-        metadata={"limit": limit, "offset": offset, "returned_count": len(rows)},
+        metadata={"limit": limit, "continued": bool(cursor), "returned_count": len(rows)},
     )
     # The caller wrote every row here, so nothing is withheld.
-    return [_serialize_annotation(row, withhold_text=False) for row in rows]
+    return {"items": [_serialize_annotation(row, withhold_text=False) for row in rows], "next_cursor": next_cursor}
 
 
 @annotations_router.post("/", auth=None)
@@ -757,16 +780,16 @@ def list_events(
     target_object_id: str,
     author_id: int | None = None,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
-    rows, target, terms = _list_for_target(
+    rows, next_cursor, target, terms = _list_for_target(
         request,
         Event,
         target_content_type_id,
         target_object_id,
         author_id,
         limit,
-        offset,
+        cursor,
     )
     log_activity(
         verb="annotations.event.list",
@@ -774,32 +797,37 @@ def list_events(
         metadata={
             "author_id_filter": author_id,
             "limit": limit,
-            "offset": offset,
+            "continued": bool(cursor),
             "returned_count": len(rows),
         },
     )
     withheld = withheld_row_ids(rows, caller=request.user, terms=terms)
-    return [_serialize_event(row, withhold_text=row.pk in withheld, target=target) for row in rows]
+    return {
+        "items": [_serialize_event(row, withhold_text=row.pk in withheld, target=target) for row in rows],
+        "next_cursor": next_cursor,
+    }
 
 
 @events_router.get("/mine", auth=None)
 def list_my_events(
     request,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
     user = _require_auth(request)
-    rows = list(
-        Event.objects.filter(author=user)
-        .prefetch_related("codes", "target_object")
-        .order_by("-created_at")[offset : offset + limit]
+    rows, next_cursor = _newest_page(
+        Event.objects.filter(author=user).prefetch_related("codes", "target_object"),
+        user,
+        limit,
+        cursor,
+        listing="mine",
     )
     log_activity(
         verb="annotations.event.mine",
-        metadata={"limit": limit, "offset": offset, "returned_count": len(rows)},
+        metadata={"limit": limit, "continued": bool(cursor), "returned_count": len(rows)},
     )
     # The caller wrote every row here, so nothing is withheld.
-    return [_serialize_event(row, withhold_text=False) for row in rows]
+    return {"items": [_serialize_event(row, withhold_text=False) for row in rows], "next_cursor": next_cursor}
 
 
 @events_router.post("/", auth=None)
@@ -888,16 +916,16 @@ def list_interruptions(
     target_object_id: str,
     author_id: int | None = None,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
-    rows, target, terms = _list_for_target(
+    rows, next_cursor, target, terms = _list_for_target(
         request,
         Interruption,
         target_content_type_id,
         target_object_id,
         author_id,
         limit,
-        offset,
+        cursor,
     )
     log_activity(
         verb="annotations.interruption.list",
@@ -905,32 +933,37 @@ def list_interruptions(
         metadata={
             "author_id_filter": author_id,
             "limit": limit,
-            "offset": offset,
+            "continued": bool(cursor),
             "returned_count": len(rows),
         },
     )
     # The row itself holds no text, but the codes hanging off it can.
     withheld = withheld_row_ids(rows, caller=request.user, terms=terms)
-    return [_serialize_interruption(row, withhold_meta=row.pk in withheld, target=target) for row in rows]
+    return {
+        "items": [_serialize_interruption(row, withhold_meta=row.pk in withheld, target=target) for row in rows],
+        "next_cursor": next_cursor,
+    }
 
 
 @interruptions_router.get("/mine", auth=None)
 def list_my_interruptions(
     request,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
     user = _require_auth(request)
-    rows = list(
-        Interruption.objects.filter(author=user)
-        .prefetch_related("codes", "target_object")
-        .order_by("-created_at")[offset : offset + limit]
+    rows, next_cursor = _newest_page(
+        Interruption.objects.filter(author=user).prefetch_related("codes", "target_object"),
+        user,
+        limit,
+        cursor,
+        listing="mine",
     )
     log_activity(
         verb="annotations.interruption.mine",
-        metadata={"limit": limit, "offset": offset, "returned_count": len(rows)},
+        metadata={"limit": limit, "continued": bool(cursor), "returned_count": len(rows)},
     )
-    return [_serialize_interruption(row) for row in rows]
+    return {"items": [_serialize_interruption(row) for row in rows], "next_cursor": next_cursor}
 
 
 @interruptions_router.post("/", auth=None)
@@ -1017,16 +1050,16 @@ def list_labels(
     target_object_id: str,
     author_id: int | None = None,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
-    rows, target, terms = _list_for_target(
+    rows, next_cursor, target, terms = _list_for_target(
         request,
         Label,
         target_content_type_id,
         target_object_id,
         author_id,
         limit,
-        offset,
+        cursor,
     )
     log_activity(
         verb="annotations.label.list",
@@ -1034,32 +1067,37 @@ def list_labels(
         metadata={
             "author_id_filter": author_id,
             "limit": limit,
-            "offset": offset,
+            "continued": bool(cursor),
             "returned_count": len(rows),
         },
     )
     withheld = withheld_row_ids(rows, caller=request.user, terms=terms)
-    return [_serialize_label(row, withhold_text=row.pk in withheld, target=target) for row in rows]
+    return {
+        "items": [_serialize_label(row, withhold_text=row.pk in withheld, target=target) for row in rows],
+        "next_cursor": next_cursor,
+    }
 
 
 @labels_router.get("/mine", auth=None)
 def list_my_labels(
     request,
     limit: int = Query(500, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    cursor: str | None = Query(None),
 ):
     user = _require_auth(request)
-    rows = list(
-        Label.objects.filter(author=user)
-        .prefetch_related("codes", "target_object")
-        .order_by("-created_at")[offset : offset + limit]
+    rows, next_cursor = _newest_page(
+        Label.objects.filter(author=user).prefetch_related("codes", "target_object"),
+        user,
+        limit,
+        cursor,
+        listing="mine",
     )
     log_activity(
         verb="annotations.label.mine",
-        metadata={"limit": limit, "offset": offset, "returned_count": len(rows)},
+        metadata={"limit": limit, "continued": bool(cursor), "returned_count": len(rows)},
     )
     # The caller wrote every row here, so nothing is withheld.
-    return [_serialize_label(row, withhold_text=False) for row in rows]
+    return {"items": [_serialize_label(row, withhold_text=False) for row in rows], "next_cursor": next_cursor}
 
 
 @labels_router.post("/", auth=None)

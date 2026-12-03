@@ -60,6 +60,12 @@ from recordings.tests.test_edf_processor import _make_edfplus_file
 # source digest cannot see would move the pass's output under an unchanged version. A rule can ask
 # for a unit, so the unit vocabulary in ``processors/units.py`` is inside it too. A channel map is
 # inside no digest: it is the deployment's, and each recording's record seals the one that named it.
+# From version 8 the pass reads registered channel patterns under a declared modality, so
+# ``processors/channel_patterns.py`` is inside it; the patterns themselves are deployment data,
+# sealed per recording as a map is. Version 9 moves the within-group order keys out to
+# ``channel_labels.channel_order_rank``, outside the pass with the rest of the channel order. Version 10
+# lets a name be registered as an accelerometer axis, in ``channel_labels``, already inside the pass, and
+# reads nothing from an ``_orig`` suffix, so a registered name may fill the label field.
 PINNED_SOURCE_DIGESTS = {
     1: "0a9d581ddfab1a3f05ffd1f7b024feff1ae13a4a38302c6173b2f3707d67b4a0",
     2: "742540826cb2490ebfb2dbcd4677ccc1223a14c0eb44270b770e013736d5b79c",
@@ -68,6 +74,9 @@ PINNED_SOURCE_DIGESTS = {
     5: "44cbef20cf3291cff77b5bce85b989194560f319a81fcde2274a82a050b098b9",
     6: "82be1a0df70445928e220b83f249ed31b1416113930ebd932f9458da66fa43f4",
     7: "d218e236128506e561934399abff3664bccb8353b86e43eaec4cab8f545f23a2",
+    8: "39ecc141b1ca7cb098b527ec37b1ed5e075a372673e1aa9d4df8c5a289c8b5cb",
+    9: "8f8b73b9cc4778b343808f276c223f4f88f5ec03c5323ecf9554fff53e7fe25a",
+    10: "67999a2588c2b85e6c481cf2aedb4c4a516d529b1fb42ebd512dbd9dc6dfb157",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 
@@ -102,6 +111,10 @@ _OUTSIDE_PASS_CHANNEL_LABELS = frozenset(
         "_EEG_ORDER_RANK",
         "_UNRANKED",
         "eeg_order_rank",
+        "_CONTACT_PARTS",
+        "_contact_rank",
+        "contact_order_rank",
+        "channel_order_rank",
     }
 )
 
@@ -152,7 +165,7 @@ def _module_definitions(module) -> list[ast.stmt]:
 
 def _pass_scope_source() -> str:
     """The canonical source of everything inside the pass from version 3, in a fixed order."""
-    from recordings.processors import channel_labels, edf, units
+    from recordings.processors import channel_labels, channel_patterns, edf, units
 
     by_name = {}
     for node in _module_definitions(edf):
@@ -169,6 +182,7 @@ def _pass_scope_source() -> str:
     rules = json.loads(channel_labels._CHANNEL_RULES_PATH.read_text(encoding="utf-8"))
     parts.append(json.dumps(rules, sort_keys=True))
     parts += [ast.unparse(node) for node in _module_definitions(units)]
+    parts += [ast.unparse(node) for node in _module_definitions(channel_patterns)]
     return "\n".join(parts)
 
 
@@ -197,8 +211,10 @@ class TestVersionBumpDiscipline:
         for name in ("format_prefiltering", "_SYMBOL_MAP", "_DEFAULT_TYPE_MATCHERS"):
             assert name in scope
         assert "CANONICAL_EEG_ORDER" not in scope
+        assert "contact_order_rank" not in scope, "the channel order is versioned by CHANNEL_ORDER_VERSION"
         assert "Resp oronasal" in scope, "the digest must cover the rule table's content"
         assert "cmH2O" in scope, "a rule reads the unit vocabulary, so the digest must cover it"
+        assert "pattern_name" in scope, "the pass reads channel patterns, so the digest must cover them"
 
     def test_versions_are_never_reused(self):
         assert len(set(PINNED_SOURCE_DIGESTS.values())) == len(PINNED_SOURCE_DIGESTS)
@@ -299,7 +315,7 @@ class TestStamping:
         # pass reports: no separate flag exists to fall out of step with it.
         path = tmp_path / "direct.edf"
         path.write_bytes(_make_edfplus_file(tals_per_record=[[b"+0.0\x14" + SECRET + b"\x14\x00"]]))
-        result = process_edf_file(path, strip_annotation_text=False)
+        result = process_edf_file(path, modality="", strip_annotation_text=False)
         assert result.annotation_text_preserved is True
         recording = Recording.objects.create(
             author=user,
@@ -360,6 +376,7 @@ class TestAuditRecord:
             "channel_order_version": CHANNEL_ORDER_VERSION,
             "site_channel_rules": "",
             "project_channel_names": {},
+            "project_channel_patterns": {},
             "channel_map": None,
             "ingest_overrides": {
                 "RECORDINGS_DISCARD_ORIGINAL_NAME": True,

@@ -23,7 +23,9 @@ operator's assertion of the source's de-identification that the import required.
 
 A recording whose sealed record names a different set of project-registered channel names from the
 running deployment's is flagged as well. Those names are stored, and every later read of the file classifies
-it under the names registered then, so a name dropped since ingest is renamed on the way out.
+it under the names registered then, so a name dropped since ingest is renamed on the way out. Registered
+channel patterns flag the same way, for a recording declared a modality a pattern is read under; no other
+recording's file is read against one.
 
 Each row also repeats ``Recording.public_source``, the DOI or URL of the published dataset the
 author says the data was taken from, so the reader can tell a recording acquired here from one
@@ -56,6 +58,7 @@ from recordings.deidentification_record import (
 )
 from recordings.models import Recording, RecordingMeta
 from recordings.processors.channel_labels import registered_channel_names
+from recordings.processors.channel_patterns import PATTERN_TYPES, registered_channel_patterns
 
 _TEXT_STATES = {None: "unknown", True: "preserved", False: "stripped"}
 
@@ -92,8 +95,15 @@ def report_row(recording: Recording, meta: RecordingMeta | None, audit_record: d
         row["source_deidentification"] = LINKED_SOURCE_DEIDENTIFICATION
         return row
     sealed_names = (audit_record or {}).get("project_channel_names")
-    # Records sealed before the registry existed name none; their files can carry no registered name.
-    row["registered_names_differ"] = sealed_names is not None and sealed_names != current["project_channel_names"]
+    sealed_patterns = (audit_record or {}).get("project_channel_patterns")
+    # Records sealed before either registry existed name none; their files can carry no registered name.
+    row["registered_names_differ"] = (
+        sealed_names is not None and sealed_names != current["project_channel_names"]
+    ) or (
+        recording.modality in PATTERN_TYPES
+        and sealed_patterns is not None
+        and sealed_patterns != current["project_channel_patterns"]
+    )
     stamped = meta.deidentification_version
     row["deidentification_version"] = stamped
     row["channel_order_version"] = meta.channel_order_version
@@ -143,7 +153,11 @@ class Command(BaseCommand):
             if not recordings.exists():
                 raise CommandError(f"No ingested recording with hash {wanted}.")
 
-        current = {**current_pass_versions(), "project_channel_names": registered_channel_names()}
+        current = {
+            **current_pass_versions(),
+            "project_channel_names": registered_channel_names(),
+            "project_channel_patterns": registered_channel_patterns(),
+        }
         overrides_now = current_ingest_overrides()
         recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
         # Two batch reads rather than two queries per recording: every meta row
@@ -187,6 +201,9 @@ class Command(BaseCommand):
         names = current["project_channel_names"]
         listed = " ".join(f"{name}={kind}" for name, kind in sorted(names.items())) or "none"
         self.stdout.write(f"Registered channel names now: {listed}")
+        patterns = current["project_channel_patterns"]
+        listed = " ".join(f"{pattern}={kind}" for pattern, kind in sorted(patterns.items())) or "none"
+        self.stdout.write(f"Registered channel patterns now: {listed}")
         self.stdout.write("")
         self.stdout.write(
             f"{'HASH':32}  {'PASS':>4}  {'ORDER':>5}  {'ANNOTATION TEXT':15}  {'RECORDED OVERRIDES':60}  PUBLIC SOURCE"

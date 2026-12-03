@@ -313,11 +313,13 @@ The recordings download endpoint always applies `_build_serve_pipeline(recording
 ```python
 MiddlewarePipeline(
     [
-        DeidentifyEDFHeader(keep_reference=...),
+        DeidentifyEDFHeader(modality=recording.modality, keep_reference=...),
         StripAnnotationTextMiddleware(),
     ]
 ).for_scope("api")
 ```
+
+The modality is what a stored stereo-EEG contact is read back under; without it the contacts would be renamed `MISC_<n>` on the way out. The FUSE default constructs the pass without one, and reads none.
 
 This pipeline runs for any caller other than the recording author or a superuser, provided the matching `AccessRight` has `apply_middleware=True`. See [recordings/README.md](../recordings/README.md#serving-and-the-middleware-pipeline).
 

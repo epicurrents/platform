@@ -105,7 +105,16 @@ class TestOhifContentSecurityPolicy:
     def test_policy_without_script_src_derives_it_from_default_src(self, client, ohif_dist, settings):
         settings.CONTENT_SECURITY_POLICY = "default-src 'self'"
         policy = client.get(f"{VIEWER_URL}viewer")["Content-Security-Policy"]
-        assert policy == "default-src 'self'; script-src 'self' 'unsafe-eval'; frame-ancestors 'self'"
+        assert policy == (
+            "default-src 'self'; script-src 'self' 'unsafe-eval'; connect-src 'self' blob:; frame-ancestors 'self'"
+        )
+
+    def test_ohif_responses_allow_blob_addresses_for_connections_only(self, client, ohif_dist):
+        policy = client.get(f"{VIEWER_URL}viewer")["Content-Security-Policy"]
+        directives = dict(d.strip().split(" ", 1) for d in policy.split(";"))
+        assert directives["connect-src"] == "'self' blob:"
+        assert "blob:" not in directives["script-src"]
+        assert "blob:" not in directives["default-src"]
 
     def test_no_policy_configured_adds_none(self, client, ohif_dist, settings):
         settings.CONTENT_SECURITY_POLICY = ""
@@ -164,7 +173,7 @@ class TestDemoOverlay:
         settings.DEBUG, settings.DICOM_OHIF_DEMO_DATA = True, True
         policy = client.get(f"{VIEWER_URL}viewer")["Content-Security-Policy"]
         directives = dict(d.strip().split(" ", 1) for d in policy.split(";"))
-        assert directives["connect-src"] == f"'self' {DEMO_ORIGIN}"
+        assert directives["connect-src"] == f"'self' blob: {DEMO_ORIGIN}"
         assert DEMO_ORIGIN not in directives["script-src"]
         assert DEMO_ORIGIN not in directives["default-src"]
 

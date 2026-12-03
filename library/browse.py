@@ -276,9 +276,13 @@ def readable_ids(rows, *, dataset, user, share_token: str | None = None) -> set[
     *rows* are live, not FAILED, and among the members the release gate lets the caller see, so no read-visibility
     gate is left to hide one. A superuser reads them all, and so does a caller the dataset's own grant conveys read
     to (:func:`library.permissions.dataset_conveys_read`): one query for the dataset. Anyone else, an author browsing
-    a dataset they hold no grant on, reads the recordings they authored and those the per-object check grants.
+    a dataset they hold no grant on, reads the recordings they authored and those
+    :func:`epicurrents.listings.readable_keys` grants, decided a chunk at a time. ``TestBrowserMembers`` in
+    ``library/tests/test_batch_read_parity.py`` holds both routes to the per-object check.
     """
-    from epicurrents.permissions import can_read_object
+    from itertools import batched
+
+    from epicurrents.listings import READ_PAGE_CHUNK, readable_keys
     from library.permissions import dataset_conveys_read
 
     pks = {pk for pk, _ in rows}
@@ -288,9 +292,8 @@ def readable_ids(rows, *, dataset, user, share_token: str | None = None) -> set[
         return pks
     user_pk = getattr(user, "pk", None)
     readable = {pk for pk, author_id in rows if user_pk is not None and author_id == user_pk}
-    for recording in Recording.objects.filter(pk__in=pks - readable):
-        if can_read_object(user=user, obj=recording, share_token=share_token):
-            readable.add(recording.pk)
+    for chunk in batched(sorted(pks - readable), READ_PAGE_CHUNK):
+        readable |= readable_keys(user, Recording.objects.filter(pk__in=chunk), authored=False, share_token=share_token)
     return readable
 
 

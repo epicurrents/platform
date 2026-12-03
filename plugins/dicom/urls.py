@@ -10,6 +10,9 @@ GET    /dicom/studies/                         List studies visible to the calle
 GET    /dicom/studies/{hash}/                  Study detail with series summary.
 GET    /dicom/studies/{hash}/ohif-json/        DICOMweb JSON for the OHIF viewer.
 DELETE /dicom/studies/{hash}/                  Trash a study (soft delete).
+PUT    /dicom/studies/{hash}/contacts/         Place a study's electrode contacts from a 3D Slicer markups file.
+DELETE /dicom/studies/{hash}/contacts/         Remove a study's contact positions.
+GET    /dicom/contacts/                        The contact positions of the study a UID opens.
 GET    /dicom/wado/                            WADO-URI — stream one DICOM instance file.
 GET    /dicom/studies/{hash}/access/           List a study's access rights.
 POST   /dicom/studies/{hash}/access/           Grant a user an access right.
@@ -34,13 +37,14 @@ import os
 import shutil
 import uuid
 from datetime import datetime
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import IntegrityError, transaction
 from django.db.models import Prefetch
-from django.http import FileResponse, HttpResponse
+from django.http import FileResponse, HttpResponse, HttpResponseRedirect
 from django.utils import timezone
 from ninja import File, NinjaAPI, Query, Schema, UploadedFile
 from ninja.errors import HttpError
@@ -65,6 +69,7 @@ from epicurrents.permissions import (
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from plugins.dicom import dicomweb
+from plugins.dicom.contacts import ContactFileRefused, contact_options, read_slicer_markups
 from plugins.dicom.ingest import (
     DeidentificationFailed,
     DeidentificationUnavailable,
@@ -78,6 +83,7 @@ from plugins.dicom.ingest import (
     require_uid_key,
 )
 from plugins.dicom.models import DicomInstance, DicomStudy
+from plugins.dicom.views import frameable
 from recordings.preservation import REASON_ALL, REASON_FAILED, should_preserve_failed, should_preserve_original
 
 logger = logging.getLogger(__name__)
@@ -141,12 +147,34 @@ class DicomStudyOut(Schema):
     can_share: bool
     #: The de-identification pass every file of the study was rewritten by, or null when any is stored as uploaded.
     deidentification_version: int | None = None
+    #: How many electrode contacts are placed on the study's images.
+    contact_count: int = 0
 
 
 class DicomStudyDetailOut(DicomStudyOut):
     """Study detail with its series."""
 
     series: list[DicomSeriesOut]
+
+
+class DicomContactOut(Schema):
+    """One electrode contact placed on a study's images."""
+
+    name: str
+    #: Where the contact or sensor is, in millimetres in the study's patient coordinates (LPS).
+    position: list[float]
+    #: A unit vector pointing away from the head, in the same coordinates, where one is known.
+    orientation: list[float] | None = None
+    #: The radius its marker is drawn with, in millimetres, where one was given.
+    radius: float | None = None
+    #: ``seeg``, ``ecog``, ``eeg`` or ``meg``, where one was given.
+    type: str | None = None
+
+
+class DicomContactsOut(Schema):
+    """The electrode contacts placed on a study's images."""
+
+    contacts: list[DicomContactOut]
 
 
 class DicomUploadStudyOut(Schema):
@@ -272,6 +300,7 @@ def _study_out(study: DicomStudy, user, *, can_share: bool | None = None) -> Dic
         is_author=study.author_id == user.pk,
         can_share=can_share,
         deidentification_version=study.deidentification_version,
+        contact_count=len(study.contact_positions or []),
     )
 
 
@@ -396,7 +425,17 @@ def _build_ohif_json(study: DicomStudy) -> dict:
                 f"&objectUID={inst.sop_instance_uid}"
             )
             frames = inst.number_of_frames or 0
-            if frames > 1:
+            header = dicomweb.file_header(inst)
+            if header is not None:
+                # A header-bearing object is one entry whatever its frame count: its loader reads the frames itself,
+                # and a copy of the header per frame would grow the response with the square of the frame count.
+                series_node["instances"].append(
+                    {
+                        "metadata": _instance_metadata(inst, series, study, header=header),
+                        "url": f"dicomweb:{wado_url}",
+                    }
+                )
+            elif frames > 1:
                 # ``frame`` is the parameter both OHIF's dicomjson source and the
                 # cornerstone WADO-URI loader read the 1-based frame index from.
                 for i in range(1, frames + 1):
@@ -456,12 +495,16 @@ def _instance_metadata(
     inst: DicomInstance,
     series,
     study: DicomStudy,
+    *,
+    header=None,
 ) -> dict:
     """Return the naturalised metadata OHIF reads for *inst* instead of the file header.
 
     A tag the file did not carry is left out rather than sent empty: OHIF reads
     an empty WindowWidth as a zero-width window, which renders every image as a
-    black-and-white threshold.
+    black-and-white threshold. *header*, the file header ``dicomweb.file_header``
+    returns for a header-bearing object, is naturalised underneath the indexed
+    attributes, which win where both name one.
     """
     metadata = {
         "Columns": inst.columns,
@@ -490,7 +533,8 @@ def _instance_metadata(
         "SeriesDate": series.series_date,
         "NumberOfFrames": inst.number_of_frames,
     }
-    return {key: value for key, value in metadata.items() if value is not None and value != ""}
+    indexed = {key: value for key, value in metadata.items() if value is not None and value != ""}
+    return indexed if header is None else {**dicomweb.naturalised(inst, header), **indexed}
 
 
 # ---------------------------------------------------------------------------
@@ -955,6 +999,26 @@ def get_ohif_json(request, content_hash: str):
     return _build_ohif_json(study)
 
 
+@api.get(
+    "/dicom/studies/{content_hash}/viewer/",
+    summary="Redirect to a study's page in the OHIF viewer.",
+)
+def open_study_viewer(request, content_hash: str):
+    """Redirect to the study's page on the OHIF mount, opened through the ``platform`` DICOMweb source.
+
+    The address names the study by hash, as every listing does, and the redirect turns it into the UID DICOMweb
+    addresses a study by. That source is the one OHIF loads a multi-frame segmentation through; ``dicomjson`` cannot.
+    A UID resolves to the caller's own copy first (``dicomweb.resolve_study``), so where two copies share one, a
+    study stored as uploaded or uploaded twice by its author, the page may open the other. The response may be framed
+    by the platform's own pages, as the page it leads to may.
+    """
+    user = _require_auth(request)
+    study = _get_study_or_404(content_hash, user)
+    log_activity(verb="dicom.study.read.viewer", target=study)
+    query = urlencode({"StudyInstanceUIDs": study.study_instance_uid})
+    return frameable(HttpResponseRedirect(f"/plugin/dicom/ohif/viewer?{query}"))
+
+
 @api.delete(
     "/dicom/studies/{content_hash}/",
     response={204: None},
@@ -978,6 +1042,81 @@ def delete_study(request, content_hash: str):
         study.save(update_fields=["deleted_at", "modified_at"])
 
     return 204, None
+
+
+#: The largest markups file a study's contacts are read from, in bytes.
+CONTACT_FILE_LIMIT = 2 * 1024 * 1024
+
+
+@api.put(
+    "/dicom/studies/{content_hash}/contacts/",
+    response=DicomContactsOut,
+    summary="Place a study's electrode contacts from a 3D Slicer markups file.",
+)
+def set_study_contacts(
+    request,
+    content_hash: str,
+    type: str = Query("", description="The kind of every contact of the file: seeg, ecog, eeg or meg."),
+    radius: float | None = Query(None, description="The marker radius of every contact of the file, in mm."),
+):
+    """Replace the study's contact positions with those the markups file in the request body places.
+
+    The body is the file itself, a 3D Slicer ``.mrk.json``, read by ``plugins.dicom.contacts.read_slicer_markups``
+    with *type* and *radius* given to every contact: a file or an option it refuses answers 400 naming the problems
+    and changes nothing. Requires write access to the study.
+    """
+    user = _require_auth(request)
+    study = _get_study_or_404(content_hash, user)
+    ensure_can_write_object(user, study)
+    if len(request.body) > CONTACT_FILE_LIMIT:
+        raise HttpError(413, f"The file is larger than {CONTACT_FILE_LIMIT // (1024 * 1024)} MB.")
+    try:
+        document = json.loads(request.body)
+    except (UnicodeDecodeError, ValueError):
+        raise HttpError(400, "The file is not JSON.")
+    try:
+        contacts = read_slicer_markups(document, **contact_options(type or None, radius))
+    except ContactFileRefused as exc:
+        raise HttpError(400, str(exc))
+    with transaction.atomic():
+        log_activity(verb="dicom.study.contacts.update", target=study, metadata={"count": len(contacts)})
+        study.contact_positions = contacts
+        study.save(update_fields=["contact_positions", "modified_at"])
+    return {"contacts": contacts}
+
+
+@api.delete(
+    "/dicom/studies/{content_hash}/contacts/",
+    response={204: None},
+    summary="Remove a study's contact positions.",
+)
+def clear_study_contacts(request, content_hash: str):
+    """Remove the study's contact positions. Requires write access to the study."""
+    user = _require_auth(request)
+    study = _get_study_or_404(content_hash, user)
+    ensure_can_write_object(user, study)
+    with transaction.atomic():
+        log_activity(verb="dicom.study.contacts.delete", target=study)
+        study.contact_positions = []
+        study.save(update_fields=["contact_positions", "modified_at"])
+    return 204, None
+
+
+@api.get(
+    "/dicom/contacts/",
+    response=DicomContactsOut,
+    summary="The electrode contacts placed on the study a UID opens.",
+)
+def get_study_contacts(request, studyUID: str = Query(..., description="StudyInstanceUID of the open study.")):
+    """Return the contact positions of the copy of *studyUID* the caller reaches.
+
+    Addressed by UID because that is all the viewer page knows of its study, and resolved as the DICOMweb endpoints
+    resolve it (``dicomweb.resolve_study``), so the positions are those of the copy the page shows.
+    """
+    user = _require_auth(request)
+    study = _resolve_study_or_404(user, studyUID)
+    log_activity(verb="dicom.study.contacts.read", target=study, metadata={"count": len(study.contact_positions)})
+    return {"contacts": study.contact_positions or []}
 
 
 def _study_ct() -> ContentType:

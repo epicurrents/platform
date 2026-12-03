@@ -92,7 +92,7 @@ class TestComputeChannelOrder:
         # the ingest pass applies before it runs.
         from recordings.processors.edf import deidentify_signal_infos
 
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         order = compute_channel_order(infos)
         assert [infos[i].label for i in order] == EXPECTED_ORDER
 
@@ -104,7 +104,7 @@ class TestComputeChannelOrder:
         infos = _parse_fixture(signals)
         from recordings.processors.edf import deidentify_signal_infos
 
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         order = compute_channel_order(infos)
         assert [infos[i].label for i in order] == ["Fp1", "Fp1-F7"]
 
@@ -116,7 +116,7 @@ class TestComputeChannelOrder:
         infos = _parse_fixture(signals)
         from recordings.processors.edf import deidentify_signal_infos
 
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         order = compute_channel_order(infos)
         assert [infos[i].label for i in order] == ["MISC_1", "MISC_2"]
 
@@ -125,7 +125,7 @@ class TestReorderOnDisk:
     def _process(self, tmp_path, *, bdf=False):
         path = _write_jumbled_file(tmp_path, bdf=bdf)
         original = path.read_bytes()
-        result = process_edf_file(path)
+        result = process_edf_file(path, modality="")
         reordered = path.read_bytes()
         return original, result, reordered, path
 
@@ -190,7 +190,7 @@ class TestReorderOnDisk:
         path = tmp_path / "stream.edf"
         path.write_bytes(header + record * 3)
 
-        result = process_edf_file(path)
+        result = process_edf_file(path, modality="")
         reordered = path.read_bytes()
         hdr = parse_edf_header(reordered)
         infos = parse_signal_infos(reordered, hdr)
@@ -211,11 +211,11 @@ class TestReorderOnDisk:
         path.write_bytes(header + record * 2 + record[: len(record) // 2])
 
         with pytest.raises(EdfParseError):
-            process_edf_file(path)
+            process_edf_file(path, modality="")
 
     def test_reprocess_is_a_no_op_on_ordered_file(self, tmp_path):
         _, _, reordered, path = self._process(tmp_path)
-        result = process_edf_file(path)
+        result = process_edf_file(path, modality="")
         assert path.read_bytes() == reordered
         # An already-canonical file still gets source_index captured (identity).
         assert [si.source_index for si in result.signal_infos] == list(range(len(JUMBLED_SIGNALS)))
@@ -228,7 +228,7 @@ class TestOrderPersistence:
         from recordings.tasks import _save_edf_results
 
         path = _write_jumbled_file(tmp_path)
-        result = process_edf_file(path)
+        result = process_edf_file(path, modality="")
         recording = Recording.objects.create(
             author=user,
             original_name="rec.edf",

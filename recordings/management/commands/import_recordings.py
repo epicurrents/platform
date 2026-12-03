@@ -97,7 +97,13 @@ from django.db import transaction
 from django.utils import timezone
 
 from recordings.hypnogram import pair_hypnograms, read_header_block, read_hypnogram
-from recordings.modalities import PSG, ModalityError, ensure_continuous_file, normalise_modality
+from recordings.modalities import (
+    PSG,
+    ModalityError,
+    ensure_continuous_file,
+    ensure_names_registered,
+    normalise_modality,
+)
 from recordings.processors.channel_labels import ChannelRuleError, get_channel_map
 from recordings.public_source import normalise_public_source
 
@@ -249,6 +255,7 @@ class Command(BaseCommand):
         try:
             public_source = normalise_public_source(options["public_source"])
             self._modality = normalise_modality(options["modality"])
+            ensure_names_registered(self._modality)
         except ValueError as exc:
             raise CommandError(str(exc))
         link = bool(options["link"])
@@ -299,6 +306,11 @@ class Command(BaseCommand):
             if self._modality and self._modality != job.modality:
                 raise CommandError(f"Job {job.pk} was created with modality {job.modality!r}; it keeps it.")
             self._modality = job.modality
+            try:
+                # The plugin may have been disabled since the job was created.
+                ensure_names_registered(self._modality)
+            except ModalityError as exc:
+                raise CommandError(str(exc))
             if options["channel_map"] and options["channel_map"] != job.channel_map:
                 raise CommandError(f"Job {job.pk} was created with channel map {job.channel_map!r}; it keeps it.")
             channel_map_key = job.channel_map
@@ -689,6 +701,7 @@ class Command(BaseCommand):
             result = process_edf_file(
                 permanent_path,
                 strip_annotation_text=pipeline.header.strip_annotation_text,
+                modality=self._modality,
                 keep_reference=self._modality == PSG,
                 channel_map=self._channel_map,
             )
@@ -750,7 +763,7 @@ class Command(BaseCommand):
         data = resolved.read_bytes()
         # The bytes are served unaltered, so the digest of the source is also the digest of the stored file.
         digest = hashlib.sha256(data).hexdigest()
-        result = read_linked_edf(resolved, data, keep_reference=self._modality == PSG)
+        result = read_linked_edf(resolved, data, modality=self._modality, keep_reference=self._modality == PSG)
         del data
         after = resolved.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):

@@ -31,6 +31,16 @@ import type { EpicurrentsApp, SettingsValue } from '@epicurrents/core/dist/types
 export const VIEWER_USER_SETTINGS_PATH =
     `${(import.meta.env.VITE_API_BASE_URL ?? '/').replace(/\/$/, '')}/api/v1/user/preferences?scope=viewer`
 
+/**
+ * Backend the viewer keeps a signed-in user's own montage definitions in, passed as the
+ * `userMontagesBackend` property of the setup object. It is the `viewer-montages` document scope of
+ * the same preferences endpoint: the montages are one versioned document rather than a settings
+ * map. The viewer saves a montage in the browser first and mirrors it here, so the user finds it on
+ * another machine. The same signed-in-only rule as {@link VIEWER_USER_SETTINGS_PATH} applies.
+ */
+export const VIEWER_USER_MONTAGES_PATH =
+    `${(import.meta.env.VITE_API_BASE_URL ?? '/').replace(/\/$/, '')}/api/v1/user/preferences?scope=viewer-montages`
+
 /** A flat map of dotted-path settings field → value. */
 export type ViewerSettingsOverrides = Record<string, SettingsValue>
 

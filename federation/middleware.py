@@ -658,8 +658,14 @@ class DeidentifyEDFHeader(EDFHeaderMiddleware):
 
     targets: frozenset[Scope] = frozenset({"fuse", "api"})
 
-    def __init__(self, *, keep_reference: bool = False) -> None:
-        """*keep_reference* keeps a label's derivation, which a file the platform wrote already shows."""
+    def __init__(self, *, modality: str = "", keep_reference: bool = False) -> None:
+        """Read the channel block as a recording declared *modality*, keeping derivations under *keep_reference*.
+
+        *modality* is the one the recording was declared at ingest, under which a stored stereo-EEG contact
+        reads as itself rather than as ``MISC_<n>``; the default reads none. *keep_reference* keeps a label's
+        derivation, which a file the platform wrote already shows.
+        """
+        self.modality = modality
         self.keep_reference = keep_reference
 
     def transform_header(self, raw_header: bytes) -> bytes:
@@ -673,7 +679,7 @@ class DeidentifyEDFHeader(EDFHeaderMiddleware):
 
             header = parse_edf_header(raw_header)
             signal_infos = parse_signal_infos(raw_header, header)
-            deidentify_signal_infos(signal_infos, keep_reference=self.keep_reference)
+            deidentify_signal_infos(signal_infos, modality=self.modality, keep_reference=self.keep_reference)
             return _build_clean_header(header, signal_infos)
         except Exception:
             logger.exception("EDF header de-identification failed; serving raw header instead")

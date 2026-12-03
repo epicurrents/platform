@@ -205,7 +205,7 @@ class TestTargetByHash:
         )
         listed = c.get(f"{EVENTS_URL}?target_content_type_id={ct.pk}&target_object_id={_hash(recording)}")
         assert listed.status_code == 200
-        assert [row["object_hash"] for row in listed.json()] == ["C" * 32]
+        assert [row["object_hash"] for row in listed.json()["items"]] == ["C" * 32]
 
     def test_the_primary_key_is_still_accepted(self, auth_client, recording):
         c, _user = auth_client

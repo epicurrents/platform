@@ -1,7 +1,7 @@
 ---
 name: documentation-style
 description: Use proactively after any change that adds or modifies prose intended for human readers — Python module / function / class / method docstrings, app READMEs, `AGENTS.md`, `ROADMAP.md`, `CHANGELOG.md`, and other in-repo Markdown files. Verifies the prose follows the style rules in AGENTS.md (no double-spaces, no migration-state language, no per-parameter `:param` lines, no backtick-wrapped file paths in Markdown, restrained prose bold, no "draw a picture" codas). Writes a findings file the pre-commit hook will block on.
-model: sonnet
+model: haiku
 tools: Read, Grep, Write
 ---
 

@@ -226,13 +226,9 @@ class TestTable:
     def test_a_name_fits_the_label_field(self, canonical):
         assert len(canonical) <= _SW_LABEL
 
-    def test_a_derived_copy_keeps_its_name_where_the_name_fits(self):
-        assert _classified("Thorax_orig") == ("misc", "Thorax_orig")
-
-    @pytest.mark.parametrize("label", ["Thermistor_orig", "PAP pressure_orig"])
-    def test_a_derived_copy_too_long_to_store_stays_unnamed(self, label):
-        # Stored cut short, the name would come back as something else on the next pass.
-        assert _classified(label) == ("misc", "")
+    @pytest.mark.parametrize("label", ["Thorax_orig", "Thermistor_orig", "PAP pressure_orig"])
+    def test_a_suffixed_name_is_not_read_as_the_name(self, label):
+        assert _classified(label)[1] == ""
 
     def test_a_conditional_rule_precedes_the_unconditional_one_for_its_label(self):
         seen: set[str] = set()
@@ -538,7 +534,7 @@ class TestThroughThePass:
     def test_the_stored_file_says_what_each_channel_is_and_nothing_of_the_source(self, tmp_path):
         path = tmp_path / "study.edf"
         _psg_file(path, self.SIGNALS)
-        process_edf_file(path)
+        process_edf_file(path, modality="")
         stored = path.read_bytes()
         header = parse_edf_header(stored)
         infos = parse_signal_infos(stored, header)
@@ -560,7 +556,7 @@ class TestThroughThePass:
     def test_a_stored_name_without_a_study_flag_is_unchanged(self, tmp_path):
         path = tmp_path / "study.edf"
         _psg_file(path, self.SIGNALS)
-        process_edf_file(path)
+        process_edf_file(path, modality="")
         stored = path.read_bytes()
         assert "C4" in [i.label for i in parse_signal_infos(stored, parse_edf_header(stored))]
 
@@ -568,13 +564,13 @@ class TestThroughThePass:
         # The stored transducer is blank, so a name a transducer decided has to survive without it.
         path = tmp_path / "study.edf"
         _psg_file(path, self.SIGNALS)
-        process_edf_file(path)
+        process_edf_file(path, modality="")
         stored = path.read_bytes()
         header = parse_edf_header(stored)
         infos = parse_signal_infos(stored, header)
         labels = [i.label for i in infos]
         types = [i.signal_type for i in infos]
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [i.label for i in infos] == labels
         assert [i.signal_type for i in infos] == types
 
@@ -591,7 +587,7 @@ class TestMappedFile:
     def _stored(self, tmp_path, channel_map=None):
         path = tmp_path / "study.edf"
         _psg_file(path, self.SIGNALS)
-        result = process_edf_file(path, channel_map=channel_map)
+        result = process_edf_file(path, modality="", channel_map=channel_map)
         return path.read_bytes(), result
 
     def test_the_stored_file_holds_the_mapped_names_and_nothing_of_the_source(self, tmp_path):
@@ -613,7 +609,7 @@ class TestMappedFile:
         infos = parse_signal_infos(stored, parse_edf_header(stored))
         labels = [i.label for i in infos]
         types = [i.signal_type for i in infos]
-        deidentify_signal_infos(infos)
+        deidentify_signal_infos(infos, modality="")
         assert [i.label for i in infos] == labels
         assert [i.signal_type for i in infos] == types
 
@@ -623,7 +619,7 @@ class TestMappedFile:
         swapped = _channel_map(
             [{"canonical": "ROC", "label": ["E1-M2"]}, {"canonical": "LOC", "label": ["E2-M1"]}],
         )
-        process_edf_file(path, keep_reference=True, channel_map=swapped)
+        process_edf_file(path, modality="", keep_reference=True, channel_map=swapped)
         stored = path.read_bytes()
         labels = [i.label for i in parse_signal_infos(stored, parse_edf_header(stored))]
         assert sorted(labels) == ["LOC", "O1-M2", "ROC"]
@@ -631,7 +627,7 @@ class TestMappedFile:
     def test_a_channel_mapped_onto_an_electrode_it_collides_with_stays_unique(self, tmp_path):
         path = tmp_path / "study.edf"
         _psg_file(path, [("C4", "uV", "", 256), ("Fp1-A1", "uV", "", 256)])
-        process_edf_file(path, channel_map=_channel_map([{"canonical": "C4", "label": ["Fp1-A1"]}]))
+        process_edf_file(path, modality="", channel_map=_channel_map([{"canonical": "C4", "label": ["Fp1-A1"]}]))
         stored = path.read_bytes()
         labels = [i.label for i in parse_signal_infos(stored, parse_edf_header(stored))]
         assert sorted(labels) == ["C4", "MISC_1"]
@@ -680,7 +676,7 @@ class TestKeepReference:
     def _stored(self, tmp_path, *, keep_reference):
         path = tmp_path / "study.edf"
         _psg_file(path, self.SIGNALS)
-        process_edf_file(path, keep_reference=keep_reference)
+        process_edf_file(path, modality="", keep_reference=keep_reference)
         stored = path.read_bytes()
         header = parse_edf_header(stored)
         return header, parse_signal_infos(stored, header)
@@ -700,7 +696,7 @@ class TestKeepReference:
     def test_a_second_pass_told_the_same_reproduces_the_header(self, tmp_path):
         _, infos = self._stored(tmp_path, keep_reference=True)
         labels = [i.label for i in infos]
-        deidentify_signal_infos(infos, keep_reference=True)
+        deidentify_signal_infos(infos, modality="", keep_reference=True)
         assert [i.label for i in infos] == labels
 
     def test_the_same_channels_lose_their_reference_outside_a_study(self, tmp_path):

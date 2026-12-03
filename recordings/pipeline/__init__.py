@@ -13,6 +13,7 @@ Public surface:
 * :func:`~recordings.pipeline.registry.register_reconstruction_stage`
 * :func:`~recordings.pipeline.registry.reconstruction_stages`
 * :func:`~recordings.pipeline.registry.clear_reconstruction_stages` — test helper.
+* :func:`~recordings.pipeline.variants.keep_variants` — keep a channel as it stood before a stage changed it.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from .registry import (
     register_reconstruction_stage,
 )
 from .stages import Phase, ReconstructionStage
+from .variants import keep_variants
 
 __all__ = [
     "SOURCE_VERSION_ID",
@@ -42,6 +44,7 @@ __all__ = [
     "canonicalize",
     "clear_reconstruction_stages",
     "is_source_version",
+    "keep_variants",
     "params_hash",
     "reconstruction_stages",
     "register_reconstruction_stage",

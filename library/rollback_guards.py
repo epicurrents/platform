@@ -80,13 +80,39 @@ def refuse_always(reason: str):
 
 def dataset_item_guard(change, existing_obj: Any) -> str | None:
     """Refuse a membership rollback in a gated dataset or a pool, or one that moves the release pointer."""
+    return _membership_refusal(change, existing_obj, _datasets_by_key(_membership_dataset_ids(change, existing_obj)))
+
+
+def dataset_item_guard_batch(entries: list) -> dict:
+    """:func:`dataset_item_guard` for a chunk of the change listing: the datasets of every entry read once."""
+    datasets = _datasets_by_key(set().union(*(_membership_dataset_ids(change, obj) for change, obj in entries)))
+    refusals = ((change.pk, _membership_refusal(change, obj, datasets)) for change, obj in entries)
+    return {pk: reason for pk, reason in refusals if reason}
+
+
+def _membership_dataset_ids(change, existing_obj: Any) -> set[str]:
+    """The datasets a membership rollback would touch, as text: the one it restores into and the one the row is in."""
+    state = _restored_state(change) or {}
+    return {str(key) for key in (state.get("dataset_id"), getattr(existing_obj, "dataset_id", None)) if key is not None}
+
+
+def _datasets_by_key(dataset_ids: set[str]) -> dict:
+    """The datasets among *dataset_ids* that exist, by primary key as text, however a recorded state spelled it."""
     from library.models import Dataset
+
+    if not dataset_ids:
+        return {}
+    return {str(dataset.pk): dataset for dataset in Dataset.objects.filter(pk__in=dataset_ids)}
+
+
+def _membership_refusal(change, existing_obj: Any, datasets: dict) -> str | None:
+    """The membership rule, with *datasets* the loaded datasets by primary key as text."""
     from library.pools import is_pool
 
     state = _restored_state(change) or {}
-    dataset_ids = {state.get("dataset_id"), getattr(existing_obj, "dataset_id", None)} - {None}
-    for dataset in Dataset.objects.filter(pk__in=dataset_ids):
-        if dataset.release_gated or is_pool(dataset):
+    for dataset_id in _membership_dataset_ids(change, existing_obj):
+        dataset = datasets.get(dataset_id)
+        if dataset is not None and (dataset.release_gated or is_pool(dataset)):
             return "The members of a release-gated dataset are not changed by rollback."
     if existing_obj is not None and "release_id" in state and state["release_id"] != existing_obj.release_id:
         return "A member's release is not changed by rollback."
@@ -107,7 +133,20 @@ def recording_guard(change, existing_obj: Any) -> str | None:
     """Refuse any rollback of a pooled (system-authored) recording."""
     from library.release import system_user_id
 
+    return _pooled_recording_refusal(change, existing_obj, system_user_id())
+
+
+def recording_guard_batch(entries: list) -> dict:
+    """:func:`recording_guard` for a chunk of the change listing: the system user read once."""
+    from library.release import system_user_id
+
     system_id = system_user_id()
+    refusals = ((change.pk, _pooled_recording_refusal(change, obj, system_id)) for change, obj in entries)
+    return {pk: reason for pk, reason in refusals if reason}
+
+
+def _pooled_recording_refusal(change, existing_obj: Any, system_id: int | None) -> str | None:
+    """The pooled-recording rule, with *system_id* the system user's primary key or ``None`` where there is none."""
     if system_id is None:
         return None
     state = change.before_state or {}
@@ -130,4 +169,10 @@ ROLLBACK_GUARDS = {
     "recordings.submissionledger": refuse_always("A contributor's ledger is not rolled back."),
     "recordings.submissionfile": refuse_always("A spooled submission is not rolled back."),
     "recordings.recording": recording_guard,
+}
+
+#: The guards that run a query, each with its form for a chunk of the change listing.
+ROLLBACK_GUARD_BATCHES = {
+    dataset_item_guard: dataset_item_guard_batch,
+    recording_guard: recording_guard_batch,
 }

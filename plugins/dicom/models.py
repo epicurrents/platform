@@ -92,6 +92,10 @@ class DicomStudy(models.Model):
     # de-identified only when every file of it is.
     deidentification_version = models.PositiveSmallIntegerField(null=True, blank=True, default=None)
     patient_characteristics_retained = models.BooleanField(default=False)
+    # Electrode contacts and sensors placed on the study's images: ``[{"name", "position", "orientation", "radius",
+    # "type"}]``, the last three optional, in millimetres in the study's patient coordinates (LPS); see
+    # plugins/dicom/contacts.py. Empty when none were placed.
+    contact_positions = models.JSONField(default=list, blank=True)
 
     # Opaque public identifier — see make_content_hash. Use this in URLs
     # instead of the integer PK.

@@ -325,6 +325,32 @@ class TestTagsOnObjects:
         _tag(recording, baker.make(Tag, author=owner, name="curated", curated=True))
         assert tags_on_objects(reader, _recording_ct(), [recording.pk]) == {}
 
+    def test_the_count_does_not_grow_with_the_tagged_objects(self, make_user):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from library.tag_scope import tags_on_objects
+
+        owner, reader = make_user(), make_user()
+        tag = baker.make(Tag, author=owner, name="shared")
+
+        def tagged():
+            recording = _recording(owner)
+            _grant_read(recording, reader)
+            _tag(recording, tag)
+            return recording.pk
+
+        def count(pks):
+            with CaptureQueriesContext(connection) as ctx:
+                found = tags_on_objects(reader, _recording_ct(), pks)
+            return len(ctx.captured_queries), len(found)
+
+        few = [tagged() for _ in range(2)]
+        count(few)  # The first call warms per-process caches, such as content types.
+        before, _ = count(few)
+        many = few + [tagged() for _ in range(30)]
+        assert count(many) == (before, 32)
+
 
 @pytest.mark.django_db
 class TestRecordingTagsEndpoint:

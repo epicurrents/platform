@@ -1,9 +1,13 @@
 """DICOMweb search and metadata for the *dicom* plugin: the parts OHIF's ``dicomweb`` data source needs.
 
-The endpoints in ``urls.py`` answer QIDO-RS study and series searches and WADO-RS metadata from the indexed rows,
-never from the files; pixels keep coming from the WADO-URI endpoint, which the OHIF configuration names as the
-data source's ``wadoUriRoot``. This module holds what they share: which studies a caller may list, how a UID
-resolves to one of them, the QIDO matching rules, and the DICOM JSON encoding.
+The endpoints in ``urls.py`` answer QIDO-RS study and series searches and WADO-RS metadata from the indexed rows;
+pixels keep coming from the WADO-URI endpoint, which the OHIF configuration names as the data source's
+``wadoUriRoot``. The one exception is an object whose content is its header rather than its pixels, a segmentation,
+parametric map, structure set or structured report (``HEADER_SOP_CLASSES``): OHIF reads its segments, references and
+per-frame positions from the metadata, so that metadata also carries the stored file's header, without pixel or
+other bulk data. It is the file WADO-URI serves the same caller, so the header adds nothing the caller could not
+already read. This module holds what the endpoints share: which studies a caller may list, how a UID resolves to one
+of them, the QIDO matching rules, and the DICOM JSON encoding.
 
 A ``StudyInstanceUID`` is unique per author, not globally: two users who upload the same study hold two copies.
 With de-identification on the copies carry different UIDs, since the pass replaces a UID under its author's own
@@ -14,15 +18,23 @@ included). The search applies the same preference when it collapses copies to on
 the study a list row names and the study that opens the same one.
 """
 
+import logging
 import math
+import os
+from itertools import batched
 
+import pydicom
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import Count, Prefetch, Q
 from pydicom.datadict import dictionary_VR
 from pydicom.dataset import Dataset
+from pydicom.multival import MultiValue
+from pydicom.valuerep import IS, DSfloat
 
+from epicurrents.listings import READ_PAGE_CHUNK
 from epicurrents.models import AccessRight
-from epicurrents.permissions import can_read_object
+from epicurrents.permissions import get_read_access_results
 from plugins.dicom.models import DicomInstance, DicomSeries, DicomStudy
 
 # QIDO study search parameters this endpoint matches on. Any other attribute is
@@ -44,43 +56,82 @@ _TEXT_FIELDS = {
     "StudyDescription": "study_description",
 }
 
+logger = logging.getLogger(__name__)
+
+#: SOP classes whose content is their header, which OHIF's handlers read from the instance metadata: the segment
+#: definitions and per-frame positions of a segmentation or parametric map, the contours of a structure set, the
+#: content tree of a structured report. The indexed attributes alone leave OHIF reporting the class unsupported.
+HEADER_SOP_CLASSES = frozenset(
+    {
+        "1.2.840.10008.5.1.4.1.1.66.4",  # Segmentation Storage
+        "1.2.840.10008.5.1.4.1.1.66.7",  # Label Map Segmentation Storage
+        "1.2.840.10008.5.1.4.1.1.30",  # Parametric Map Storage
+        "1.2.840.10008.5.1.4.1.1.481.3",  # RT Structure Set Storage
+        "1.2.840.10008.5.1.4.1.1.88.11",  # Basic Text SR
+        "1.2.840.10008.5.1.4.1.1.88.22",  # Enhanced SR
+        "1.2.840.10008.5.1.4.1.1.88.33",  # Comprehensive SR
+        "1.2.840.10008.5.1.4.1.1.88.34",  # Comprehensive 3D SR
+    }
+)
+
+# Pixel data stays behind WADO-URI, and so does every other binary value: the metadata describes, it does not carry.
+_BULK_VRS = frozenset({"OB", "OD", "OF", "OL", "OV", "OW", "UN"})
+
+
+def _held_study_keys(user, keys=None):
+    """The ids, as text, of the studies *user* holds an active direct read row on, their own or a group's.
+
+    *keys* narrows the answer to those ids. A study with such a row is decided by it, since the resolver asks no
+    extension about an object a direct row matches, so a study both held and granted is read by its row.
+    """
+    held = AccessRight.objects.active().for_target(user).filter(content_type=_study_content_type(), can_read=True)
+    if keys is not None:
+        held = held.filter(object_id__in=keys)
+    return set(held.values_list("object_id", flat=True))
+
+
+def _study_content_type():
+    return ContentType.objects.get_for_model(DicomStudy, for_concrete_model=False)
+
 
 def listed_studies(user):
-    """Return the active studies the caller's study listing shows: owned, or held on a direct read grant.
+    """Return the active studies the caller's study listing shows: owned, or read by a direct grant.
 
-    The grant rows are read here rather than through ``get_read_access_result``, one query for the whole listing,
-    so the plugin's terms refusal (``apps.py``) is applied here as well: a grant carrying ``apply_middleware``
-    lists no study stored without the header pass, which is what the per-object check answers for it. Per-target
-    uniqueness makes the user's row the one whose terms apply.
+    A direct grant is a row on the study targeting the caller or one of their groups. The studies holding one are
+    decided through ``get_read_access_results``, a chunk at a time, so the listing agrees with the per-object check
+    on which row's terms apply and on the plugin's terms refusal (``apps.py``): a grant carrying ``apply_middleware``
+    lists no study stored without the header pass. A study read only through its attachment holds no row and is left
+    out, to surface through its parent.
     """
     qs = DicomStudy.objects.filter(deleted_at__isnull=True)
     if user.is_superuser:
         return qs
-    ct = ContentType.objects.get_for_model(DicomStudy)
-    # Sets of literals rather than a subquery: object_id is a CharField, and
-    # Postgres refuses bigint IN (varchar subquery).
-    plain_ids, deidentifying_ids = set(), set()
-    for object_id, apply_middleware in (
-        AccessRight.objects.active()
-        .filter(content_type=ct, can_read=True, access_target=user)
-        .values_list("object_id", "apply_middleware")
-    ):
-        (deidentifying_ids if apply_middleware else plain_ids).add(object_id)
-    return qs.filter(
-        Q(author=user) | Q(pk__in=plain_ids) | Q(pk__in=deidentifying_ids, deidentification_version__isnull=False)
-    )
+    # Keys as integers: object_id is text, and PostgreSQL refuses bigint IN (varchar subquery). Only the spelling a
+    # study's key is written in counts: the resolver matches a row by that text, so a row under another spelling
+    # ("07") grants nothing and would leave its study to be decided by an extension, which this listing leaves out.
+    held = [int(key) for key in _held_study_keys(user) if key.isascii() and key.isdigit() and str(int(key)) == key]
+    listed: set[int] = set()
+    for chunk in batched(qs.filter(pk__in=held).exclude(author=user).iterator(), READ_PAGE_CHUNK):
+        granted = get_read_access_results(user, chunk)
+        listed |= {study.pk for study in chunk if str(study.pk) in granted}
+    return qs.filter(Q(author=user) | Q(pk__in=listed))
 
 
 def resolve_study(user, study_uid: str) -> DicomStudy | None:
     """Return the copy of *study_uid* the caller reaches, or None when there is none they may read."""
     copies = list(DicomStudy.objects.filter(study_instance_uid=study_uid, deleted_at__isnull=True).order_by("pk"))
     own = next((s for s in copies if s.author_id == user.pk), None)
-    if own is not None:
+    if own is not None or not copies:
         return own
-    listed = set(listed_studies(user).filter(study_instance_uid=study_uid).values_list("pk", flat=True))
-    return next((s for s in copies if s.pk in listed), None) or next(
-        (s for s in copies if can_read_object(user, s)), None
-    )
+    if user.is_superuser:
+        return copies[0]
+    granted = get_read_access_results(user, copies)
+    readable = [s for s in copies if str(s.pk) in granted]
+    if len(readable) < 2:
+        return next(iter(readable), None)
+    # Among several copies the one the study listing shows comes first, which is the one held on a direct row.
+    held = _held_study_keys(user, [str(s.pk) for s in readable])
+    return next((s for s in readable if str(s.pk) in held), readable[0])
 
 
 def one_per_uid(user, studies) -> list[DicomStudy]:
@@ -247,8 +298,91 @@ def series_json(series: DicomSeries, study: DicomStudy) -> dict:
     )
 
 
+def file_header(inst: DicomInstance) -> Dataset | None:
+    """Return the stored file's header for *inst* when its SOP class is in ``HEADER_SOP_CLASSES``, else None.
+
+    Pixel data is never read, binary values are removed at every depth and private attributes are dropped, so what
+    is returned is the descriptive header alone. A file that is missing or does not parse yields None and a logged
+    warning rather than an error: one unreadable object must not make the whole study unloadable, and the indexed
+    attributes still describe it.
+    """
+    if inst.sop_class_uid not in HEADER_SOP_CLASSES:
+        return None
+    path = os.path.join(getattr(settings, "DICOM_UPLOAD_PATH", "/data/dicom"), inst.stored_name)
+    try:
+        ds = pydicom.dcmread(path, stop_before_pixels=True)
+    except Exception:  # pydicom raises a range of types for a damaged file; each means "no header".
+        logger.warning("DICOM header unreadable: instance_pk=%s", inst.pk, exc_info=True)
+        return None
+    ds.remove_private_tags()
+
+    def drop_bulk(dataset, element):
+        if element.VR in _BULK_VRS:
+            del dataset[element.tag]
+
+    ds.walk(drop_bulk)
+    return ds
+
+
+def naturalised(inst: DicomInstance, ds: Dataset) -> dict:
+    """Return the header *ds* of *inst* in the naturalised form OHIF's ``dicomjson`` source reads.
+
+    Keyword keys, sequences as lists of items, multi-valued attributes as lists and numeric strings as numbers, as
+    dcmjs naturalises a dataset. An attribute without a dictionary keyword, or with no usable value, is left out. A
+    header that cannot be converted yields an empty dict and a logged warning, as an unreadable file does.
+    """
+    try:
+        return _naturalise(ds)
+    except Exception:  # A value pydicom read but cannot convert; the indexed attributes still describe the object.
+        logger.warning("DICOM header not convertible: instance_pk=%s", inst.pk, exc_info=True)
+        return {}
+
+
+def _naturalise(ds: Dataset) -> dict:
+    out = {}
+    for element in ds:
+        if not element.keyword or element.value is None or element.value == "":
+            continue
+        if element.VR == "SQ":
+            out[element.keyword] = [_naturalise(item) for item in element.value]
+            continue
+        values = list(element.value) if isinstance(element.value, MultiValue) else [element.value]
+        converted = [v for v in (_natural(value) for value in values) if v is not None]
+        if converted:
+            out[element.keyword] = converted if len(converted) > 1 else converted[0]
+    return out
+
+
+def _natural(value):
+    if isinstance(value, IS):
+        return int(value)
+    if isinstance(value, DSfloat):
+        return float(value) if math.isfinite(float(value)) else None
+    if isinstance(value, (int, float)):
+        return value
+    return str(value)
+
+
 def instance_json(inst: DicomInstance, series: DicomSeries, study: DicomStudy) -> dict:
-    """Return the WADO-RS metadata object for *inst*: the study, series and instance attributes OHIF reads."""
+    """Return the WADO-RS metadata object for *inst*: the study, series and instance attributes OHIF reads.
+
+    An instance whose SOP class is in ``HEADER_SOP_CLASSES`` also carries its file's header. The indexed attributes
+    are laid over it, so the study and series a listing shows are the ones the metadata names. A header that does not
+    encode, a malformed numeric string for one, leaves the indexed attributes alone, as an unreadable file does.
+    """
+    indexed = _indexed_json(inst, series, study)
+    header = file_header(inst)
+    if header is None:
+        return indexed
+    try:
+        encoded = header.to_json_dict()
+    except Exception:  # pydicom raises ValueError and TypeError alike for a value it read but cannot encode.
+        logger.warning("DICOM header not encodable: instance_pk=%s", inst.pk, exc_info=True)
+        return indexed
+    return {**encoded, **indexed}
+
+
+def _indexed_json(inst: DicomInstance, series: DicomSeries, study: DicomStudy) -> dict:
     return to_json(
         {
             **_study_attributes(study),

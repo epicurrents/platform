@@ -57,6 +57,7 @@ Tags
 import hashlib
 import json
 from datetime import UTC, date, datetime
+from itertools import islice
 from typing import Literal
 
 from django.conf import settings
@@ -73,12 +74,13 @@ from epicurrents.api.schemas import AccessRightOut, AssessmentIn, access_right_o
 from epicurrents.assessment import assessment_visible, ensure_can_assess
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.granting import ensure_can_confer, ensure_can_manage_access, ensure_can_revoke, share_refusal
+from epicurrents.listings import iter_readable, narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.permissions import can_modify_object
 from epicurrents.security_log import log_security_event
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from library import pools
-from library.item_access import user_can_read_item
+from library.item_access import narrow_to_read_candidates, readable_item_refs, user_can_read_item
 from library.models import (
     Collection,
     CollectionItem,
@@ -1528,21 +1530,19 @@ def _filter_readable(user, qs, order_by: str | tuple, offset: int, limit: int) -
 
     Handles pagination correctly even when items are filtered out: skips
     *offset* readable items before collecting up to *limit* readable items.
+    The rows are decided a chunk at a time through ``readable_item_refs``,
+    so a page costs a fixed number of queries for each content type on it.
     ``select_related("content_type")`` is applied automatically to avoid
     an extra query per item for the CT FK.
     """
-    visible = []
-    skipped = 0
     ordering = (order_by,) if isinstance(order_by, str) else order_by
-    for item in qs.select_related("content_type").order_by(*ordering).iterator():
-        if user_can_read_item(user, item.content_type, item.object_id):
-            if skipped < offset:
-                skipped += 1
-                continue
-            visible.append(item)
-        if len(visible) >= limit:
-            break
-    return visible
+
+    def readable(chunk):
+        refs = readable_item_refs(user, {(item.content_type_id, item.object_id) for item in chunk})
+        return {item.pk for item in chunk if (item.content_type_id, item.object_id) in refs}
+
+    rows = qs.select_related("content_type").order_by(*ordering).iterator()
+    return read_page(rows, readable, offset=offset, limit=limit)
 
 
 def _check_item_writable(user, ct: ContentType, object_id: str):
@@ -1694,6 +1694,16 @@ def create_dataset(request, payload: DatasetIn):
     }
 
 
+def _readable_datasets(user, qs):
+    """The datasets of *qs* that *user* reads, in its order, decided a chunk at a time.
+
+    *qs* is first narrowed to the datasets the caller authored or might read through a grant, so the walk grows with
+    what they hold rather than with the deployment. A generator: a listing that stops at its page pays for the chunks
+    it reached.
+    """
+    return iter_readable(narrow_to_candidates(user, qs).iterator(), lambda chunk: readable_keys(user, chunk))
+
+
 @api.get("/datasets/", response=list[CollectionOut])
 def list_datasets(
     request,
@@ -1702,8 +1712,6 @@ def list_datasets(
     trash: bool = Query(False, description="List soft-deleted datasets instead of active ones"),
 ):
     """List datasets accessible to the caller (authored or shared)."""
-    from epicurrents.permissions import can_read_object
-
     user = _require_auth(request)
 
     if trash:
@@ -1717,18 +1725,8 @@ def list_datasets(
         qs = Dataset.objects.filter(deleted_at__isnull=True).select_related("meta").order_by("name", "pk")
         visible = [_dataset_out(d) for d in qs[offset : offset + limit]]
     else:
-        visible = []
-        skipped = 0
-        for dataset in (
-            Dataset.objects.filter(deleted_at__isnull=True).select_related("meta").order_by("name", "pk").iterator()
-        ):
-            if dataset.author_id == user.pk or can_read_object(user=user, obj=dataset):
-                if skipped < offset:
-                    skipped += 1
-                    continue
-                visible.append(_dataset_out(dataset))
-            if len(visible) >= limit:
-                break
+        qs = Dataset.objects.filter(deleted_at__isnull=True).select_related("meta").order_by("name", "pk")
+        visible = [_dataset_out(d) for d in islice(_readable_datasets(user, qs), offset, offset + limit)]
 
     log_activity(
         verb="library.dataset.list",
@@ -1770,7 +1768,6 @@ def list_catalogue(request, limit: int = Query(50, ge=1, le=200), offset: int = 
     """
     from django.db.models import Max
 
-    from epicurrents.permissions import can_read_object
     from library.browse import member_recording_ids, recording_count
     from library.subjects import shown_schema
     from recordings.models import Recording
@@ -1785,9 +1782,7 @@ def list_catalogue(request, limit: int = Query(50, ge=1, le=200), offset: int = 
     )
     entries = []
     skipped = 0
-    for dataset in candidates.iterator():
-        if not (superuser or dataset.author_id == user.pk or can_read_object(user=user, obj=dataset)):
-            continue
+    for dataset in candidates.iterator() if superuser else _readable_datasets(user, candidates):
         members, manager = _visible_members(dataset, user, None)
         released = member_recording_ids(members.filter(release__isnull=False))
         count = recording_count(released)
@@ -4095,10 +4090,10 @@ def list_tagged_items(
     annotations, ordering = member_name_ordering(user)
     # With descendants included one object can carry several of the listed tags, so the tag makes the order total.
     ordering = (*ordering, "tag_id")
-    qs = qs.annotate(**annotations)
     if getattr(user, "is_superuser", False):
-        items = list(qs.order_by(*ordering)[offset : offset + limit])
+        items = list(qs.annotate(**annotations).order_by(*ordering)[offset : offset + limit])
     else:
+        qs = narrow_to_read_candidates(user, qs).annotate(**annotations)
         items = _filter_readable(user, qs, order_by=ordering, offset=offset, limit=limit)
     log_activity(
         verb="library.tag.item.list",

@@ -112,6 +112,55 @@ class TestStudySearch:
         assert client.get(f"{ROOT}/studies/{UID}/series/{UID}.1/metadata").status_code == status
         assert client.get(f"{STUDIES_URL}{study.content_hash}/").status_code == status
 
+    @pytest.mark.parametrize(
+        ("version", "group_deidentifies", "own_row", "listed"),
+        [
+            (1, False, None, True),
+            (1, True, None, True),
+            (None, False, None, True),
+            (None, True, None, False),
+            # The caller's own row decides over a group's, in either direction.
+            (None, True, False, True),
+            (None, False, True, False),
+        ],
+    )
+    def test_a_group_grant_lists_a_study_as_the_per_object_check_reads_it(
+        self, auth_client, make_study, make_user, version, group_deidentifies, own_row, listed
+    ):
+        from django.contrib.auth.models import Group
+
+        from epicurrents.permissions import can_read_object
+        from plugins.dicom.tests.conftest import STUDIES_URL
+
+        client, user = auth_client
+        other = make_user()
+        group = Group.objects.create(name="study-readers")
+        user.groups.add(group)
+        study = make_study(other, study_uid=UID, deidentification_version=version)
+        row = {
+            "content_type": ContentType.objects.get_for_model(study, for_concrete_model=False),
+            "object_id": str(study.pk),
+            "access_giver": other,
+            "can_read": True,
+        }
+        AccessRight.objects.create(**row, access_target_group=group, apply_middleware=group_deidentifies)
+        if own_row is not None:
+            AccessRight.objects.create(**row, access_target=user, apply_middleware=own_row)
+        assert can_read_object(user, study) is listed
+        assert bool(_get(client, "/studies")[1]) is listed
+        assert [s["hash"] for s in client.get(STUDIES_URL).json()] == ([study.content_hash] if listed else [])
+        assert client.get(f"{ROOT}/studies/{UID}/series").status_code == (200 if listed else 404)
+
+    def test_an_expired_grant_lists_nothing(self, auth_client, make_study, make_user):
+        from datetime import timedelta
+
+        client, user = auth_client
+        other = make_user()
+        study = make_study(other)
+        _grant_read(study, other, user)
+        AccessRight.objects.filter(object_id=str(study.pk)).update(expires_at=timezone.now() - timedelta(days=1))
+        assert _get(client, "/studies")[1] == []
+
     def test_the_author_lists_a_raw_study_whatever_rows_exist(self, auth_client, make_study):
         client, user = auth_client
         study = make_study(user, deidentification_version=None)
@@ -264,6 +313,34 @@ class TestResolution:
         _, body = _get(client, f"/studies/{UID}/series")
         assert [_value(s, SERIES_UID) for s in body] == [_series_uid("granted")]
 
+    def test_a_superuser_opens_the_copy_the_search_lists(self, superuser_client, make_study, make_user):
+        client, superuser = superuser_client
+        first, second = make_user(), make_user()
+        _copy(make_study, first, "theirs")
+        _grant_read(_copy(make_study, second, "granted"), second, superuser)
+        _, body = _get(client, f"/studies/{UID}/series")
+        assert [_value(s, SERIES_UID) for s in body] == [_series_uid("theirs")]
+
+    def test_a_row_under_another_spelling_of_the_key_lists_no_attached_study(self, auth_client, make_study, make_user):
+        client, user = auth_client
+        other = make_user()
+        study = _copy(make_study, other, "inherited")
+        recording = baker.make(Recording, author=other, status=Recording.Status.READY, content_hash="R" * 64)
+        _grant_read(recording, other, user)
+        DicomStudy.objects.filter(pk=study.pk).update(
+            attachment_content_type=ContentType.objects.get_for_model(Recording),
+            attachment_object_id=str(recording.pk),
+        )
+        AccessRight.objects.create(
+            content_type=ContentType.objects.get_for_model(study, for_concrete_model=False),
+            object_id=f"0{study.pk}",
+            access_giver=other,
+            access_target=user,
+            can_read=True,
+        )
+        assert _get(client, "/studies")[1] == []
+        assert client.get(f"{ROOT}/studies/{UID}/series").status_code == 200
+
     def test_attachment_inherited_copy_is_reachable_but_not_listed(self, auth_client, make_study, make_user):
         client, user = auth_client
         other = make_user()
@@ -350,3 +427,125 @@ class TestMetadata:
         client, _ = auth_client
         client.get(f"{ROOT}{path}")
         assert Activity.objects.order_by("-pk").first().verb == verb
+
+
+SEG_CLASS = "1.2.840.10008.5.1.4.1.1.66.4"
+SEGMENT_SEQUENCE, REFERENCED_SERIES, PIXEL_DATA = "00620002", "00081115", "7FE00010"
+
+
+@pytest.mark.django_db
+class TestHeaderBearingObjects:
+    """A segmentation's metadata carries its file's header, so OHIF can read its segments and references."""
+
+    @pytest.fixture
+    def seg(self, auth_client, make_study, make_dicom_bytes, dicom_dirs):
+        import io
+
+        import pydicom
+        from pydicom.dataset import Dataset
+
+        _, user = auth_client
+        study = make_study(user, study_uid=UID)
+        inst = DicomInstance.objects.get(series__study=study)
+        ds = pydicom.dcmread(
+            io.BytesIO(make_dicom_bytes(study_uid=UID, sop_uid=inst.sop_instance_uid, sop_class_uid=SEG_CLASS))
+        )
+        segment = Dataset()
+        segment.SegmentNumber = 1
+        segment.SegmentLabel = "Putamen"
+        segment.add_new(0x00420011, "OB", b"\x00" * 16)
+        ds.SegmentSequence = [segment]
+        referenced = Dataset()
+        referenced.SeriesInstanceUID = "1.2.826.0.1.42"
+        ds.ReferencedSeriesSequence = [referenced]
+        ds.StudyDescription = "From the file"
+        ds.add_new(0x00091001, "LO", "private")
+        ds.EncapsulatedDocument = b"\x00" * 64
+        ds.add_new(0x7FE00010, "OB", b"\x01" * 64)
+        upload, _ = dicom_dirs
+        ds.save_as(upload / inst.stored_name, enforce_file_format=True)
+        DicomInstance.objects.filter(pk=inst.pk).update(sop_class_uid=SEG_CLASS, number_of_frames=3)
+        DicomSeries.objects.filter(study=study).update(modality="SEG")
+        return study
+
+    def test_metadata_carries_the_header_without_bulk_or_private_data(self, auth_client, seg):
+        client, _ = auth_client
+        _, body = _get(client, f"/studies/{UID}/series/{UID}.1/metadata")
+        instance = body[0]
+        assert instance[SEGMENT_SEQUENCE]["Value"][0]["00620005"]["Value"] == ["Putamen"]
+        assert "00420011" not in instance[SEGMENT_SEQUENCE]["Value"][0]
+        assert _value(instance[REFERENCED_SERIES]["Value"][0], SERIES_UID) == "1.2.826.0.1.42"
+        assert PIXEL_DATA not in instance
+        assert "00420011" not in instance
+        assert "00091001" not in instance
+
+    def test_indexed_attributes_win_over_the_header(self, auth_client, seg):
+        client, _ = auth_client
+        DicomStudy.objects.filter(pk=seg.pk).update(study_description="From the row")
+        _, body = _get(client, f"/studies/{UID}/metadata")
+        assert _value(body[0], STUDY_DESCRIPTION) == "From the row"
+
+    def test_an_image_class_is_described_by_its_row_alone(self, auth_client, seg):
+        client, _ = auth_client
+        DicomInstance.objects.filter(series__study=seg).update(sop_class_uid="1.2.840.10008.5.1.4.1.1.2")
+        _, body = _get(client, f"/studies/{UID}/metadata")
+        assert SEGMENT_SEQUENCE not in body[0]
+
+    def test_an_unreadable_file_falls_back_to_the_row(self, auth_client, seg, dicom_dirs):
+        client, _ = auth_client
+        upload, _ = dicom_dirs
+        inst = DicomInstance.objects.get(series__study=seg)
+        (upload / inst.stored_name).write_bytes(b"not a DICOM file")
+        response, body = _get(client, f"/studies/{UID}/metadata")
+        assert response.status_code == 200
+        assert SEGMENT_SEQUENCE not in body[0]
+        assert _value(body[0], SOP_UID) == inst.sop_instance_uid
+
+    def test_ohif_json_lists_the_object_once_with_its_naturalised_header(self, auth_client, seg):
+        client, _ = auth_client
+        response = client.get(f"/plugin/dicom/api/v1/dicom/studies/{seg.content_hash}/ohif-json/")
+        instances = response.json()["studies"][0]["series"][0]["instances"]
+        assert len(instances) == 1
+        assert "&frame=" not in instances[0]["url"]
+        metadata = instances[0]["metadata"]
+        assert metadata["SegmentSequence"] == [{"SegmentNumber": 1, "SegmentLabel": "Putamen"}]
+        assert metadata["ReferencedSeriesSequence"][0]["SeriesInstanceUID"] == "1.2.826.0.1.42"
+        assert "PixelData" not in metadata and "EncapsulatedDocument" not in metadata
+        assert metadata["NumberOfFrames"] == 3
+
+    def _rewrite(self, seg, dicom_dirs, change):
+        import pydicom
+
+        upload, _ = dicom_dirs
+        path = upload / DicomInstance.objects.get(series__study=seg).stored_name
+        ds = pydicom.dcmread(path)
+        change(ds)
+        ds.save_as(path, enforce_file_format=True)
+
+    def test_an_empty_multi_valued_attribute_is_left_out(self, auth_client, seg, dicom_dirs):
+        from pydicom.multival import MultiValue
+
+        self._rewrite(seg, dicom_dirs, lambda ds: setattr(ds, "ImageType", MultiValue(str, [])))
+        client, _ = auth_client
+        response = client.get(f"/plugin/dicom/api/v1/dicom/studies/{seg.content_hash}/ohif-json/")
+        assert response.status_code == 200
+        metadata = response.json()["studies"][0]["series"][0]["instances"][0]["metadata"]
+        assert "ImageType" not in metadata
+        assert metadata["SegmentSequence"][0]["SegmentLabel"] == "Putamen"
+
+    def test_a_value_that_does_not_encode_falls_back_to_the_row(self, auth_client, seg, dicom_dirs):
+        from pydicom.dataelem import RawDataElement
+        from pydicom.tag import Tag
+
+        def malformed(ds):
+            tag = Tag(0x00280030)
+            ds._dict[tag] = RawDataElement(tag, "DS", 4, b"abc ", 0, False, True)
+
+        self._rewrite(seg, dicom_dirs, malformed)
+        client, _ = auth_client
+        response, body = _get(client, f"/studies/{UID}/metadata")
+        assert response.status_code == 200
+        assert SEGMENT_SEQUENCE not in body[0]
+        assert _value(body[0], SOP_UID) == DicomInstance.objects.get(series__study=seg).sop_instance_uid
+        response = client.get(f"/plugin/dicom/api/v1/dicom/studies/{seg.content_hash}/ohif-json/")
+        assert response.status_code == 200

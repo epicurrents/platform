@@ -1,5 +1,6 @@
 import type { ViewerPlugin } from '#projects/types'
 import { mergePlugins } from './base'
+import { enabledPlugins } from './enabled'
 import { plugin as dicomPlugin } from './dicom/index'
 import { plugin as hedscorePlugin } from './hedscore/index'
 
@@ -23,9 +24,10 @@ import { plugin as hedscorePlugin } from './hedscore/index'
  *
  * Registering a new plugin: add its `import` above, a `__PLUGIN_<NAME>__`
  * define in vite.config.ts (+ declaration in `src/vite-plugins.d.ts`), a
- * guarded `push` below, and its name in `KNOWN_PLUGINS`.
+ * guarded `push` below, and its name in `KNOWN_PLUGINS`. A plugin with no
+ * frontend half (`acc`, `seeg`) is listed in `KNOWN_PLUGINS` alone.
  */
-const KNOWN_PLUGINS = ['dicom', 'hedscore']
+const KNOWN_PLUGINS = ['acc', 'dicom', 'hedscore', 'seeg']
 
 const active: ViewerPlugin[] = []
 if (__PLUGIN_DICOM__) {
@@ -39,11 +41,7 @@ if (__PLUGIN_HEDSCORE__) {
 // would otherwise silently produce a pluginless build (the backend validates
 // its list at boot; this is the frontend analogue, dev-only).
 if (import.meta.env.DEV) {
-    const requested = ((import.meta.env.VITE_PLUGINS as string | undefined) ?? '')
-        .split(',')
-        .map(name => name.trim())
-        .filter(Boolean)
-    for (const name of requested) {
+    for (const name of enabledPlugins()) {
         if (!KNOWN_PLUGINS.includes(name)) {
             console.warn(
                 `VITE_PLUGINS names unknown plugin '${name}' — known plugins: ${KNOWN_PLUGINS.join(', ')}`

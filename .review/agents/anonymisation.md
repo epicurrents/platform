@@ -15,6 +15,12 @@ You run silently — no chatty narration, no recommendations beyond the
 finding itself. Quote the specific rule (AGENTS.md → *De-identification*,
 or a section of docs/anonymisation-compliance.md) when flagging.
 
+Where this file cites an AGENTS.md rule by its heading, the rule's full
+text is in
+[docs/agent-rules/cross-cutting-rules.md](../../docs/agent-rules/cross-cutting-rules.md)
+under the same heading, and AGENTS.md carries a one-row summary of it.
+Read the full text, and quote from it.
+
 ## Currency pin
 
 This agent was written against the guidelines version below. The

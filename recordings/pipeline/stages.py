@@ -109,7 +109,7 @@ class ReconstructionStage(Protocol):
         """
         ...
 
-    def transform(self, header: bytes, signals: bytes) -> tuple[bytes, bytes]:
+    def transform(self, header: bytes, signals: bytes) -> tuple[bytes, bytes] | tuple[bytes, bytes, dict[str, str]]:
         """Apply the stage to raw EDF bytes, returning new ``(header, signals)``.
 
         Idempotent in the sense that the pipeline never relies on applying it twice. A
@@ -125,5 +125,10 @@ class ReconstructionStage(Protocol):
         stage that cannot promise this declares ``reproducible = False`` and its output is
         archived rather than treated as rebuildable cache — it does not get to silently
         break addressability for the rest of the pipeline.
+
+        A stage that keeps a channel as it read it beside the one it changed appends it with
+        :func:`recordings.pipeline.variants.keep_variants` and returns that function's mapping
+        as a third value, ``(header, signals, kept)``. The run checks each kept channel against
+        the samples the stage was given and fails the stage where they differ.
         """
         ...

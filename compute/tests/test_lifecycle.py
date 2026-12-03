@@ -75,8 +75,8 @@ def isolated(monkeypatch, tmp_path, settings):
     settings.COMPUTE_ARTIFACT_CACHE_PATH = str(tmp_path / "cache")
 
 
-def _ingest(user, tmp_path, django_capture_on_commit_callbacks, *, run_dispatch=True):
-    content = make_edf_bytes(n_channels=2, n_records=2)
+def _ingest(user, tmp_path, django_capture_on_commit_callbacks, *, run_dispatch=True, content=None):
+    content = content or make_edf_bytes(n_channels=2, n_records=2)
     stem = f"{next(_stems):032X}"
     staging, uploads = tmp_path / "staging", tmp_path / "uploads"
     staging.mkdir(exist_ok=True)
@@ -441,3 +441,96 @@ class TestRecovery:
         assert run_reconstruction(recording.pk)["status"] == "busy"
         with pytest.raises(RuntimeError):
             PROVIDER.update_jobs(recording, enabled={}, order=None)
+
+
+class _KeepStage(_XorStage):
+    """Flips every byte of the first channel and keeps what it read beside it."""
+
+    def __init__(self, name="xq_keep", order_hint=10, requires=(), claim=None, keep=True):
+        super().__init__(name=name, order_hint=order_hint, requires=requires)
+        self._claim = claim
+        self._keep = keep
+
+    def transform(self, header, signals):
+        from recordings.pipeline import keep_variants
+        from recordings.processors.edf import parse_edf_header, parse_signal_infos
+
+        infos = parse_signal_infos(header, parse_edf_header(header))
+        first = infos[0].label.strip()
+        kept = {}
+        if self._keep:
+            header, signals, kept = keep_variants(header, signals, [first])
+            infos = parse_signal_infos(header, parse_edf_header(header))
+        size = infos[0].sample_count * 2
+        record = sum(info.sample_count * 2 for info in infos)
+        flipped = bytearray(signals)
+        for start in range(0, len(signals), record):
+            flipped[start : start + size] = bytes(b ^ 0x01 for b in signals[start : start + size])
+        if self._claim is not None:
+            kept = {label: self._claim for label in kept}
+        return (header, bytes(flipped), kept) if self._keep else (header, bytes(flipped))
+
+
+def _distinct_channels(user, tmp_path, django_capture_on_commit_callbacks):
+    """An ingested two-channel recording whose channels are named and hold different samples."""
+    content = bytearray(make_edf_bytes(n_channels=2, n_records=2))
+    content[256:288] = b"Fp1".ljust(16) + b"Fp2".ljust(16)
+    offset = 256 + 2 * 256
+    for record in range(2):
+        start = offset + record * 1024
+        content[start : start + 512] = b"\x02\x00" * 256
+        content[start + 512 : start + 1024] = b"\x04\x00" * 256
+    return _ingest(user, tmp_path, django_capture_on_commit_callbacks, content=bytes(content))
+
+
+@pytest.mark.django_db
+class TestKeptVariants:
+    def test_a_kept_channel_is_recorded_and_listed_as_a_variant_of_the_source(
+        self, user, tmp_path, django_capture_on_commit_callbacks
+    ):
+        registry.register_reconstruction_stage(_KeepStage())
+        recording, _push = _distinct_channels(user, tmp_path, django_capture_on_commit_callbacks)
+        entry = ArtifactCacheEntry.objects.get(recording=recording)
+        row = ObjectChangeLog.objects.get(object_id=str(entry.pk), extra_payload__has_key="version_manifest")
+        assert row.extra_payload["channels"] == [
+            {"name": "Fp1", "modified_by": ["xq_keep"]},
+            {"name": "Fp2", "modified_by": []},
+            {"name": "MISC_1", "modified_by": [], "variant_of": {"channel": "Fp1", "version": SOURCE_VERSION_ID}},
+        ]
+        source, built = PROVIDER.versions(recording)["versions"]
+        assert all("variant_of" not in channel for channel in source["channels"])
+        listed = {channel["name"]: channel.get("variant_of") for channel in built["channels"]}
+        assert listed == {"Fp1": None, "Fp2": None, "MISC_1": {"channel": "Fp1", "version": SOURCE_VERSION_ID}}
+
+    def test_a_kept_channel_that_does_not_hold_its_channels_samples_fails_the_stage(
+        self, user, tmp_path, django_capture_on_commit_callbacks
+    ):
+        registry.register_reconstruction_stage(_KeepStage(claim="Fp2"))
+        recording, _push = _distinct_channels(user, tmp_path, django_capture_on_commit_callbacks)
+        job = RecordingJob.objects.get(recording=recording)
+        assert job.state == RecordingJob.State.FAILED
+        assert "MISC_1" in job.error
+        assert not ArtifactCacheEntry.objects.filter(recording=recording).exists()
+
+    def test_a_later_stage_keeps_a_variant_of_the_version_it_read(
+        self, user, tmp_path, django_capture_on_commit_callbacks
+    ):
+        registry.register_reconstruction_stage(_KeepStage("xq_one", order_hint=10))
+        registry.register_reconstruction_stage(_KeepStage("xq_two", order_hint=20, requires=("xq_one",)))
+        recording, _push = _distinct_channels(user, tmp_path, django_capture_on_commit_callbacks)
+        first, second = RecordingJob.objects.filter(recording=recording).order_by("order")
+        built = PROVIDER.versions(recording)["versions"][-1]
+        channels = {channel["name"]: channel for channel in built["channels"]}
+        assert channels["MISC_1"]["variant_of"] == {"channel": "Fp1", "version": SOURCE_VERSION_ID}
+        assert channels["MISC_2"]["variant_of"] == {"channel": "Fp1", "version": first.output_version_id}
+        assert channels["MISC_2"]["modified_by"] == ["xq_one"]
+        assert channels["Fp1"]["modified_by"] == ["xq_one", "xq_two"]
+
+    def test_a_variant_a_later_stage_changes_is_one_no_longer(self, user, tmp_path, django_capture_on_commit_callbacks):
+        registry.register_reconstruction_stage(_KeepStage("xq_one", order_hint=10))
+        registry.register_reconstruction_stage(_XorStage("xq_all", order_hint=20, requires=("xq_one",)))
+        recording, _push = _distinct_channels(user, tmp_path, django_capture_on_commit_callbacks)
+        built = PROVIDER.versions(recording)["versions"][-1]
+        channels = {channel["name"]: channel for channel in built["channels"]}
+        assert "variant_of" not in channels["MISC_1"]
+        assert channels["MISC_1"]["modified_by"] == ["xq_all"]

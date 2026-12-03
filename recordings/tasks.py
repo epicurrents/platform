@@ -605,6 +605,7 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
                 result = process_edf_file(
                     permanent_path,
                     strip_annotation_text=strip_annotation_text,
+                    modality=modality,
                     keep_reference=modality == PSG,
                     channel_map=channel_map,
                 )

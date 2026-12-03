@@ -299,7 +299,7 @@ Rare. The platform's ten apps cover the existing domain; most extensions fit int
 2. Add `"<name>.apps.<Name>Config"` to `INSTALLED_APPS` in [`epicurrents/settings/common.py`](../epicurrents/settings/common.py).
 3. Create `<name>/README.md` covering the sections in [AGENTS.md → Minimum contents of an app README](../AGENTS.md#minimum-contents-of-an-app-readme).
 4. Add a row to the "Backend apps" table in [AGENTS.md](../AGENTS.md#backend-apps).
-5. Generate and apply the initial migration with FK fields inlined into `CreateModel` (see [AGENTS.md → Initial migrations](../AGENTS.md#initial-migrations)).
+5. Generate and apply the initial migration with FK fields inlined into `CreateModel` (see [Cross-cutting rules → Initial migrations](agent-rules/cross-cutting-rules.md#initial-migrations)).
 
 ### Adding a project plugin
 

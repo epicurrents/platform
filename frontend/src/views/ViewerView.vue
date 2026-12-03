@@ -31,6 +31,7 @@ import { waitForEventBus } from '#projects/eventBus'
 import { getViewerConfig } from '#api/viewerConfig'
 import {
     applyViewerSettingsOverrides,
+    VIEWER_USER_MONTAGES_PATH,
     VIEWER_USER_SETTINGS_PATH,
     type ViewerSettingsOverrides,
 } from '#lib/viewerConfig'
@@ -44,6 +45,7 @@ import {
     listedFromRecording,
     loadsUpFront,
     mergeAttachments,
+    recordingLoadOptions,
     videoAttachments,
     type AttachedVideo,
     type BundleItem,
@@ -531,6 +533,7 @@ onMounted(async () => {
                 user: auth.user ? `${auth.user.first_name} ${auth.user.last_name}` : null,
                 // Only for a signed-in session — the endpoint is session-authenticated, so a
                 // share-token or unauthenticated viewer would collect 401s for no benefit.
+                userMontagesBackend: auth.user ? VIEWER_USER_MONTAGES_PATH : '',
                 userSettingsBackend: auth.user ? VIEWER_USER_SETTINGS_PATH : '',
             }),
             // Plugins first, then the active project — the project has the last
@@ -714,6 +717,9 @@ onMounted(async () => {
                         onLoad: resource => studyLoading(resource, item, bundle.shareToken),
                         options: { isValidated: true, name: description.name },
                         properties: description.properties ?? undefined,
+                        resolveOptions: item.kind === 'recording'
+                            ? () => recordingLoadOptions(item.listed.hash, bundle.shareToken)
+                            : undefined,
                         source: description.source,
                     }, parent ? { parent } : { dataset: viewerDataset })
                     if (!listed) {

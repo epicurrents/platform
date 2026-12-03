@@ -34,7 +34,9 @@ by one as they arrive. Four rules follow, all enforced here and registered from
   the member's own author and superusers (who never reach a gate). Everyone else, a direct
   grantee included, is denied before any grant is read, through the read-visibility gate
   :func:`member_hidden_from_reader` registered for ``recordings.recording`` and
-  ``media.mediafile``.
+  ``media.mediafile``. :func:`hidden_member_ids` is the same decision for many members at once,
+  and :func:`members_hidden_from_caller` registers it as the gate's batch form; a listing decides
+  its page through it, so it has to hide what the gate hides (``library/tests/test_batch_read_parity.py``).
 - **No member resolves for a request carrying a share token**, released or not, whoever holds
   the token. A forwardable link fails the onward-transfer test the gate exists for, and the
   accountability argument needs an individual account. The dataset itself is hidden from
@@ -143,6 +145,33 @@ def is_dataset_manager(user: Any, dataset: Dataset) -> bool:
         .filter(target_filter)
         .exists()
     )
+
+
+def managed_dataset_ids(user: Any, datasets) -> set[int]:
+    """The batch form of :func:`is_dataset_manager`: the primary keys of *datasets* this user manages.
+
+    One query for the write grants on all of them, where asking dataset by dataset costs two each. The gate's batch
+    form decides a page by it, so it has to answer as :func:`is_dataset_manager` answers each dataset.
+    """
+    datasets = list(datasets)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return set()
+    if getattr(user, "is_superuser", False):
+        return {dataset.pk for dataset in datasets}
+    managed = {dataset.pk for dataset in datasets if dataset.author_id == user.pk}
+    by_key = {str(dataset.pk): dataset.pk for dataset in datasets if dataset.pk not in managed}
+    if not by_key:
+        return managed
+    from epicurrents.models import AccessRight
+
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    held = (
+        AccessRight.objects.active()
+        .filter(content_type=dataset_ct, object_id__in=list(by_key), can_write=True)
+        .filter(Q(access_target_id=user.pk) | Q(access_target_group_id__in=user.groups.values("id")))
+        .values_list("object_id", flat=True)
+    )
+    return managed | {by_key[object_id] for object_id in held}
 
 
 #: The date served in place of a pooled recording's upload time when no release has ever published it.
@@ -376,12 +405,25 @@ def hidden_member_ids(user: Any, content_type: ContentType, object_ids, share_to
         return set()
     authors = _author_ids(content_type, {object_id for object_id, _dataset_id in unreleased})
     datasets = Dataset.objects.in_bulk({dataset_id for _object_id, dataset_id in unreleased})
-    managed = {pk for pk, dataset in datasets.items() if is_dataset_manager(user, dataset)}
+    managed = managed_dataset_ids(user, datasets.values())
     return {
         object_id
         for object_id, dataset_id in unreleased
         if dataset_id not in managed and authors.get(object_id) != user.pk
     }
+
+
+def members_hidden_from_caller(caller: Any, objects) -> set[str]:
+    """The gate's batch form for ``get_read_access_results``: ids of *objects*, of one model, hidden from *caller*.
+
+    :func:`hidden_member_ids` asked in the resolver's terms, a :class:`epicurrents.permissions.ReadCaller` and loaded
+    objects, and registered beside :func:`member_hidden_from_reader` for each model that gate is registered for.
+    """
+    objects = list(objects)
+    if not objects:
+        return set()
+    content_type = ContentType.objects.get_for_model(objects[0], for_concrete_model=False)
+    return hidden_member_ids(caller.user, content_type, [obj.pk for obj in objects], caller.share_token)
 
 
 def pooled_ids(content_type: ContentType, object_ids) -> set[str]:

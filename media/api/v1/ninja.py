@@ -52,7 +52,7 @@ from pathlib import Path
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import prefetch_related_objects
 from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from django.utils import timezone
 from django.utils.http import content_disposition_header
@@ -61,6 +61,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.permissions import (
     can_read_object,
@@ -321,12 +322,24 @@ _ATTACHMENT_TARGETS: dict[str, dict] = {
 }
 
 
-def _attachment_payload(media: MediaFile) -> dict | None:
-    """Serialise the attachment back to a ``{type, id}`` pair, or None."""
+def _attachment_type_key(media: MediaFile) -> str | None:
+    """The key in ``_ATTACHMENT_TARGETS`` of the type *media* is attached to, or None when it names no parent."""
     if media.attachment_content_type_id is None or not media.attachment_object_id:
         return None
-    ct = media.attachment_content_type
-    type_key = (ct.model or "").lower()
+    ct = ContentType.objects.get_for_id(media.attachment_content_type_id)
+    return (ct.model or "").lower()
+
+
+def _names_its_parent(media: MediaFile) -> bool:
+    """Whether the serialiser reads *media*'s parent: it is attached to an object of a type the API names."""
+    return _attachment_type_key(media) in _ATTACHMENT_TARGETS
+
+
+def _attachment_payload(media: MediaFile) -> dict | None:
+    """Serialise the attachment back to a ``{type, id}`` pair, or None."""
+    type_key = _attachment_type_key(media)
+    if type_key is None:
+        return None
     spec = _ATTACHMENT_TARGETS.get(type_key)
     if spec is None:
         # Registered ContentType exists but no resolver — treat as detached
@@ -661,29 +674,20 @@ def list_media(
         )
         scoped_to_parent = True
 
-    # Narrow to rows the caller could plausibly see (author, or via a direct or
-    # group AccessRight row) before the per-row ``can_read_object`` check, which
-    # is N+1. Skip this pre-filter when scoped to a single parent's attachments:
-    # that set is already small and is typically readable purely via attachment
-    # inheritance (no direct media AccessRight), so the pre-filter would wrongly
-    # drop it — the per-row gate (which consults the attachment extension) is the
-    # sole authority there.
+    # Narrow to what the caller authored or might read through any grant, a dataset or an attached parent included,
+    # before the rows are decided. A listing scoped to one parent is already small.
     if not scoped_to_parent:
-        media_ct = ContentType.objects.get_for_model(MediaFile, for_concrete_model=False)
-        # Materialise the object_id list into a Python set rather than leaving it
-        # a subquery: object_id is a CharField, and Postgres rejects bigint pk IN
-        # (varchar subquery) with "operator does not exist: bigint = character
-        # varying". As a set of literals Django coerces each value to the pk type.
-        visible_via_access = set(
-            AccessRight.objects.filter(
-                Q(access_target=user) | Q(access_target_group__in=user.groups.all()),
-                content_type=media_ct,
-                can_read=True,
-            ).values_list("object_id", flat=True)
-        )
-        qs = qs.filter(Q(author=user) | Q(pk__in=visible_via_access))
+        qs = narrow_to_candidates(user, qs)
 
-    rows = list(qs[offset : offset + limit])
+    # Decided a chunk at a time, and the page is cut from readable rows, so a row the check drops does not shorten it.
+    # Authorship alone lists nothing here, as it grants nothing in the per-object check: an upload writes its author
+    # a row.
+    rows = read_page(
+        qs.iterator(), lambda chunk: readable_keys(user, chunk, authored=False), offset=offset, limit=limit
+    )
+    # The serialiser names each file's parent, which is otherwise fetched a row at a time. Only the rows it would
+    # fetch one for: a parent of a type it does not name, or a row with no parent id, is serialised as detached.
+    prefetch_related_objects([media for media in rows if _names_its_parent(media)], "attachment")
     filters = {
         k: v
         for k, v in {
@@ -694,7 +698,7 @@ def list_media(
         if v
     }
     log_activity(verb="media.list", metadata=filters or None)
-    return [_serialise(m, user) for m in rows if can_read_object(user=user, obj=m)]
+    return [_serialise(m, user) for m in rows]
 
 
 @api.get("/{content_hash}", response=MediaFileDetailOut)

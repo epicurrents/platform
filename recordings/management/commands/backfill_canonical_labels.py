@@ -17,6 +17,9 @@ invalidate a recording's baselined digest; the improved type inference
 result an existing bare ``Fp1`` may gain ``canonical_label='Fp1'`` while its stored
 ``signal_type`` stays ``''`` until the recording is reprocessed.
 
+A channel stored under a registered channel pattern (a stereo-EEG contact, typed ``seeg``) is
+left alone: the pattern named it under the recording's declaration, and the vocabulary would not.
+
 Reports the count of **unclassified** channels (not annotation, no canonical name)
 — the UI shows these by their raw label; the count flags non-standard montages
 worth an operator's eye.
@@ -34,6 +37,7 @@ from django.core.management.base import BaseCommand
 
 from recordings.models import SignalInfo
 from recordings.processors.channel_labels import classify_channel
+from recordings.processors.channel_patterns import PATTERN_TYPES
 
 
 class Command(BaseCommand):
@@ -79,6 +83,8 @@ class Command(BaseCommand):
         queryset = SignalInfo.objects.all().order_by("pk")
         for signal in queryset.iterator(chunk_size=batch_size):
             total += 1
+            if signal.signal_type in PATTERN_TYPES:
+                continue
             # Take only the canonical name; signal_type is intentionally left as
             # stored (digest-covered — see module docstring).
             _, new_value = classify_channel(signal.label, signal.signal_type)

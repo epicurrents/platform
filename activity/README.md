@@ -144,7 +144,7 @@ The surviving ContentType row is load-bearing, which is why `ObjectChangeLog.con
 - **One record per shard, naming no object.** The run appends a chained `erase` row on each content type it scrubbed, all with one random run id as their object id, carrying the row counts, the field names and the reason. The objects are what the scrub exists to stop joining, so the record does not list them.
 - **Deleting and scrubbing together.** A delete record's state is outside its seal, so deleting the objects and scrubbing their trail in one transaction leaves nothing readable a moment later; the run is atomic and nests inside the caller's transaction.
 
-Activity metadata is not touched: by [the metadata rule](../AGENTS.md#activity-metadata-carries-identifiers-never-names) it carries identifiers, and a deleted object's id resolves to nothing.
+Activity metadata is not touched: by [the metadata rule](../docs/agent-rules/cross-cutting-rules.md#activity-metadata-carries-identifiers-never-names) it carries identifiers, and a deleted object's id resolves to nothing.
 
 The operator-facing entry point is the [`erase_user` management command](../user/README.md#account-erasure-gdpr-art-17) in the user app, which handles the account row, owned files, and sessions before calling `erase_subject`. Calling `erase_subject(user_pk)` directly covers the audit trail only.
 
@@ -158,7 +158,7 @@ Session rows are excluded from audit tracking entirely (`EXCLUDED_MODELS` in [si
 
 ## Derived-row digests
 
-Some operations bulk-create dependent rows that don't fit the per-row chain pattern — typically because the rows are deterministic functions of an external input (e.g. `SignalInfo` derived from an EDF header) or are too numerous to be worth a chain entry each. The cross-cutting rule in [AGENTS.md](../AGENTS.md#bulk-orm-operations-bypass-the-audit-signal) calls for a single audit row on the *parent* transition that embeds a digest of the dependent rows. The digest rides on `ObjectChangeLog.extra_payload` and is mixed into the row's `after_hash`.
+Some operations bulk-create dependent rows that don't fit the per-row chain pattern — typically because the rows are deterministic functions of an external input (e.g. `SignalInfo` derived from an EDF header) or are too numerous to be worth a chain entry each. The cross-cutting rule in [the cross-cutting rules](../docs/agent-rules/cross-cutting-rules.md#bulk-orm-operations-bypass-the-audit-signal) calls for a single audit row on the *parent* transition that embeds a digest of the dependent rows. The digest rides on `ObjectChangeLog.extra_payload` and is mixed into the row's `after_hash`.
 
 **How writers attach a digest.** Pass `extra_payload={"<key>": "<hex digest>"}` to `record_modify_change` (or `record_create_change` / `record_delete_change`) when computing a state transition:
 
@@ -199,9 +199,13 @@ Mounted at `/api/v1/activity/`. All endpoints require an authenticated session.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/changes/` | List recent change entries the caller may roll back. Filters: `action`, `model`, `activity_id`, `limit` (1–200, default 50). The `activity_id` filter returns every row that shares a parent `Activity`, which is how the full set of rows produced by a cascade deletion is discovered. |
+| `GET` | `/changes/` | List the change entries the caller may roll back, newest first, as `{"items": [...], "next_cursor": ...}`. Filters: `action`, `model`, `activity_id`; `limit` (1–200, default 50) and `cursor` page it, as described below. The `activity_id` filter returns every row that shares a parent `Activity`, which is how the full set of rows produced by a cascade deletion is discovered. |
 | `POST` | `/rollback/{change_id}` | Roll back a single entry. |
 | `POST` | `/rollback/bulk` | Roll back a list of entries atomically (all succeed or none do, in a single DB transaction). |
+
+### Paging the change list
+
+A page ends with `next_cursor`, which the next request sends back as `cursor`; null is the last page. The cursor is the position of the page's last row by `created_at` and id, encrypted and issued to one caller ([epicurrents/README.md → Listing cursors](../epicurrents/README.md#permissions)), and anything else answers 400. A superuser is listed every entry. For any other caller only the entries the rule below could allow are read, `iter_rollback_candidates` in [listing.py](listing.py): entries on objects they authored, one arm for each model with an `author`, and entries other than a CREATE on objects they hold an active write row on. The arms are read as a union, each cut to a chunk, because one filter of alternatives makes the database test every entry of the log: at two million entries a caller with three waited a second and a half, and under a millisecond once each arm could start from the caller's objects. Those are decided 200 at a time by `rollbackable_change_ids` in [audit.py](audit.py), the batch form of `can_rollback_change`, so a page costs what the caller holds and reaches entries however many others lie above them. The batch form loads the live rows and the write rows of a chunk once, and asks each [rollback guard](#api) once for the entries it covers where the guard registered a form for a chunk. [tests/test_changelog_paging.py](tests/test_changelog_paging.py) holds the batch form to the per-entry rule for a cast of callers and the candidates to a superset of both.
 
 ### Who can roll back what — `can_rollback_change()`
 
@@ -211,7 +215,7 @@ The permission check ([audit.py](audit.py) `can_rollback_change`) returns `True`
 2. The caller is the object's author (`can_modify_object`), when the object still exists.
 3. The caller (or a group they're in) holds an active `AccessRight` with `can_write=True` on the target object.
 
-**CREATE entries are stricter:** only steps 1 and 2 apply. Rolling back a creation destroys the object, and `can_write` is a collaboration grant, not a deletion grant — a grantee who could roll back the CREATE entry of a shared object would hold a destruction path its owner never delegated. The check fetches the object itself when the caller passes `existing_obj=None`, so listing pre-flights resolve authorship the same way execution does.
+**CREATE entries are stricter:** only steps 1 and 2 apply. Rolling back a creation destroys the object, and `can_write` is a collaboration grant, not a deletion grant — a grantee who could roll back the CREATE entry of a shared object would hold a destruction path its owner never delegated. The check fetches the object itself when the caller passes `existing_obj=None`, for an entry of any action, so the listing and the bulk pre-flight resolve authorship the same way execution does: an author holds no access row on an object nobody shared.
 
 Note: there is no stored-`author_id` fallback. If the target object has been deleted and no `AccessRight` row survives the deletion, only a superuser can rollback the DELETE entry. The fallback was removed because it implicitly trusted every tracked model to maintain `author_id` honestly against API write paths — see the ROADMAP item that drove this decision.
 
@@ -219,7 +223,7 @@ The bulk endpoint does a **pre-flight pass**: every ID in `change_ids` is valida
 
 ### Rollback guards
 
-A rollback writes a row's audited state back directly, past every endpoint rule, so an app whose rows carry rules its endpoints enforce registers a guard with `register_rollback_guard(model_label, guard)` from its `AppConfig.ready()`. `guard(change, existing_obj)` returns a reason to refuse or `None`; `existing_obj` is the live row or `None`. `rollback_refusal(change)` is the first reason any guard gives. `can_rollback_change` answers `False` for a refused change whoever asks, superusers included, so the change listing for non-superusers and the bulk pre-flight (403) never offer it, and `rollback_change` raises `RollbackRefused`, a `ValueError`, which the single endpoint answers with 400 once the caller's access is established. Guards protect invariants, not access. The library registers guards for the pool and release models ([library/README.md → Gotchas](../library/README.md#gotchas)).
+A rollback writes a row's audited state back directly, past every endpoint rule, so an app whose rows carry rules its endpoints enforce registers a guard with `register_rollback_guard(model_label, guard)` from its `AppConfig.ready()`. `guard(change, existing_obj)` returns a reason to refuse or `None`; `existing_obj` is the live row or `None`. `rollback_refusal(change)` is the first reason any guard gives. `can_rollback_change` answers `False` for a refused change whoever asks, superusers included, so the change listing for non-superusers and the bulk pre-flight (403) never offer it, and `rollback_change` raises `RollbackRefused`, a `ValueError`, which the single endpoint answers with 400 once the caller's access is established. Guards protect invariants, not access. A guard that runs a query also registers `batch=`, `batch(entries)` taking a list of `(change, existing_obj)` pairs and returning a reason by `change.pk` for each entry the guard would refuse; the change listing asks it once for a chunk, and asks a guard without one for each entry. The single and bulk rollback paths always ask the guard itself, so the two forms have to agree, which the registering app tests. The library registers guards for the pool and release models ([library/README.md → Gotchas](../library/README.md#gotchas)).
 
 ### Worked example — restore a recording from trash
 
@@ -228,7 +232,7 @@ Soft-delete sets `Recording.deleted_at`, which the auto-signal records as a MODI
 ```bash
 # Find the soft-delete entry:
 GET /api/v1/activity/changes/?model=recording&action=modify
-# response includes `{"id": 142, "changes": {"deleted_at": {"from": null, "to": "2026-05-12T..."}}, ...}`
+# `items` includes `{"id": 142, "action": "modify", "model": "recording", ...}`
 
 # Restore:
 POST /api/v1/activity/rollback/142
@@ -252,7 +256,7 @@ The user must satisfy the same permission rules as the API. Errors raise `Comman
 
 The auto-signal trail is **not** a complete record of every destructive change in the database. Two gaps share the same root cause: the signal handlers in [signals.py](signals.py) only run when (a) the underlying write fires `pre_save` / `post_save` / `pre_delete` and (b) `is_audited_context()` returns `True`.
 
-**Gap A — Bulk DML on tracked models.** Django's `Model.objects.filter(...).update(...)`, `bulk_create`, `bulk_update`, and raw SQL do not fire the relevant signals. Any of these on a tracked model leaves no `ObjectChangeLog` entry, even within an audited scope. The cross-cutting "Bulk ORM operations bypass the audit signal" rule in [AGENTS.md](../AGENTS.md#bulk-orm-operations-bypass-the-audit-signal) covers the closure pattern: load the affected rows, iterate the explicit `record_*_change` helpers inside `transaction.atomic()`, then bulk-write. Known in-tree sites that rely on this deliberately:
+**Gap A — Bulk DML on tracked models.** Django's `Model.objects.filter(...).update(...)`, `bulk_create`, `bulk_update`, and raw SQL do not fire the relevant signals. Any of these on a tracked model leaves no `ObjectChangeLog` entry, even within an audited scope. The cross-cutting "Bulk ORM operations bypass the audit signal" rule in [the cross-cutting rules](../docs/agent-rules/cross-cutting-rules.md#bulk-orm-operations-bypass-the-audit-signal) covers the closure pattern: load the affected rows, iterate the explicit `record_*_change` helpers inside `transaction.atomic()`, then bulk-write. Known in-tree sites that rely on this deliberately:
 
 - `annotations.models.AnnotationBase.recompute_content_hash` — uses `.update()` so a parent annotation's `content_hash` change from a Code mutation is invisible. See [annotations/README.md](../annotations/README.md#update_parent_hash_on_code_change) for the full context.
 - `activity.tasks.archive_old_activity` — batched archive of old Activity rows; self-referential (the audit trail archiving itself).
@@ -596,6 +600,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `recordings.access.revoke` | `revoke_recording_access` |
 | `recordings.annotations.list` | `list_recording_annotations` |
 | `recordings.attachments.list` | `list_attachments` |
+| `recordings.channel.check` | `check_channels` |
 | `recordings.channel_map.list` | `list_channel_maps` |
 | `recordings.deidentification_report` | `handle` † |
 | `recordings.download` | `download_recording`, `_serve_version_file` |
@@ -623,6 +628,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `recordings.trash` | `delete_recording` |
 | `recordings.update` | `update_recording` |
 | `recordings.upload` | `upload_recording` |
+| `recordings.variant.list` | `list_recording_variants` |
 | `recordings.version.list` | `list_recording_versions` |
 
 ### `user`

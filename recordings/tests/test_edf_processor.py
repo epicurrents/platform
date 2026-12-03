@@ -938,7 +938,7 @@ class TestProcessEdfFile:
         data = raw + _make_edf_data([{"sample_count": 256}])
         path = self._write_file(data)
         try:
-            result = process_edf_file(path)
+            result = process_edf_file(path, modality="")
             assert result.header.data_format in ("edf", "edf+")
             assert result.header.signal_count == 1
             assert result.annotations == []
@@ -951,7 +951,7 @@ class TestProcessEdfFile:
         file_bytes = _make_edfplus_file(n_records=1, tals_per_record=[[tal]])
         path = self._write_file(file_bytes)
         try:
-            result = process_edf_file(path)
+            result = process_edf_file(path, modality="")
             assert len(result.annotations) == 1
             assert result.annotations[0].label == "Spike"
         finally:
@@ -962,7 +962,7 @@ class TestProcessEdfFile:
         data = raw + _make_edf_data([{"sample_count": 256}])
         path = self._write_file(data)
         try:
-            process_edf_file(path)
+            process_edf_file(path, modality="")
             rewritten = path.read_bytes()
             patient_field = rewritten[8:88].decode("ascii").strip()
             assert patient_field == "X X X X"
@@ -974,7 +974,7 @@ class TestProcessEdfFile:
         path = self._write_file(bad_data)
         try:
             with pytest.raises(EdfParseError):
-                process_edf_file(path)
+                process_edf_file(path, modality="")
         finally:
             path.unlink(missing_ok=True)
 
@@ -984,7 +984,7 @@ class TestProcessEdfFile:
         data = raw + b"\x00\x00\x00" * 256  # 24-bit zero samples for 1 channel × 256 samples
         path = self._write_file(data, suffix=".bdf")
         try:
-            result = process_edf_file(path)
+            result = process_edf_file(path, modality="")
             assert result.header.data_format == "bdf"
             # A plain BDF has no annotation signal, so the rewritten header stays plain.
             rewritten = path.read_bytes()
@@ -1841,7 +1841,7 @@ class TestNormaliseEdfRecords:
         fb = _make_edfplus_file(n_records=2, tals_per_record=[[tal], []])
         path = self._write_tmp(fb)
         try:
-            result = process_edf_file(path, strip_annotation_text=True)
+            result = process_edf_file(path, modality="", strip_annotation_text=True)
             # Parsed annotations still returned (used for DB storage).
             assert any(a.label == "Secret" for a in result.annotations)
             # But the text must be gone from the on-disk file.
@@ -1856,7 +1856,7 @@ class TestNormaliseEdfRecords:
         fb = _make_edfplus_multisec(n_records=2, rec_duration=5.0)
         path = self._write_tmp(fb)
         try:
-            result = process_edf_file(path)
+            result = process_edf_file(path, modality="")
             assert result.header.data_record_count == 10
             assert result.header.data_record_duration == pytest.approx(1.0)
             eeg_ch = next(s for s in result.signal_infos if not s.is_annotation_channel)
@@ -1870,7 +1870,7 @@ class TestNormaliseEdfRecords:
         fb = raw + _make_edf_data([{"sample_count": 256}])
         path = self._write_tmp(fb)
         try:
-            result = process_edf_file(path)
+            result = process_edf_file(path, modality="")
             assert result.header.data_record_count == 1
             assert result.header.data_record_duration == pytest.approx(1.0)
         finally:

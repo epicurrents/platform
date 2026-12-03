@@ -109,6 +109,19 @@ export async function getRecordingDetail(hash: string, shareToken?: string): Pro
 }
 
 /**
+ * The kept variants of the version a recording opens in: each kept channel's name, and the name of the channel it is
+ * a variant of, both as the caller's file carries them. Empty for a recording that keeps none.
+ * @param hash - The recording's hash.
+ * @param shareToken - Share token the recording is read with, if any.
+ */
+export async function getRecordingVariants(hash: string, shareToken?: string): Promise<Record<string, string>> {
+    const response = await http.get<{ variants: Record<string, string> }>(`/recordings/api/v1/${hash}/variants`, {
+        params: shareToken ? { share_token: shareToken } : undefined,
+    })
+    return response.data.variants
+}
+
+/**
  * One object attached to a recording: a media file, or a type a plugin registers such as a DICOM study.
  * @remarks
  * An attachment's content is its submitter's to answer for. `platform_pass` records the pass the platform applied to
@@ -362,6 +375,33 @@ export async function listSubmissionPools(): Promise<SubmissionPool[]> {
 /** The channel maps an upload may name, for a source whose labels the platform does not read by itself. */
 export async function listChannelMaps(): Promise<string[]> {
     const response = await http.get<string[]>('/recordings/api/v1/channel-maps')
+    return response.data
+}
+
+/** How many of a file's channels the server would store unnamed under a declared modality. */
+export interface ChannelCheck {
+    /** The file's signal channels, annotation channels left out. */
+    channels: number
+    /** A modality under which most of the channels would keep their names, when one exists. */
+    suggested_modality: string | null
+    /** The channels that would be stored as `MISC_<n>`. */
+    unnamed: number
+    /** Whether the unnamed share is large enough to warn about. */
+    warn: boolean
+}
+
+/**
+ * Ask what the de-identification pass would make of a file's channel labels, before uploading it.
+ * @param labels - The labels as the file's header states them.
+ * @param modality - The modality the upload would declare.
+ * @param channelMap - The channel map the upload would name, or an empty string for none.
+ */
+export async function checkChannels(labels: string[], modality: string, channelMap = ''): Promise<ChannelCheck> {
+    const response = await http.post<ChannelCheck>('/recordings/api/v1/channel-check', {
+        channel_map: channelMap || null,
+        labels,
+        modality,
+    })
     return response.data
 }
 
