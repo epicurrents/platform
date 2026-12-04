@@ -39,6 +39,10 @@
 # time a package verifies with it. With SELF_UPDATE=1 the agent replaces
 # itself with the copy a verified package ships.
 #
+# Optionally, with UPTIME_PING_URL set, the agent also tells an uptime monitor
+# whether the platform answers ready, whether or not it is enabled for
+# updates: an outbound ping, for a deployment no monitor can reach.
+#
 # Configuration: /etc/epicurrents-updater/config (see install-updater.sh).
 # The full protocol is in docs/engineering-notes/remote-maintenance-design.md.
 #
@@ -47,7 +51,7 @@ set -euo pipefail
 # the files it publishes into the spool set their own mode.
 umask 077
 
-AGENT_VERSION=5
+AGENT_VERSION=6
 PROTOCOL=1
 OPERATION_UPDATE="platform.update"
 OPERATION_BACKUP="platform.backup"
@@ -62,12 +66,17 @@ LIB_DIR="${EPICURRENTS_UPDATER_LIB_DIR:-/usr/local/lib/epicurrents-updater}"
 STATE_DIR="${EPICURRENTS_UPDATER_STATE_DIR:-/var/lib/epicurrents-updater}"
 RUN_LOCK="${EPICURRENTS_UPDATER_LOCK_FILE:-/run/lock/epicurrents-updater.lock}"
 BOOT_ID_FILE="${EPICURRENTS_UPDATER_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+# The kernel's table of held file locks, read to tell whether an update.sh
+# started from a shell holds its run lock, without taking that lock.
+PROC_LOCKS="${EPICURRENTS_UPDATER_PROC_LOCKS:-/proc/locks}"
 # The log of a job is head-truncated at this many bytes: the first lines say
 # what was attempted, the last say how it ended, and the middle is the build.
 LOG_CAP="${EPICURRENTS_UPDATER_LOG_CAP:-8388608}"
 # Seconds between polls of the readiness probe and the worker drain. Tests set
 # it to 0.
 POLL_SECONDS="${EPICURRENTS_UPDATER_POLL_SECONDS:-5}"
+# The longest a question asked inside the web container may take, in seconds.
+STATUS_TIMEOUT="${EPICURRENTS_UPDATER_STATUS_TIMEOUT:-30}"
 # How many lines of update.sh output go by between two publications of the log.
 LOG_PUBLISH_LINES=100
 
@@ -95,6 +104,8 @@ MIN_FREE_BYTES=1073741824
 HEALTH_TIMEOUT=300
 DRAIN_TIMEOUT=60
 VERIFY_WINDOW_MINUTES=30
+UPTIME_PING_URL=""
+UPTIME_PING_INTERVAL=300
 
 # ── Output ────────────────────────────────────────────────────────────────────
 
@@ -587,11 +598,6 @@ detect_runtime() {
     return 0
 }
 
-env_value() {
-    # $1 = key in the deployment's .env. Quotes and surrounding spaces dropped.
-    grep -E "^$1=" "$DEPLOY_ROOT/.env" 2>/dev/null | sed -n '1{s/^[^=]*=//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/; p;}'
-}
-
 # ── JSON, through python3 ─────────────────────────────────────────────────────
 # A minimal host ships python3 and not jq. Values pass as arguments, never
 # through a shell string, and nothing read from a file is evaluated. Both
@@ -1046,22 +1052,81 @@ except ValueError:
 sys.exit(0 if not any(data.values()) else 1)' "$1"
 }
 
-running_version() {
-    # The version the web container is serving, read from the one module that
-    # carries it. The version endpoint is authenticated by design.
-    compose exec -T web python -c 'from epicurrents.version import __version__; print(__version__)' 2>/dev/null | tr -d '[:space:]' || true
+# ── Asking the platform ───────────────────────────────────────────────────────
+# Every question the agent has for the running platform is asked inside the
+# web container, so no answer depends on where, or whether, the deployment
+# publishes its port. web_status names the queries and prints a key=value line
+# for each one the platform answered; one compose exec carries them all. A new
+# question is a new entry in QUERIES. An answer is a single line, whitespace
+# collapsed, and a query that raises is left out.
+#   ready     the status code /api/v1/ready answers on the container's own
+#             loopback (the probe the web healthcheck runs), or none
+#   version   the version the web container is serving, read from the one
+#             module that carries it; the version endpoint is authenticated
+
+read -r -d '' STATUS_PY <<'PY' || true
+import sys
+
+
+def ready():
+    import urllib.error
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8000/api/v1/ready", timeout=5) as response:
+            return response.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except OSError:
+        return "none"
+
+
+def version():
+    from epicurrents.version import __version__
+
+    return __version__
+
+
+QUERIES = {"ready": ready, "version": version}
+
+for name in sys.argv[1:]:
+    query = QUERIES.get(name)
+    if query is None:
+        continue
+    try:
+        answer = " ".join(str(query()).split())
+    except Exception:
+        continue
+    print(f"{name}={answer}")
+PY
+
+web_status() {
+    # $@ = query names from QUERIES. Prints nothing when the web container is
+    # not running, and nothing when the runtime does not answer within
+    # STATUS_TIMEOUT: an exec that hangs would hold the run lock, and with it
+    # every later tick, for as long as it did.
+    local bound=()
+    if command -v timeout >/dev/null 2>&1; then
+        bound=(timeout -k 5 "$STATUS_TIMEOUT")
+    fi
+    (cd "$DEPLOY_ROOT" && ${bound[@]+"${bound[@]}"} "${COMPOSE[@]}" exec -T web python -c "$STATUS_PY" "$@") 2>/dev/null \
+        || true
+}
+
+status_value() {
+    # $1 = what web_status printed, $2 = a query name. The answer, or nothing.
+    printf '%s\n' "$1" | awk -v key="$2" 'index($0, key "=") == 1 { value = substr($0, length(key) + 2) } END { print value }'
 }
 
 gate() {
     # $1 = the version that must be serving, or empty to accept whatever
     # serves. 0 when the readiness probe answers 200 within HEALTH_TIMEOUT
     # and the running version is the expected one.
-    local port waited=0 code version
-    port="$(env_value HOST_PORT)"
-    [[ "$port" =~ ^[0-9]+$ ]] || port=8000
+    local waited=0 answer code version
     job_note "waiting for the platform to become ready (up to ${HEALTH_TIMEOUT}s)"
     while true; do
-        code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://localhost:${port}/api/v1/ready" 2>/dev/null || true)"
+        answer="$(web_status ready version)"
+        code="$(clean "$(status_value "$answer" ready)")"
         if [ "$code" = 200 ]; then
             break
         fi
@@ -1074,7 +1139,7 @@ gate() {
         [ "$POLL_SECONDS" -gt 0 ] || waited=$HEALTH_TIMEOUT
     done
     job_note "readiness probe answered 200"
-    version="$(clean "$(running_version)")"
+    version="$(clean "$(status_value "$answer" version)")"
     JOB_RUNNING="${version:0:32}"
     if [ -z "$version" ]; then
         job_note "could not read the running version from the web container"
@@ -2105,6 +2170,97 @@ prune_snapshots_daily() {
     return 0
 }
 
+# ── The uptime monitor ────────────────────────────────────────────────────────
+
+# When the last ping reached the monitor, in epoch seconds, and what it said.
+UPTIME_PING_STATE="$STATE_DIR/uptime-ping"
+
+update_sh_running() {
+    # 0 when an update.sh holds its run lock on this deployment, as one started
+    # from a shell does. Read from the kernel's lock table rather than tested
+    # with flock: a test takes the lock, and an update.sh starting in that
+    # instant would refuse. Matched by inode alone, since the device number
+    # stat reports differs from the kernel's on btrfs, and not by the holder,
+    # since the table names the flock process that took the lock and has since
+    # exited. A stranger's lock on the same inode number on another filesystem
+    # holds the pings back for as long as it is held.
+    local lock="$DEPLOY_ROOT/backups/.update.lock" inode
+    [ -f "$lock" ] || return 1
+    inode="$(stat -c %i "$lock" 2>/dev/null || stat -f %i "$lock" 2>/dev/null || true)"
+    [[ "$inode" =~ ^[0-9]+$ ]] || return 1
+    grep -qE ":${inode} " "$PROC_LOCKS" 2>/dev/null
+}
+
+ping_uptime() {
+    # With UPTIME_PING_URL set, tells a Healthchecks-compatible monitor once
+    # every UPTIME_PING_INTERVAL seconds whether the platform answers ready:
+    # the URL itself when it does, URL/fail when three probes in a row do not.
+    # Nothing is sent while a job or an update.sh from a shell changes the
+    # stack, so planned work is a gap the monitor's grace period absorbs; a
+    # host that is down, or an agent that no longer runs, is silence the
+    # monitor reports on its own. The request carries no content.
+    [ -n "$UPTIME_PING_URL" ] || return 0
+    case "$UPTIME_PING_URL" in
+        https://*|http://*) ;;
+        *)
+            log "UPTIME_PING_URL is not an http(s) URL; no uptime ping is sent"
+            return 0
+            ;;
+    esac
+    local interval="$UPTIME_PING_INTERVAL" last=0 previous="" now result=fail code="" attempt url http rc
+    [[ "$interval" =~ ^[0-9]+$ ]] || interval=300
+    if [ -f "$UPTIME_PING_STATE" ]; then
+        read -r last previous < "$UPTIME_PING_STATE" || true
+        [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    fi
+    now="$(date +%s)"
+    # Half a tick of slack, so a timer that fires a moment early does not put
+    # the ping a whole tick late. A last ping in the future is a clock that
+    # stepped back, and waiting for it to catch up would be a false outage.
+    if [ "$now" -ge "$last" ] && [ $((now - last + 30)) -lt "$interval" ]; then
+        return 0
+    fi
+    if [ -f "$ACTIVE_LOCK" ] || update_sh_running; then
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        log "UPTIME_PING_URL is set but curl is not installed; no uptime ping is sent"
+        return 0
+    fi
+    for attempt in 1 2 3; do
+        code="$(clean "$(status_value "$(web_status ready)" ready)")"
+        if [ "$code" = 200 ]; then
+            result=ok
+            break
+        fi
+        [ "$attempt" = 3 ] || sleep "$POLL_SECONDS"
+    done
+    url="${UPTIME_PING_URL%/}"
+    [ "$result" = ok ] || url="$url/fail"
+    http="$(curl -fsS --max-time 10 --retry 2 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)" && rc=0 || rc=$?
+    if [ "$rc" != 0 ]; then
+        # The time of the last ping that arrived is kept, so the next tick
+        # tries again, and the journal hears of the first failure only.
+        if [ "$previous" != unreachable ]; then
+            [[ "$http" =~ ^[1-9][0-9]{2}$ ]] || http=none
+            log "the uptime monitor could not be reached (curl exit $rc, answer: $http); trying again on every tick"
+            printf '%s unreachable\n' "$last" > "$UPTIME_PING_STATE" || true
+        fi
+        return 0
+    fi
+    # A state that cannot be written costs an early ping, never the tick.
+    printf '%s %s\n' "$now" "$result" > "$UPTIME_PING_STATE" || true
+    # The journal hears of a change, not of every ping.
+    if [ "$result" != "$previous" ]; then
+        if [ "$result" = ok ]; then
+            log "the platform answers ready; reported to the uptime monitor"
+        else
+            log "the platform does not answer ready (last answer: ${code:-none}); reported a failure to the uptime monitor"
+        fi
+    fi
+    return 0
+}
+
 main() {
     if ! load_config; then
         log "no configuration at $CONFIG_DIR/config; nothing to do"
@@ -2129,6 +2285,7 @@ main() {
     fi
     write_heartbeat
     handle_stale_lock || exit 0
+    ping_uptime
     tick
     prune_snapshots_daily
 }

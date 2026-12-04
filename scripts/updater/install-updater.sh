@@ -87,7 +87,7 @@ if ! command -v systemctl >/dev/null 2>&1 || [ ! -d "$UNIT_DIR" ]; then
     die "This host has no systemd, which the agent's timer needs. Remote updates are not supported here; the Maintenance tab's other operations still work without the agent."
 fi
 for tool in python3 curl rsync tar; do
-    command -v "$tool" >/dev/null 2>&1 || die "$tool is required on the host (the agent handles JSON with python3, probes with curl, and update.sh overlays with rsync)."
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required on the host (the agent handles JSON with python3 and pings an uptime monitor with curl, and update.sh probes with curl and overlays with rsync)."
 done
 if command -v flock >/dev/null 2>&1; then
     :
@@ -142,6 +142,11 @@ else
         echo "DRAIN_TIMEOUT=60"
         echo "# Minutes an update waits for a confirmation when the request names no window."
         echo "VERIFY_WINDOW_MINUTES=30"
+        echo "# A Healthchecks-compatible ping URL to report to whether the platform answers"
+        echo "# ready, enabled or not; empty sends nothing. Treat it as a secret."
+        echo "UPTIME_PING_URL="
+        echo "# Seconds between two uptime pings."
+        echo "UPTIME_PING_INTERVAL=300"
     } > "$CONFIG_DIR/config"
     chmod 0600 "$CONFIG_DIR/config"
     echo "    config written (ENABLED=0)"

@@ -82,10 +82,12 @@ a DPA or controller arrangement.
 | OIDC provider (Microsoft Entra) | IdP / separate controller for its logs | Login events; inbound `sub`, email, name, tenant id | Tenant + nonce + audience checks; email-domain allowlist |
 | Tailscale (optional) | Infrastructure processor | Connection metadata only; traffic stays WireGuard-encrypted between operator nodes | Metadata-only exposure |
 | Backup monitor (`BORG_MONITOR_URL`, optional) | Processor | Default: the fact of a backup start / finish / failure, no content. With `BORG_MONITOR_SEND_LOGS`: the run's log tail — archive statistics, repository and hash-derived stored-file paths, database errors | Off unless the URL is set, and content off unless separately opted in; no `original_name` reaches this stream (backed-up files are addressed by `stored_name`) |
+| Uptime monitor (host agent's `UPTIME_PING_URL`, optional) | Processor | The host's address and the time of each ping, and whether the platform answered ready; no content | Off unless the URL is set in the agent's root-only configuration, where it is kept as a secret; the request is a bare GET; nothing is sent while an update runs |
 
 No analytics or error-reporting services are wired into the platform. The only
-outbound operational telemetry is the optional backup monitor above; it is off
-by default and carries no content until the operator opts in.
+outbound operational telemetry is the optional backup monitor and the optional
+uptime monitor above; both are off by default, and neither carries content
+unless the operator opts in to the backup monitor's log tail.
 
 ## Data-subject rights
 

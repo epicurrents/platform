@@ -1,7 +1,8 @@
 """Dry-run tests for scripts/updater/epicurrents-updater.sh, the remote-maintenance host agent.
 
 The agent is driven against a staged deployment with the fakebin harness: the
-container runtime, the readiness probe and ``chown`` are stubs that log their
+container runtime, which answers the status queries asked inside the web
+container, the uptime monitor's ``curl`` and ``chown`` are stubs that log their
 calls, and ``update.sh`` is a stand-in that speaks the ``::`` protocol the real
 one does, with its behaviour keyed by marker files so a test can make a check
 refuse, an update fail before or after its snapshot, or a rollback fail. What
@@ -13,6 +14,7 @@ never touched. Nothing here runs a container.
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -173,15 +175,30 @@ echo "::done"
 exit 0
 """
 
+# The web container's answers to the agent's status queries: the readiness
+# code from $FAKE_DIR/http-code, the version from /running-version, and no
+# answer at all while $FAKE_DIR/web-down exists.
 DOCKER_STUB = r"""
 case "$*" in
     *"--version"*) echo "Docker version 25.0.0, build abc" ;;
-    *"exec -T web python -c"*) cat "$FAKE_DIR/running-version"; echo ;;
+    *"exec -T web python -c"*)
+        while [ $# -gt 0 ] && [ "$1" != "-c" ]; do shift; done
+        shift 2
+        [ ! -e "$FAKE_DIR/web-down" ] || exit 1
+        for query in "$@"; do
+            case "$query" in
+                ready) printf 'ready=%s\n' "$(cat "$FAKE_DIR/http-code")" ;;
+                version) printf 'version=%s\n' "$(cat "$FAKE_DIR/running-version")" ;;
+            esac
+        done
+        ;;
     *"inspect active"*) cat "$FAKE_DIR/inspect-active" 2>/dev/null || echo "{}" ;;
 esac
 """
 
-CURL_STUB = 'cat "$FAKE_DIR/http-code"'
+# The uptime monitor; unreachable while $FAKE_DIR/monitor-down exists.
+CURL_STUB = '[ ! -e "$FAKE_DIR/monitor-down" ] || exit 7'
+AGENT_VERSION = re.search(r"^AGENT_VERSION=(\d+)$", AGENT.read_text(), re.MULTILINE).group(1)
 # Behind the harness stub the real tool must be named absolutely, or the stub finds itself.
 REAL_SHA256SUM = 'if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum "$@"; fi\nexec /usr/bin/shasum -a 256 "$@"'
 
@@ -362,6 +379,7 @@ def _run(staged: Staged, **env) -> subprocess.CompletedProcess:
         "EPICURRENTS_UPDATER_LOCK_FILE": str(staged.root.parent / "run.lock"),
         "EPICURRENTS_UPDATER_BOOT_ID_FILE": str(staged.boot_id),
         "EPICURRENTS_UPDATER_POLL_SECONDS": "0",
+        "EPICURRENTS_UPDATER_PROC_LOCKS": str(staged.fake_dir / "proc-locks"),
         **env,
     }
     return subprocess.run(
@@ -422,7 +440,7 @@ class TestHeartbeatAndConfig:
         result = _run(staged)
         assert result.returncode == 0, result.stderr
         beat = staged.heartbeat()
-        assert beat["protocol"] == 1 and beat["enabled"] is False and beat["version"] == "5"
+        assert beat["protocol"] == 1 and beat["enabled"] is False and beat["version"] == AGENT_VERSION
         assert beat["runtime"] == "docker" and beat["last_run"].endswith("Z")
         assert beat["capabilities"] == ["platform.update", "platform.backup", "platform.rollback"]
         assert beat["self_update"] is False and beat["snapshots"] == []
@@ -480,7 +498,7 @@ class TestAcceptance:
         assert status["running_version"] == "0.2.0"
         assert status["snapshot"] == "pre-update-20260920-100000"
         assert status["started_at"].endswith("Z") and status["finished_at"] is None
-        assert status["verify_deadline"].endswith("Z") and status["agent_version"] == "5"
+        assert status["verify_deadline"].endswith("Z") and status["agent_version"] == AGENT_VERSION
         assert status["operation"] == "platform.update" and status["migrations_applied"] is True
 
         calls = staged.update_sh_calls()
@@ -1446,11 +1464,11 @@ class TestSelfUpdate:
     def test_an_older_or_equal_agent_is_kept(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin, SELF_UPDATE=1)
         before = (staged.lib_dir / "epicurrents-updater.sh").read_text()
-        sha = _package(staged, _tarball(tmp_path, {"updater/epicurrents-updater.sh": self._agent("5")}))
+        sha = _package(staged, _tarball(tmp_path, {"updater/epicurrents-updater.sh": self._agent(AGENT_VERSION)}))
         job_id = _request(staged, sha)
         _run(staged)
         assert (staged.lib_dir / "epicurrents-updater.sh").read_text() == before
-        assert "this is 5; this one stays" in staged.log(job_id)
+        assert f"this is {AGENT_VERSION}; this one stays" in staged.log(job_id)
 
     def test_an_agent_that_does_not_parse_is_kept(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin, SELF_UPDATE=1)
@@ -1844,7 +1862,7 @@ def test_the_agent_and_installer_parse_and_carry_a_version():
     for script in (AGENT, INSTALLER):
         subprocess.run(["bash", "-n", str(script)], check=True)
     body = AGENT.read_text()
-    assert "AGENT_VERSION=5" in body
+    assert "AGENT_VERSION=6" in body
     assert 'OPERATION_UPDATE="platform.update"' in body
     assert 'OPERATION_BACKUP="platform.backup"' in body and 'OPERATION_ROLLBACK="platform.rollback"' in body
 
@@ -1893,3 +1911,208 @@ class TestSnapshotPrune:
         assert not (staged.state_dir / "snapshots-pruned").exists()
         _run(staged)
         assert len(self._prunes(staged)) == 2
+
+
+class TestUptimePing:
+    """With UPTIME_PING_URL set the agent tells a Healthchecks-compatible
+    monitor whether the platform answers ready, enabled or not; nothing is
+    sent while planned work changes the stack."""
+
+    URL = "https://hc.example.test/ping/0123"
+
+    def _stage(self, tmp_path, fakebin, **config) -> Staged:
+        values = {"UPTIME_PING_URL": self.URL, "UPTIME_PING_INTERVAL": 0, **config}
+        return _stage(tmp_path, fakebin, **values)
+
+    @staticmethod
+    def _pings(fakebin) -> list[str]:
+        return [line.split()[-1] for line in fakebin.calls() if line.startswith("curl ")]
+
+    @staticmethod
+    def _probes(fakebin) -> int:
+        # The program text spans lines in the call log; its last line ends with the query names.
+        return sum(1 for line in fakebin.calls() if line.endswith(" ready"))
+
+    def test_off_without_a_url(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert self._pings(fakebin) == []
+        assert not (staged.state_dir / "uptime-ping").exists()
+
+    def test_a_ready_platform_is_reported_up(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert self._pings(fakebin) == [self.URL]
+        assert (staged.state_dir / "uptime-ping").read_text().split()[1] == "ok"
+        assert "the platform answers ready; reported to the uptime monitor" in result.stderr
+
+    def test_a_disabled_agent_still_pings(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin, enabled=False)
+        _run(staged)
+        assert self._pings(fakebin) == [self.URL]
+
+    def test_a_platform_that_is_not_ready_is_reported_after_three_probes(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        (staged.fake_dir / "http-code").write_text("503")
+        result = _run(staged)
+        assert self._pings(fakebin) == [f"{self.URL}/fail"]
+        assert self._probes(fakebin) == 3
+        assert "does not answer ready (last answer: 503)" in result.stderr
+
+    def test_a_web_container_that_does_not_answer_is_reported(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        staged.mark("web-down")
+        result = _run(staged)
+        assert self._pings(fakebin) == [f"{self.URL}/fail"]
+        assert "(last answer: none)" in result.stderr
+
+    def test_one_slow_probe_is_not_a_failure(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        # The first probe finds no container, the second an answer.
+        fakebin.stub(
+            "docker",
+            body='if [ ! -e "$FAKE_DIR/probed" ]; then case "$*" in *"exec -T web"*) '
+            ': > "$FAKE_DIR/probed"; exit 1 ;; esac; fi\n' + DOCKER_STUB,
+        )
+        _run(staged)
+        assert self._pings(fakebin) == [self.URL]
+
+    def test_a_trailing_slash_in_the_url_is_not_doubled(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin, UPTIME_PING_URL=self.URL + "/")
+        (staged.fake_dir / "http-code").write_text("503")
+        _run(staged)
+        assert self._pings(fakebin) == [f"{self.URL}/fail"]
+
+    def test_the_interval_holds_the_next_ping_back(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin, UPTIME_PING_INTERVAL=300)
+        _run(staged)
+        _run(staged)
+        assert len(self._pings(fakebin)) == 1
+        state = staged.state_dir / "uptime-ping"
+        state.write_text(f"{int(time.time()) - 300} ok\n")
+        _run(staged)
+        assert len(self._pings(fakebin)) == 2
+
+    def test_a_clock_that_stepped_back_does_not_hold_the_ping_back(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin, UPTIME_PING_INTERVAL=300)
+        staged.state_dir.mkdir(parents=True, exist_ok=True)
+        (staged.state_dir / "uptime-ping").write_text(f"{int(time.time()) + 3600} ok\n")
+        _run(staged)
+        assert self._pings(fakebin) == [self.URL]
+
+    def test_a_change_is_logged_once(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        (staged.fake_dir / "http-code").write_text("503")
+        _run(staged)
+        result = _run(staged)
+        assert len(self._pings(fakebin)) == 2
+        assert "does not answer ready" not in result.stderr
+        (staged.fake_dir / "http-code").write_text("200")
+        result = _run(staged)
+        assert "the platform answers ready" in result.stderr
+
+    def test_an_unreachable_monitor_is_tried_again_on_the_next_tick(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin, UPTIME_PING_INTERVAL=300)
+        staged.mark("monitor-down")
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert "the uptime monitor could not be reached (curl exit 7, answer: none)" in result.stderr
+        assert (staged.state_dir / "uptime-ping").read_text() == "0 unreachable\n"
+        # Tried again on the next tick, and the journal is not told twice.
+        result = _run(staged)
+        assert len(self._pings(fakebin)) == 2
+        assert "the uptime monitor could not be reached" not in result.stderr
+        (staged.fake_dir / "monitor-down").unlink()
+        result = _run(staged)
+        assert len(self._pings(fakebin)) == 3
+        assert (staged.state_dir / "uptime-ping").read_text().split()[1] == "ok"
+        assert "the platform answers ready; reported to the uptime monitor" in result.stderr
+
+    def test_an_unreachable_monitor_keeps_the_time_of_the_last_ping(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin, UPTIME_PING_INTERVAL=300)
+        staged.state_dir.mkdir(parents=True, exist_ok=True)
+        (staged.state_dir / "uptime-ping").write_text("1000 ok\n")
+        staged.mark("monitor-down")
+        _run(staged)
+        assert (staged.state_dir / "uptime-ping").read_text() == "1000 unreachable\n"
+
+    def test_a_state_that_cannot_be_written_does_not_stop_the_tick(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        staged.state_dir.mkdir(parents=True, exist_ok=True)
+        (staged.state_dir / "uptime-ping").mkdir()
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert self._pings(fakebin) == [self.URL]
+
+    def test_a_url_that_is_not_http_is_not_used(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin, UPTIME_PING_URL="file:///etc/shadow")
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert self._pings(fakebin) == []
+        assert "UPTIME_PING_URL is not an http(s) URL" in result.stderr
+
+    def test_nothing_is_sent_while_another_run_executes_a_job(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        staged.put_lock(str(uuid.uuid4()), pid=os.getpid(), boot="boot-one")
+        _run(staged)
+        assert self._pings(fakebin) == []
+
+    def test_nothing_is_sent_while_an_update_from_a_shell_holds_its_lock(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        lock = staged.root / "backups" / ".update.lock"
+        lock.parent.mkdir()
+        lock.write_text("")
+        inode = lock.stat().st_ino
+        (staged.fake_dir / "proc-locks").write_text(f"1: FLOCK  ADVISORY  WRITE 4242 fd:00:{inode} 0 EOF\n")
+        _run(staged)
+        assert self._pings(fakebin) == []
+        (staged.fake_dir / "proc-locks").write_text(f"1: FLOCK  ADVISORY  WRITE 4242 fd:00:{inode + 1} 0 EOF\n")
+        _run(staged)
+        assert self._pings(fakebin) == [self.URL]
+
+    def test_the_verification_window_is_reported_up(self, fakebin, tmp_path):
+        staged = self._stage(tmp_path, fakebin)
+        job_id = _to_window(staged)
+        assert staged.status(job_id)["state"] == "awaiting_verification"
+        before = len(self._pings(fakebin))
+        _run(staged)
+        assert self._pings(fakebin)[before:] == [self.URL]
+
+
+class TestStatusQueries:
+    """The gate asks the web container, never a published port."""
+
+    def test_the_gate_asks_inside_the_web_container(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        (staged.root / ".env").write_text("HOST_PORT=1\n")
+        job_id = _to_window(staged)
+        assert staged.status(job_id)["state"] == "awaiting_verification"
+        assert not fakebin.has_call("curl")
+        assert "readiness probe answered 200" in staged.log(job_id)
+
+    def test_a_status_query_is_bounded_in_time(self, fakebin, tmp_path):
+        # A stand-in for coreutils timeout, which the harness PATH lacks on macOS.
+        fakebin.stub("timeout", body='[ "$1" = -k ] && shift 2\nshift\nexec "$@"')
+        staged = _stage(tmp_path, fakebin, UPTIME_PING_URL="https://hc.example.test/ping/0123", UPTIME_PING_INTERVAL=0)
+        result = _run(staged, EPICURRENTS_UPDATER_STATUS_TIMEOUT="7")
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("timeout -k 5 7 docker compose")
+        assert "the platform answers ready" in result.stderr
+
+    def test_the_status_program_answers_only_the_queries_it_knows(self, tmp_path):
+        text = AGENT.read_text()
+        program = text.split("read -r -d '' STATUS_PY <<'PY' || true\n", 1)[1].split("\nPY\n", 1)[0]
+        (tmp_path / "epicurrents").mkdir()
+        (tmp_path / "epicurrents" / "__init__.py").write_text("")
+        (tmp_path / "epicurrents" / "version.py").write_text('__version__ = "1.2.3 "\n')
+        result = subprocess.run(
+            ["python3", "-c", program, "version", "unknown"],
+            cwd=tmp_path,
+            env={"PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.splitlines() == ["version=1.2.3"]

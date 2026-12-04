@@ -152,6 +152,10 @@ The proxy's `PROXY_MAX_BODY_SIZE` and the application's `RECORDINGS_MAX_UPLOAD_S
 
 A download that 404s for one specific recording while the metadata endpoint works is the path mapping having drifted — Django, `caddy/Caddyfile` and the compose mount all have to agree on `/srv/protected/recordings`. `epicurrents/tests/test_offload.py` pins that pairing, so run it before assuming a data problem.
 
+### Know when the platform is down
+
+The web container's healthcheck probes `/api/v1/ready`, which answers 503 when the database or the cache has gone away, so `docker compose ps` shows a platform that runs but cannot serve as unhealthy. Nobody is told, though, and a host that is down reports nothing at all. A monitor that can reach the deployment can poll `/api/v1/ready` itself. One that cannot, because the deployment sits behind a firewall that admits no inbound connection, is told instead: the host agent pings a Healthchecks-compatible URL (healthchecks.io, a self-hosted Healthchecks) every five minutes with whether the platform answers ready, and the monitor reports a failure ping and the silence of a host that is gone. It takes `UPTIME_PING_URL` in the agent's root-only configuration, works with remote updates left disabled, and leaves planned updates out of the reports; see [scripts/updater/README.md → Uptime monitor](../scripts/updater/README.md#uptime-monitor). It is listed as a processor flow in [gdpr-compliance.md](gdpr-compliance.md#processor-and-cross-controller-flows).
+
 ### Tail the logs
 
 ```bash
