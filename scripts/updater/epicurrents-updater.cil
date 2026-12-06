@@ -9,9 +9,13 @@
 ; deployment account. The agent's flock on its lock files is inherited by rsync and never used; dontaudit keeps that
 ; closing out of the audit log. The dir and file permissions and the capability are exactly the denials of a full
 ; update and rollback on AlmaLinux 9 with rsync_t permissive, plus getattr; lnk_file is there for a package that
-; carries a link. install-updater.sh installs it with semodule when SELinux is enabled.
+; carries a link. A deployment unpacked in the account's home directory, where INSTALL-RHEL.md puts it, is reached
+; through that directory, which rsync_t may not enter either; the denial is silenced by the base policy, so it shows
+; only as rsync's own "Permission denied" on the deployment root. Passing through is all that is granted there.
+; install-updater.sh installs the module with semodule when SELinux is enabled.
 (allow rsync_t container_file_t (dir (add_name create getattr open read remove_name rmdir search setattr write)))
 (allow rsync_t container_file_t (file (create getattr open read rename setattr unlink write)))
 (allow rsync_t container_file_t (lnk_file (create getattr read rename setattr unlink)))
 (allow rsync_t self (capability (dac_override)))
+(allow rsync_t user_home_dir_t (dir (getattr search)))
 (dontaudit rsync_t var_lock_t (file (lock read write)))

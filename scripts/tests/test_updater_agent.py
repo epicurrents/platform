@@ -1659,14 +1659,18 @@ exec /usr/bin/install "$@"
         assert not fakebin.has_call("systemctl enable")
 
     def test_the_policy_module_grants_rsync_the_deployment_tree_only(self):
-        # The module widens one confined domain, and only towards the label the deployment carries.
+        # The module widens one confined domain, and only towards the label the deployment carries. The home
+        # directory a deployment is unpacked in is passed through and nothing more.
         rules = [
             line
             for line in (SCRIPTS_DIR / "updater" / "epicurrents-updater.cil").read_text().splitlines()
             if line.startswith("(")
         ]
         assert rules and all(rule.split()[1] == "rsync_t" for rule in rules)
-        assert {rule.split()[2] for rule in rules if rule.startswith("(allow")} == {"container_file_t", "self"}
+        allowed = [rule for rule in rules if rule.startswith("(allow")]
+        assert {rule.split()[2] for rule in allowed} == {"container_file_t", "self", "user_home_dir_t"}
+        home = [rule for rule in allowed if rule.split()[2] == "user_home_dir_t"]
+        assert home == ["(allow rsync_t user_home_dir_t (dir (getattr search)))"]
 
     def test_enable_and_allow_checkout_flags_edit_the_config(self, fakebin, tmp_path):
         result, _, etc, _, _ = self._install(fakebin, tmp_path, "--enable", "--allow-checkout")

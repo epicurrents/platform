@@ -573,6 +573,23 @@ class TestArchiveMode:
         run_script("update.sh", fakebin, cwd=tmp_path)
         assert fakebin.has_call("epicurrents-test.tar.gz")
 
+    def test_the_private_working_directory_is_gone_when_the_run_ends(self, fakebin, tmp_path):
+        # Seen on a host: every run left its copy of the package under backups/, because the directory was
+        # made in a command substitution and the exit trap never learned its name.
+        _deploy(fakebin, tmp_path)
+        self._seed_archive(fakebin, tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert list((tmp_path / "backups").glob("pre-update-*")), "the run took no snapshot, so it proves nothing"
+        assert not list((tmp_path / "backups").glob(".update-private.*"))
+
+    def test_a_refused_run_leaves_no_private_working_directory(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, installed_version="9.9.9")
+        self._seed_archive(fakebin, tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--require-newer"])
+        assert result.returncode != 0
+        assert not list((tmp_path / "backups").glob(".update-private.*"))
+
     def test_missing_archive_aborts(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         (tmp_path / "update").mkdir()  # empty: nothing matching to apply

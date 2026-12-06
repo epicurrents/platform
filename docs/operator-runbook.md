@@ -122,11 +122,12 @@ on the job page need a shell.
 
 **`rollback_failed`.** The agent could not restore the update's snapshot, or
 the platform did not answer after it did. The maintenance flag is left up, so
-the site keeps saying why it is not serving. From the deployment directory:
+the site keeps saying why it is not serving. From the deployment directory,
+as root, since the agent's snapshots directory is root's to read:
 
 ```bash
-./update.sh --rollback --snapshot <name>     # the job page names the snapshot
-rm update/maintenance.json                   # once the platform answers again
+sudo ./update.sh --rollback --snapshot <name>   # the job page names the snapshot
+rm update/maintenance.json                      # once the platform answers again
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d celery-beat
 ```
 

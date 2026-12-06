@@ -454,12 +454,14 @@ PRIVATE=""
 
 private_dir() {
     # Created on first use, root's (or the runner's) alone, removed at exit.
+    # It sets PRIVATE and prints nothing, and is never called in a command
+    # substitution: a subshell would make a directory of its own on every call
+    # and leave the exit trap none to remove, a copy of the package each run.
     if [ -z "$PRIVATE" ]; then
         mkdir -p "$BACKUP_DIR"
         PRIVATE="$(mktemp -d "$BACKUP_DIR/.update-private.XXXXXX")"
         chmod 0700 "$PRIVATE"
     fi
-    printf '%s' "$PRIVATE"
 }
 
 take_run_lock() {
@@ -471,6 +473,10 @@ take_run_lock() {
     mkdir -p "$BACKUP_DIR"
     exec 8>"$BACKUP_DIR/.update.lock"
     flock -n 8 || refuse locked "Another update.sh is running against $ROOT. Wait for it to finish."
+    # A run that was killed leaves its private directory behind, and versions
+    # 3 to 6 left one or more on every run. A day is longer than any run lasts,
+    # so nothing in use is that old.
+    find "$BACKUP_DIR" -maxdepth 1 -type d -name '.update-private.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 }
 
 # ── The maintenance flag ──────────────────────────────────────────────────────
@@ -515,7 +521,8 @@ write_maintenance_flag() {
     fi
     local now staged
     now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    staged="$(private_dir)/maintenance.json"
+    private_dir
+    staged="$PRIVATE/maintenance.json"
     printf '{"protocol": 1, "phase": "%s", "job_id": null, "since": "%s", "expected_until": null, "message": "%s"}\n' \
         "$1" "$now" "$2" > "$staged"
     chmod 0644 "$staged"
@@ -1794,7 +1801,8 @@ if [ "$ROLLBACK" = true ]; then
         # projects/ is the operator's, and so is its history. The release keys
         # stay as they are — restoring an older one would undo a rotation and
         # refuse the next package.
-        rtmp="$(private_dir)/restore"
+        private_dir
+        rtmp="$PRIVATE/restore"
         mkdir -p "$rtmp"
         if tar -xzmf "$latest/code.tar.gz" -C "$rtmp" \
             && rsync -a --delete \
@@ -1944,7 +1952,8 @@ if [ "$MODE" = archive ]; then
     { [ -f "$ARCHIVE" ] && [ ! -L "$ARCHIVE" ]; } || die "Archive not found, or not a plain file: $ARCHIVE"
     command -v rsync >/dev/null 2>&1 || die "rsync is required for archive mode (apt-get install rsync)."
     ARCHIVE_SOURCE="$ARCHIVE"
-    staged_pkg="$(private_dir)/package"
+    private_dir
+    staged_pkg="$PRIVATE/package"
     mkdir "$staged_pkg"
     cp -- "$ARCHIVE" "$staged_pkg/package.tar.gz"
     for sidecar in manifest.json manifest.sig; do
@@ -2023,7 +2032,8 @@ TREE_CHANGED=true
 emit "step=acquire"
 if [ "$MODE" = archive ]; then
     info "Applying archive: $ARCHIVE_SOURCE"
-    tmp="$(private_dir)/extract"   # removed by the exit trap
+    private_dir
+    tmp="$PRIVATE/extract"   # removed by the exit trap
     mkdir "$tmp"
     # --no-same-owner: extracted as root, a member would otherwise keep the
     # builder's uid, which the overlay below would carry into the tree.
