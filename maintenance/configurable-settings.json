@@ -1,0 +1,204 @@
+{
+  "protocol": 1,
+  "settings": {
+    "ALLOWED_HOSTS": {
+      "kind": "hostname_list",
+      "require": ["localhost", "127.0.0.1"],
+      "group": "Access",
+      "label": "Allowed host names",
+      "description": "Every host name the platform is reached by, comma-separated. A request for any other name is refused. Add a name to the list and keep localhost and 127.0.0.1 in it, since the health checks arrive over loopback."
+    },
+    "FRONTEND_URL": {
+      "kind": "url",
+      "group": "Access",
+      "label": "Public address",
+      "description": "The address users reach this deployment at, without a trailing slash. Every password-reset link is built from it, and so is the default OIDC redirect address. Production refuses to start while it is the development server address."
+    },
+    "SESSION_COOKIE_AGE": {
+      "kind": "integer",
+      "min": 300,
+      "max": 2592000,
+      "group": "Access",
+      "label": "Session lifetime",
+      "description": "Seconds a signed-in session lasts before the user has to sign in again. Production defaults to 43200, twelve hours."
+    },
+    "TWO_FACTOR_REQUIRED_FOR_STAFF": {
+      "kind": "boolean",
+      "group": "Sign-in",
+      "label": "Require a second factor of staff",
+      "description": "Require a second factor of every staff and superuser account that signs in with a password. An account that has not enrolled is taken through enrolment at its next sign-in, and is not locked out."
+    },
+    "TWO_FACTOR_REQUIRED_FOR_ALL": {
+      "kind": "boolean",
+      "group": "Sign-in",
+      "label": "Require a second factor of everyone",
+      "description": "Require a second factor of every account that signs in with a password, staff included. Accounts that sign in through an external identity provider are exempt."
+    },
+    "USER_SEARCH_REQUIRES_STAFF": {
+      "kind": "boolean",
+      "group": "Sign-in",
+      "label": "Limit account search to staff",
+      "description": "Limit the account search to staff. Off, any signed-in account may look other accounts up by name, which the sharing dialogs use and which resolves the names shown beside annotations and grants."
+    },
+    "OIDC_ENABLED": {
+      "kind": "boolean",
+      "group": "External login",
+      "label": "External login",
+      "description": "Offer sign-in through Microsoft Entra ID. It works only once the application is registered with Entra and the tenant, the client id and the client secret are set."
+    },
+    "OIDC_ENTRA_TENANT_ID": {
+      "kind": "token",
+      "group": "External login",
+      "label": "Entra tenant id",
+      "description": "The identifier of the one Entra directory whose accounts may sign in."
+    },
+    "OIDC_ENTRA_CLIENT_ID": {
+      "kind": "token",
+      "group": "External login",
+      "label": "Entra client id",
+      "description": "The application (client) id of the Entra app registration."
+    },
+    "OIDC_ENTRA_CLIENT_SECRET": {
+      "kind": "token",
+      "secret": true,
+      "group": "External login",
+      "label": "Entra client secret",
+      "description": "The client secret of the Entra app registration. It is never shown again once set."
+    },
+    "OIDC_ENTRA_ALLOWED_DOMAINS": {
+      "kind": "hostname_list",
+      "group": "External login",
+      "label": "Allowed email domains",
+      "description": "The email domains whose accounts may sign in through Entra, comma-separated. Unset, any account of the tenant may."
+    },
+    "OIDC_REDIRECT_URI": {
+      "kind": "url",
+      "group": "External login",
+      "label": "Redirect address",
+      "description": "The redirect address registered in Entra, which must match it exactly. Unset, it is the public address followed by /api/v1/user/oidc/entra/callback."
+    },
+    "OIDC_AUTO_CREATE_USERS": {
+      "kind": "boolean",
+      "group": "External login",
+      "label": "Create accounts at first sign-in",
+      "description": "Create a local account the first time a permitted external account signs in. On by default; off, an account has to exist before its owner can sign in."
+    },
+    "OIDC_LINK_BY_VERIFIED_EMAIL": {
+      "kind": "boolean",
+      "group": "External login",
+      "label": "Link accounts by verified email",
+      "description": "Link an external account to the existing local account that carries the same verified email address. On by default."
+    },
+    "EMAIL_BACKEND": {
+      "kind": "choice",
+      "choices": [
+        "django.core.mail.backends.console.EmailBackend",
+        "django.core.mail.backends.smtp.EmailBackend"
+      ],
+      "group": "Mail",
+      "label": "Mail delivery",
+      "description": "How mail is sent. The console backend writes each message to the container log and delivers nothing; the SMTP backend sends through the relay named by the EMAIL settings."
+    },
+    "EMAIL_HOST": {
+      "kind": "hostname",
+      "group": "Mail",
+      "label": "Mail relay",
+      "description": "The host name of the SMTP relay."
+    },
+    "EMAIL_PORT": {
+      "kind": "integer",
+      "min": 1,
+      "max": 65535,
+      "group": "Mail",
+      "label": "Relay port",
+      "description": "The port the relay listens on. 587 by default, the submission port."
+    },
+    "EMAIL_USE_TLS": {
+      "kind": "boolean",
+      "group": "Mail",
+      "label": "Use STARTTLS",
+      "description": "Upgrade the connection to the relay with STARTTLS, as port 587 expects. On by default; turn it off when EMAIL_USE_SSL is on, since a relay takes one or the other."
+    },
+    "EMAIL_USE_SSL": {
+      "kind": "boolean",
+      "group": "Mail",
+      "label": "Use implicit TLS",
+      "description": "Open the connection to the relay with TLS from the first byte, as port 465 expects. Off by default."
+    },
+    "EMAIL_HOST_USER": {
+      "kind": "token",
+      "group": "Mail",
+      "label": "Relay user name",
+      "description": "The user name the platform signs in to the relay with, often a mail address."
+    },
+    "EMAIL_HOST_PASSWORD": {
+      "kind": "token",
+      "secret": true,
+      "group": "Mail",
+      "label": "Relay password",
+      "description": "The password for the relay, for most providers an app password made for this purpose. It is never shown again once set."
+    },
+    "EMAIL_FROM": {
+      "kind": "email",
+      "group": "Mail",
+      "label": "Sender address",
+      "description": "The address mail is sent from. Unset, it is the relay user name."
+    },
+    "EMAIL_TIMEOUT": {
+      "kind": "integer",
+      "min": 1,
+      "max": 600,
+      "group": "Mail",
+      "label": "Relay timeout",
+      "description": "Seconds to wait on the relay before giving up on a message, 20 by default. Mail is sent from the workers, so a relay that stalls holds a worker for this long."
+    },
+    "RECORDINGS_TRASH_RETENTION_DAYS": {
+      "kind": "integer",
+      "min": 1,
+      "max": 3650,
+      "group": "Retention",
+      "label": "Recycle bin, recordings",
+      "description": "Days a deleted recording stays in the recycle bin before it is removed for good. 30 by default."
+    },
+    "ACTIVITY_ARCHIVE_AFTER_DAYS": {
+      "kind": "integer",
+      "min": 0,
+      "max": 36500,
+      "group": "Retention",
+      "label": "Activity archive",
+      "description": "Days after which a row of the request log is archived and hidden from the default views, 90 by default. Archived rows are kept, and 0 archives nothing."
+    },
+    "FEDERATION_AUDIT_RETENTION_DAYS": {
+      "kind": "integer",
+      "min": 0,
+      "max": 36500,
+      "group": "Retention",
+      "label": "Federation audit log",
+      "description": "Days a row of the federation audit log is kept before the daily pruning removes it, 2200 by default. 0 keeps the log for ever."
+    },
+    "GUNICORN_WORKERS": {
+      "kind": "integer",
+      "min": 1,
+      "max": 32,
+      "group": "Capacity",
+      "label": "Web worker processes",
+      "description": "Web worker processes, 2 by default. Workers times threads is the number of requests served at once."
+    },
+    "GUNICORN_THREADS": {
+      "kind": "integer",
+      "min": 1,
+      "max": 64,
+      "group": "Capacity",
+      "label": "Threads per web worker",
+      "description": "Threads in each web worker, 4 by default. A long upload or download holds one for as long as it lasts."
+    },
+    "CELERY_CONCURRENCY": {
+      "kind": "integer",
+      "min": 1,
+      "max": 32,
+      "group": "Capacity",
+      "label": "Background jobs at once",
+      "description": "Background jobs that run at once, 2 by default. Each can hold a whole recording in memory, so raising it raises peak memory as well as throughput."
+    }
+  }
+}

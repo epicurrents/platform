@@ -37,9 +37,37 @@ def mail_configured() -> bool:
     return getattr(settings, "EMAIL_BACKEND", _CONSOLE_BACKEND) != _CONSOLE_BACKEND
 
 
+def _configure_message(job, state: str) -> tuple[str, str] | None:
+    """The notice for a configuration change, whose rollback restores settings and no release."""
+    reason = job.reason or "requested"
+    match state:
+        case "awaiting_verification":
+            return (
+                "Changed settings need your confirmation",
+                (
+                    "The platform is running with the changed settings. Confirm them in the Maintenance tab before "
+                    "the window closes, or the previous settings are restored."
+                ),
+            )
+        case "rolling_back":
+            return "Restoring the previous settings", f"The changed settings are being taken back ({reason})."
+        case "rolled_back":
+            return "Previous settings restored", "The change was rolled back and the previous settings are in force."
+        case "rollback_failed":
+            return (
+                "Restoring the settings failed",
+                "The previous settings could not be restored. The deployment needs an operator with shell access.",
+            )
+    return None
+
+
 def _message(job, state: str) -> tuple[str, str]:
     label = job.operation
     version = f" to {job.target_version}" if job.target_version else ""
+    if job.operation == "platform.configure":
+        message = _configure_message(job, state)
+        if message is not None:
+            return message
     match state:
         case "awaiting_verification":
             return (

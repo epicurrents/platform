@@ -68,9 +68,11 @@ class MaintenanceJob(models.Model):
 
     ``job_id`` is the identifier on the wire and in the spool; the integer
     primary key stays internal. ``in_flight`` mirrors whether ``state`` is one of
-    :attr:`IN_FLIGHT_STATES`, and the partial unique constraint on it allows one
-    such row across both tiers: ``compose stop celery`` during an update would
-    kill a celery-tier job, so the tiers share the limit.
+    :attr:`IN_FLIGHT_STATES`, and the partial unique constraint allows one such
+    row per tier. The rule across the tiers is the request endpoints': a host
+    job starts only when nothing is in flight, since it stops the worker under
+    a celery-tier job, and a celery-tier job starts beside a host job only
+    while that job awaits verification (:meth:`blocking_job`).
     """
 
     class Executor(models.TextChoices):
@@ -150,14 +152,29 @@ class MaintenanceJob(models.Model):
         ordering = ["-created_at"]
         constraints = [
             models.UniqueConstraint(
-                fields=["in_flight"],
+                fields=["executor"],
                 condition=models.Q(in_flight=True),
-                name="maintenance_one_job_in_flight",
+                name="maintenance_one_job_in_flight_per_tier",
             ),
         ]
 
     def __str__(self):
         return f"{self.operation} {self.job_id} ({self.state})"
+
+    @classmethod
+    def blocking_job(cls, executor: str):
+        """The job in flight that keeps a new job on ``executor`` from starting, or ``None``.
+
+        Any job in flight blocks a host-tier job. A celery-tier job is blocked
+        by another celery-tier job and by a host-tier job that is doing
+        something; one that awaits verification has finished changing the
+        deployment, and the check a superuser makes before confirming is often
+        a celery-tier job itself, a test mail after a relay change.
+        """
+        in_flight = cls.objects.filter(in_flight=True)
+        if executor == cls.Executor.CELERY:
+            in_flight = in_flight.exclude(executor=cls.Executor.HOST, state=cls.State.AWAITING_VERIFICATION)
+        return in_flight.first()
 
     @property
     def is_terminal(self) -> bool:

@@ -577,6 +577,24 @@ class TestDistTailnet:
             assert os.access(dest / "updater" / name, os.X_OK), name
         assert "## Apply later releases from the web UI" in (dest / "README.md").read_text()
 
+    def test_a_distribution_ships_the_list_of_configurable_settings(self, tmp_path):
+        # The agent's own allowlist, inside the archive the signature covers:
+        # every setting the platform declares, bounded as it declares it, and
+        # stamped with the release, so the agent can say which list it holds.
+        from maintenance import configuration
+
+        dest = tmp_path / "dist"
+        result = _run(dest, "--dist")
+        assert result.returncode == 0, result.stderr
+        shipped = json.loads((dest / "updater" / "configurable-keys").read_text())
+        platform = configuration.load_settings([configuration.core_settings_path()])
+        expected = configuration.agent_list(platform, shipped["version"])
+        assert shipped["protocol"] == 1
+        assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", shipped["version"])
+        for key, entry in expected["keys"].items():
+            assert shipped["keys"][key] == entry, key
+        assert "updater/configurable-keys" in result.stdout
+
     def test_a_demo_carries_no_host_agent(self, tmp_path):
         dest = tmp_path / "demo"
         assert _run(dest, "--demo").returncode == 0

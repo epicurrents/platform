@@ -239,7 +239,7 @@ def reapply_erasures():
 
 @shared_task
 def prune_spool():
-    """Remove request, marker, status and log files of jobs finished more than ``SPOOL_RETENTION_DAYS`` ago."""
+    """Remove request, marker, status, log and values files of jobs finished more than ``SPOOL_RETENTION_DAYS`` ago."""
     from maintenance import spool
     from maintenance.models import MaintenanceJob
 
@@ -254,6 +254,7 @@ def prune_spool():
             spool.claimed_path(job.job_id),
             spool.status_path(job.job_id),
             spool.log_path(job.job_id),
+            spool.delta_path(job.job_id),
         ]
         candidates += [spool.marker_path(job.job_id, kind) for kind in spool.MARKERS]
         for path in candidates:

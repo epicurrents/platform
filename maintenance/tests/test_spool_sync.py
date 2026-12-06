@@ -103,6 +103,8 @@ class TestApplyStatus:
             "created": 0,
             "orphaned": 0,
             "notified": 0,
+            "interrupted": 0,
+            "deltas_removed": 0,
             "skipped": False,
             "packages": {"created": 0, "pruned": 0, "swept": 0},
         }

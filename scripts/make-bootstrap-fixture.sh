@@ -1751,6 +1751,28 @@ PREPARE
         done
         chmod +x "$DEST/updater/epicurrents-updater.sh" "$DEST/updater/install-updater.sh"
         ok "updater/ (agent version ${AGENT_VERSION:-unknown})"
+
+        # The agent's own list of the settings a configuration change may
+        # touch, from the same files the platform's registry reads: the
+        # platform's, and those of the plugins and the project this package
+        # carries. It rides inside the signed archive because the agent must
+        # not take the list from the web tier, which writes the requests.
+        info "Writing the list of configurable settings"
+        [ -n "$PYTHON" ] || die "python3 is required to write updater/configurable-keys."
+        SETTINGS_SOURCES=("$REPO_ROOT/maintenance/configurable-settings.json")
+        [ -f "${SETTINGS_SOURCES[0]}" ] || die "Expected file missing from repo: maintenance/configurable-settings.json"
+        for p in ${PLUGINS[@]+"${PLUGINS[@]}"}; do
+            [ ! -f "$REPO_ROOT/plugins/$p/configurable-settings.json" ] \
+                || SETTINGS_SOURCES+=("$REPO_ROOT/plugins/$p/configurable-settings.json")
+        done
+        for p in ${PROJECTS[@]+"${PROJECTS[@]}"}; do
+            [ ! -f "$REPO_ROOT/projects/$p/configurable-settings.json" ] \
+                || SETTINGS_SOURCES+=("$REPO_ROOT/projects/$p/configurable-settings.json")
+        done
+        SETTINGS_COUNT="$("$PYTHON" "$SCRIPT_DIR/lib/release_sign.py" configurable-keys \
+            --out "$DEST/updater/configurable-keys" "${SETTINGS_SOURCES[@]}")" \
+            || die "A configurable-settings.json file is invalid; see the messages above."
+        ok "updater/configurable-keys ($SETTINGS_COUNT settings from ${#SETTINGS_SOURCES[@]} file(s))"
     fi
 
     info "Writing README.md"

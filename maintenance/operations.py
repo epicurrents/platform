@@ -13,8 +13,10 @@ Projects and plugins register their own operations from ``AppConfig.ready()``.
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Annotated
 
 from ninja import Field, Schema
+from pydantic import StringConstraints
 
 CELERY = "celery"
 HOST = "host"
@@ -293,6 +295,30 @@ class PlatformRollbackArgs(Schema):
     )
 
 
+class PlatformConfigureArgs(Schema):
+    """Arguments of ``platform.configure``: which settings change, never what they change to.
+
+    The values travel in a file beside the request in the spool, named here by
+    its digest, so a job row and everything derived from it carries setting
+    names and a hash. The configuration endpoint builds these arguments; the
+    job request endpoint refuses the operation, since it has no values to write.
+    """
+
+    keys: list[Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]{0,63}$")]] = Field(
+        ..., min_length=1, max_length=64, title="Settings", description="The settings the change sets or clears."
+    )
+    delta_sha256: str = Field(
+        ..., pattern=r"^[0-9a-f]{64}$", title="Values digest", description="sha256 of the file that carries the values."
+    )
+    verify_window_minutes: int | None = Field(
+        None,
+        ge=5,
+        le=1440,
+        title="Verification window (in minutes)",
+        description="Minutes to wait for a superuser's confirmation before rolling back. Default: the deployment setting.",
+    )
+
+
 def register_core_operations() -> None:
     """Register the platform's own operations; called from ``MaintenanceConfig.ready``."""
     register_operation(
@@ -458,5 +484,18 @@ def register_core_operations() -> None:
                 "suspended while it runs. Needs the host agent."
             ),
             args_schema=PlatformRollbackArgs,
+        )
+    )
+    register_operation(
+        Operation(
+            key="platform.configure",
+            executor=HOST,
+            label="Change settings",
+            description=(
+                "Change settings of the deployment and restart the application with them, with a verification "
+                "window and automatic rollback. The database is not touched. Requested from the Configuration "
+                "section. Needs the host agent."
+            ),
+            args_schema=PlatformConfigureArgs,
         )
     )

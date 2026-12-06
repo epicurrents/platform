@@ -35,6 +35,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 VERSION_MODULE = REPO_ROOT / "epicurrents" / "version.py"
+CONFIGURATION_MODULE = REPO_ROOT / "maintenance" / "configuration.py"
 
 #: The manifest format this helper writes and ``update.sh`` understands.
 MANIFEST_VERSION = 1
@@ -52,6 +53,25 @@ def _version_module() -> dict:
     imports nothing but ``re``.
     """
     return runpy.run_path(str(VERSION_MODULE))
+
+
+def _configuration_module():
+    """Load ``maintenance/configuration.py`` by path, without Django.
+
+    The module that reads the settings files for the platform is the one that
+    reads them here, so the list a package ships and the registry of the
+    release it carries cannot disagree on what a file means. It imports nothing
+    outside the standard library, for this caller.
+    """
+    import importlib.util
+
+    name = "_epicurrents_maintenance_configuration"
+    spec = importlib.util.spec_from_file_location(name, CONFIGURATION_MODULE)
+    module = importlib.util.module_from_spec(spec)
+    # Registered before execution: dataclasses resolve a class's module by name.
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _crypto():
@@ -263,7 +283,8 @@ def cmd_pin_check(args: argparse.Namespace) -> None:
 #: Keys an update never writes into ``.env``, whatever a package declares: credentials the deployment generated or
 #: initialised another container with, the keys that shape the stack before any container exists, and the gates of
 #: remote maintenance itself. ``update.sh`` carries the same pattern as ``ENV_NEVER_ADD``, and the host agent as
-#: ``CONFIG_NEVER_SET``, the keys a configuration change never writes either; tests keep the three equal.
+#: ``CONFIG_NEVER_SET``, the keys a configuration change never writes either, and the settings registry as
+#: ``NEVER_SET``; tests keep the four equal.
 ENV_NEVER_ADD = (
     r"^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE"
     r"|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*"
@@ -325,6 +346,30 @@ def cmd_env_additions(args: argparse.Namespace) -> None:
     if args.out:
         header = "# Settings this release introduces; update.sh appends the ones .env lacks. since|KEY|value|comment\n"
         Path(args.out).write_text(header + "".join(f"{entry}\n" for entry in entries), encoding="utf-8")
+
+
+def cmd_configurable_keys(args: argparse.Namespace) -> None:
+    """Merge ``configurable-settings.json`` files into the host agent's list of configurable settings.
+
+    The sources are the platform's file and those of the project and plugins
+    the package carries. The output is ``updater/configurable-keys``: each
+    setting's kind and what bounds it, stamped with the version being packaged.
+    A file that cannot be read, a malformed entry, a setting declared twice and
+    a setting no configuration change may write are refused, with every fault
+    named.
+    """
+    configuration = _configuration_module()
+    try:
+        settings = configuration.load_settings(args.sources)
+        document = configuration.agent_list(settings, _version_module()["__version__"])
+    except configuration.InvalidSettings as exc:
+        sys.exit(str(exc))
+    text = json.dumps(document, sort_keys=True, indent=2) + "\n"
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(len(document["keys"]))
+    else:
+        sys.stdout.write(text)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -391,6 +436,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("sources", nargs="+")
     p.add_argument("--out")
     p.set_defaults(func=cmd_env_additions)
+
+    p = sub.add_parser("configurable-keys", help="merge configurable-settings.json files into the agent's list")
+    p.add_argument("sources", nargs="+")
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_configurable_keys)
 
     args = parser.parse_args(argv)
     args.func(args)

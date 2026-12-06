@@ -106,12 +106,12 @@ class TestCreateCeleryJob:
         assert response.status_code == 409
         assert MaintenanceJob.objects.count() == 1
 
-    def test_the_constraint_backs_the_check(self, enabled, superuser):
+    def test_the_constraint_backs_the_check_within_a_tier(self, enabled, superuser):
         _host_job(superuser, state=MaintenanceJob.State.RUNNING)
         from django.db import IntegrityError
 
         with pytest.raises(IntegrityError):
-            MaintenanceJob.objects.create(operation="x.y", executor="celery", in_flight=True)
+            MaintenanceJob.objects.create(operation="x.y", executor="host", in_flight=True)
 
 
 @pytest.mark.django_db

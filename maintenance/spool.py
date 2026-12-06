@@ -5,11 +5,13 @@ Layout under ``MAINTENANCE_SPOOL_PATH`` (``./update`` in the deployment root,
 ``protocol: 1`` and every write a temporary file renamed into place::
 
     agent.json                 agent heartbeat: version, enabled, runtime, last_run
+    configuration.json         the agent's report of what .env holds for each configurable setting
     maintenance.json           the lock flag (maintenance.lock)
     erasures.jsonl             account erasures, appended by erase_user (maintenance.erasures)
     packages/<sha256>/         an uploaded package with its manifest and signature
     jobs/<id>.json             a request written by Django
     jobs/<id>.claimed.json     the same request, renamed by the agent when it takes it
+    jobs/<id>.configuration.json  the values of a configuration change, until the job ends
     jobs/<id>.verify           a marker: the superuser confirmed the update
     jobs/<id>.rollback         a marker: the superuser asked for a rollback
     jobs/<id>.status.json      the agent's published view of the job
@@ -47,6 +49,9 @@ PROTOCOL = 1
 MARKER_VERIFY = "verify"
 MARKER_ROLLBACK = "rollback"
 MARKERS = (MARKER_VERIFY, MARKER_ROLLBACK)
+DELTA_SUFFIX = ".configuration.json"
+# The states a rollback passes through and ends in.
+_ROLLBACK_STATES = frozenset({"rolling_back", "rolled_back", "rollback_failed"})
 
 SYNC_LOCK_KEY = "maintenance:spool-sync"
 SYNC_LOCK_SECONDS = 5
@@ -118,6 +123,11 @@ def marker_path(job_id, kind: str) -> Path:
     if kind not in MARKERS:
         raise ValueError(f"Unknown marker kind {kind!r}")
     return jobs_dir() / f"{job_id}.{kind}"
+
+
+def delta_path(job_id) -> Path:
+    """The file carrying the values of a configuration change, beside its request."""
+    return jobs_dir() / f"{job_id}{DELTA_SUFFIX}"
 
 
 def log_path(job_id) -> Path:
@@ -196,6 +206,41 @@ def write_request(job) -> Path:
         },
     )
     return path
+
+
+def write_delta(job_id, document: bytes) -> Path:
+    """Write the values of a configuration change for the agent to copy out, readable by the owner alone.
+
+    The one file in the spool that holds a value: the agent removes it when the
+    job ends, and :func:`remove_delta` and the sync remove it when the agent
+    never will.
+    """
+    path = delta_path(job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(document)
+        os.replace(tmp, path)
+    except OSError:
+        # A write that stops half-way must not leave part of a value behind.
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def remove_delta(job_id) -> bool:
+    """Remove the values of a configuration change; ``False`` when there were none, or they could not be removed."""
+    try:
+        delta_path(job_id).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        logger.warning("Configuration file of job %s could not be removed: %s", job_id, exc.strerror or exc)
+        return False
+    return True
 
 
 def remove_request(job) -> bool:
@@ -279,6 +324,7 @@ def agent_summary(now: datetime | None = None) -> dict:
             "self_update": None,
             "key_id": None,
             "next_key_id": None,
+            "configurable_keys": None,
             "snapshots": [],
         }
     now = now or timezone.now()
@@ -304,8 +350,39 @@ def agent_summary(now: datetime | None = None) -> dict:
         "self_update": data["self_update"] if isinstance(data.get("self_update"), bool) else None,
         "key_id": _optional_str(data.get("key_id")),
         "next_key_id": _optional_str(data.get("next_key_id")),
+        "configurable_keys": _optional_str(data.get("configurable_keys")),
         "snapshots": _snapshot_rows(data.get("snapshots")),
     }
+
+
+def configuration_report() -> dict:
+    """The agent's report of what ``.env`` holds for each setting on its list, kept to the expected shape.
+
+    ``present`` is whether there is a report at all; an agent without a list of
+    configurable settings publishes none. A row carries ``value`` only for a
+    setting the agent's list does not mark secret, and anything but an explicit
+    ``false`` counts as secret here as it does there.
+    """
+    data = read_json(spool_path() / "configuration.json")
+    report = {"present": data is not None, "list_version": None, "readable": None, "updated_at": None, "keys": {}}
+    if data is None:
+        return report
+    report["list_version"] = _optional_str(data.get("list_version"))
+    report["readable"] = data["readable"] if isinstance(data.get("readable"), bool) else None
+    report["updated_at"] = data["updated_at"] if isinstance(data.get("updated_at"), str) else None
+    rows = data.get("keys")
+    for name, row in rows.items() if isinstance(rows, dict) else ():
+        if not isinstance(name, str) or not isinstance(row, dict):
+            continue
+        secret = row.get("secret") is not False
+        value = row.get("value")
+        report["keys"][name] = {
+            "secret": secret,
+            "set": row.get("set") is True,
+            "duplicated": row.get("duplicated") is True,
+            "value": value if isinstance(value, str) and not secret else None,
+        }
+    return report
 
 
 def read_log_tail(job_id, limit: int = LOG_TAIL_BYTES) -> tuple[str, bool, int]:
@@ -373,6 +450,73 @@ def _scan_jobs() -> tuple[dict, dict]:
             if data is not None:
                 requests.setdefault(job_id, data)
     return requests, statuses
+
+
+def _delta_ids() -> list:
+    """The job ids that have a configuration file in the spool."""
+    directory = jobs_dir()
+    if not directory.is_dir():
+        return []
+    return [job_id for job_id in (_job_id_of(path, DELTA_SUFFIX) for path in directory.iterdir()) if job_id is not None]
+
+
+def _sweep_deltas(deltas, rows: dict, requests: dict) -> int:
+    """Remove the configuration files the agent will not: those of settled jobs, and those nothing refers to.
+
+    The agent removes the file when its job ends. It never sees a request that
+    was cancelled or could not be written, and a file whose row and request are
+    both gone belongs to nothing; a young one of those is a request still being
+    written.
+    """
+    removed = 0
+    cutoff = (timezone.now() - ORPHAN_GRACE).timestamp()
+    for job_id in deltas:
+        row = rows.get(job_id)
+        if row is not None:
+            stale = not row.in_flight
+        elif job_id in requests:
+            stale = False
+        else:
+            try:
+                stale = delta_path(job_id).stat().st_mtime < cutoff
+            except OSError:
+                stale = False
+        if stale and remove_delta(job_id):
+            removed += 1
+    return removed
+
+
+def _interrupt_celery_jobs(before) -> int:
+    """Fail as ``interrupted`` the celery-tier jobs in flight that were requested before ``before``.
+
+    A rollback restarts the worker under them. Called when the sync learns a
+    host-tier job went into its rollback, with the time the agent reported; a
+    job requested after that started in the worker the rollback left behind.
+    """
+    from maintenance.models import MaintenanceJob
+    from maintenance.notify import dispatch_notice, needs_notice
+
+    interrupted = 0
+    jobs = MaintenanceJob.objects.filter(executor=MaintenanceJob.Executor.CELERY, in_flight=True)
+    if before is not None:
+        jobs = jobs.filter(created_at__lt=before)
+    for job in jobs:
+        failed = MaintenanceJob.State.FAILED
+        announce = needs_notice(job, failed)
+        with transaction.atomic():
+            if not job.mark_finished(
+                state=failed,
+                reason="interrupted",
+                expect=[job.state],
+                output=job.output + "\nA rollback restarted the worker while the job was in flight.\n",
+                last_notified_state=failed if announce else job.last_notified_state,
+            ):
+                continue
+            if announce:
+                dispatch_notice(job, failed)
+        _log_state(job)
+        interrupted += 1
+    return interrupted
 
 
 def _status_allowed(current: str, new: str) -> bool:
@@ -550,7 +694,10 @@ def sync(*, force: bool = False) -> dict:
 
     Applies each newer ``status.json`` to its row, re-creates rows whose request
     file (claimed or not) exists without one, and fails an in-flight host-tier
-    row that has neither file as ``orphaned``. Runs under a short cache lock so
+    row that has neither file as ``orphaned``. Removes the configuration file of
+    a job that has settled or that nothing refers to, and fails as
+    ``interrupted`` the celery-tier jobs a rollback restarted the worker under.
+    Runs under a short cache lock so
     the callers — every maintenance read, the top of every write, the beat task
     — do not stampede; ``force`` skips the lock. Opens an audited scope only
     when there is something to write, so the minute tick does not inflate the
@@ -567,7 +714,7 @@ def sync(*, force: bool = False) -> dict:
     from maintenance.models import MaintenanceJob
     from maintenance.notify import needs_notice
 
-    counts = {"applied": 0, "created": 0, "orphaned": 0, "notified": 0, "skipped": False}
+    counts = {"applied": 0, "created": 0, "orphaned": 0, "notified": 0, "interrupted": 0, "skipped": False}
     if not force and not cache.add(SYNC_LOCK_KEY, 1, timeout=SYNC_LOCK_SECONDS):
         counts["skipped"] = True
         return counts
@@ -581,7 +728,8 @@ def sync(*, force: bool = False) -> dict:
     requests, statuses = _scan_jobs()
     # The in-flight rows (orphan candidates) and the rows the spool names; not
     # every host-tier row ever, which the audit record keeps indefinitely.
-    named = list(requests.keys() | statuses.keys())
+    deltas = _delta_ids()
+    named = list(requests.keys() | statuses.keys() | set(deltas))
     rows = {
         job.job_id: job
         for job in MaintenanceJob.objects.filter(executor=MaintenanceJob.Executor.HOST).filter(
@@ -607,6 +755,7 @@ def sync(*, force: bool = False) -> dict:
         for job_id, job in rows.items()
         if job.in_flight and job_id not in requests and job_id not in statuses and job.created_at < cutoff
     ]
+    counts["deltas_removed"] = _sweep_deltas(deltas, rows, requests)
     if not (to_apply or to_create or to_orphan):
         return counts
 
@@ -628,6 +777,8 @@ def sync(*, force: bool = False) -> dict:
                 packaging.mark_applied(job.package)
             if previous != job.state and restored_database(job):
                 reapply = True
+            if job.state in _ROLLBACK_STATES and previous not in _ROLLBACK_STATES:
+                counts["interrupted"] += _interrupt_celery_jobs(job.finished_at or job.spool_updated_at)
             counts["applied"] += 1
         for job in to_orphan:
             job.state = MaintenanceJob.State.FAILED

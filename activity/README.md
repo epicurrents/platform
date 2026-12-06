@@ -553,9 +553,10 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 
 | Verb | Emitted by |
 |---|---|
+| `maintenance.configuration.read` | `get_configuration` |
 | `maintenance.job.abandon` | `abandon_job` |
 | `maintenance.job.cancel` | `cancel_job` |
-| `maintenance.job.create` | `create_job` |
+| `maintenance.job.create` | `create_job`, `request_configuration` |
 | `maintenance.job.list` | `list_jobs` |
 | `maintenance.job.log` | `get_job_log` |
 | `maintenance.job.read` | `get_job` |

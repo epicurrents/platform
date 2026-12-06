@@ -23,15 +23,18 @@ POST /jobs                   request an operation                               
 GET  /jobs/{job_id}          one job                                                  (staff)
 GET  /jobs/{job_id}/log      the host agent's log tail, or the command output          (superuser)
 POST /jobs/{job_id}/cancel   withdraw a request the executor has not picked up        (superuser)
-POST /jobs/{job_id}/verify   confirm an update                                        (superuser, password)
+POST /jobs/{job_id}/verify   confirm an update or a configuration change               (superuser, password)
 POST /jobs/{job_id}/rollback ask for a rollback                                       (superuser, step-up)
 POST /jobs/{job_id}/abandon  fail a job whose executor is gone                         (superuser, step-up)
 GET  /packages               uploaded update packages                                 (staff)
 POST /packages               upload a package: tarball, manifest, signature           (superuser)
 DELETE /packages/{sha256}    remove an uploaded package                               (superuser)
+GET  /configuration          the configurable settings and what each holds            (staff)
+POST /configuration          request a change of settings                              (superuser, step-up)
 """
 
 import logging
+import os
 import re
 import uuid
 from datetime import UTC, datetime
@@ -47,7 +50,7 @@ from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.security_log import get_client_ip, log_security_event
 from epicurrents.version import VERSION_INFO, __version__
-from maintenance import erasures, packaging, spool
+from maintenance import configuration, erasures, packaging, spool
 from maintenance.lock import PHASE_VERIFYING, current_lock, read_lock
 from maintenance.models import MaintenanceJob, MaintenancePackage
 from maintenance.operations import HOST, get_operation, registered_operations
@@ -64,10 +67,15 @@ api = NinjaAPI(
 logger = logging.getLogger(__name__)
 
 JOB_LIST_LIMIT = 50
-# The one operation with a verification window, and so the one the verify and
-# rollback endpoints act on.
 UPDATE_OPERATION = "platform.update"
 RESTORE_OPERATION = "platform.rollback"
+CONFIGURE_OPERATION = "platform.configure"
+# The operations that hold a verification window, and so the ones the verify
+# and rollback endpoints act on.
+WINDOW_OPERATIONS = (UPDATE_OPERATION, CONFIGURE_OPERATION)
+# Most settings one configuration change may name.
+CONFIGURATION_CHANGE_LIMIT = 64
+_SETTING_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 # The date and time update.sh stamps on a snapshot name, in UTC.
 _SNAPSHOT_STAMP_RE = re.compile(r"-([0-9]{8})-([0-9]{6})$")
 
@@ -99,6 +107,7 @@ class AgentOut(Schema):
     self_update: bool | None
     key_id: str | None
     next_key_id: str | None
+    configurable_keys: str | None
     snapshots: list[SnapshotOut]
 
 
@@ -244,6 +253,59 @@ class PackageOut(Schema):
     uploaded_at: str
     state: str
     applicable: bool
+
+
+class SettingOut(Schema):
+    """One configurable setting: its declaration, what ``.env`` holds and what the running process was created with.
+
+    ``file_*`` come from the host agent's report and are null without one.
+    Neither value of a secret setting is ever served; ``differs`` compares set
+    and unset for one. ``on_agent`` is whether the agent's own list carries the
+    setting, null while there is no report to tell.
+    """
+
+    key: str
+    group: str
+    label: str
+    description: str
+    kind: str
+    secret: bool
+    minimum: int | None
+    maximum: int | None
+    choices: list[str]
+    require: list[str]
+    on_agent: bool | None
+    file_set: bool | None
+    file_value: str | None
+    duplicated: bool
+    running_set: bool
+    running_value: str | None
+    differs: bool | None
+
+
+class ConfigurationOut(Schema):
+    """The Configuration section: whether a change can be requested, and every registered setting."""
+
+    available: bool
+    unavailable_reason: str | None
+    list_version: str | None
+    file_readable: bool | None
+    reported_at: str | None
+    settings: list[SettingOut]
+
+
+class ConfigurationIn(Schema):
+    """A change of settings: values to set, settings to clear, and the step-up confirmation.
+
+    Every field is optional at the schema level for the reason ``JobCreateIn``
+    gives; the view refuses a change that names nothing.
+    """
+
+    set: dict[str, str] = {}
+    clear: list[str] = []
+    verify_window_minutes: int | None = None
+    password: str | None = None
+    totp_code: str | None = None
 
 
 class RejectionOut(Schema):
@@ -415,6 +477,11 @@ def _operation_labels(key: str) -> tuple[str, dict[str, str]]:
 
 def _serialize_job(job, *, for_superuser: bool) -> dict:
     operation_label, arg_labels = _operation_labels(job.operation)
+    args = dict(job.args or {})
+    if not for_superuser:
+        # A digest of a short document can be searched for the document: a
+        # change of one port or one weak password is few enough guesses.
+        args.pop("delta_sha256", None)
     return {
         "job_id": str(job.job_id),
         "operation": job.operation,
@@ -426,7 +493,7 @@ def _serialize_job(job, *, for_superuser: bool) -> dict:
         "in_flight": job.in_flight,
         "requested_by": job.requested_by.username if job.requested_by is not None else None,
         "package_sha256": job.package.sha256 if job.package is not None else None,
-        "args": job.args or {},
+        "args": args,
         "arg_labels": arg_labels,
         "created_at": job.created_at.isoformat(),
         "started_at": _iso(job.started_at),
@@ -546,7 +613,12 @@ def get_status(request):
     user = _require_staff(request)
     _sync_for_read()
     lock = current_lock()
-    in_flight = MaintenanceJob.objects.filter(in_flight=True).only("job_id").first()
+    # One per tier at most; the host-tier job is the one the tab's banner is about.
+    in_flight = max(
+        MaintenanceJob.objects.filter(in_flight=True).only("job_id", "executor"),
+        key=lambda job: job.executor == MaintenanceJob.Executor.HOST,
+        default=None,
+    )
     keys = packaging.load_release_keys()
     log_activity(verb="maintenance.status.read")
     return {
@@ -655,19 +727,24 @@ def _log_state(job) -> None:
     )
 
 
-def _engage(job, operation) -> None:
+def _engage(job, operation, *, delta: bytes | None = None) -> None:
     """Hand a committed job to its executor; a hand-off that fails marks the job failed and answers 503.
 
     Runs after the commit rather than in ``on_commit``, so a failure reaches the
     caller instead of a 500 with the row committed in flight: the request file
     for the host tier (``spool_write_failed``), the Celery dispatch for the
-    celery tier (``dispatch_failed``).
+    celery tier (``dispatch_failed``). ``delta`` is the values file of a
+    configuration change, written before the request that names its digest so
+    the agent never claims a request whose values are not there yet.
     """
     if operation.executor == HOST:
         try:
+            if delta is not None:
+                spool.write_delta(job.job_id, delta)
             spool.write_request(job)
         except OSError as exc:
             logger.warning("Request file of job %s could not be written: %s", job.job_id, exc.strerror or exc)
+            spool.remove_delta(job.job_id)
             reason, detail = "spool_write_failed", "The request could not be written into the maintenance spool."
         else:
             return
@@ -695,9 +772,12 @@ def create_job(request, payload: JobCreateIn):
 
     The registry decides what the key means; the request supplies only its
     typed arguments and, when the operation asks for it, a step-up
-    confirmation. One job may be in flight at a time, across both tiers, so a
-    request while another runs answers 409, and so does any request while the
-    maintenance flag is up. A ``platform.rollback`` that restores the database
+    confirmation. A host-tier request answers 409 while any job is in flight;
+    a celery-tier request while another celery-tier job is, or while a
+    host-tier job is doing anything but awaiting verification. Any request
+    answers 409 while the maintenance flag is up. ``platform.configure`` is
+    requested through ``POST /configuration``, which carries the values, and
+    answers 400 here. A ``platform.rollback`` that restores the database
     answers 409 with ``reason: erasures_since_snapshot`` while accounts were
     erased after its snapshot, until the body carries ``acknowledge_erasures``.
     Step-up comes last, after every check that could refuse, so a refused
@@ -716,6 +796,8 @@ def create_job(request, payload: JobCreateIn):
     if operation is None:
         raise HttpError(400, "Unknown operation.")
     _require_host_tier(operation)
+    if operation.key == CONFIGURE_OPERATION:
+        raise HttpError(400, "A configuration change is requested through the configuration endpoint.")
     try:
         args = operation.args_schema(**(payload.args or {}))
     except ValidationError as exc:
@@ -750,15 +832,51 @@ def create_job(request, payload: JobCreateIn):
         # leaves it out means the deployment's default, not the agent's.
         if "verify_window_minutes" in type(args).model_fields and request_args.get("verify_window_minutes") is None:
             request_args["verify_window_minutes"] = int(getattr(settings, "REMOTE_UPDATE_VERIFY_WINDOW_MINUTES", 30))
-    if MaintenanceJob.objects.filter(in_flight=True).exists():
-        raise HttpError(409, "Another maintenance job is in flight.")
-    if operation.executor == HOST and not spool.is_writable():
-        raise HttpError(409, "The maintenance spool is not writable by the platform; an operator needs to fix it.")
+    _refuse_while_blocked(operation)
     if conflict is not None:
         return 409, conflict
     if operation.requires_step_up:
         confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
 
+    def _hold_package():
+        # Held until the commit, so a removal of the same package waits and
+        # then sees this job in flight, or wins first and this request sees
+        # the package gone.
+        if package is not None:
+            locked = MaintenancePackage.objects.select_for_update().filter(pk=package.pk).first()
+            if locked is None or locked.state not in _NAMEABLE_STATES:
+                raise HttpError(409, "The package was removed while the request was being made.")
+
+    job = _commit_job(
+        request,
+        user,
+        operation,
+        request_args=request_args,
+        package=package,
+        target_version=target_version,
+        before_save=_hold_package,
+    )
+    return 202, _serialize_job(job, for_superuser=True)
+
+
+def _refuse_while_blocked(operation) -> None:
+    """409 while a job in flight keeps one of ``operation``'s tier from starting, or the spool cannot take a request."""
+    if MaintenanceJob.blocking_job(operation.executor) is not None:
+        raise HttpError(409, "Another maintenance job is in flight.")
+    if operation.executor == HOST and not spool.is_writable():
+        raise HttpError(409, "The maintenance spool is not writable by the platform; an operator needs to fix it.")
+
+
+def _commit_job(
+    request, user, operation, *, request_args: dict, package=None, target_version="", delta=None, before_save=None
+):
+    """Commit the job row, record the request and engage the executor; returns the row as the executor left it.
+
+    The one place a job comes into being, for both request endpoints. The
+    caller has made every check that can refuse, the step-up last;
+    ``before_save`` runs inside the transaction for a check that has to hold
+    until the commit.
+    """
     job = MaintenanceJob(
         operation=operation.key,
         executor=operation.executor,
@@ -769,13 +887,8 @@ def create_job(request, payload: JobCreateIn):
     )
     try:
         with transaction.atomic():
-            if package is not None:
-                # Held until the commit, so a removal of the same package
-                # waits and then sees this job in flight, or wins first and
-                # this request sees the package gone.
-                locked = MaintenancePackage.objects.select_for_update().filter(pk=package.pk).first()
-                if locked is None or locked.state not in _NAMEABLE_STATES:
-                    raise HttpError(409, "The package was removed while the request was being made.")
+            if before_save is not None:
+                before_save()
             job.save()
             # The row carries the operation, executor and target version; only
             # the cross-model reference is worth repeating.
@@ -794,9 +907,9 @@ def create_job(request, payload: JobCreateIn):
         operation=job.operation,
         executor=job.executor,
     )
-    _engage(job, operation)
+    _engage(job, operation, delta=delta)
     job.refresh_from_db()
-    return 202, _serialize_job(job, for_superuser=True)
+    return job
 
 
 @api.post("/jobs/{job_id}/cancel", response=JobOut)
@@ -817,6 +930,8 @@ def cancel_job(request, job_id: str):
         raise HttpError(409, f"A job in state {job.state!r} cannot be cancelled.")
     if job.executor == MaintenanceJob.Executor.HOST and not spool.remove_request(job):
         raise HttpError(409, "The host agent has already picked this request up.")
+    # The agent never saw the request, so it will not remove the values either.
+    spool.remove_delta(job.job_id)
     if not job.mark_finished(state=MaintenanceJob.State.CANCELLED, actor=user, expect=["requested"]):
         raise HttpError(409, "The job changed state while cancelling.")
     log_activity(verb="maintenance.job.cancel", target=job)
@@ -830,7 +945,7 @@ def _withdraw_stamp(job, user, field: str) -> None:
 
 @api.post("/jobs/{job_id}/verify", response=JobOut)
 def verify_job(request, job_id: str, payload: ConfirmIn):
-    """Confirm an update: the agent marks it succeeded and lifts the lock.
+    """Confirm an update or a configuration change: the agent marks it succeeded, and lifts the lock of an update.
 
     Once per job, before the window closes, and not after a rollback was asked
     for: the stamp is set only while both it and the rollback stamp are null.
@@ -839,16 +954,17 @@ def verify_job(request, job_id: str, payload: ConfirmIn):
     user = _require_superuser(request)
     spool.sync()
     job = _get_job(job_id)
-    if job.operation != UPDATE_OPERATION:
-        raise HttpError(409, "Only an update has a verification window.")
+    if job.operation not in WINDOW_OPERATIONS:
+        raise HttpError(409, "Only an update or a configuration change has a verification window.")
+    noun = _window_noun(job)
     if job.state != MaintenanceJob.State.AWAITING_VERIFICATION:
         raise HttpError(409, f"A job in state {job.state!r} is not awaiting verification.")
     if job.verify_deadline is not None and timezone.now() >= job.verify_deadline:
-        raise HttpError(409, "The verification window has closed; the update is being rolled back.")
+        raise HttpError(409, f"The verification window has closed; the {noun} is being rolled back.")
     if job.verify_requested_at is not None:
-        raise HttpError(409, "This update has already been confirmed.")
+        raise HttpError(409, f"This {noun} has already been confirmed.")
     if job.rollback_requested_at is not None:
-        raise HttpError(409, "A rollback of this update has already been asked for.")
+        raise HttpError(409, f"A rollback of this {noun} has already been asked for.")
     confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code, second_factor=False)
     now = timezone.now()
     if not job.transition(
@@ -867,20 +983,31 @@ def verify_job(request, job_id: str, payload: ConfirmIn):
     return _serialize_job(job, for_superuser=True)
 
 
+def _window_noun(job) -> str:
+    """What a job with a verification window is called in a message."""
+    return "update" if job.operation == UPDATE_OPERATION else "change"
+
+
 def _rollback_restores_database(job) -> bool:
-    """Whether rolling ``job`` back restores the database: unless it applied no migration, which lets the agent keep it."""
-    return job.migrations_applied is not False
+    """Whether rolling ``job`` back restores the database.
+
+    An update's does unless it applied no migration, which lets the agent keep
+    it. A configuration change's never does: its rollback restores ``.env``.
+    """
+    return job.operation == UPDATE_OPERATION and job.migrations_applied is not False
 
 
 @api.post("/jobs/{job_id}/rollback", response={200: JobOut, 409: ConflictOut})
 def rollback_job(request, job_id: str, payload: ConfirmIn):
-    """Ask the agent to roll an update back.
+    """Ask the agent to roll an update or a configuration change back.
 
-    Allowed while the job awaits verification, and after it succeeded for as
-    long as its pre-update snapshot exists, nothing is in flight and no later
-    update or restore has succeeded: rolling back an older update would put its
-    snapshot over everything since. The agent makes the same checks. Once per
-    job, and not after the update was confirmed while it awaited verification.
+    Allowed while the job awaits verification, and for an update after it
+    succeeded for as long as its pre-update snapshot exists, nothing is in
+    flight and no later update, restore or configuration change has succeeded:
+    rolling back an older update would put its snapshot over everything since.
+    The agent makes the same checks. Once per job, and not after the job was
+    confirmed while it awaited verification. A confirmed configuration change
+    has no rollback; the settings are changed back with another change.
 
     Everything written since the update's snapshot is lost from the database,
     which the UI says before the click and the notification repeats; accounts
@@ -892,19 +1019,24 @@ def rollback_job(request, job_id: str, payload: ConfirmIn):
     user = _require_superuser(request)
     spool.sync()
     job = _get_job(job_id)
-    if job.operation != UPDATE_OPERATION:
+    if job.operation not in WINDOW_OPERATIONS:
         raise HttpError(
-            409, "Only an update can be rolled back here; a snapshot is restored with the roll-back operation."
+            409,
+            "Only an update or a configuration change can be rolled back here; a snapshot is restored with the "
+            "roll-back operation.",
         )
-    allowed = (MaintenanceJob.State.AWAITING_VERIFICATION, MaintenanceJob.State.SUCCEEDED)
+    noun = _window_noun(job)
+    allowed = [MaintenanceJob.State.AWAITING_VERIFICATION]
+    if job.operation == UPDATE_OPERATION:
+        allowed.append(MaintenanceJob.State.SUCCEEDED)
     if job.state not in allowed:
         raise HttpError(409, f"A job in state {job.state!r} cannot be rolled back.")
     if job.rollback_requested_at is not None:
-        raise HttpError(409, "A rollback of this update has already been asked for.")
+        raise HttpError(409, f"A rollback of this {noun} has already been asked for.")
     unset = ["rollback_requested_at"]
     if job.state == MaintenanceJob.State.AWAITING_VERIFICATION:
         if job.verify_requested_at is not None:
-            raise HttpError(409, "This update has already been confirmed.")
+            raise HttpError(409, f"This {noun} has already been confirmed.")
         unset.append("verify_requested_at")
     else:
         if not job.snapshot:
@@ -912,12 +1044,16 @@ def rollback_job(request, job_id: str, payload: ConfirmIn):
         if MaintenanceJob.objects.filter(in_flight=True).exists():
             raise HttpError(409, "Another maintenance job is in flight.")
         later = MaintenanceJob.objects.filter(
-            operation__in=[UPDATE_OPERATION, RESTORE_OPERATION],
+            operation__in=[UPDATE_OPERATION, RESTORE_OPERATION, CONFIGURE_OPERATION],
             state=MaintenanceJob.State.SUCCEEDED,
             created_at__gt=job.created_at,
         )
         if later.exists():
-            raise HttpError(409, "A later update or restore has succeeded; only the newest update can be rolled back.")
+            raise HttpError(
+                409,
+                "A later update, restore or configuration change has succeeded; only the newest update can be "
+                "rolled back.",
+            )
     restores_database = _rollback_restores_database(job)
     erasures_undone = 0
     if restores_database:
@@ -990,6 +1126,7 @@ def abandon_job(request, job_id: str, payload: ConfirmIn):
         raise HttpError(409, "The job changed state while abandoning it.")
     if job.executor == MaintenanceJob.Executor.HOST:
         spool.remove_request(job)
+        spool.remove_delta(job.job_id)
     if announce:
         dispatch_notice(job, MaintenanceJob.State.FAILED)
     log_activity(verb="maintenance.job.abandon", target=job)
@@ -1131,3 +1268,165 @@ def delete_package(request, sha256: str):
         version=package.version,
     )
     return _serialize_package(package)
+
+
+# ── Configuration ────────────────────────────────────────────────────────────
+
+
+def _configuration_unavailable(agent: dict) -> str | None:
+    """Why a configuration change cannot be requested now, as a token the tab words, or ``None``."""
+    if not _host_tier_enabled():
+        return "host_tier_off"
+    if not agent["installed"]:
+        return "agent_missing"
+    if CONFIGURE_OPERATION not in agent["capabilities"]:
+        return "agent_unable"
+    return None
+
+
+def _serialize_setting(setting, report: dict) -> dict:
+    """One setting with the agent's report of the file and this process's own environment beside it."""
+    row = report["keys"].get(setting.key)
+    running = os.environ.get(setting.key)
+    known = report["present"] and report["readable"] is not False
+    if not known:
+        # A report that could not read the file says "unset" of every setting.
+        row = None
+    file_set = row["set"] if row is not None else None
+    file_value = row["value"] if row is not None and row["set"] and not setting.secret else None
+    if row is None:
+        differs = None
+    elif setting.secret or row["secret"]:
+        differs = row["set"] != (running is not None)
+    else:
+        differs = (row["value"] if row["set"] else None) != running
+    return {
+        "key": setting.key,
+        "group": setting.group,
+        "label": setting.label,
+        "description": setting.description,
+        "kind": setting.kind,
+        "secret": setting.secret,
+        "minimum": setting.minimum,
+        "maximum": setting.maximum,
+        "choices": list(setting.choices),
+        "require": list(setting.require),
+        "on_agent": (setting.key in report["keys"]) if report["present"] else None,
+        "file_set": file_set,
+        "file_value": file_value,
+        "duplicated": bool(row and row["duplicated"]),
+        "running_set": running is not None,
+        "running_value": None if setting.secret else running,
+        "differs": differs,
+    }
+
+
+@api.get("/configuration", response=ConfigurationOut)
+def get_configuration(request):
+    """The registered settings, with what ``.env`` holds for each and what this process was started with.
+
+    The file's side is the host agent's report, since no container can read
+    ``.env``; the running side is this process's environment. The two differ
+    after an edit from a shell that was not followed by a restart, which the
+    tab shows. No value of a secret setting is served, from either side.
+    """
+    _gate_enabled(request)
+    _require_staff(request)
+    agent = spool.agent_summary()
+    report = spool.configuration_report()
+    reason = _configuration_unavailable(agent)
+    log_activity(verb="maintenance.configuration.read")
+    return {
+        "available": reason is None,
+        "unavailable_reason": reason,
+        "list_version": report["list_version"],
+        "file_readable": report["readable"],
+        "reported_at": report["updated_at"],
+        "settings": [_serialize_setting(setting, report) for setting in configuration.registered_settings()],
+    }
+
+
+def _checked_change(payload: ConfigurationIn) -> tuple[dict[str, str], list[str]]:
+    """The values to set and the settings to clear, or a 400 that names the setting and never the value."""
+    to_set = dict(payload.set or {})
+    to_clear = list(dict.fromkeys(payload.clear or []))
+    names = list(to_set) + to_clear
+    if not names:
+        raise HttpError(400, "The change names no setting.")
+    if len(names) > CONFIGURATION_CHANGE_LIMIT:
+        raise HttpError(400, f"A change names at most {CONFIGURATION_CHANGE_LIMIT} settings.")
+    for name in names:
+        if not _SETTING_NAME_RE.match(name):
+            raise HttpError(400, "The change names something that is not a setting.")
+        if configuration.get_setting(name) is None:
+            raise HttpError(400, f"{name} is not a setting that can be changed here.")
+    both = sorted(set(to_set) & set(to_clear))
+    if both:
+        raise HttpError(400, f"{both[0]} is both set and cleared.")
+    for name, value in to_set.items():
+        problem = configuration.value_problem(configuration.get_setting(name), value)
+        if problem:
+            raise HttpError(400, f"{name}: {problem}.")
+    return to_set, to_clear
+
+
+def _refuse_what_the_agent_would(names: list[str]) -> None:
+    """400 for a setting the agent's report says it would refuse, so the answer arrives now and not a tick later.
+
+    The agent decides on its own list whatever is checked here; without a
+    report there is nothing to check against and the request goes through.
+    """
+    report = spool.configuration_report()
+    if not report["present"]:
+        return
+    for name in names:
+        row = report["keys"].get(name)
+        if row is None:
+            raise HttpError(
+                400, f"The host agent's list does not carry {name} yet; it arrives with the next update of the agent."
+            )
+        if row["duplicated"]:
+            raise HttpError(
+                400, f"{name} stands in .env more than once; the extra lines have to be removed from a shell first."
+            )
+
+
+@api.post("/configuration", response={202: JobOut})
+def request_configuration(request, payload: ConfigurationIn):
+    """Request a change of settings: a ``platform.configure`` job with a verification window.
+
+    ``set`` maps a setting to its new value and ``clear`` names settings whose
+    line is removed. Every setting must be registered, every value must pass
+    its kind, and neither may be something the host agent's report says it
+    would refuse; a refusal answers 400 naming the setting and never the value.
+    The values are written to a file beside the request in the spool, which the
+    agent removes when the job ends, and the job's ``args`` carry the setting
+    names and that file's digest: no value reaches the row, the Activity trail,
+    the security log or a response. 409 while a job is in flight, while the
+    maintenance flag is up and while the spool is not writable; 403 while the
+    host tier is off. The step-up is checked last.
+    """
+    _gate_enabled(request)
+    user = _require_superuser(request)
+    _refuse_while_locked()
+    spool.sync()
+    operation = get_operation(CONFIGURE_OPERATION)
+    _require_host_tier(operation)
+    to_set, to_clear = _checked_change(payload)
+    names = sorted([*to_set, *to_clear])
+    _refuse_what_the_agent_would(names)
+    window = payload.verify_window_minutes
+    if window is None:
+        window = int(getattr(settings, "REMOTE_UPDATE_VERIFY_WINDOW_MINUTES", 30))
+    document = configuration.delta_document(to_set, to_clear)
+    try:
+        args = operation.args_schema(
+            keys=names, delta_sha256=configuration.delta_digest(document), verify_window_minutes=window
+        )
+    except ValidationError as exc:
+        errors = "; ".join(f"{'.'.join(str(p) for p in e['loc']) or 'args'}: {e['msg']}" for e in exc.errors())
+        raise HttpError(400, f"Invalid arguments: {errors}") from None
+    _refuse_while_blocked(operation)
+    confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
+    job = _commit_job(request, user, operation, request_args=args.model_dump(), delta=document)
+    return 202, _serialize_job(job, for_superuser=True)
