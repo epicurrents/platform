@@ -279,6 +279,8 @@ COMPUTE_STAGE_STALE_HOURS = config("COMPUTE_STAGE_STALE_HOURS", default=6, cast=
 #   python manage.py import_recordings "$RECORDINGS_IMPORT_PATH" --username <owner>
 RECORDINGS_IMPORT_PATH = config("RECORDINGS_IMPORT_PATH", default=str(BASE_DIR / "recordings_import"))
 RECORDINGS_TRASH_RETENTION_DAYS = config("RECORDINGS_TRASH_RETENTION_DAYS", default=30, cast=int)
+# Days a trashed collection, dataset or collection item stays before ``purge_deleted_library`` removes it.
+LIBRARY_TRASH_RETENTION_DAYS = config("LIBRARY_TRASH_RETENTION_DAYS", default=30, cast=int)
 # Directories ``import_recordings --link`` may register recordings from in place, as paths inside
 # the containers, comma-separated. Mount each read-only into every service that reads recording
 # files (web, celery). The platform never writes, renames or unlinks a file under these roots,

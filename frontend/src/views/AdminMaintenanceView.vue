@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
- * Maintenance — the deployment's state, the operations a superuser may run, uploaded update packages, the
- * snapshots the host holds, and recent jobs.
+ * Maintenance — the deployment's state, the operations a superuser may run, the settings that can be changed,
+ * uploaded update packages, the snapshots the host holds, and recent jobs.
  *
  * Staff read everything here; only a superuser sees the run, upload and
  * remove controls, matching the tier the API enforces. An operation's form is
@@ -12,6 +12,12 @@
  * rendered as a choice among the snapshots the agent reports. The step-up
  * inputs come from the method the status reports for this account, and an
  * account that cannot confirm is told so instead of failing at the submit.
+ *
+ * `platform.configure` is registered like any operation and is left out of
+ * the list: its request carries values the schema form has no input for, so
+ * the Configuration section requests it. One job runs at a time, except that
+ * a worker job may run beside a configuration change awaiting confirmation,
+ * which is how the test mail checks a new relay before the change is kept.
  *
  * A package is uploaded as the three files the packager writes, picked
  * together from one file input and sorted by name; the server checks the
@@ -27,6 +33,7 @@ import axios from 'axios'
 import AdminTabs from '#components/AdminTabs.vue'
 import ErasureAcknowledgement from '#components/ErasureAcknowledgement.vue'
 import JobStateBadge from '#components/JobStateBadge.vue'
+import MaintenanceConfiguration from '#components/MaintenanceConfiguration.vue'
 import StepUpFields from '#components/StepUpFields.vue'
 import {
     classifyPackageFiles,
@@ -63,6 +70,9 @@ const SNAPSHOT_ARG = 'snapshot'
 const UPDATE_OPERATION = 'platform.update'
 const BACKUP_OPERATION = 'platform.backup'
 const ROLLBACK_OPERATION = 'platform.rollback'
+/** Requested by the Configuration section, never from the operation list. */
+const CONFIGURE_OPERATION = 'platform.configure'
+const TEST_MAIL_OPERATION = 'mail.send_test'
 
 const authStore = useAuthStore()
 const maintenanceStore = useMaintenanceStore()
@@ -106,6 +116,26 @@ const updateOperation = computed(() => operations.value.find(operation => operat
 const backupOperation = computed(() => operations.value.find(operation => operation.key === BACKUP_OPERATION) ?? null)
 const rollbackOperation = computed(() => {
     return operations.value.find(operation => operation.key === ROLLBACK_OPERATION) ?? null
+})
+const testMailOperation = computed(() => {
+    return operations.value.find(operation => operation.key === TEST_MAIL_OPERATION) ?? null
+})
+const listedOperations = computed(() => operations.value.filter(operation => operation.key !== CONFIGURE_OPERATION))
+/** Moves whenever the job list does, so the Configuration section reads the file's state again. */
+const jobsKey = computed(() => fingerprint(jobs.value))
+/**
+ * Whether a worker job may be requested beside what is in flight: only beside a host job that awaits confirmation
+ * with no lock raised, which is a configuration change's window.
+ */
+const workerSlotFree = computed(() => {
+    const active = jobs.value.filter(job => job.in_flight)
+    if (!active.length) {
+        return true
+    }
+    if (status.value?.lock) {
+        return false
+    }
+    return active.every(job => job.executor === 'host' && job.state === 'awaiting_verification')
 })
 const applicablePackages = computed(() => packages.value.filter(pkg => pkg.applicable))
 /** The section shows once the host tier is on, and stays for the history once anything was uploaded. */
@@ -367,10 +397,28 @@ function canRunHost (operation: MaintenanceOperation | null) {
 
 /** Whether an operation's Run button is live. */
 function canRun (operation: MaintenanceOperation) {
-    if (!operation.available || inFlight.value !== null) {
+    if (!operation.available) {
+        return false
+    }
+    if (operation.executor === 'host' ? inFlight.value !== null : !workerSlotFree.value) {
         return false
     }
     return !operation.requires_step_up || stepUp.value.available
+}
+
+const canTestMail = computed(() => testMailOperation.value !== null && canRun(testMailOperation.value))
+
+function runTestMail () {
+    const operation = testMailOperation.value
+    if (operation) {
+        openRun(operation)
+    }
+}
+
+/** A configuration change was accepted: follow it on its job page. */
+function onConfigurationRequested (job: MaintenanceJob) {
+    showToast(t('Change of settings requested.', SCOPE), 'neutral')
+    router.push({ name: 'admin-maintenance-job', params: { id: job.job_id } })
 }
 
 function canApply (pkg: MaintenancePackage) {
@@ -609,11 +657,11 @@ onBeforeUnmount(() => {
                 <div class="section-header">
                     <h2>{{ t('Operations', SCOPE) }}</h2>
                 </div>
-                <p v-if="!operations.length" class="empty-state">
+                <p v-if="!listedOperations.length" class="empty-state">
                     {{ t('No operations are registered.', SCOPE) }}
                 </p>
                 <div v-else class="list-rows">
-                    <div v-for="operation in operations" :key="operation.key" class="list-row">
+                    <div v-for="operation in listedOperations" :key="operation.key" class="list-row">
                         <div class="list-row-main operation-row">
                             <div class="operation-text">
                                 <span class="list-row-name">{{ operation.label }}</span>
@@ -644,9 +692,19 @@ onBeforeUnmount(() => {
                     </div>
                 </div>
                 <p v-if="canWrite && inFlight" class="maintenance-hint">
-                    {{ t('One job runs at a time; another can be requested once the current one finishes.', SCOPE) }}
+                    {{ t('One job runs at a time; another can be requested once the current one finishes. A change of settings that awaits confirmation leaves room for a worker operation.', SCOPE) }}
                 </p>
             </section>
+
+            <MaintenanceConfiguration
+                :busy="inFlight !== null"
+                :can-test-mail="canTestMail"
+                :can-write="canWrite"
+                :refresh-key="jobsKey"
+                :step-up="stepUp"
+                @requested="onConfigurationRequested"
+                @test-mail="runTestMail"
+            />
 
             <section v-if="showPackages" class="maintenance-section">
                 <div class="section-header">
@@ -811,7 +869,7 @@ onBeforeUnmount(() => {
             <template v-for="name in argNames(selected)" :key="name">
                 <template v-if="isPackageArg(name)">
                     <wa-select v-if="applicablePackages.length"
-                        :help-text="selected.args_schema.properties![name]!.description"
+                        :hint="selected.args_schema.properties![name]!.description"
                         :label="t('Package', SCOPE)"
                         v-wa="[argValues, name]"
                     >
@@ -825,7 +883,7 @@ onBeforeUnmount(() => {
                 </template>
                 <template v-else-if="isSnapshotArg(name)">
                     <wa-select v-if="snapshots.length"
-                        :help-text="selected.args_schema.properties![name]!.description"
+                        :hint="selected.args_schema.properties![name]!.description"
                         :label="t('Snapshot', SCOPE)"
                         v-wa="[argValues, name]"
                     >
@@ -844,7 +902,7 @@ onBeforeUnmount(() => {
                     {{ argLabel(name, selected.args_schema.properties![name]!) }}
                 </wa-switch>
                 <wa-input v-else-if="['integer', 'number'].includes(argType(selected.args_schema.properties![name]!))"
-                    :help-text="selected.args_schema.properties![name]!.description"
+                    :hint="selected.args_schema.properties![name]!.description"
                     :label="argLabel(name, selected.args_schema.properties![name]!)"
                     :max="argConstraint(selected.args_schema.properties![name]!, 'maximum')"
                     :min="argConstraint(selected.args_schema.properties![name]!, 'minimum')"
@@ -853,7 +911,7 @@ onBeforeUnmount(() => {
                     v-wa="[argValues, name]"
                 ></wa-input>
                 <wa-input v-else
-                    :help-text="selected.args_schema.properties![name]!.description"
+                    :hint="selected.args_schema.properties![name]!.description"
                     :label="argLabel(name, selected.args_schema.properties![name]!)"
                     :pattern="argConstraint(selected.args_schema.properties![name]!, 'pattern')"
                     :placeholder="selected.args_schema.properties![name]!.placeholder"

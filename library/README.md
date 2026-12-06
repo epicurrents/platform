@@ -378,6 +378,7 @@ The library knows recordings and media files by name, and any other model can be
 |---|---|---|
 | `LIBRARY_TAG_CREATION_REQUIRES_STAFF` | `True` | Reserve tag creation for staff; a tag created by staff is curated and listed to everyone. Off, anyone creates uncurated tags, listed by [reach](#tag-reach). |
 | `LIBRARY_DATASET_PRELOAD_LIMIT` | `50` | Most members a dataset may have when `preload_members` is turned on. Matches the viewer's `app.eagerStudyLoadLimit` default, which caps what the viewer loads regardless; raise both together. |
+| `LIBRARY_TRASH_RETENTION_DAYS` | `30` | Days a trashed collection, dataset or collection item stays before `purge_deleted_library` removes it. |
 | `LIBRARY_PUBLIC_DATASET_LISTING` | `False` | Serve the [public listing](#public-listing). Off, `GET /public-datasets/` answers 404 and no dataset can be listed. |
 | `LIBRARY_RELEASE_GATED_DEPLOYMENT` | `False` | Declares a deployment whose datasets are [release-gated](#release-gating); with it on, `manage.py check` refuses a configured `RECORDINGS_ORIGINALS_PATH` and requires `RECORDINGS_DISCARD_EMBEDDED_ANNOTATIONS`. Set by the project's settings. |
 | `TEXT_HYGIENE_PATTERNS` | `{}` | Core setting; the deployment's own identifier patterns for the [free-text warnings](#free-text-warnings). |

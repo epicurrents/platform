@@ -88,8 +88,6 @@ SHELL_ONLY = {
     "EPICURRENTS_NONCOMMERCIAL_USE",
     "LIBRARY_PUBLIC_DATASET_LISTING",
     "EMAIL_DISABLED",
-    # Shown in the file and read by nothing that a restart would change.
-    "LIBRARY_TRASH_RETENTION_DAYS",
 }
 
 

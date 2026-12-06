@@ -81,6 +81,24 @@ export function jobReasonLabel (reason: string): string {
             return t('The host agent could not verify the package signature', SCOPE)
         case 'refused_hash':
             return t('The package does not match its manifest', SCOPE)
+        case 'refused_key':
+            return t('The host agent refused: it does not change one of the settings named', SCOPE)
+        case 'refused_value':
+            return t('The host agent refused one of the values', SCOPE)
+        case 'refused_env':
+            return t('The host agent refused: the configuration file cannot be changed safely as it stands', SCOPE)
+        case 'refused_config_only':
+            return t('The host agent refused: its update script cannot restore the settings alone yet', SCOPE)
+        case 'refused_check':
+            return t('The host agent could not check the request', SCOPE)
+        case 'snapshot_failed':
+            return t('The snapshot failed; nothing was changed', SCOPE)
+        case 'apply_failed':
+            return t('The settings could not be written; nothing was changed', SCOPE)
+        case 'recreate_failed':
+            return t('The services did not restart with the new settings', SCOPE)
+        case 'health_failed':
+            return t('The platform did not come back healthy', SCOPE)
         case 'refused_code_only':
             return t('The database cannot be kept: a migration was applied since the snapshot', SCOPE)
         default:

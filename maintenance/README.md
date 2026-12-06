@@ -194,7 +194,7 @@ Verbs: `maintenance.status.read`, `maintenance.operation.list`, `maintenance.con
 
 ## The frontend
 
-The Maintenance segment of the administration tabs (`/admin/maintenance`, `/admin/maintenance/{job_id}`) is the client; [frontend/README.md → Maintenance](../frontend/README.md#maintenance) describes it. Two contracts it depends on: the status endpoint's 404 while the master flag is off, which is how the tab decides not to render, and the `503 {"detail": "maintenance", …}` body of the lock, which the SPA's HTTP layer recognises by that literal.
+The Maintenance segment of the administration tabs (`/admin/maintenance`, `/admin/maintenance/{job_id}`) is the client; [frontend/README.md → Maintenance](../frontend/README.md#maintenance) describes it, its Configuration section included. Two contracts it depends on: the status endpoint's 404 while the master flag is off, which is how the tab decides not to render, and the `503 {"detail": "maintenance", …}` body of the lock, which the SPA's HTTP layer recognises by that literal.
 
 ## Extension points
 

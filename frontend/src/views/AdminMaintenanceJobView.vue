@@ -11,6 +11,11 @@
  * explicit acknowledgement when the restore brings back erased accounts.
  * "Mark as failed" frees the one-job slot from a job whose executor is gone.
  *
+ * Two operations have a confirmation window, an update and a change of
+ * settings, and the page words each as what it is. A change of settings never
+ * touches the database, so its rollback loses nothing and asks for no
+ * acknowledgement, and it can be taken back only until it is confirmed.
+ *
  * @package    epicurrents-platform
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -78,12 +83,15 @@ let clockTimer: ReturnType<typeof setInterval> | undefined
 /** Sequence of the newest job read; an older answer landing later is dropped. */
 let loadSeq = 0
 
-/** The one operation with a verification window; the confirm and roll-back actions belong to it alone. */
+/** The operations with a verification window; the confirm and roll-back actions belong to them alone. */
 const UPDATE_OPERATION = 'platform.update'
+const CONFIGURE_OPERATION = 'platform.configure'
 
 /** A host request the agent has claimed publishes its first step; from then on it cannot be withdrawn. */
 const canCancel = computed(() => job.value?.state === 'requested' && !job.value.step)
 const isUpdate = computed(() => job.value?.operation === UPDATE_OPERATION)
+const isConfigure = computed(() => job.value?.operation === CONFIGURE_OPERATION)
+const hasWindow = computed(() => isUpdate.value || isConfigure.value)
 const verifyPending = computed(() => {
     return job.value?.state === 'awaiting_verification' && job.value.verify_requested_at !== null
 })
@@ -96,7 +104,7 @@ const rollbackPending = computed(() => {
 })
 const canVerify = computed(() => {
     const current = job.value
-    if (!isUpdate.value || !current || current.state !== 'awaiting_verification') {
+    if (!hasWindow.value || !current || current.state !== 'awaiting_verification') {
         return false
     }
     if (current.verify_requested_at !== null || current.rollback_requested_at !== null) {
@@ -106,13 +114,14 @@ const canVerify = computed(() => {
 })
 const canRollback = computed(() => {
     const current = job.value
-    if (!isUpdate.value || !current || current.rollback_requested_at !== null) {
+    if (!hasWindow.value || !current || current.rollback_requested_at !== null) {
         return false
     }
     if (current.state === 'awaiting_verification') {
         return current.verify_requested_at === null
     }
-    return current.state === 'succeeded' && current.snapshot !== ''
+    // A confirmed change of settings is taken back by requesting another change.
+    return isUpdate.value && current.state === 'succeeded' && current.snapshot !== ''
 })
 /**
  * Whether the executor of an in-flight job is gone, which is when the server lets it be abandoned: a worker job at
@@ -131,6 +140,8 @@ const canAbandon = computed(() => {
 })
 /** An update that applied no migration is rolled back with the database kept; the dialog says which it is. */
 const keepsDatabase = computed(() => job.value?.migrations_applied === false)
+
+const confirmLabel = computed(() => (isConfigure.value ? t('Confirm change', SCOPE) : t('Confirm update', SCOPE)))
 
 /** Seconds left in the confirmation window, or null when there is none. */
 const secondsLeft = computed(() => {
@@ -176,6 +187,9 @@ function argValue (value: unknown) {
     }
     if (typeof value === 'boolean') {
         return value ? t('Yes', SCOPE) : t('No', SCOPE)
+    }
+    if (Array.isArray(value)) {
+        return value.map(String).join(', ')
     }
     if (typeof value === 'object') {
         return JSON.stringify(value)
@@ -402,7 +416,9 @@ async function confirmVerify () {
         () => verifyJob(jobId.value, stepUpBody(credentials)),
         { fallback: t('The request was refused.', SCOPE) },
     )
-    await acted(fresh, t('Confirmation sent. The agent completes the update on its next tick.', SCOPE))
+    await acted(fresh, isConfigure.value
+        ? t('Confirmation sent. The agent keeps the new settings on its next tick.', SCOPE)
+        : t('Confirmation sent. The agent completes the update on its next tick.', SCOPE))
 }
 
 async function confirmRollback () {
@@ -425,7 +441,9 @@ async function confirmRollback () {
             },
         },
     )
-    await acted(fresh, t('Rollback requested. The agent restores the previous release on its next tick.', SCOPE))
+    await acted(fresh, isConfigure.value
+        ? t('Rollback requested. The agent restores the previous settings on its next tick.', SCOPE)
+        : t('Rollback requested. The agent restores the previous release on its next tick.', SCOPE))
 }
 
 async function confirmCancel () {
@@ -518,7 +536,7 @@ onBeforeUnmount(() => {
                         @click="openVerify"
                     >
                         <wa-icon name="check" slot="start"></wa-icon>
-                        {{ t('Confirm update', SCOPE) }}
+                        {{ confirmLabel }}
                     </wa-button>
                 </div>
             </header>
@@ -530,12 +548,26 @@ onBeforeUnmount(() => {
                 </wa-badge>
             </div>
 
-            <wa-callout v-if="rollbackPending" variant="warning">
+            <wa-callout v-if="rollbackPending && isConfigure" variant="warning">
+                {{ t('A rollback was requested. The agent restores the previous settings on its next tick.', SCOPE) }}
+            </wa-callout>
+
+            <wa-callout v-else-if="rollbackPending" variant="warning">
                 {{ t('A rollback was requested. The agent restores the previous release on its next tick.', SCOPE) }}
+            </wa-callout>
+
+            <wa-callout v-else-if="verifyPending && isConfigure" variant="neutral">
+                {{ t('The change was confirmed. The agent keeps the new settings on its next tick.', SCOPE) }}
             </wa-callout>
 
             <wa-callout v-else-if="verifyPending" variant="neutral">
                 {{ t('The update was confirmed. The agent completes it on its next tick.', SCOPE) }}
+            </wa-callout>
+
+            <wa-callout v-else-if="job.state === 'awaiting_verification' && isConfigure" variant="warning">
+                <strong>{{ t('The new settings are in effect and wait for your confirmation.', SCOPE) }}</strong>
+                {{ t('Check that the platform works with them, then confirm; a test mail can be sent from the Maintenance page meanwhile. Without a confirmation the previous settings are restored when the window closes.', SCOPE) }}
+                <span v-if="countdown"> {{ t('Time left: {countdown}', SCOPE, { countdown }) }}</span>
             </wa-callout>
 
             <wa-callout v-else-if="job.state === 'awaiting_verification'" variant="warning">
@@ -581,12 +613,15 @@ onBeforeUnmount(() => {
         </template>
     </main>
 
-    <wa-dialog :label="t('Confirm update', SCOPE)" :open="verifyDialog.open.value" @wa-hide.self="verifyDialog.onHide">
+    <wa-dialog :label="confirmLabel" :open="verifyDialog.open.value" @wa-hide.self="verifyDialog.onHide">
         <div class="job-form">
             <wa-callout v-if="verifyDialog.error.value" variant="danger">
                 {{ verifyDialog.error.value }}
             </wa-callout>
-            <p class="dialog-text">
+            <p v-if="isConfigure" class="dialog-text">
+                {{ t('Confirming keeps the new settings. They can be changed again from the Maintenance page at any time.', SCOPE) }}
+            </p>
+            <p v-else class="dialog-text">
                 {{ t('Confirming keeps the new release. The pre-update snapshot stays available for a later rollback for as long as snapshots are kept.', SCOPE) }}
             </p>
             <StepUpFields :credentials="credentials" password-only :step-up="stepUp" />
@@ -607,7 +642,7 @@ onBeforeUnmount(() => {
                 variant="brand"
                 @click="confirmVerify"
             >
-                {{ t('Confirm update', SCOPE) }}
+                {{ confirmLabel }}
             </wa-button>
         </div>
     </wa-dialog>
@@ -617,7 +652,10 @@ onBeforeUnmount(() => {
             <wa-callout v-if="rollbackDialog.error.value" variant="danger">
                 {{ rollbackDialog.error.value }}
             </wa-callout>
-            <wa-callout v-if="keepsDatabase" variant="warning">
+            <wa-callout v-if="isConfigure" variant="warning">
+                {{ t('Rolling back restores the settings as they were before the change and restarts the services with them. The database is not touched, so nothing written since is lost.', SCOPE) }}
+            </wa-callout>
+            <wa-callout v-else-if="keepsDatabase" variant="warning">
                 {{ t('This update applied no migration, so rolling back restores the previous code and keeps the database; nothing written since the update is lost. The platform is unavailable while the previous release is rebuilt.', SCOPE) }}
             </wa-callout>
             <wa-callout v-else variant="danger">

@@ -41,6 +41,8 @@
  *   GET    /api/v1/maintenance/packages
  *   POST   /api/v1/maintenance/packages
  *   DELETE /api/v1/maintenance/packages/{sha256}
+ *   GET    /api/v1/maintenance/configuration
+ *   POST   /api/v1/maintenance/configuration
  *
  *   GET    /annotations/api/v1/content-types
  *   GET    /annotations/api/v1/vocabularies
@@ -296,6 +298,9 @@ interface MockPackage {
 }
 
 interface MockState {
+    /** What the mock host's `.env` holds for the configurable settings, and what the services were started with. */
+    envFile: Record<string, string>
+    envRunning: Record<string, string>
     jobs: MockJob[]
     packages: MockPackage[]
     snapshots: MockSnapshot[]
@@ -502,7 +507,139 @@ const MOCK_OPERATIONS = [
             required: ['snapshot'],
         },
     },
+    {
+        key: 'platform.configure',
+        executor: 'host',
+        label: 'Change settings',
+        description: 'Change settings in the configuration file and restart the services, with a verification window and automatic rollback. Needs the host agent.',
+        requires_step_up: true,
+        available: true,
+        args_schema: {
+            properties: {
+                keys: { type: 'array', description: 'The settings the change sets or clears.', title: 'Settings' },
+                delta_sha256: { type: 'string', description: 'sha256 of the file that carries the values.', title: 'Values digest' },
+                verify_window_minutes: {
+                    anyOf: [{ type: 'integer', minimum: 5, maximum: 1440 }, { type: 'null' }],
+                    default: null,
+                    description: 'Minutes to wait for a confirmation before rolling back.',
+                    title: 'Verification window (in minutes)',
+                },
+            },
+            required: ['keys', 'delta_sha256'],
+        },
+    },
+    {
+        key: 'mail.send_test',
+        executor: 'celery',
+        label: 'Send a test email',
+        description: 'Send a test message to every active superuser, to check that the configured relay accepts and delivers mail.',
+        requires_step_up: false,
+        available: true,
+        args_schema: { properties: {} },
+    },
 ]
+
+/**
+ * The configurable settings the mock serves: one of each input the Configuration section renders, one whose running
+ * value lags the file, and one the mock agent's list does not carry.
+ */
+const MOCK_SETTINGS: {
+    key: string
+    group: string
+    label: string
+    description: string
+    kind: string
+    secret?: boolean
+    minimum?: number
+    maximum?: number
+    choices?: string[]
+    require?: string[]
+    on_agent?: boolean
+}[] = [
+    {
+        key: 'ALLOWED_HOSTS',
+        group: 'Access',
+        label: 'Allowed host names',
+        description: 'Every host name the platform is reached by, comma-separated. A request for any other name is refused. Add a name to the list and keep localhost and 127.0.0.1 in it, since the health checks arrive over loopback.',
+        kind: 'hostname_list',
+        require: ['localhost', '127.0.0.1'],
+    },
+    {
+        key: 'SESSION_COOKIE_AGE',
+        group: 'Access',
+        label: 'Session lifetime',
+        description: 'Seconds a signed-in session lasts before the user has to sign in again. Production defaults to 43200, twelve hours.',
+        kind: 'integer',
+        minimum: 300,
+        maximum: 2592000,
+    },
+    {
+        key: 'TWO_FACTOR_REQUIRED_FOR_STAFF',
+        group: 'Sign-in',
+        label: 'Require a second factor of staff',
+        description: 'Require a second factor of every staff and superuser account that signs in with a password. An account that has not enrolled is taken through enrolment at its next sign-in, and is not locked out.',
+        kind: 'boolean',
+    },
+    {
+        key: 'EMAIL_BACKEND',
+        group: 'Mail',
+        label: 'Mail delivery',
+        description: 'How mail is sent. The console backend writes each message to the container log and delivers nothing; the SMTP backend sends through the relay named by the EMAIL settings.',
+        kind: 'choice',
+        choices: ['django.core.mail.backends.console.EmailBackend', 'django.core.mail.backends.smtp.EmailBackend'],
+    },
+    {
+        key: 'EMAIL_HOST',
+        group: 'Mail',
+        label: 'Mail relay',
+        description: 'The host name of the SMTP relay.',
+        kind: 'hostname',
+    },
+    {
+        key: 'EMAIL_HOST_PASSWORD',
+        group: 'Mail',
+        label: 'Relay password',
+        description: 'The password for the relay, for most providers an app password made for this purpose. It is never shown again once set.',
+        kind: 'token',
+        secret: true,
+    },
+    {
+        key: 'CELERY_CONCURRENCY',
+        group: 'Capacity',
+        label: 'Background jobs at once',
+        description: 'Background jobs that run at once, 2 by default. Each can hold a whole recording in memory, so raising it raises peak memory as well as throughput.',
+        kind: 'integer',
+        minimum: 1,
+        maximum: 32,
+        on_agent: false,
+    },
+]
+
+/** A setting as `GET /configuration` serves it; no value of a secret is included. */
+function settingOut(setting: typeof MOCK_SETTINGS[number]) {
+    const secret = setting.secret === true
+    const file = _state.envFile[setting.key]
+    const running = _state.envRunning[setting.key]
+    return {
+        key: setting.key,
+        group: setting.group,
+        label: setting.label,
+        description: setting.description,
+        kind: setting.kind,
+        secret,
+        minimum: setting.minimum ?? null,
+        maximum: setting.maximum ?? null,
+        choices: setting.choices ?? [],
+        require: setting.require ?? [],
+        on_agent: setting.on_agent ?? true,
+        file_set: file !== undefined,
+        file_value: secret ? null : file ?? null,
+        duplicated: false,
+        running_set: running !== undefined,
+        running_value: secret ? null : running ?? null,
+        differs: secret ? (file !== undefined) !== (running !== undefined) : file !== running,
+    }
+}
 
 /** The snapshot names the mock agent reports, newest first. */
 function snapshotsOut(): MockSnapshot[] {
@@ -966,6 +1103,19 @@ function buildSeed(): MockState {
         tags: MOCK_TAGS.map(tag => ({ ...tag })),
         recordingTagIds: {},
         seq: { rec: 17, coll: 3, ds: 3, item: 4, access: 2, account: 7, group: 3 },
+        // The relay in the file was edited from a shell and no restart followed, so the two sides differ.
+        envFile: {
+            ALLOWED_HOSTS: 'demo.example.org,localhost,127.0.0.1',
+            EMAIL_BACKEND: 'django.core.mail.backends.smtp.EmailBackend',
+            EMAIL_HOST: 'smtp.example.org',
+            EMAIL_HOST_PASSWORD: 'mock-relay-password',
+        },
+        envRunning: {
+            ALLOWED_HOSTS: 'demo.example.org,localhost,127.0.0.1',
+            EMAIL_BACKEND: 'django.core.mail.backends.smtp.EmailBackend',
+            EMAIL_HOST: 'relay.example.org',
+            EMAIL_HOST_PASSWORD: 'mock-relay-password',
+        },
         snapshots: [
             {
                 name: 'pre-update-20260917-101500',
@@ -1196,7 +1346,8 @@ interface MockLock {
 
 /** The maintenance flag the mock host would have raised, derived from the job in flight. */
 function currentLock(): MockLock | null {
-    const job = _state.jobs.find(j => IN_FLIGHT_STATES.has(j.state))
+    // A configuration change never touches the database, so the host raises no flag for it.
+    const job = _state.jobs.find(j => IN_FLIGHT_STATES.has(j.state) && j.operation !== 'platform.configure')
     if (!job) return null
     if (job.state === 'awaiting_verification') {
         return {
@@ -1696,6 +1847,24 @@ function mockAgentLog(job: MockJob): string {
     const head = '\u001b[1;34m==> '
     const tick = '    \u001b[32m✓\u001b[0m  '
     const end = '\u001b[0m'
+    if (job.operation === 'platform.configure') {
+        const keys = Array.isArray(job.args.keys) ? job.args.keys.join(', ') : ''
+        const written = [
+            `[updater] checking the request (${keys})`,
+            '::step=snapshot',
+            `${head}Taking a snapshot of the configuration${end}`,
+        ]
+        if (job.snapshot) {
+            written.push(`${tick}Snapshot ${job.snapshot}`, '::step=recreate', `${head}Restarting the services${end}`)
+        }
+        if (job.step === 'health') {
+            written.push(`${tick}Services recreated`, '::step=health', `${tick}Ready`)
+        }
+        if (job.state === 'rolled_back') {
+            written.push(`${head}Restoring the previous configuration${end}`, `${tick}Restored`)
+        }
+        return written.join('\n') + '\n'
+    }
     const lines = [
         `[updater] checking the package (${job.package_sha256 ?? ''})`,
         `${head}Checking archive: package.tar.gz${end}`,
@@ -1757,7 +1926,9 @@ function driveJob(job: MockJob): void {
                 job.finished_at = ago(0)
                 job.output = job.operation === 'activity.verify_audit_integrity'
                     ? '{\n  "chain_breaks": 0,\n  "chain_gaps": [],\n  "chains_checked": 12\n}\nAudit trail verified: no anomalies.\n'
-                    : `Checked 17 recordings, 0 drifted${job.args.dry_run ? ' (dry run)' : ''}.\n`
+                    : job.operation === 'mail.send_test'
+                        ? `Relay: ${_state.envRunning.EMAIL_HOST ?? 'console'}\nSent a test message to 1 superuser.\n`
+                        : `Checked 17 recordings, 0 drifted${job.args.dry_run ? ' (dry run)' : ''}.\n`
             })
             return
         }
@@ -1808,6 +1979,49 @@ function driveJob(job: MockJob): void {
                 job.running_version = job.target_version
                 // An odd patch version migrates, an even one does not: both rollback shapes can be seen.
                 job.migrations_applied = Number(job.target_version.split('.')[2] ?? 1) % 2 === 1
+                const minutes = typeof job.args.verify_window_minutes === 'number' ? job.args.verify_window_minutes : 30
+                job.verify_deadline = new Date(Date.now() + minutes * 60_000).toISOString()
+            })
+        })
+    })
+}
+
+/** The file as it stood before each configuration change, for the rollback to restore. */
+const _configureBefore = new Map<string, Record<string, string>>()
+
+/**
+ * Walk a configuration change through what the agent does: claim, snapshot, write the file, recreate the services,
+ * then wait in the confirmation window with no lock raised.
+ */
+function driveConfigureJob(
+    job: MockJob,
+    before: Record<string, string>,
+    toSet: Record<string, string>,
+    toClear: string[],
+): void {
+    _configureBefore.set(job.job_id, before)
+    later(700, () => {
+        if (job.state === 'requested') job.step = 'check'
+    })
+    later(1500, () => {
+        if (job.state !== 'requested') return
+        job.state = 'running'
+        job.started_at = ago(0)
+        job.step = 'snapshot'
+        job.installed_version_before = MOCK_INSTALLED_VERSION
+        later(1500, () => {
+            if (job.state !== 'running') return
+            job.snapshot = 'pre-configure-20260920-140000'
+            job.step = 'recreate'
+            const next = { ..._state.envFile, ...toSet }
+            for (const name of toClear) delete next[name]
+            _state.envFile = next
+            later(2500, () => {
+                if (job.state !== 'running') return
+                _state.envRunning = { ..._state.envFile }
+                job.state = 'awaiting_verification'
+                job.step = 'health'
+                job.running_version = MOCK_INSTALLED_VERSION
                 const minutes = typeof job.args.verify_window_minutes === 'number' ? job.args.verify_window_minutes : 30
                 job.verify_deadline = new Date(Date.now() + minutes * 60_000).toISOString()
             })
@@ -2167,7 +2381,13 @@ export async function handleMock(
             return send(res, 403, { detail: 'Staff access required.' })
         }
         const tail = path.slice('/api/v1/maintenance/'.length)
-        const inFlight = _state.jobs.find(j => IN_FLIGHT_STATES.has(j.state)) ?? null
+        // The host job when there is one, as the status prefers it.
+        const active = _state.jobs.filter(j => IN_FLIGHT_STATES.has(j.state))
+        const inFlight = active.find(j => j.executor === 'host') ?? active[0] ?? null
+        // A worker job is admitted beside a configuration change that awaits confirmation, and beside nothing else.
+        const blocks = (executor: string) => executor === 'host'
+            ? active.length > 0
+            : active.some(j => !(j.operation === 'platform.configure' && j.state === 'awaiting_verification'))
 
         if (tail === 'status' && method === 'GET') {
             return send(res, 200, {
@@ -2185,7 +2405,8 @@ export async function handleMock(
                     runtime: 'docker',
                     last_run: ago(20),
                     stale: false,
-                    capabilities: ['platform.update', 'platform.backup', 'platform.rollback'],
+                    capabilities: ['platform.update', 'platform.backup', 'platform.rollback', 'platform.configure'],
+                    configurable_keys: MOCK_INSTALLED_VERSION,
                     updater_script: 3,
                     self_update: false,
                     key_id: '0123456789abcdef',
@@ -2211,6 +2432,17 @@ export async function handleMock(
         if (tail === 'jobs' && method === 'GET') {
             const rows = [..._state.jobs].sort((a, b) => b.created_at.localeCompare(a.created_at))
             return send(res, 200, rows.map(jobOut))
+        }
+
+        if (tail === 'configuration' && method === 'GET') {
+            return send(res, 200, {
+                available: true,
+                unavailable_reason: null,
+                list_version: MOCK_INSTALLED_VERSION,
+                file_readable: true,
+                reported_at: ago(20),
+                settings: MOCK_SETTINGS.map(settingOut),
+            })
         }
 
         if (tail === 'packages' && method === 'GET') {
@@ -2280,10 +2512,71 @@ export async function handleMock(
             return send(res, 200, packageOut(pkg))
         }
 
+        if (tail === 'configuration' && method === 'POST') {
+            const body = await readBody(req)
+            const toSet = (typeof body.set === 'object' && body.set !== null ? body.set : {}) as Record<string, unknown>
+            const toClear = Array.isArray(body.clear) ? body.clear.map(String) : []
+            const names = [...Object.keys(toSet), ...toClear].sort()
+            if (lock !== null) return conflict(res, 'The platform is locked for maintenance; request the operation afterwards.')
+            if (!names.length) return send(res, 400, { detail: 'The change names no setting.' })
+            for (const name of names) {
+                const setting = MOCK_SETTINGS.find(candidate => candidate.key === name)
+                if (!setting) return send(res, 400, { detail: `${name} is not a setting that can be changed here.` })
+                if (setting.on_agent === false) {
+                    return send(res, 400, {
+                        detail: `The host agent's list does not carry ${name} yet; it arrives with the next update of the agent.`,
+                    })
+                }
+            }
+            // The real endpoint checks every value against its kind; the mock checks what is common to all.
+            for (const [name, value] of Object.entries(toSet)) {
+                if (typeof value !== 'string' || value === '' || /[$#\\'"`]/.test(value) || value !== value.trim()) {
+                    return send(res, 400, { detail: `${name}: the value holds a character that cannot be written.` })
+                }
+            }
+            if (blocks('host')) return conflict(res, 'Another maintenance job is in flight.')
+            if (refuseStepUp(res, body)) return true
+            const before = { ..._state.envFile }
+            const job: MockJob = {
+                job_id: randomUUID(),
+                operation: 'platform.configure',
+                executor: 'host',
+                state: 'requested',
+                reason: '',
+                step: '',
+                requested_by: _state.user.username,
+                package_sha256: null,
+                args: {
+                    keys: names,
+                    delta_sha256: randomUUID().replace(/-/g, '').repeat(2),
+                    verify_window_minutes: typeof body.verify_window_minutes === 'number' ? body.verify_window_minutes : 30,
+                },
+                created_at: ago(0),
+                started_at: null,
+                finished_at: null,
+                verify_deadline: null,
+                verify_requested_at: null,
+                rollback_requested_at: null,
+                installed_version_before: '',
+                target_version: '',
+                running_version: '',
+                snapshot: '',
+                post_snapshot: '',
+                migrations_applied: null,
+                output: '',
+            }
+            _state.jobs.push(job)
+            driveConfigureJob(job, before, toSet as Record<string, string>, toClear)
+            return send(res, 202, jobOut(job))
+        }
+
         if (tail === 'jobs' && method === 'POST') {
             const body = await readBody(req)
             const operation = MOCK_OPERATIONS.find(op => op.key === body.operation)
             if (!operation) return send(res, 400, { detail: 'Unknown operation.' })
+            if (operation.key === 'platform.configure') {
+                return send(res, 400, { detail: 'A change of settings is requested through the configuration endpoint.' })
+            }
             const args = (typeof body.args === 'object' && body.args !== null ? body.args : {}) as Record<string, unknown>
             if (lock !== null) return conflict(res, 'The platform is locked for maintenance; request the operation afterwards.')
             const chosen = operation.key === 'platform.update'
@@ -2301,7 +2594,7 @@ export async function handleMock(
             if (operation.key === 'platform.rollback' && !snapshot) {
                 return send(res, 400, { detail: 'The host agent reports no snapshot by that name.' })
             }
-            if (inFlight) return conflict(res, 'Another maintenance job is in flight.')
+            if (blocks(operation.executor)) return conflict(res, 'Another maintenance job is in flight.')
             // A restore of the database answers 409 while accounts were erased since, until acknowledged.
             const restoresDatabase = operation.key === 'platform.rollback' && args.restore_database !== false
             if (restoresDatabase && MOCK_ERASURES_SINCE_SNAPSHOT > 0 && body.acknowledge_erasures !== true) {
@@ -2383,7 +2676,9 @@ export async function handleMock(
             }
 
             if (suffix === '/verify' && method === 'POST') {
-                if (job.operation !== 'platform.update') return conflict(res, 'Only an update has a verification window.')
+                if (!['platform.update', 'platform.configure'].includes(job.operation)) {
+                    return conflict(res, 'Only an update or a change of settings has a verification window.')
+                }
                 if (job.state !== 'awaiting_verification') return conflict(res, `A job in state '${job.state}' is not awaiting verification.`)
                 if (job.verify_deadline && Date.parse(job.verify_deadline) <= Date.now()) {
                     return conflict(res, 'The verification window has closed; the update is being rolled back.')
@@ -2404,10 +2699,12 @@ export async function handleMock(
             }
 
             if (suffix === '/rollback' && method === 'POST') {
-                if (job.operation !== 'platform.update') {
+                const configure = job.operation === 'platform.configure'
+                if (job.operation !== 'platform.update' && !configure) {
                     return conflict(res, 'Only an update can be rolled back here; a snapshot is restored with the roll-back operation.')
                 }
-                if (job.state !== 'awaiting_verification' && !(job.state === 'succeeded' && job.snapshot)) {
+                const late = !configure && job.state === 'succeeded' && job.snapshot
+                if (job.state !== 'awaiting_verification' && !late) {
                     return conflict(res, `A job in state '${job.state}' cannot be rolled back.`)
                 }
                 if (job.rollback_requested_at) return conflict(res, 'A rollback of this update has already been asked for.')
@@ -2424,7 +2721,7 @@ export async function handleMock(
                         return conflict(res, 'A later update or restore has succeeded; only the newest update can be rolled back.')
                     }
                 }
-                const restores = job.migrations_applied !== false && MOCK_ERASURES_SINCE_SNAPSHOT > 0
+                const restores = !configure && job.migrations_applied !== false && MOCK_ERASURES_SINCE_SNAPSHOT > 0
                 if (restores && body.acknowledge_erasures !== true) {
                     return send(res, 409, {
                         detail: `${MOCK_ERASURES_SINCE_SNAPSHOT} account(s) were erased after the snapshot; restoring the `
@@ -2440,6 +2737,19 @@ export async function handleMock(
                     if (!['awaiting_verification', 'succeeded'].includes(job.state)) return
                     job.state = 'rolling_back'
                     job.reason = 'requested'
+                    if (configure) {
+                        later(2500, () => {
+                            if (job.state !== 'rolling_back') return
+                            const before = _configureBefore.get(job.job_id)
+                            if (before) {
+                                _state.envFile = { ...before }
+                                _state.envRunning = { ...before }
+                            }
+                            job.state = 'rolled_back'
+                            job.finished_at = ago(0)
+                        })
+                        return
+                    }
                     job.post_snapshot = 'post-update-20260920-123000'
                     later(4000, () => {
                         if (job.state !== 'rolling_back') return

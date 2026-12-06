@@ -160,6 +160,14 @@
       "label": "Recycle bin, recordings",
       "description": "Days a deleted recording stays in the recycle bin before it is removed for good. 30 by default."
     },
+    "LIBRARY_TRASH_RETENTION_DAYS": {
+      "kind": "integer",
+      "min": 1,
+      "max": 3650,
+      "group": "Retention",
+      "label": "Recycle bin, library",
+      "description": "Days a deleted collection, dataset or collection entry stays in the recycle bin before it is removed for good. 30 by default."
+    },
     "ACTIVITY_ARCHIVE_AFTER_DAYS": {
       "kind": "integer",
       "min": 0,

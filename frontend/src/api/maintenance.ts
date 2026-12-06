@@ -42,6 +42,8 @@ export interface AgentStatus {
     key_id: string | null
     /** The id of a successor key a release announced, trusted until a package signed with it verifies. */
     next_key_id: string | null
+    /** The version of the agent's list of configurable settings, when it carries one. */
+    configurable_keys?: string | null
     snapshots: HostSnapshot[]
 }
 
@@ -211,6 +213,67 @@ export interface MaintenancePackage {
     applicable: boolean
 }
 
+/** What bounds a setting's value; the server and the host agent each check it again. */
+export type SettingKind =
+    | 'boolean'
+    | 'integer'
+    | 'choice'
+    | 'hostname'
+    | 'hostname_list'
+    | 'email'
+    | 'url'
+    | 'token'
+
+/**
+ * One setting the Configuration section can change. `file_*` are what the host agent reports of `.env` and are null
+ * without a readable report; `running_*` are what the serving process was started with. Neither value of a `secret`
+ * setting is ever served.
+ */
+export interface ConfigurableSetting {
+    key: string
+    group: string
+    label: string
+    /** The comment above the key in `.env.example`, word for word. */
+    description: string
+    kind: SettingKind | string
+    secret: boolean
+    minimum: number | null
+    maximum: number | null
+    choices: string[]
+    /** Entries a `hostname_list` value must keep. */
+    require: string[]
+    /** Whether the agent's own list carries the setting; null while no report says. */
+    on_agent: boolean | null
+    file_set: boolean | null
+    file_value: string | null
+    /** The key stands in `.env` more than once, which the agent refuses to change. */
+    duplicated: boolean
+    running_set: boolean
+    running_value: string | null
+    /** The file and the running process disagree: an edit from a shell that no restart followed. */
+    differs: boolean | null
+}
+
+/** Why a change cannot be requested: the host tier is off, no agent reports, or the agent predates the operation. */
+export type ConfigurationUnavailable = 'host_tier_off' | 'agent_missing' | 'agent_unable'
+
+export interface MaintenanceConfiguration {
+    available: boolean
+    unavailable_reason: ConfigurationUnavailable | string | null
+    list_version: string | null
+    /** False when the agent could not read `.env`; null without a report. */
+    file_readable: boolean | null
+    reported_at: string | null
+    settings: ConfigurableSetting[]
+}
+
+/** A change of settings: values to set and settings whose line is removed, with the step-up confirmation. */
+export interface ConfigurationRequest extends StepUpCredentials {
+    set: Record<string, string>
+    clear: string[]
+    verify_window_minutes?: number
+}
+
 /** The three files the packager writes for a release, as picked from the file input. */
 export interface PackageFiles {
     package: File
@@ -335,6 +398,22 @@ export async function uploadPackage(
 
 export async function deletePackage(sha256: string): Promise<MaintenancePackage> {
     const response = await http.delete<MaintenancePackage>(`${BASE}/packages/${encodeURIComponent(sha256)}`)
+    return response.data
+}
+
+/** The configurable settings with what `.env` holds and what runs. Staff may read; no secret value is included. */
+export async function fetchConfiguration(): Promise<MaintenanceConfiguration> {
+    const response = await http.get<MaintenanceConfiguration>(`${BASE}/configuration`)
+    return response.data
+}
+
+/**
+ * Request a change of settings. Resolves to the `platform.configure` job the server accepted (202), which restarts
+ * the services with the new values and then waits for a confirmation like an update. A refusal names the setting,
+ * never the value.
+ */
+export async function requestConfiguration(request: ConfigurationRequest): Promise<MaintenanceJob> {
+    const response = await http.post<MaintenanceJob>(`${BASE}/configuration`, request)
     return response.data
 }
 
