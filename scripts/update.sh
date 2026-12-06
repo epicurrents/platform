@@ -22,7 +22,10 @@
 #                    the restored database and re-applies the migrations being
 #                    rolled back. With --code-only the database and .env are
 #                    kept, which is allowed only while the set of applied
-#                    migrations is the one the snapshot recorded.
+#                    migrations is the one the snapshot recorded. With
+#                    --config-only nothing but .env is restored, from a named
+#                    snapshot, and the application containers are recreated to
+#                    read it: the undo of a configuration change.
 #
 # While it runs, the script keeps a maintenance flag at update/maintenance.json
 # (phase "updating" or "rolling_back"). The platform reads it to suspend
@@ -64,6 +67,10 @@
 #   ./update.sh --rollback --code-only   restore the code and rebuild, keeping the
 #                                        database and .env; refused when a migration
 #                                        was applied since the snapshot
+#   ./update.sh --rollback --config-only --snapshot NAME
+#                                        restore .env alone from backups/NAME and
+#                                        recreate the application containers; the
+#                                        database and the code are kept
 #   ./update.sh --prune-snapshots        remove the snapshots under backups/ older than
 #                                        BACKUP_SNAPSHOT_MAX_AGE_DAYS in .env and exit;
 #                                        an update applies the same limit when it prunes
@@ -84,8 +91,8 @@ set -euo pipefail
 # the database dump before the tree changes, and exits non-zero on a failed
 # health check; 5 added --prune-snapshots and the age limit
 # BACKUP_SNAPSHOT_MAX_AGE_DAYS sets on every snapshot; 6 appends to .env the
-# settings a package declares in env-additions.
-UPDATER_SCRIPT_VERSION=6
+# settings a package declares in env-additions; 7 added --config-only.
+UPDATER_SCRIPT_VERSION=7
 
 info() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 ok()   { printf '    \033[32m✓\033[0m  %s\n'  "$*"; }
@@ -146,6 +153,7 @@ ALLOW_UNSIGNED=false
 ALLOW_DOWNGRADE=false
 RELEASE_KEYS=()
 CODE_ONLY=false
+CONFIG_ONLY=false
 SNAPSHOT=""
 ROOT=""
 PRUNE_ONLY=false
@@ -161,6 +169,7 @@ while [ $# -gt 0 ]; do
         --release-key)     require_value --release-key "${2:-}"; RELEASE_KEYS+=("$2"); shift 2 ;;
         --release-key=*)   RELEASE_KEYS+=("${1#*=}"); shift ;;
         --code-only) CODE_ONLY=true; shift ;;
+        --config-only) CONFIG_ONLY=true; shift ;;
         --snapshot)  require_value --snapshot "${2:-}"; SNAPSHOT="$2"; shift 2 ;;
         --snapshot=*) SNAPSHOT="${1#*=}"; shift ;;
         --ref)       require_value --ref "${2:-}";     REF="$2"; shift 2 ;;
@@ -196,6 +205,13 @@ if [ -n "$SNAPSHOT" ] && [ "$ROLLBACK" = false ]; then
 fi
 if [ "$CODE_ONLY" = true ] && [ "$ROLLBACK" = false ]; then
     die "--code-only applies to --rollback only."
+fi
+if [ "$CONFIG_ONLY" = true ]; then
+    [ "$ROLLBACK" = true ] || die "--config-only applies to --rollback only."
+    [ "$CODE_ONLY" = false ] || die "--config-only restores .env alone and --code-only keeps it; pick one."
+    # The newest snapshot is the newest pre-update one, which is rarely the
+    # .env a configuration change replaced, so the snapshot is always named.
+    [ -n "$SNAPSHOT" ] || die "--config-only needs --snapshot NAME: the snapshot whose .env is restored."
 fi
 if [ "$PRUNE_ONLY" = true ]; then
     if [ "$ROLLBACK" = true ] || [ -n "$SNAPSHOT" ] || [ "$MODE_GIVEN" = true ] || [ -n "$ARCHIVE" ] || [ -n "$CHECK_ARCHIVE" ]; then
@@ -1002,7 +1018,7 @@ report_orphan_candidates() {
 # packager refuses them too, from the same pattern in scripts/lib/release_sign.py.
 
 ENV_ADDITIONS_FILE="env-additions"
-ENV_NEVER_ADD='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|BORG_PASSPHRASE|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED)$'
+ENV_NEVER_ADD='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED)$'
 
 env_has_key() {
     # $1 = key. A commented-out line does not count: that is how .env.example
@@ -1632,6 +1648,44 @@ version=$(installed_version)"
 fi
 
 # ── Rollback path ─────────────────────────────────────────────────────────────
+
+if [ "$ROLLBACK" = true ] && [ "$CONFIG_ONLY" = true ]; then
+    # .env alone, and the containers recreated to read it: what undoes a
+    # configuration change. Neither the database nor the code is touched, so
+    # the snapshot needs nothing but its .env, and no image is rebuilt.
+    case "$SNAPSHOT" in
+        */*|.|..) die "--snapshot NAME names a directory under $BACKUP_DIR (got '$SNAPSHOT')." ;;
+    esac
+    latest="$BACKUP_DIR/$SNAPSHOT"
+    if [ ! -d "$latest" ] || [ -L "$latest" ]; then
+        die "No snapshot named $SNAPSHOT under $BACKUP_DIR."
+    fi
+    if [ ! -f "$latest/.env" ] || [ -L "$latest/.env" ]; then
+        die "Snapshot $SNAPSHOT holds no .env to restore."
+    fi
+    info "Restoring .env from $(basename "$latest")"
+    confirm "Restore .env from this snapshot and recreate the application containers? The database and the code are kept." \
+        || die "Rollback aborted."
+    take_run_lock
+    if [ "$KEEP_LOCK" = false ] && flag_present; then
+        warn "A maintenance flag is already up ($MAINTENANCE_FLAG); the rollback takes it over."
+        rm -f "$MAINTENANCE_FLAG"
+    fi
+    write_maintenance_flag rolling_back "The platform's configuration is being restored."
+    emit "step=restore-env"
+    cp "$latest/.env" ./.env
+    ok ".env restored"
+    emit "restored=$(installed_version)"
+    # From here a failure leaves the containers in an unknown state, which is
+    # what keeps the flag up at exit.
+    SERVICES_STOPPED=true
+    recreate_stack
+    wait_for_health
+    echo
+    ok "Rollback complete — .env restored; the database and the code were kept."
+    emit "done"
+    exit 0
+fi
 
 if [ "$ROLLBACK" = true ]; then
     # Every piece is verified before anything is touched — including that the

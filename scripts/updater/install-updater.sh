@@ -6,6 +6,8 @@
 # What it puts where:
 #   /etc/epicurrents-updater/config        DEPLOY_ROOT, ENABLED=0, timeouts (kept on re-run)
 #   /etc/epicurrents-updater/release.pub   the release public key, root-owned
+#   /etc/epicurrents-updater/configurable-keys   the settings a configuration request may
+#                                          change, when the package ships the list
 #   /usr/local/lib/epicurrents-updater/    the agent and its own copy of update.sh
 #   /var/lib/epicurrents-updater/          the agent's state of record (job statuses, logs,
 #                                          the active-run lock), verified package copies
@@ -121,6 +123,13 @@ OWNER="$(stat -c %u:%g "$DEPLOY_ROOT" 2>/dev/null || echo 1000:1000)"
 echo "==> Configuration in $CONFIG_DIR"
 install -d -m 0700 -o 0 -g 0 "$CONFIG_DIR"
 install -m 0600 -o 0 -g 0 "$KEY" "$CONFIG_DIR/release.pub"
+# The agent's own copy of the list a configuration request is checked against.
+# A package from before the list existed carries none, and the agent then
+# refuses such requests until an update brings one.
+if [ -f "$HERE/configurable-keys" ]; then
+    install -m 0600 -o 0 -g 0 "$HERE/configurable-keys" "$CONFIG_DIR/configurable-keys"
+    echo "    list of configurable settings installed"
+fi
 if [ -f "$CONFIG_DIR/config" ]; then
     echo "    config exists; leaving it as it is"
 else

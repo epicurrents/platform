@@ -37,6 +37,8 @@ INSTALLER = SCRIPTS_DIR / "updater" / "install-updater.sh"
 # before or after its snapshot, no-migrations makes the update report that it
 # applied none, snapshot-fail fails --snapshot, rollback-fail fails --rollback,
 # decline-code-only makes --rollback --code-only refuse by name,
+# config-rollback-fail fails --rollback --config-only, which otherwise puts the
+# snapshot's .env back and gives every service a new container,
 # verified-by-next reports the second --release-key as the one that verified,
 # and prune-fail fails --prune-snapshots, which otherwise reports one pruned
 # snapshot.
@@ -49,6 +51,7 @@ MODE=update
 LABEL=""
 ROLLBACK=0
 CODE_ONLY=0
+CONFIG_ONLY=0
 KEYS=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -57,6 +60,7 @@ while [ $# -gt 0 ]; do
         --snapshot) LABEL="$2"; shift 2 ;;
         --rollback) ROLLBACK=1; shift ;;
         --code-only) CODE_ONLY=1; shift ;;
+        --config-only) CONFIG_ONLY=1; shift ;;
         --prune-snapshots) MODE=prune; shift ;;
         --archive) shift 2 ;;
         --release-key) KEYS="$KEYS $2"; shift 2 ;;
@@ -99,6 +103,23 @@ if [ "$MODE" = check ]; then
     echo "::check=ok"
     exit 0
 fi
+if [ "$ROLLBACK" = 1 ] && [ "$CONFIG_ONLY" = 1 ]; then
+    if [ -e "$FAKE_DIR/config-rollback-fail" ]; then
+        echo "::failed=the stand-in could not restore .env"
+        exit 1
+    fi
+    echo "::step=restore-env"
+    cp "backups/$LABEL/.env" .env
+    echo "::restored=$installed"
+    echo "::step=recreate"
+    for service in web celery celery-beat; do
+        printf 'restored-%s' "$service" > "$FAKE_DIR/container-$service"
+    done
+    echo "::step=health"
+    echo "::health=ok"
+    echo "::done"
+    exit 0
+fi
 if [ "$ROLLBACK" = 1 ]; then
     if [ "$CODE_ONLY" = 1 ] && [ -e "$FAKE_DIR/decline-code-only" ]; then
         echo "::refused=code_only"
@@ -134,6 +155,7 @@ if [ -n "$LABEL" ]; then
         *) stamp="$(cat "$FAKE_DIR/snapshot-stamp" 2>/dev/null || echo 20260920-140000)" ;;
     esac
     mkdir -p "backups/$LABEL-$stamp"
+    cp .env "backups/$LABEL-$stamp/.env"
     echo "::step=snapshot"
     echo "::snapshot=./backups/$LABEL-$stamp"
     echo "::done"
@@ -177,7 +199,10 @@ exit 0
 
 # The web container's answers to the agent's status queries: the readiness
 # code from $FAKE_DIR/http-code, the version from /running-version, and no
-# answer at all while $FAKE_DIR/web-down exists.
+# answer at all while $FAKE_DIR/web-down exists. `ps -q SERVICE` answers the
+# container id in $FAKE_DIR/container-SERVICE, and a --force-recreate gives each
+# service it names a new one, except the service $FAKE_DIR/recreate-skips names,
+# and fails outright while $FAKE_DIR/recreate-fail exists.
 DOCKER_STUB = r"""
 case "$*" in
     *"--version"*) echo "Docker version 25.0.0, build abc" ;;
@@ -193,6 +218,19 @@ case "$*" in
         done
         ;;
     *"inspect active"*) cat "$FAKE_DIR/inspect-active" 2>/dev/null || echo "{}" ;;
+    *" ps -q "*)
+        for service in "$@"; do :; done
+        cat "$FAKE_DIR/container-$service" 2>/dev/null || true
+        ;;
+    *"--force-recreate"*)
+        [ ! -e "$FAKE_DIR/recreate-fail" ] || exit 1
+        while [ $# -gt 0 ] && [ "$1" != "--force-recreate" ]; do shift; done
+        shift
+        for service in "$@"; do
+            [ "$service" != "$(cat "$FAKE_DIR/recreate-skips" 2>/dev/null)" ] || continue
+            printf 'new-%s' "$service" > "$FAKE_DIR/container-$service"
+        done
+        ;;
 esac
 """
 
@@ -274,6 +312,10 @@ class Staged:
         path = self.fake_dir / "calls"
         return path.read_text().splitlines() if path.exists() else []
 
+    def job_calls(self) -> list[str]:
+        """The update.sh calls made for a job, without the daily snapshot prune the agent runs between jobs."""
+        return [call for call in self.update_sh_calls() if not call.endswith("--prune-snapshots")]
+
     def mark(self, name: str) -> None:
         (self.fake_dir / name).write_text("")
 
@@ -314,6 +356,8 @@ def _stage(tmp_path, fakebin, *, enabled=True, installed="0.1.0", package="0.2.0
     (fake_dir / "package").write_text(package)
     (fake_dir / "running-version").write_text(installed)
     (fake_dir / "http-code").write_text("200")
+    for service in ("web", "celery", "celery-beat"):
+        (fake_dir / f"container-{service}").write_text(f"old-{service}")
     boot_id = tmp_path / "boot_id"
     boot_id.write_text("boot-one\n")
 
@@ -1855,14 +1899,14 @@ class TestOneWaySpool:
         (staged.jobs / f"{first}.rollback").write_text("{}")
         _run(staged)
         assert staged.status(first)["state"] == "succeeded"
-        assert "a later update or rollback has settled" in staged.log(first)
+        assert "a later update, rollback or configuration change has settled" in staged.log(first)
 
 
 def test_the_agent_and_installer_parse_and_carry_a_version():
     for script in (AGENT, INSTALLER):
         subprocess.run(["bash", "-n", str(script)], check=True)
     body = AGENT.read_text()
-    assert "AGENT_VERSION=6" in body
+    assert "AGENT_VERSION=7" in body
     assert 'OPERATION_UPDATE="platform.update"' in body
     assert 'OPERATION_BACKUP="platform.backup"' in body and 'OPERATION_ROLLBACK="platform.rollback"' in body
 
@@ -2116,3 +2160,676 @@ class TestStatusQueries:
             check=True,
         )
         assert result.stdout.splitlines() == ["version=1.2.3"]
+
+
+# ── platform.configure ───────────────────────────────────────────────────────
+
+#: A list of configurable settings as a package ships it: one of every kind, a
+#: key the agent never writes whatever the list says, and a kind from a later
+#: agent.
+KEYS_LIST = {
+    "protocol": 1,
+    "version": "0.1.0",
+    "keys": {
+        "EMAIL_HOST": {"kind": "hostname", "secret": False},
+        "EMAIL_PORT": {"kind": "integer", "min": 1, "max": 65535, "secret": False},
+        "EMAIL_HOST_PASSWORD": {"kind": "token", "secret": True},
+        "EMAIL_USE_TLS": {"kind": "boolean", "secret": False},
+        "ALLOWED_HOSTS": {"kind": "hostname_list", "require": ["localhost", "127.0.0.1"], "secret": False},
+        "FRONTEND_URL": {"kind": "url", "secret": False},
+        "DEFAULT_FROM_EMAIL": {"kind": "email", "secret": False},
+        "LOG_LEVEL": {"kind": "choice", "choices": ["INFO", "DEBUG"], "secret": False},
+        "SECRET_KEY": {"kind": "token", "secret": True},
+        "FUTURE_SETTING": {"kind": "duration", "secret": False},
+    },
+}
+
+#: A .env with everything a rewrite must leave alone: comments, a blank line,
+#: an `export` prefix, a CRLF line ending and a last line without a newline.
+ENV_BEFORE = (
+    "# Deployment\n"
+    "HOST_PORT=8001\n"
+    "\n"
+    "# Mail  (EMAIL_HOST=commented.example)\n"
+    "EMAIL_HOST=old.example\n"
+    "  export EMAIL_PORT=25\r\n"
+    "EMAIL_HOST_PASSWORD=hunter2\n"
+    "LOG_LEVEL=INFO"
+)
+PRE_CONFIGURE = "pre-configure-20260920-140000"
+
+
+def _configurable(staged: Staged, *, script_version=7, keys=KEYS_LIST, env=ENV_BEFORE) -> None:
+    """Give the agent a list of configurable settings, an update.sh that can restore .env alone, and a .env."""
+    if keys is not None:
+        (staged.config_dir / "configurable-keys").write_text(json.dumps(keys))
+    (staged.lib_dir / "update.sh").write_text(
+        f"#!/bin/sh\nUPDATER_SCRIPT_VERSION={script_version}\n" + FAKE_UPDATE_SH[len("#!/bin/sh\n") :]
+    )
+    (staged.root / ".env").write_bytes(env.encode())
+
+
+def _configure(staged: Staged, set=None, clear=None, *, keys=None, sha=None, window=None, delta=True, body=None):
+    """Write a configuration request and the file of values beside it; returns the job id."""
+    set, clear = set or {}, clear or []
+    raw = body if body is not None else json.dumps({"protocol": 1, "set": set, "clear": clear}, sort_keys=True).encode()
+    job_id = str(uuid.uuid4())
+    if delta:
+        (staged.jobs / f"{job_id}.configuration.json").write_bytes(raw)
+    args = {
+        "keys": keys if keys is not None else sorted([*set, *clear]),
+        "delta_sha256": sha if sha is not None else hashlib.sha256(raw).hexdigest(),
+    }
+    return _request(staged, "", job_id=job_id, operation="platform.configure", args=args, window=window)
+
+
+def _env(staged: Staged) -> str:
+    return (staged.root / ".env").read_bytes().decode()
+
+
+def _deltas(staged: Staged, job_id: str) -> list[Path]:
+    """Every copy of a job's values that still exists: the spool's and the agent's."""
+    name = f"{job_id}.configuration.json"
+    return [path for path in (staged.jobs / name, staged.state_jobs / name) if path.exists()]
+
+
+def _configured_to_window(staged: Staged, **change) -> str:
+    job_id = _configure(staged, **(change or {"set": {"EMAIL_HOST": "smtp.example.org"}}))
+    result = _run(staged)
+    assert result.returncode == 0, result.stderr
+    assert staged.status(job_id)["state"] == "awaiting_verification", staged.log(job_id)
+    return job_id
+
+
+class TestConfigure:
+    """platform.configure rewrites the named lines of .env, recreates the
+    application containers and holds a verification window; its rollback
+    restores .env from the pre-configure snapshot and nothing else."""
+
+    def test_a_change_is_applied_to_its_verification_window(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, window=45)
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+
+        status = staged.status(job_id)
+        assert set(status) == STATUS_FIELDS
+        assert status["state"] == "awaiting_verification" and status["reason"] == ""
+        assert status["operation"] == "platform.configure" and status["snapshot"] == PRE_CONFIGURE
+        assert status["verify_deadline"].endswith("Z") and status["finished_at"] is None
+        assert status["installed_version_before"] == "0.1.0" and status["running_version"] == "0.1.0"
+        assert "EMAIL_HOST=smtp.example.org\n" in _env(staged)
+        assert (staged.root / "backups" / PRE_CONFIGURE / ".env").read_bytes().decode() == ENV_BEFORE
+
+        assert staged.job_calls() == [f"--root {staged.root} --snapshot pre-configure --keep-lock"]
+        compose = "docker compose -f docker-compose.yml -f docker-compose.prod.yml"
+        assert fakebin.has_call(f"{compose} up -d --no-build --force-recreate web celery celery-beat")
+        docker = [call for call in fakebin.calls() if call.startswith("docker")]
+        assert not any(" build" in call or " stop " in call or "inspect active" in call for call in docker)
+        log = staged.log(job_id)
+        assert "set EMAIL_HOST" in log and ".env: replaced EMAIL_HOST" in log
+
+    def test_the_window_runs_without_a_flag_or_a_lock(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        _configured_to_window(staged)
+        assert staged.flag() is None, "a configuration change locks nothing while it awaits confirmation"
+        assert not staged.active_lock.exists()
+
+    def test_only_the_named_lines_change(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        _configured_to_window(
+            staged,
+            set={"EMAIL_HOST": "smtp.example.org", "EMAIL_PORT": "587", "EMAIL_USE_TLS": "true"},
+            clear=["LOG_LEVEL", "FRONTEND_URL"],
+        )
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        assert _env(staged) == (
+            "# Deployment\n"
+            "HOST_PORT=8001\n"
+            "\n"
+            "# Mail  (EMAIL_HOST=commented.example)\n"
+            "EMAIL_HOST=smtp.example.org\n"
+            "  export EMAIL_PORT=587\r\n"
+            "EMAIL_HOST_PASSWORD=hunter2\n"
+            "\n"
+            f"# Set from the Maintenance tab on {today}.\n"
+            "EMAIL_USE_TLS=true\n"
+        )
+
+    def test_the_rewritten_file_keeps_its_mode(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        (staged.root / ".env").chmod(0o640)
+        _configured_to_window(staged)
+        assert stat.S_IMODE((staged.root / ".env").stat().st_mode) == 0o640
+        assert not [p.name for p in staged.root.iterdir() if p.name.startswith(".env.agent-")]
+
+    def test_a_value_reaches_env_and_nothing_else(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        secret = "S3cretRelayPassw0rd"
+        job_id = _configure(staged, set={"EMAIL_HOST_PASSWORD": secret, "EMAIL_HOST": "smtp.example.org"})
+        result = _run(staged)
+        assert f"EMAIL_HOST_PASSWORD={secret}\n" in _env(staged)
+        assert secret not in staged.log(job_id) and secret not in result.stderr and secret not in result.stdout
+        assert secret not in json.dumps(staged.status(job_id))
+        assert secret not in (staged.spool / "configuration.json").read_text()
+        assert secret not in (staged.spool / "agent.json").read_text()
+        assert not any(secret in call for call in fakebin.calls()), "a value was passed on a command line"
+        # hunter2, the value it replaced, is in the snapshot's .env and nowhere the platform reads.
+        assert (
+            "hunter2" not in staged.log(job_id) and "hunter2" not in (staged.spool / "configuration.json").read_text()
+        )
+
+    def test_the_values_are_held_until_the_job_ends(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        assert len(_deltas(staged, job_id)) == 2
+        assert stat.S_IMODE((staged.state_jobs / f"{job_id}.configuration.json").stat().st_mode) == 0o600
+
+    def test_a_confirmation_settles_the_job_and_drops_the_values(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        (staged.jobs / f"{job_id}.verify").write_text("")
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "succeeded" and status["finished_at"].endswith("Z")
+        assert "EMAIL_HOST=smtp.example.org\n" in _env(staged)
+        assert _deltas(staged, job_id) == []
+        assert len(staged.job_calls()) == 1, "a confirmation runs nothing"
+
+    def test_a_requested_rollback_restores_env_and_nothing_else(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        (staged.jobs / f"{job_id}.rollback").write_text("")
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "requested"
+        assert _env(staged) == ENV_BEFORE
+        assert staged.job_calls()[-1] == (
+            f"--root {staged.root} --rollback --config-only --snapshot {PRE_CONFIGURE} --yes --keep-lock"
+        )
+        assert not any("--snapshot post-update" in call for call in staged.job_calls())
+        assert staged.flag() is None and not staged.active_lock.exists()
+        assert not (staged.jobs / f"{job_id}.rollback").exists()
+        assert _deltas(staged, job_id) == []
+
+    def test_a_closed_window_rolls_the_change_back(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        record = staged.state_status(job_id)
+        record["verify_deadline"] = "2020-01-01T00:00:00Z"
+        (staged.state_jobs / f"{job_id}.status.json").write_text(json.dumps(record))
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "deadline"
+        assert _env(staged) == ENV_BEFORE
+
+    def test_a_disabled_agent_still_honours_the_deadline_but_not_a_marker(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        staged.config(ENABLED=0)
+        (staged.jobs / f"{job_id}.verify").write_text("")
+        _run(staged)
+        assert staged.status(job_id)["state"] == "awaiting_verification"
+
+    def test_a_container_that_survived_the_recreate_fails_the_gate(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        (staged.fake_dir / "recreate-skips").write_text("celery")
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "health_failed"
+        assert "celery still runs in the container it had before the recreate" in staged.log(job_id)
+        assert _env(staged) == ENV_BEFORE and staged.flag() is None
+
+    def test_a_failed_recreate_rolls_the_change_back(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        staged.mark("recreate-fail")
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "recreate_failed"
+        assert _env(staged) == ENV_BEFORE and _deltas(staged, job_id) == []
+
+    def test_a_failed_snapshot_changes_nothing(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        staged.mark("snapshot-fail")
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "failed" and status["reason"] == "snapshot_failed" and status["snapshot"] == ""
+        assert _env(staged) == ENV_BEFORE and not fakebin.has_call("--force-recreate")
+        assert staged.flag() is None and not staged.active_lock.exists() and _deltas(staged, job_id) == []
+
+    def test_a_rollback_that_fails_needs_a_shell_and_keeps_the_flag(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        staged.mark("config-rollback-fail")
+        (staged.jobs / f"{job_id}.rollback").write_text("")
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rollback_failed" and status["reason"] == "requested"
+        assert staged.flag()["phase"] == "rolling_back" and not staged.active_lock.exists()
+        assert _deltas(staged, job_id) == []
+
+    def test_only_two_pre_configure_snapshots_are_kept(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        for stamp in ("20260101-000000", "20260102-000000"):
+            (staged.root / "backups" / f"pre-configure-{stamp}").mkdir(parents=True)
+        _configured_to_window(staged)
+        kept = sorted(p.name for p in (staged.root / "backups").iterdir())
+        assert kept == ["pre-configure-20260102-000000", PRE_CONFIGURE]
+
+    def test_another_host_request_waits_for_the_window(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        _configured_to_window(staged)
+        waiting = _request(staged, "", operation="platform.backup", args={})
+        _run(staged)
+        assert (staged.jobs / f"{waiting}.json").exists(), "a request was claimed while another job was in flight"
+
+    def test_an_interrupted_change_with_a_snapshot_is_rolled_back(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        record = staged.state_status(job_id) | {"state": "running", "verify_deadline": None}
+        (staged.state_jobs / f"{job_id}.status.json").write_text(json.dumps(record))
+        staged.put_lock(job_id)
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "stale"
+        assert _env(staged) == ENV_BEFORE and not staged.active_lock.exists()
+
+    def test_an_interrupted_change_without_a_snapshot_is_failed(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configured_to_window(staged)
+        record = staged.state_status(job_id) | {"state": "running", "snapshot": "", "verify_deadline": None}
+        (staged.state_jobs / f"{job_id}.status.json").write_text(json.dumps(record))
+        staged.put_lock(job_id)
+        calls = len(staged.job_calls())
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "failed" and status["reason"] == "stale"
+        assert len(staged.job_calls()) == calls and _deltas(staged, job_id) == []
+
+    def test_a_confirmed_change_closes_the_late_rollback_of_an_earlier_update(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        update = _to_window(staged)
+        (staged.jobs / f"{update}.verify").write_text("")
+        _run(staged)
+        assert staged.status(update)["state"] == "succeeded"
+        (staged.root / "epicurrents" / "version.py").write_text('__version__ = "0.2.0"\n')
+        _configurable(staged)
+        change = _configured_to_window(staged)
+        (staged.jobs / f"{change}.verify").write_text("")
+        _run(staged)
+        record = staged.state_status(change) | {"finished_at": "2099-01-01T00:00:00Z"}
+        (staged.state_jobs / f"{change}.status.json").write_text(json.dumps(record))
+        (staged.jobs / f"{update}.rollback").write_text("")
+        calls = len(staged.job_calls())
+        _run(staged)
+        assert staged.status(update)["state"] == "succeeded"
+        assert "configuration change has settled since this job" in staged.log(update)
+        assert len(staged.job_calls()) == calls
+
+
+class TestConfigureRefusals:
+    """A request the agent will not carry out changes nothing: .env is as it
+    was, nothing ran, and the values are gone from the spool."""
+
+    def _refused(self, staged, job_id, reason):
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        status = staged.status(job_id)
+        assert status["state"] == "failed" and status["reason"] == reason, staged.log(job_id)
+        assert staged.job_calls() == [] and not fakebin_recreated(staged)
+        assert staged.flag() is None and not staged.active_lock.exists()
+        assert _deltas(staged, job_id) == []
+        return staged.log(job_id)
+
+    def test_without_a_list_nothing_is_configurable(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, keys=None)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        assert "holds no list of configurable settings" in self._refused(staged, job_id, "refused_key")
+        assert _env(staged) == ENV_BEFORE
+
+    def test_an_update_sh_that_cannot_restore_env_alone_refuses(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, script_version=6)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        self._refused(staged, job_id, "refused_config_only")
+
+    def test_a_disabled_agent_refuses_and_drops_the_values(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin, enabled=False)
+        _configurable(staged)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        self._refused(staged, job_id, "refused_disabled")
+
+    def test_a_request_without_its_values_is_refused(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, delta=False)
+        self._refused(staged, job_id, "refused_hash")
+
+    def test_values_that_do_not_match_the_digest_are_refused(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, sha="0" * 64)
+        self._refused(staged, job_id, "refused_hash")
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, sha="")
+        self._refused(staged, job_id, "refused_hash")
+
+    def test_a_link_where_the_values_belong_is_never_followed(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        outside = tmp_path / "outside.json"
+        outside.write_text('{"protocol": 1, "set": {"EMAIL_HOST": "smtp.example.org"}, "clear": []}')
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, delta=False, body=outside.read_bytes())
+        (staged.jobs / f"{job_id}.configuration.json").symlink_to(outside)
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert staged.status(job_id)["reason"] == "refused_hash"
+        assert outside.exists() and _env(staged) == ENV_BEFORE
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"set": {"SOMETHING_ELSE": "1"}},
+            {"clear": ["HOST_PORT"]},
+            {"set": {"SECRET_KEY": "abcdefgh"}},
+            {"clear": ["SECRET_KEY"]},
+            {"set": {"FUTURE_SETTING": "5m"}},
+            {"set": {"email_host": "smtp.example.org"}},
+        ],
+        ids=["unlisted", "unlisted-clear", "never-set", "never-cleared", "unknown-kind", "not-a-key"],
+    )
+    def test_a_setting_outside_the_list_is_refused(self, fakebin, tmp_path, change):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, **change)
+        self._refused(staged, job_id, "refused_key")
+        assert _env(staged) == ENV_BEFORE
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("EMAIL_HOST", ""),
+            ("EMAIL_HOST", " smtp.example.org"),
+            ("EMAIL_HOST", "smtp.example.org\nDEBUG=true"),
+            ("EMAIL_HOST", "smtp example"),
+            ("EMAIL_HOST", "-smtp.example.org"),
+            ("EMAIL_HOST_PASSWORD", "pa$$word"),
+            ("EMAIL_HOST_PASSWORD", "pass#word"),
+            ("EMAIL_HOST_PASSWORD", "pass\\word"),
+            ("EMAIL_HOST_PASSWORD", 'pass"word'),
+            ("EMAIL_HOST_PASSWORD", "pass'word"),
+            ("EMAIL_HOST_PASSWORD", "pass`word"),
+            ("EMAIL_HOST_PASSWORD", "pass word"),
+            ("EMAIL_HOST_PASSWORD", "x" * 201),
+            ("EMAIL_PORT", "70000"),
+            ("EMAIL_PORT", "0"),
+            ("EMAIL_PORT", "smtp"),
+            ("EMAIL_USE_TLS", "maybe"),
+            ("ALLOWED_HOSTS", "example.org"),
+            ("ALLOWED_HOSTS", "example.org,localhost"),
+            ("ALLOWED_HOSTS", "localhost,127.0.0.1,*"),
+            ("FRONTEND_URL", "ftp://example.org"),
+            ("FRONTEND_URL", "https://example.org/a b"),
+            ("DEFAULT_FROM_EMAIL", "nobody"),
+            ("LOG_LEVEL", "TRACE"),
+        ],
+    )
+    def test_a_value_outside_its_kind_is_refused(self, fakebin, tmp_path, key, value):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, set={key: value})
+        log = self._refused(staged, job_id, "refused_value")
+        assert key in log
+        assert _env(staged) == ENV_BEFORE
+
+    def test_a_refusal_names_the_setting_and_never_the_value(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, set={"EMAIL_HOST_PASSWORD": "S3cret#Passw0rd"})
+        result = _run(staged)
+        assert "EMAIL_HOST_PASSWORD" in staged.log(job_id)
+        assert "S3cret" not in staged.log(job_id) and "S3cret" not in result.stderr
+
+    def test_every_kind_takes_a_value_that_fits(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        good = {
+            "EMAIL_HOST": "smtp-1.mail.example.org",
+            "EMAIL_PORT": "587",
+            "EMAIL_HOST_PASSWORD": "Aa0!%&()*+,-./:;<=>?@[]^_{|}~",
+            "EMAIL_USE_TLS": "True",
+            "ALLOWED_HOSTS": "localhost,127.0.0.1,.example.org,eeg.example.org",
+            "FRONTEND_URL": "https://eeg.example.org:8443/app",
+            "DEFAULT_FROM_EMAIL": "no-reply@example.org",
+            "LOG_LEVEL": "DEBUG",
+        }
+        _configured_to_window(staged, set=good)
+        for key, value in good.items():
+            assert f"{key}={value}" in _env(staged)
+
+    def test_a_setting_that_stands_in_env_twice_is_refused(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, env=ENV_BEFORE + "\nEMAIL_HOST=second.example\n")
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        assert "appears 2 times" in self._refused(staged, job_id, "refused_env")
+        job_id = _configure(staged, clear=["EMAIL_HOST"])
+        self._refused(staged, job_id, "refused_env")
+
+    def test_a_setting_whose_value_runs_over_several_lines_is_refused(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        env = 'HOST_PORT=8001\nEMAIL_HOST="first\nsecond"\nLOG_LEVEL=INFO\n'
+        _configurable(staged, env=env)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        assert "does not end on its own line" in self._refused(staged, job_id, "refused_env")
+        assert _env(staged) == env
+
+    def test_a_quoted_value_on_one_line_is_replaced(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, env='HOST_PORT=8001\nEMAIL_HOST="old.example"\n')
+        _configured_to_window(staged)
+        assert _env(staged) == "HOST_PORT=8001\nEMAIL_HOST=smtp.example.org\n"
+
+    def test_a_duplicate_of_a_setting_the_request_leaves_alone_does_not_matter(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, env=ENV_BEFORE + "\nHOST_PORT=8002\n")
+        _configured_to_window(staged)
+
+    def test_an_env_that_is_a_link_is_refused(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        real = tmp_path / "real.env"
+        real.write_bytes(ENV_BEFORE.encode())
+        (staged.root / ".env").unlink()
+        (staged.root / ".env").symlink_to(real)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        self._refused(staged, job_id, "refused_env")
+        assert real.read_bytes().decode() == ENV_BEFORE
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"not json",
+            b"[]",
+            b'{"protocol": 2, "set": {"EMAIL_HOST": "a.example"}, "clear": []}',
+            b'{"protocol": 1, "set": {}, "clear": []}',
+            b'{"protocol": 1, "set": {"EMAIL_HOST": 5}, "clear": []}',
+            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": ["EMAIL_HOST"]}',
+            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": [], "run": "id"}',
+        ],
+        ids=["not-json", "not-an-object", "protocol", "empty", "non-string", "set-and-clear", "extra-field"],
+    )
+    def test_values_in_another_shape_are_refused(self, fakebin, tmp_path, body):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, keys=["EMAIL_HOST"], body=body)
+        self._refused(staged, job_id, "refused_request")
+
+    def test_the_request_must_name_the_settings_its_values_carry(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org", "EMAIL_PORT": "587"}, keys=["EMAIL_HOST"])
+        self._refused(staged, job_id, "refused_request")
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, keys=[])
+        self._refused(staged, job_id, "refused_request")
+
+
+def fakebin_recreated(staged: Staged) -> bool:
+    return staged.fakebin.has_call("--force-recreate")
+
+
+class TestConfigurableKeys:
+    """The agent's own list: where it comes from, what the heartbeat says of
+    it, and the report of what .env holds for each setting on it."""
+
+    def test_the_capability_needs_a_list_and_an_update_sh_that_can_undo(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _run(staged)
+        beat = staged.heartbeat()
+        assert "platform.configure" not in beat["capabilities"] and beat["configurable_keys"] is None
+        assert not (staged.spool / "configuration.json").exists()
+
+        _configurable(staged, script_version=6)
+        _run(staged)
+        beat = staged.heartbeat()
+        assert "platform.configure" not in beat["capabilities"] and beat["configurable_keys"] == "0.1.0"
+
+        _configurable(staged)
+        _run(staged)
+        assert staged.heartbeat()["capabilities"][-1] == "platform.configure"
+
+    def test_a_list_the_agent_cannot_read_is_no_list(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, keys={"protocol": 2, "version": "0.1.0", "keys": {}})
+        _run(staged)
+        assert staged.heartbeat()["configurable_keys"] is None
+        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        _run(staged)
+        assert staged.status(job_id)["reason"] == "refused_key"
+
+    def test_the_report_shows_values_of_settings_that_are_not_secret(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, env=ENV_BEFORE + '\nFRONTEND_URL="https://eeg.example.org"\nEMAIL_HOST=second.example\n')
+        _run(staged)
+        report = json.loads((staged.spool / "configuration.json").read_text())
+        assert report["protocol"] == 1 and report["list_version"] == "0.1.0" and report["readable"] is True
+        keys = report["keys"]
+        assert keys["EMAIL_HOST"] == {"secret": False, "set": True, "duplicated": True, "value": "old.example"}
+        assert keys["EMAIL_PORT"]["value"] == "25"
+        assert keys["FRONTEND_URL"]["value"] == "https://eeg.example.org"
+        assert keys["EMAIL_HOST_PASSWORD"] == {"secret": True, "set": True, "duplicated": False}
+        assert keys["EMAIL_USE_TLS"] == {"secret": False, "set": False, "duplicated": False}
+        assert "SECRET_KEY" not in keys and "HOST_PORT" not in keys
+        assert "hunter2" not in json.dumps(report)
+
+    def test_the_report_follows_a_change_in_the_same_tick(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        _configured_to_window(staged)
+        report = json.loads((staged.spool / "configuration.json").read_text())
+        assert report["keys"]["EMAIL_HOST"]["value"] == "smtp.example.org"
+
+    def test_an_env_that_cannot_be_read_is_reported_as_such(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        (staged.root / ".env").unlink()
+        (staged.root / ".env").symlink_to(tmp_path / "elsewhere")
+        _run(staged)
+        report = json.loads((staged.spool / "configuration.json").read_text())
+        assert report["readable"] is False and report["keys"]["EMAIL_HOST"]["set"] is False
+
+    def test_the_report_is_withdrawn_with_the_list(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        _run(staged)
+        assert (staged.spool / "configuration.json").exists()
+        (staged.config_dir / "configurable-keys").unlink()
+        _run(staged)
+        assert not (staged.spool / "configuration.json").exists()
+
+    def test_an_update_installs_the_list_its_package_ships(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        shipped = json.dumps(KEYS_LIST | {"version": "0.2.0"})
+        sha = _package(staged, _tarball(tmp_path, {"updater/configurable-keys": shipped}))
+        job_id = _request(staged, sha)
+        _run(staged)
+        assert staged.status(job_id)["state"] == "awaiting_verification"
+        installed = staged.config_dir / "configurable-keys"
+        assert installed.read_text() == shipped and stat.S_IMODE(installed.stat().st_mode) == 0o600
+        assert "list of configurable settings installed from the package (release 0.2.0)" in staged.log(job_id)
+
+    def test_a_list_that_is_not_one_is_not_installed(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, script_version=3)
+        sha = _package(staged, _tarball(tmp_path, {"updater/configurable-keys": '{"keys": "all of them"}'}))
+        job_id = _request(staged, sha)
+        _run(staged)
+        assert json.loads((staged.config_dir / "configurable-keys").read_text()) == KEYS_LIST
+        assert "is not one this agent reads" in staged.log(job_id)
+
+    def test_a_package_without_a_list_leaves_the_agents_alone(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged, script_version=3)
+        sha = _package(staged, _tarball(tmp_path, {"README.md": "x"}))
+        job_id = _request(staged, sha)
+        _run(staged)
+        assert json.loads((staged.config_dir / "configurable-keys").read_text()) == KEYS_LIST
+        assert "carries no list of configurable settings" in staged.log(job_id)
+
+    def test_an_agent_that_replaced_its_predecessor_mid_job_takes_the_list_from_that_job(self, fakebin, tmp_path):
+        """An agent from before the list existed copies only the script when it
+        updates itself, so the new one starts without a list; the verified
+        package of the job it arrived in is still held, and is where it looks."""
+        staged = _stage(tmp_path, fakebin)
+        job_id = _to_window(staged)
+        work = staged.state_dir / "work" / job_id
+        assert (work / ".keys-adopted").exists()
+        (work / ".keys-adopted").unlink()
+        shipped = json.dumps(KEYS_LIST | {"version": "0.2.0"})
+        (work / "package.tar.gz").write_bytes(_tarball(tmp_path, {"updater/configurable-keys": shipped}))
+        _run(staged)
+        assert staged.status(job_id)["state"] == "awaiting_verification"
+        assert (staged.config_dir / "configurable-keys").read_text() == shipped
+        assert "list of configurable settings installed" in staged.log(job_id)
+        # Once per job: reading a package through costs as much as it weighs.
+        (staged.config_dir / "configurable-keys").unlink()
+        _run(staged)
+        assert not (staged.config_dir / "configurable-keys").exists()
+
+    def test_the_installer_installs_the_list_a_package_ships(self, fakebin, tmp_path):
+        updater = tmp_path / "deploy" / "updater"
+        updater.mkdir(parents=True)
+        (updater / "configurable-keys").write_text(json.dumps(KEYS_LIST))
+        result, _, etc, _, _ = TestInstaller()._install(fakebin, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert json.loads((etc / "configurable-keys").read_text()) == KEYS_LIST
+
+    def test_the_installer_goes_without_a_list_the_package_lacks(self, fakebin, tmp_path):
+        result, _, etc, _, _ = TestInstaller()._install(fakebin, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert not (etc / "configurable-keys").exists()
+
+    def test_the_never_set_pattern_is_the_one_an_update_never_adds(self):
+        declared = re.search(r"^CONFIG_NEVER_SET='([^']*)'$", AGENT.read_text(), re.MULTILINE).group(1)
+        update_sh = re.search(r"^ENV_NEVER_ADD='([^']*)'$", (SCRIPTS_DIR / "update.sh").read_text(), re.MULTILINE)
+        assert declared == update_sh.group(1)

@@ -29,12 +29,16 @@
 # projects it onto the job row, and logged to the system journal, which
 # survives the database restore a rollback performs.
 #
-# Three operations. platform.update applies a package as above; a release
+# Four operations. platform.update applies a package as above; a release
 # that applied no migration is rolled back with --code-only, which keeps the
 # database and everything written since. platform.backup takes a snapshot of
 # code, database and .env without stopping anything. platform.rollback
 # restores a named snapshot, the database too unless the request says to keep
-# it. A release may announce the key that signs the next one; the agent
+# it. platform.configure changes values in the deployment's .env and recreates
+# the application containers to read them, with the same verification window
+# as an update; only the settings named in the agent's own list, which a
+# verified package ships, can be changed, and its rollback restores .env and
+# nothing else. A release may announce the key that signs the next one; the agent
 # installs that successor beside the current key and promotes it the first
 # time a package verifies with it. With SELF_UPDATE=1 the agent replaces
 # itself with the copy a verified package ships.
@@ -51,15 +55,18 @@ set -euo pipefail
 # the files it publishes into the spool set their own mode.
 umask 077
 
-AGENT_VERSION=6
+AGENT_VERSION=7
 PROTOCOL=1
 OPERATION_UPDATE="platform.update"
 OPERATION_BACKUP="platform.backup"
 OPERATION_ROLLBACK="platform.rollback"
+OPERATION_CONFIGURE="platform.configure"
 # update.sh from this version on takes --code-only and several --release-key.
 UPDATER_SCRIPT_CODE_ONLY=3
 # update.sh from this version on takes --prune-snapshots.
 UPDATER_SCRIPT_PRUNE=5
+# update.sh from this version on takes --rollback --config-only.
+UPDATER_SCRIPT_CONFIG_ONLY=7
 
 CONFIG_DIR="${EPICURRENTS_UPDATER_CONFIG_DIR:-/etc/epicurrents-updater}"
 LIB_DIR="${EPICURRENTS_UPDATER_LIB_DIR:-/usr/local/lib/epicurrents-updater}"
@@ -86,11 +93,23 @@ RELEASE_KEY="$CONFIG_DIR/release.pub"
 # The successor a release announced, trusted beside the current key until a
 # package signed with it verifies, at which point it becomes the current key.
 RELEASE_KEY_NEXT="$CONFIG_DIR/release.pub.next"
+# The settings a configuration request may change, with the kind of value each
+# takes: the agent's own copy, installed from a verified package. The web tier
+# can ask for anything, so its registry is never what decides.
+CONFIGURABLE_KEYS="$CONFIG_DIR/configurable-keys"
+# Keys no configuration request writes, whatever the list says: credentials the
+# deployment generated or initialised another container with, the keys that
+# shape the stack before any container exists, and the gates of remote
+# maintenance itself. The same pattern as ENV_NEVER_ADD in update.sh and in
+# scripts/lib/release_sign.py; scripts/tests/test_updater_agent.py keeps them
+# equal.
+CONFIG_NEVER_SET='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED)$'
 # The state of record, root's own. The spool holds copies of some of it.
 STATE_JOBS="$STATE_DIR/jobs"
 ACTIVE_LOCK="$STATE_DIR/active.lock"
 STATE_FLAG="$STATE_DIR/maintenance.json"
 STATE_HEARTBEAT="$STATE_DIR/agent.json"
+STATE_CONFIGURATION="$STATE_DIR/configuration.json"
 # A snapshot name as update.sh writes them: a label, a UTC date and a time.
 SNAPSHOT_NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]{8}-[0-9]{6}$'
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -186,8 +205,10 @@ locate_spool() {
 # web tier left where a file belongs is refused, never followed.
 #   init                 ensure update/, jobs/ and packages/ are real directories
 #   publish REL SRC ...  publish each root-owned file SRC at its REL (agent.json,
-#                        maintenance.json, jobs/<id>.status.json, jobs/<id>.log)
-#   remove REL           unlink maintenance.json or a marker
+#                        maintenance.json, configuration.json,
+#                        jobs/<id>.status.json, jobs/<id>.log)
+#   remove REL           unlink maintenance.json, configuration.json, a marker or
+#                        a job's configuration file
 #   present REL          0 when a marker is a regular file
 #   requests             unclaimed request ids, oldest first
 #   claim ID DEST        rename jobs/ID.json to jobs/ID.claimed.json, then copy
@@ -197,6 +218,8 @@ locate_spool() {
 #                        to DEST; 4 when absent
 #   package-size SHA     the size of packages/SHA/package.tar.gz; 4 when absent
 #   fetch-package SHA DIR SIZE   copy the package's three files into DIR
+#   fetch-delta ID DEST  copy jobs/ID.configuration.json, the values a
+#                        configuration request carries, to DEST; 4 when absent
 # Exit status: 0 done, 1 no, 3 a spool directory is unusable, 4 absent,
 # 5 present but unusable; a message on stderr for anything but 0 and 1.
 
@@ -204,8 +227,8 @@ read -r -d '' SPOOLFS_PY <<'PY' || true
 import os, re, secrets, stat, sys
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-PUBLISHED = re.compile(rf"(agent\.json|maintenance\.json|jobs/{UUID}\.(status\.json|log))")
-REMOVABLE = re.compile(rf"(maintenance\.json|jobs/{UUID}\.(verify|rollback))")
+PUBLISHED = re.compile(rf"(agent\.json|maintenance\.json|configuration\.json|jobs/{UUID}\.(status\.json|log))")
+REMOVABLE = re.compile(rf"(maintenance\.json|configuration\.json|jobs/{UUID}\.(verify|rollback|configuration\.json))")
 MARKER = re.compile(rf"jobs/{UUID}\.(verify|rollback)")
 EARLIER = re.compile(rf"(maintenance\.json|jobs/{UUID}\.(status\.json|log))")
 EARLIER_LOG_CAP = int(os.environ.get("EPICURRENTS_UPDATER_LOG_CAP", 8 * 1024 * 1024))
@@ -442,6 +465,16 @@ def cmd_read_earlier(rel, dest):
         os.close(parent)
 
 
+def cmd_fetch_delta(job_id, dest):
+    if not re.fullmatch(UUID, job_id):
+        raise Refused(5, f"{job_id} is not a job id")
+    parent, _ = parent_of("jobs/x")
+    try:
+        write_private(dest, safe_read(parent, f"{job_id}.configuration.json", REQUEST_CAP))
+    finally:
+        os.close(parent)
+
+
 def open_package(sha):
     if not SHA256.fullmatch(sha):
         raise Refused(5, f"{sha} is not a package hash")
@@ -524,6 +557,7 @@ COMMANDS = {
     "read-earlier": cmd_read_earlier,
     "package-size": cmd_package_size,
     "fetch-package": cmd_fetch_package,
+    "fetch-delta": cmd_fetch_delta,
 }
 
 try:
@@ -782,12 +816,466 @@ print(json.dumps(rows[:50]))
 PY
 }
 
+# ── Configuration: the list, the checks and the rewrite of .env ───────────────
+# One helper holds everything that reads the list of configurable settings, a
+# request's values or .env, so no value ever passes through a shell string, an
+# argument list or a log line: a message names a setting and never what it is
+# set to. .env belongs to the deployment account, so it is opened without
+# following a link and rewritten as a fresh file renamed over the name.
+#   list-version LIST            the release the list was built for; non-zero
+#                                when the file is not a list this agent reads
+#   check LIST DELTA ROOT NEVER REQUEST
+#                                every check a request's values must pass;
+#                                prints what would change, or TOKEN<TAB>message
+#                                and exits 1
+#   apply DELTA ROOT             rewrite ROOT/.env; one line per setting saying
+#                                what was done to it
+#   report LIST ROOT OUT NEVER   write to OUT what .env holds for each setting
+#                                on the list: the value of one that is not
+#                                secret, set-or-unset alone for one that is
+# A value is checked twice over. Whatever its kind it carries no control
+# character, no whitespace at either end, and none of the characters that mean
+# something to a reader of the file: $ and backslash, which compose expands, #,
+# which starts a comment, and the three quotes. Then its kind bounds it: there
+# is no kind that takes free text.
+
+read -r -d '' CONFIG_PY <<'PY' || true
+import datetime, json, os, re, secrets, stat, sys
+
+KEY = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+HOST = rf"{LABEL}(?:\.{LABEL})*"
+HOSTNAME = re.compile(HOST)
+HOST_ENTRY = re.compile(rf"\.?{HOST}")
+EMAIL = re.compile(rf"[A-Za-z0-9._%+-]{{1,64}}@{HOST}")
+URL = re.compile(rf"https?://{HOST}(?::[0-9]{{1,5}})?(?:/[A-Za-z0-9._~%+,;=:@/?&-]*)?")
+TOKEN = re.compile(r"[!-~]{1,200}")
+INTEGER = re.compile(r"-?[0-9]{1,12}")
+BOOLEANS = {"true", "false", "yes", "no", "on", "off", "1", "0"}
+FORBIDDEN = set("$#\\'\"`")
+VALUE_CAP = 500
+ENV_CAP = 1024 * 1024
+LIST_CAP = 256 * 1024
+DELTA_CAP = 64 * 1024
+ENV_LINE = re.compile(r"[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=")
+TEMP = re.compile(r"\.env\.agent-[0-9a-f]{16}\.tmp")
+CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+class Refused(Exception):
+    def __init__(self, token, message):
+        super().__init__(message)
+        self.token = token
+
+
+def load_json(path, cap, token, what):
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(cap + 1)
+        if len(raw) > cap:
+            raise ValueError
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        raise Refused(token, f"{what} cannot be read")
+    if not isinstance(data, dict):
+        raise Refused(token, f"{what} is not the shape this agent reads")
+    return data
+
+
+def load_list(path):
+    data = load_json(path, LIST_CAP, "key", "the list of configurable settings")
+    keys = data.get("keys")
+    if data.get("protocol") != 1 or not isinstance(keys, dict) or not isinstance(data.get("version"), str):
+        raise Refused("key", "the list of configurable settings is not one this agent reads")
+    if not VERSION.fullmatch(data["version"]):
+        raise Refused("key", "the list of configurable settings names no release")
+    for name, spec in keys.items():
+        if not isinstance(name, str) or not KEY.fullmatch(name) or not isinstance(spec, dict):
+            raise Refused("key", "the list of configurable settings holds an entry this agent cannot read")
+    return data
+
+
+def value_problem(spec, value):
+    """Why *value* cannot be written for a setting of *spec*, as (token, text), or None."""
+    if not value:
+        return "value", "an empty value is not written; clear the setting instead"
+    if len(value) > VALUE_CAP:
+        return "value", f"the value is longer than {VALUE_CAP} characters"
+    if any(ord(char) < 32 or ord(char) == 127 for char in value) or value != value.strip():
+        return "value", "the value carries a control character, or whitespace at an end"
+    if FORBIDDEN & set(value):
+        return "value", "the value carries one of $ # \\ ' \" `, which a .env line cannot hold safely"
+    kind = spec.get("kind")
+    if kind == "boolean":
+        ok = value.lower() in BOOLEANS
+    elif kind == "integer":
+        low, high = spec.get("min"), spec.get("max")
+        if not isinstance(low, int) or not isinstance(high, int) or isinstance(low, bool) or isinstance(high, bool):
+            return "key", "the list bounds this number with something other than two whole numbers"
+        ok = bool(INTEGER.fullmatch(value)) and low <= int(value) <= high
+    elif kind == "choice":
+        choices = spec.get("choices")
+        if not isinstance(choices, list) or not choices or not all(isinstance(item, str) for item in choices):
+            return "key", "the list names no choices for this setting"
+        ok = value in choices
+    elif kind == "hostname":
+        ok = bool(HOSTNAME.fullmatch(value)) and len(value) <= 253
+    elif kind == "hostname_list":
+        entries = value.split(",")
+        required = spec.get("require", [])
+        if not isinstance(required, list):
+            return "key", "the list requires something other than a list of names for this setting"
+        ok = all(HOST_ENTRY.fullmatch(entry) and len(entry) <= 254 for entry in entries)
+        missing = [name for name in required if name not in entries]
+        if ok and missing:
+            return "value", "the value must keep " + ", ".join(str(name)[:64] for name in missing[:8])
+    elif kind == "email":
+        ok = bool(EMAIL.fullmatch(value)) and len(value) <= 254
+    elif kind == "url":
+        ok = bool(URL.fullmatch(value))
+    elif kind == "token":
+        ok = bool(TOKEN.fullmatch(value))
+    else:
+        shown = kind if isinstance(kind, str) and re.fullmatch(r"[a-z_]{1,32}", kind) else "unreadable"
+        return "key", f"its kind ({shown}) is one this agent does not know; a newer agent may"
+    return None if ok else ("value", f"the value is not a valid {kind.replace('_', ' ')}")
+
+
+def open_root(root):
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | CLOEXEC)
+
+
+def read_env(root_fd):
+    """The text of .env and its stat, read without following a link."""
+    try:
+        fd = os.open(".env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=root_fd)
+    except OSError:
+        raise Refused("env", ".env cannot be opened as a plain file")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Refused("env", ".env is not a regular file")
+        if info.st_size > ENV_CAP:
+            raise Refused("env", f".env is larger than {ENV_CAP} bytes")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    # Bytes that are not UTF-8 come back out as the bytes they were.
+    return b"".join(chunks).decode("utf-8", "surrogateescape"), info
+
+
+def split_lines(text):
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+
+def key_of(line):
+    match = ENV_LINE.match(line)
+    return match.group(1) if match else None
+
+
+def refuse_duplicates(lines, names):
+    """Refuse a setting whose line cannot be replaced or removed as one line."""
+    counts = {}
+    for line in lines:
+        name = key_of(line)
+        if name in names:
+            counts[name] = counts.get(name, 0) + 1
+            # A quote that opens and does not close on the line starts a value
+            # that runs over the lines below, which a one-line edit would cut.
+            value = line[ENV_LINE.match(line).end():].strip()
+            if value[:1] in ("'", '"') and (len(value) < 2 or value[-1] != value[0]):
+                raise Refused(
+                    "env",
+                    f"{name} holds a quoted value in .env that does not end on its own line; edit it from a shell",
+                )
+    for name in sorted(names):
+        if counts.get(name, 0) > 1:
+            raise Refused(
+                "env",
+                f"{name} appears {counts[name]} times in .env, and its readers do not agree on which line wins; "
+                "remove the extra lines from a shell first",
+            )
+
+
+def read_delta(path):
+    delta = load_json(path, DELTA_CAP, "request", "the configuration file")
+    sets, clears = delta.get("set", {}), delta.get("clear", [])
+    shaped = (
+        delta.get("protocol") == 1
+        and set(delta) <= {"protocol", "set", "clear"}
+        and isinstance(sets, dict)
+        and isinstance(clears, list)
+        and all(isinstance(name, str) and isinstance(value, str) for name, value in sets.items())
+        and all(isinstance(name, str) for name in clears)
+    )
+    if not shaped:
+        raise Refused("request", "the configuration file is not the shape this agent reads")
+    names = list(sets) + clears
+    if not names:
+        raise Refused("request", "the configuration file changes nothing")
+    if len(set(names)) != len(names):
+        raise Refused("request", "the configuration file names a setting twice")
+    return sets, clears
+
+
+def cmd_list_version(list_path):
+    print(load_list(list_path)["version"])
+
+
+def cmd_check(list_path, delta_path, root, never, request_path):
+    keys = load_list(list_path)["keys"]
+    sets, clears = read_delta(delta_path)
+    names = list(sets) + clears
+    request = load_json(request_path, DELTA_CAP, "request", "the request")
+    args = request.get("args")
+    named = args.get("keys") if isinstance(args, dict) else None
+    if not isinstance(named, list) or sorted(str(name) for name in named) != sorted(names):
+        raise Refused("request", "the request names other settings than its configuration file carries")
+    for name in sorted(names):
+        if not KEY.fullmatch(name):
+            raise Refused("key", "the configuration file names something that is not a setting")
+        if re.fullmatch(never, name) or name not in keys:
+            raise Refused("key", f"{name} is not a setting this agent changes")
+    for name in sorted(sets):
+        problem = value_problem(keys[name], sets[name])
+        if problem:
+            raise Refused(problem[0], f"{name}: {problem[1]}")
+    root_fd = open_root(root)
+    try:
+        text, _ = read_env(root_fd)
+    finally:
+        os.close(root_fd)
+    refuse_duplicates(split_lines(text), set(names))
+    parts = []
+    if sets:
+        parts.append("set " + ", ".join(sorted(sets)))
+    if clears:
+        parts.append("clear " + ", ".join(sorted(clears)))
+    print("; ".join(parts))
+
+
+def cmd_apply(delta_path, root):
+    sets, clears = read_delta(delta_path)
+    sets, clears = dict(sets), set(clears)
+    root_fd = open_root(root)
+    try:
+        text, info = read_env(root_fd)
+        lines = split_lines(text)
+        # Checked at acceptance too; the file may have been edited since.
+        refuse_duplicates(lines, set(sets) | clears)
+        out, done = [], []
+        for line in lines:
+            name = key_of(line)
+            if name in clears:
+                clears.discard(name)
+                done.append(f"removed {name}")
+                continue
+            if name in sets:
+                # The line's own indentation, `export` and ending are kept.
+                lead = line[: ENV_LINE.match(line).start(1)]
+                ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+                out.append(f"{lead}{name}={sets.pop(name)}{ending}")
+                done.append(f"replaced {name}")
+                continue
+            out.append(line)
+        done.extend(f"absent {name}, nothing to remove" for name in sorted(clears))
+        if sets:
+            ending = "\r\n" if lines and lines[-1].endswith("\r\n") else "\n"
+            if out and not out[-1].endswith("\n"):
+                out[-1] += ending
+            today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+            out.append(f"{ending if out else ''}# Set from the Maintenance tab on {today}.{ending}")
+            for name in sorted(sets):
+                out.append(f"{name}={sets[name]}{ending}")
+                done.append(f"added {name}")
+        data = "".join(out).encode("utf-8", "surrogateescape")
+        for name in os.listdir(root_fd):
+            if TEMP.fullmatch(name):
+                try:
+                    os.unlink(name, dir_fd=root_fd)
+                except OSError:
+                    pass
+        temp = f".env.agent-{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | CLOEXEC, 0o600, dir_fd=root_fd)
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                if os.geteuid() == 0:
+                    os.fchown(fd, info.st_uid, info.st_gid)
+                os.fchmod(fd, stat.S_IMODE(info.st_mode))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.rename(temp, ".env", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        except BaseException:
+            try:
+                os.unlink(temp, dir_fd=root_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(root_fd)
+    finally:
+        os.close(root_fd)
+    for line in done:
+        print(line)
+
+
+def file_value(line):
+    value = line[ENV_LINE.match(line).end():].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return "".join(char for char in value if ord(char) >= 32 and ord(char) != 127)[:1000]
+
+
+def cmd_report(list_path, root, out, never):
+    listed = load_list(list_path)
+    keys = {name: spec for name, spec in listed["keys"].items() if not re.fullmatch(never, name)}
+    readable, found, counts = True, {}, {}
+    try:
+        root_fd = open_root(root)
+        try:
+            text, _ = read_env(root_fd)
+        finally:
+            os.close(root_fd)
+        for line in split_lines(text):
+            name = key_of(line)
+            if name in keys:
+                counts[name] = counts.get(name, 0) + 1
+                found.setdefault(name, file_value(line))
+    except (Refused, OSError):
+        readable = False
+    rows = {}
+    for name in sorted(keys):
+        # Secret unless the list says otherwise, so a damaged entry shows less.
+        secret = keys[name].get("secret") is not False
+        row = {"secret": secret, "set": name in found, "duplicated": counts.get(name, 0) > 1}
+        if name in found and not secret:
+            row["value"] = found[name]
+        rows[name] = row
+    document = {
+        "protocol": 1,
+        "list_version": listed["version"],
+        "readable": readable,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "keys": rows,
+    }
+    with open(out, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, sort_keys=True, indent=2)
+        handle.write("\n")
+
+
+COMMANDS = {"list-version": cmd_list_version, "check": cmd_check, "apply": cmd_apply, "report": cmd_report}
+
+try:
+    COMMANDS[sys.argv[1]](*sys.argv[2:])
+except Refused as refusal:
+    print(f"{refusal.token}\t{refusal}")
+    sys.exit(1)
+except Exception as exc:
+    # The type alone: an exception's text may quote the line it choked on.
+    print(f"failed\t{type(exc).__name__}")
+    sys.exit(2)
+PY
+
+configure_py() {
+    python3 -c "$CONFIG_PY" "$@"
+}
+
+configurable_keys_version() {
+    # The release the installed list was built for, or nothing when there is
+    # no list or it is not one this agent reads.
+    # A refusal prints its reason where the version would be, so the exit
+    # status is what says which of the two was printed.
+    local version
+    [ -f "$CONFIGURABLE_KEYS" ] || return 0
+    version="$(configure_py list-version "$CONFIGURABLE_KEYS" 2>/dev/null)" || version=""
+    printf '%s' "$version"
+}
+
+adopt_configurable_keys() {
+    # $1 = a verified package copy. Installs the list of configurable settings
+    # the package ships as the agent's own. The package's signature is the
+    # trust the list needs, as it is for update.sh.
+    local top tmp version
+    top="$(package_top "$1")"
+    [ -n "$top" ] || return 0
+    tmp="$(mktemp "$CONFIG_DIR/.configurable-keys.XXXXXX")"
+    if ! tar -xzOf "$1" "$top/updater/configurable-keys" > "$tmp" 2>/dev/null || [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        job_note "the package carries no list of configurable settings; the agent keeps what it has"
+        return 0
+    fi
+    version="$(configure_py list-version "$tmp" 2>/dev/null)" || version=""
+    if [ -z "$version" ]; then
+        rm -f "$tmp"
+        job_note "the package's list of configurable settings is not one this agent reads; the agent keeps what it has"
+        return 0
+    fi
+    if [ -f "$CONFIGURABLE_KEYS" ] && cmp -s "$tmp" "$CONFIGURABLE_KEYS"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$CONFIGURABLE_KEYS"
+    job_note "list of configurable settings installed from the package (release $version)"
+    return 0
+}
+
+adopt_keys_once() {
+    # Once per update job, from the job's verified package copy while it is
+    # still held: listing a package means reading all of it.
+    local work="$STATE_DIR/work/$JOB_ID"
+    [ -f "$work/package.tar.gz" ] || return 0
+    [ ! -e "$work/.keys-adopted" ] || return 0
+    adopt_configurable_keys "$work/package.tar.gz"
+    : > "$work/.keys-adopted"
+    publish_log
+}
+
+write_configuration() {
+    # What .env holds for each setting on the list, published every tick:
+    # nothing in a container can read the file. Without a list there is
+    # nothing to say, and a report left from an earlier one is withdrawn.
+    local tmp
+    if [ -z "$(configurable_keys_version)" ]; then
+        if [ -f "$STATE_CONFIGURATION" ]; then
+            rm -f "$STATE_CONFIGURATION"
+            spoolfs remove configuration.json 2>/dev/null || log "could not remove the configuration report from the spool"
+        fi
+        return 0
+    fi
+    tmp="$(mktemp "$STATE_DIR/.configuration.XXXXXX")"
+    if configure_py report "$CONFIGURABLE_KEYS" "$DEPLOY_ROOT" "$tmp" "$CONFIG_NEVER_SET" >/dev/null 2>&1; then
+        mv -f "$tmp" "$STATE_CONFIGURATION"
+        publish configuration.json "$STATE_CONFIGURATION" || true
+    else
+        rm -f "$tmp"
+        log "the configuration report could not be written"
+    fi
+    return 0
+}
+
 # ── The heartbeat ─────────────────────────────────────────────────────────────
 
 write_heartbeat() {
-    local enabled=@false self_update=@false key_id next_key_id
+    local enabled=@false self_update=@false key_id next_key_id capabilities keys_version
     [ "$ENABLED" = 1 ] && enabled=@true
     [ "$SELF_UPDATE" = 1 ] && self_update=@true
+    capabilities="$OPERATION_UPDATE,$OPERATION_BACKUP,$OPERATION_ROLLBACK"
+    keys_version="$(configurable_keys_version)"
+    # Offered only when a request could be carried out: with a list to check
+    # it against, and an update.sh that can take the change back.
+    if [ -n "$keys_version" ] && [ "$(updater_script_version)" -ge "$UPDATER_SCRIPT_CONFIG_ONLY" ]; then
+        capabilities="$capabilities,$OPERATION_CONFIGURE"
+    fi
     key_id="$(key_id_of "$RELEASE_KEY")"
     next_key_id="$(key_id_of "$RELEASE_KEY_NEXT")"
     json_write "$STATE_HEARTBEAT" \
@@ -797,7 +1285,8 @@ write_heartbeat() {
         "self_update=$self_update" \
         "runtime=${CONTAINER_RUNTIME:-@null}" \
         "last_run=$(now_iso)" \
-        "capabilities=@list:$OPERATION_UPDATE,$OPERATION_BACKUP,$OPERATION_ROLLBACK" \
+        "capabilities=@list:$capabilities" \
+        "configurable_keys=$(opt "$keys_version")" \
         "updater_script=$(updater_script_version)" \
         "key_id=$(opt "$key_id")" \
         "next_key_id=$(opt "$next_key_id")" \
@@ -840,6 +1329,20 @@ job_status() {
 job_request() {
     # The agent's copy of the request, taken when it was claimed.
     printf '%s\n' "$STATE_JOBS/$JOB_ID.request.json"
+}
+
+job_delta() {
+    # The agent's copy of the values a configuration request carries. Root's
+    # own, and gone when the job reaches a terminal state.
+    printf '%s\n' "$STATE_JOBS/$JOB_ID.configuration.json"
+}
+
+drop_delta() {
+    # The values live for the length of one job: the agent's copy and the one
+    # in the spool both go, whichever way the job ended.
+    rm -f "$(job_delta)"
+    spoolfs remove "jobs/$JOB_ID.configuration.json" 2>/dev/null \
+        || log "could not remove the configuration file of job $JOB_ID from the spool"
 }
 
 publish_log() {
@@ -949,6 +1452,7 @@ reset_job() {
 finish() {
     # $1 = terminal state, $2 = reason.
     JOB_FINISHED_AT="$(now_iso)"
+    [ "$JOB_OPERATION" != "$OPERATION_CONFIGURE" ] || drop_delta
     write_status "$1" "${2:-}"
 }
 
@@ -1311,7 +1815,9 @@ claim_request() {
     local operation
     operation="$(json_get "$(job_request)" operation)"
     case "$operation" in
-        "$OPERATION_UPDATE"|"$OPERATION_BACKUP"|"$OPERATION_ROLLBACK") JOB_OPERATION="$operation" ;;
+        "$OPERATION_UPDATE"|"$OPERATION_BACKUP"|"$OPERATION_ROLLBACK"|"$OPERATION_CONFIGURE")
+            JOB_OPERATION="$operation"
+            ;;
         *) JOB_OPERATION=unknown ;;
     esac
     if [ "$(json_get "$(job_request)" job_id)" != "$JOB_ID" ]; then
@@ -1342,7 +1848,7 @@ accept_or_refuse() {
         return
     fi
     case "$operation" in
-        "$OPERATION_UPDATE"|"$OPERATION_BACKUP"|"$OPERATION_ROLLBACK") ;;
+        "$OPERATION_UPDATE"|"$OPERATION_BACKUP"|"$OPERATION_ROLLBACK"|"$OPERATION_CONFIGURE") ;;
         *)
             refuse operation "operation '$(clean "${operation:-none}")' is not one this agent carries out"
             return
@@ -1356,6 +1862,7 @@ accept_or_refuse() {
     case "$operation" in
         "$OPERATION_BACKUP") accept_backup ;;
         "$OPERATION_ROLLBACK") accept_rollback "$request" ;;
+        "$OPERATION_CONFIGURE") accept_configure "$request" ;;
         *) accept_update "$request" ;;
     esac
 }
@@ -1558,6 +2065,7 @@ run_update() {
         return
     fi
     refresh_update_sh "$copy"
+    adopt_keys_once
     refresh_agent "$copy"
     JOB_DEADLINE="$(deadline_iso "$(window_minutes)")"
     write_flag verifying "The platform was updated and is waiting for a superuser to confirm it." "$JOB_DEADLINE" \
@@ -1647,6 +2155,220 @@ refresh_agent() {
     fi
     job_note "agent updated to version $version from the package; it runs from the next tick (the previous copy is $AGENT_SELF.previous)"
     return 0
+}
+
+# ── A configuration change ────────────────────────────────────────────────────
+# Values in .env, changed on request. The request names the settings and the
+# digest of a file beside it in the spool that carries the values; the agent
+# copies that file out, and from then on works from the copy. Every setting
+# must be on the agent's own list and outside CONFIG_NEVER_SET, every value
+# must fit its kind, and no setting may stand in .env twice. Then a snapshot,
+# the rewrite, the application containers recreated without a rebuild, the
+# gate, and a verification window as an update has. Its rollback restores
+# .env from the snapshot and nothing else, so the window runs without a flag:
+# nothing written during it is at risk.
+
+KEEP_CONFIGURE_SNAPSHOTS=2
+CONFIGURE_SERVICES=(web celery celery-beat)
+
+accept_configure() {
+    # $1 = the request copy.
+    local request="$1" sha have err rc answer token
+    sha="$(json_get "$request" args delta_sha256)"
+    JOB_WINDOW="$(json_get "$request" args verify_window_minutes)"
+    if ! [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+        refuse hash "the request names no digest for its configuration file"
+        return
+    fi
+    if [ -z "$(configurable_keys_version)" ]; then
+        refuse key "this agent holds no list of configurable settings; it arrives with a release that ships one, or by re-running install-updater.sh from such a package"
+        return
+    fi
+    if [ "$(updater_script_version)" -lt "$UPDATER_SCRIPT_CONFIG_ONLY" ]; then
+        refuse config_only "the agent's update.sh (version $(updater_script_version)) cannot restore .env alone, so a change could not be taken back; apply a release carrying update.sh $UPDATER_SCRIPT_CONFIG_ONLY or newer first"
+        return
+    fi
+    rm -f "$(job_delta)"
+    rc=0
+    err="$(spoolfs fetch-delta "$JOB_ID" "$(job_delta)" 2>&1)" || rc=$?
+    case "$rc" in
+        0) ;;
+        4) refuse hash "the request's configuration file is not in the spool"; return ;;
+        *) refuse hash "the request's configuration file cannot be read safely: $err"; return ;;
+    esac
+    have="$(sha256_of "$(job_delta)")"
+    if [ "$have" != "$sha" ]; then
+        refuse hash "the configuration file's sha256 is $have, the request names $sha"
+        return
+    fi
+    rc=0
+    answer="$(configure_py check "$CONFIGURABLE_KEYS" "$(job_delta)" "$DEPLOY_ROOT" "$CONFIG_NEVER_SET" "$request" 2>/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        token="${answer%%$'\t'*}"
+        case "$token" in
+            key|value|env|request) ;;
+            *) token=check ;;
+        esac
+        refuse "$token" "${answer#*$'\t'}"
+        return
+    fi
+    if ! disk_ok "$MIN_FREE_BYTES" 0; then
+        refuse disk "$(free_bytes "$DEPLOY_ROOT") bytes free under $DEPLOY_ROOT; a configuration change needs at least $MIN_FREE_BYTES for its snapshot"
+        return
+    fi
+    job_note "the request is in order: $answer"
+    JOB_INSTALLED_BEFORE="$(installed_tree_version)"
+    write_status accepted ""
+    run_configure
+}
+
+service_ids() {
+    # service=container-id for each application service, as the runtime names
+    # the container now; an empty id for one that does not exist.
+    local service id
+    for service in "${CONFIGURE_SERVICES[@]}"; do
+        id="$(compose ps -q "$service" 2>/dev/null | awk 'NR == 1 { id = $1 } END { print id }' || true)"
+        printf '%s=%s\n' "$service" "$(clean "$id")"
+    done
+}
+
+recreated() {
+    # $1 = what service_ids printed before the recreate. 0 when every service
+    # now runs in a container it did not run in then: a container that
+    # survived the recreate still holds the values it was created with, and
+    # would pass the gate on the old configuration.
+    local before="$1" now service was is
+    now="$(service_ids)"
+    for service in "${CONFIGURE_SERVICES[@]}"; do
+        was="$(status_value "$before" "$service")"
+        is="$(status_value "$now" "$service")"
+        if [ -z "$is" ]; then
+            job_note "$service has no container after the recreate"
+            return 1
+        fi
+        if [ "$is" = "$was" ]; then
+            job_note "$service still runs in the container it had before the recreate"
+            return 1
+        fi
+    done
+    return 0
+}
+
+settle_configure_failed() {
+    # $1 = reason. Nothing was changed: .env is as it was and no container
+    # was touched.
+    remove_flag
+    remove_active_lock
+    JOB_STEP=""
+    finish failed "$1"
+}
+
+run_configure() {
+    local rc before line answer
+    write_active_lock
+    if ! write_flag updating "The platform's configuration is being changed." ""; then
+        job_note "the maintenance flag could not be raised; nothing was changed"
+        settle_configure_failed spool_unwritable
+        return
+    fi
+    JOB_STARTED_AT="$(now_iso)"
+    write_status running ""
+    SNAPSHOT_INTO=snapshot
+    run_update_sh --snapshot pre-configure --keep-lock && rc=0 || rc=$?
+    SNAPSHOT_INTO=""
+    JOB_SNAPSHOT="$(snapshot_fact)"
+    if [ "$rc" -ne 0 ] || [ -z "$JOB_SNAPSHOT" ] || [ ! -f "$DEPLOY_ROOT/backups/$JOB_SNAPSHOT/.env" ]; then
+        job_note "the snapshot failed (exit $rc); nothing was changed"
+        JOB_SNAPSHOT=""
+        settle_configure_failed snapshot_failed
+        return
+    fi
+    prune_labelled_snapshots pre-configure "$KEEP_CONFIGURE_SNAPSHOTS"
+    before="$(service_ids)"
+    JOB_STEP=configure
+    write_status running ""
+    rc=0
+    answer="$(configure_py apply "$(job_delta)" "$DEPLOY_ROOT" 2>/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        job_note ".env could not be rewritten (${answer#*$'\t'}); nothing was changed"
+        settle_configure_failed apply_failed
+        return
+    fi
+    while IFS= read -r line; do
+        [ -z "$line" ] || job_note ".env: $line"
+    done <<< "$answer"
+    JOB_STEP=recreate
+    write_status running ""
+    job_note "recreating ${CONFIGURE_SERVICES[*]}"
+    if ! compose up -d --no-build --force-recreate "${CONFIGURE_SERVICES[@]}" >>"$(job_log)" 2>&1; then
+        job_note "the containers could not be recreated; restoring the previous .env"
+        rollback_configure recreate_failed
+        return
+    fi
+    JOB_STEP=health
+    write_status running ""
+    if ! gate "$JOB_INSTALLED_BEFORE" || ! recreated "$before"; then
+        job_note "the change was written but the platform did not pass the gate; restoring the previous .env"
+        rollback_configure health_failed
+        return
+    fi
+    JOB_DEADLINE="$(deadline_iso "$(window_minutes)")"
+    remove_flag
+    remove_active_lock
+    JOB_STEP=""
+    job_note "awaiting verification until $JOB_DEADLINE; the platform stays open meanwhile"
+    write_status awaiting_verification ""
+}
+
+handle_awaiting_configure() {
+    # As for an update: the markers count only while the agent is enabled,
+    # the deadline regardless.
+    if [ "$ENABLED" = 1 ] && marker_present verify; then
+        job_note "confirmed from the platform"
+        JOB_STEP=""
+        finish succeeded ""
+    elif [ "$ENABLED" = 1 ] && marker_present rollback; then
+        job_note "rollback requested from the platform"
+        rollback_configure requested
+    elif [ -n "$JOB_DEADLINE" ] && is_past "$JOB_DEADLINE"; then
+        job_note "the verification window closed at $JOB_DEADLINE without a confirmation"
+        rollback_configure deadline
+    fi
+}
+
+rollback_configure() {
+    # $1 = reason. .env back from the pre-configure snapshot and the
+    # containers recreated, by update.sh; the database and the code are never
+    # part of it, so there is no safety snapshot to take and no worker to
+    # drain.
+    local reason="$1" rc
+    write_active_lock
+    write_flag rolling_back "The platform's configuration is being restored." "" \
+        || job_note "the maintenance flag could not be raised; restoring regardless"
+    remove_marker rollback
+    JOB_STEP=""
+    write_status rolling_back "$reason"
+    if [ -z "$JOB_SNAPSHOT" ] || [ ! -f "$DEPLOY_ROOT/backups/$JOB_SNAPSHOT/.env" ]; then
+        job_note "no pre-configure snapshot to restore .env from ('${JOB_SNAPSHOT:-none}'); the rollback needs a shell"
+        settle_rollback_failed
+        return
+    fi
+    job_note "restoring .env from $JOB_SNAPSHOT"
+    run_update_sh --rollback --config-only --snapshot "$JOB_SNAPSHOT" --yes --keep-lock && rc=0 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        job_note "update.sh --rollback --config-only failed (exit $rc); the deployment needs a shell"
+        settle_rollback_failed
+        return
+    fi
+    if ! gate "$JOB_INSTALLED_BEFORE"; then
+        job_note ".env was restored but the platform did not pass the gate; the deployment needs a shell"
+        settle_rollback_failed
+        return
+    fi
+    remove_flag
+    remove_active_lock
+    JOB_STEP=""
+    finish rolled_back "$reason"
 }
 
 # ── A snapshot on request ─────────────────────────────────────────────────────
@@ -1770,9 +2492,9 @@ settle_succeeded() {
 }
 
 newest_settled() {
-    # $1 = job id. 0 when no update or rollback settled after it: a late
-    # rollback of an older update would restore a tree that a newer job has
-    # already replaced.
+    # $1 = job id. 0 when no update, rollback or configuration change settled
+    # after it: a late rollback of an older update would restore a tree, or a
+    # .env, that a newer job has already replaced.
     python3 - "$STATE_JOBS" "$1" <<'PY'
 import json, os, sys
 root, mine = sys.argv[1:3]
@@ -1785,9 +2507,13 @@ for name in os.listdir(root):
             data = json.load(fh)
     except (OSError, ValueError):
         continue
-    if data.get("operation") not in ("platform.update", "platform.rollback"):
-        continue
-    if data.get("state") not in ("succeeded", "rolled_back"):
+    operation, state = data.get("operation"), data.get("state")
+    if operation in ("platform.update", "platform.rollback"):
+        if state not in ("succeeded", "rolled_back"):
+            continue
+    elif operation != "platform.configure" or state != "succeeded":
+        # A configuration change that was confirmed counts: the snapshot of an
+        # earlier update holds the .env from before it.
         continue
     finished = data.get("finished_at") or ""
     if finished > newest:
@@ -1805,7 +2531,7 @@ handle_succeeded() {
     if in_flight_elsewhere "$JOB_ID"; then
         decline_marker rollback "late rollback refused: another job is in flight"
     elif ! newest_settled "$JOB_ID"; then
-        decline_marker rollback "late rollback refused: a later update or rollback has settled since this job"
+        decline_marker rollback "late rollback refused: a later update, rollback or configuration change has settled since this job"
     elif [ -n "$JOB_SNAPSHOT" ] && [ -d "$DEPLOY_ROOT/backups/$JOB_SNAPSHOT" ]; then
         job_note "late rollback requested from the platform"
         rollback late true
@@ -1965,6 +2691,36 @@ handle_stale_lock() {
             fi
             return 0
             ;;
+        "$OPERATION_CONFIGURE")
+            case "$JOB_STATE" in
+                requested|accepted|running)
+                    if [ -n "$JOB_SNAPSHOT" ]; then
+                        # The rewrite may or may not have happened; restoring
+                        # the snapshot's .env is right either way.
+                        job_note "the configuration change had taken its snapshot; restoring .env from it"
+                        rollback_configure stale
+                    else
+                        job_note "the configuration change had not taken its snapshot; nothing was changed"
+                        settle_configure_failed stale
+                    fi
+                    ;;
+                rolling_back)
+                    if [ "$JOB_RETRIES" -ge 1 ]; then
+                        job_note "the rollback was already retried once; the deployment needs a shell"
+                        settle_rollback_failed
+                    else
+                        JOB_RETRIES=$((JOB_RETRIES + 1))
+                        job_note "retrying the interrupted rollback"
+                        rollback_configure "${JOB_REASON:-stale}"
+                    fi
+                    ;;
+                *)
+                    job_note "lock left behind by a job in state '$JOB_STATE'; removing it"
+                    remove_active_lock
+                    ;;
+            esac
+            return 0
+            ;;
     esac
     case "$JOB_STATE" in
         requested|accepted|running)
@@ -2107,10 +2863,16 @@ tick() {
                 publish "jobs/$id.status.json" "$path" || true
                 ;;
         esac
-        [ "$JOB_OPERATION" = "$OPERATION_UPDATE" ] || continue
-        case "$state" in
-            awaiting_verification) handle_awaiting ;;
-            succeeded) handle_succeeded ;;
+        case "$JOB_OPERATION:$state" in
+            "$OPERATION_UPDATE:awaiting_verification")
+                # An agent that replaced its predecessor mid-job finds the
+                # verified package still here, and with it the list the
+                # predecessor did not know to install.
+                adopt_keys_once
+                handle_awaiting
+                ;;
+            "$OPERATION_UPDATE:succeeded") handle_succeeded ;;
+            "$OPERATION_CONFIGURE:awaiting_verification") handle_awaiting_configure ;;
         esac
     done
     prune_state
@@ -2287,6 +3049,7 @@ main() {
     handle_stale_lock || exit 0
     ping_uptime
     tick
+    write_configuration
     prune_snapshots_daily
 }
 

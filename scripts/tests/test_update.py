@@ -2055,6 +2055,94 @@ class TestCodeOnlyRollback:
         assert "step=restore-db" in lines and "restored=0.1.0" in lines
 
 
+class TestConfigOnlyRollback:
+    """--rollback --config-only restores .env from a named snapshot and recreates
+    the application containers to read it. The database, the code and the images
+    are left alone, so the snapshot needs nothing but its .env.
+    """
+
+    ARGS = ["--rollback", "--yes", "--config-only", "--snapshot"]
+
+    def _seed(self, tmp_path, name="pre-configure-20260101-000000", *, env="HOST_PORT=8000\nEMAIL_HOST=old.example\n"):
+        snap = tmp_path / "backups" / name
+        snap.mkdir(parents=True)
+        if env is not None:
+            (snap / ".env").write_text(env)
+        return snap
+
+    def test_restores_env_and_recreates_without_touching_database_or_code(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        fakebin.stub("rsync")
+        snap = self._seed(tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, snap.name])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / ".env").read_text() == "HOST_PORT=8000\nEMAIL_HOST=old.example\n"
+        lines = _progress(result)
+        assert lines[:2] == ["step=restore-env", "restored=0.1.0"] and lines[-1] == "done"
+        assert "step=recreate" in lines and "step=health" in lines
+        for absent in ("step=restore-db", "step=restore-code", "step=build", "step=stop"):
+            assert absent not in lines
+        assert fakebin.has_call("up -d --force-recreate web celery celery-beat")
+        calls = fakebin.calls()
+        assert not any(" build" in c or "psql" in c or " stop " in c for c in calls if c.startswith("docker"))
+        assert not fakebin.has_call("rsync")
+        assert not (tmp_path / "update" / "maintenance.json").exists()
+        assert "the database and the code were kept" in result.stdout
+
+    def test_a_snapshot_with_nothing_but_env_is_enough(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        snap = self._seed(tmp_path)
+        assert [p.name for p in snap.iterdir()] == [".env"]
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, snap.name])
+        assert result.returncode == 0, result.stderr
+
+    def test_the_snapshot_is_always_named(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._seed(tmp_path)
+        before = (tmp_path / ".env").read_text()
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes", "--config-only"])
+        assert result.returncode != 0 and "needs --snapshot NAME" in result.stderr
+        assert (tmp_path / ".env").read_text() == before and not fakebin.has_call("--force-recreate")
+
+    def test_refuses_a_snapshot_without_env_and_changes_nothing(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        snap = self._seed(tmp_path, env=None)
+        before = (tmp_path / ".env").read_text()
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, snap.name])
+        assert result.returncode != 0 and "holds no .env" in result.stderr
+        assert (tmp_path / ".env").read_text() == before and not fakebin.has_call("--force-recreate")
+
+    def test_refuses_a_name_that_leaves_the_backups_directory(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, "../elsewhere"])
+        assert result.returncode != 0 and "names a directory under" in result.stderr
+
+    def test_config_only_belongs_to_rollback_and_excludes_code_only(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--config-only"])
+        assert result.returncode != 0 and "applies to --rollback only" in result.stderr
+        result = run_script(
+            "update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--config-only", "--code-only", "--snapshot", "x"]
+        )
+        assert result.returncode != 0 and "pick one" in result.stderr
+
+    def test_skip_beat_leaves_the_scheduler_out_of_the_recreate(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        snap = self._seed(tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, snap.name, "--skip-beat"])
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("up -d --force-recreate web celery") and not fakebin.has_call("celery-beat")
+
+    def test_a_callers_flag_is_left_in_place(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        snap = self._seed(tmp_path)
+        (tmp_path / "update").mkdir(exist_ok=True)
+        (tmp_path / "update" / "maintenance.json").write_text('{"phase": "rolling_back", "job_id": "x"}')
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, snap.name, "--keep-lock"])
+        assert result.returncode == 0, result.stderr
+        assert json.loads((tmp_path / "update" / "maintenance.json").read_text())["job_id"] == "x"
+
+
 class TestMigrationRecords:
     """Every snapshot records the migrations the database had applied, and an
     update reports whether it applied any, which is what decides a code-only
