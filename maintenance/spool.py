@@ -546,35 +546,50 @@ def _clip(name: str, value: str) -> str:
 
 
 def _apply_status(job, status: dict) -> bool:
-    """Copy a newer status file onto ``job``; returns whether anything changed."""
+    """Copy a status file onto ``job`` when it says more than the row; returns whether anything changed.
+
+    A file stamped later than the row's ``spool_updated_at`` is newer. The agent
+    stamps to the second, so a file carrying the same stamp is either the one
+    already applied or a later write within that second, and what tells them
+    apart is whether it still says what the row does. Left unapplied, a
+    refusal written in the second its request was picked up would leave the
+    row in flight for good.
+    """
     from maintenance.models import MaintenanceJob
 
     updated_at = parse_timestamp(status.get("updated_at"))
     if updated_at is None:
         logger.warning("Status file of job %s has no usable updated_at; ignored", job.job_id)
         return False
-    if job.spool_updated_at is not None and updated_at <= job.spool_updated_at:
+    same_stamp = job.spool_updated_at is not None and updated_at == job.spool_updated_at
+    if job.spool_updated_at is not None and updated_at < job.spool_updated_at:
         return False
     state = status.get("state")
     if state not in MaintenanceJob.State.values:
         logger.warning("Status file of job %s names unknown state %r; ignored", job.job_id, state)
         return False
     if job.pk is not None and not _status_allowed(job.state, state):
-        logger.warning("Status file of job %s would move it from %s to %s; ignored", job.job_id, job.state, state)
+        # Under the stamp the row carries, this is the file the row was read
+        # from before the platform settled it: seen on every sync, and no news.
+        if not same_stamp:
+            logger.warning("Status file of job %s would move it from %s to %s; ignored", job.job_id, job.state, state)
         return False
-    job.state = state
-    job.in_flight = state in MaintenanceJob.IN_FLIGHT_STATES
+    values = {"state": state, "in_flight": state in MaintenanceJob.IN_FLIGHT_STATES}
     for name in _STATUS_TEXT_FIELDS:
         value = status.get(name)
         if name == "target_version" and value in (None, ""):
             # A rollback's status file names no target; the row's, taken from
             # the snapshot when the request was made, stands.
             continue
-        setattr(job, name, _clip(name, str(value)) if value is not None else "")
+        values[name] = _clip(name, str(value)) if value is not None else ""
     for name in _STATUS_TIME_FIELDS:
-        setattr(job, name, parse_timestamp(status.get(name)))
+        values[name] = parse_timestamp(status.get(name))
     applied = status.get("migrations_applied")
-    job.migrations_applied = applied if isinstance(applied, bool) else None
+    values["migrations_applied"] = applied if isinstance(applied, bool) else None
+    if same_stamp and all(getattr(job, name) == value for name, value in values.items()):
+        return False
+    for name, value in values.items():
+        setattr(job, name, value)
     job.spool_updated_at = updated_at
     return True
 

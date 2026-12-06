@@ -202,7 +202,9 @@ class TestRequestConfiguration:
         assert job.operation == "platform.configure" and job.executor == "host" and job.requested_by == user
         assert job.state == "requested" and job.in_flight
         document = spool.delta_path(job.job_id).read_bytes()
-        assert json.loads(document) == {
+        values = json.loads(document)
+        assert len(values.pop("nonce")) == 64
+        assert values == {
             "protocol": 1,
             "set": {"EMAIL_HOST": "smtp.example.com", "EMAIL_PORT": "465"},
             "clear": ["EMAIL_FROM"],

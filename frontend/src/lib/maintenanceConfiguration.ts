@@ -16,10 +16,11 @@ import { t } from '#i18n'
 
 const SCOPE = 'MaintenanceConfiguration'
 
-/** What a change request carries: values to set, and settings whose line is removed. */
+/** What a change request carries: values to set, settings whose line is removed, and the window when one was typed. */
 export interface ConfigurationChange {
     set: Record<string, string>
     clear: string[]
+    verify_window_minutes?: number
 }
 
 /** One line of the review: a setting and what happens to it. `value` is null for a secret, which is never shown. */
@@ -127,13 +128,20 @@ export function changeLines (
     return lines
 }
 
-/** The request body's `set` and `clear` for a draft. */
+/**
+ * The request body's `set` and `clear` for a draft, with the confirmation window when `windowMinutes` holds one.
+ * An empty window field reads as NaN, which leaves the window to the deployment's default.
+ */
 export function configurationChange (
     settings: ConfigurableSetting[],
     draft: Record<string, unknown>,
     clearing: Record<string, boolean> = {},
+    windowMinutes: number = Number.NaN,
 ): ConfigurationChange {
     const change: ConfigurationChange = { set: {}, clear: [] }
+    if (!Number.isNaN(windowMinutes)) {
+        change.verify_window_minutes = windowMinutes
+    }
     for (const line of changeLines(settings, draft, clearing)) {
         if (line.action === 'set') {
             change.set[line.setting.key] = draftText(draft[line.setting.key])

@@ -744,6 +744,228 @@ class TestRollback:
         assert builds and all("--profile vendor" in c for c in builds), builds
 
 
+#: The real rsync behind the harness's logging stub. A test that runs it keeps the
+#: deployment in a directory of its own, away from the harness's files.
+REAL_RSYNC = f'exec {shutil.which("rsync") or "/usr/bin/rsync"} "$@"'
+
+#: The tests that restore a tree need the real rsync, which the test image does not carry.
+needs_rsync = pytest.mark.skipif(shutil.which("rsync") is None, reason="needs rsync on the host running the suite")
+
+
+def _deploy_apart(fakebin, tmp_path, **kwargs):
+    """A deployment under ``tmp_path/dep`` with a real rsync, addressed with ``--root``."""
+    root = tmp_path / "dep"
+    root.mkdir()
+    _deploy(fakebin, root, **kwargs)
+    (root / "docker-compose.yml").write_text("services: {}\n")
+    fakebin.stub("rsync", body=REAL_RSYNC)
+    fakebin.stub("curl")
+    return root
+
+
+def _run_apart(fakebin, tmp_path, root, *args):
+    return run_script("update.sh", fakebin, cwd=tmp_path, args=["--root", str(root), *args])
+
+
+def _restorable(snapshot):
+    """Give ``snapshot`` a dump a rollback will read; the stubbed pg_dump wrote nothing."""
+    snapshot.mkdir(parents=True, exist_ok=True)
+    with gzlib.open(snapshot / "db.sql.gz", "wt") as fh:
+        fh.write("-- dump\nSELECT 1;\n")
+    return snapshot
+
+
+@needs_rsync
+class TestRollbackKeepsWhatIsNotTheReleases:
+    """A rollback puts the snapshot's files back and removes what a package added
+    since. A file no package listed is the deployment's, as it is to an update:
+    the linked recordings, an override file, a certificate. Replacing the tree
+    with the snapshot deleted every one of them added since it was taken, and
+    turned the rest back to what they held then.
+    """
+
+    def test_the_linked_recordings_are_neither_snapshotted_nor_restored(self, fakebin, tmp_path):
+        root = _deploy_apart(fakebin, tmp_path)
+        (root / "linked").mkdir()
+        (root / "linked" / "old.edf").write_text("as linked")
+        result = _run_apart(fakebin, tmp_path, root, "--snapshot", "backup")
+        assert result.returncode == 0, result.stdout + result.stderr
+        snap = _restorable(next((root / "backups").glob("backup-*")))
+        listing = subprocess.run(
+            ["/usr/bin/tar", "-tzf", str(snap / "code.tar.gz")], capture_output=True, text=True, check=True
+        ).stdout
+        assert "linked/old.edf" not in listing, "the snapshot carries a copy of the linked archive"
+        (root / "linked" / "old.edf").write_text("amended on the archive")
+        (root / "linked" / "new.edf").write_text("linked after the snapshot")
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--snapshot", snap.name, "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (root / "linked" / "new.edf").read_text() == "linked after the snapshot"
+        assert (root / "linked" / "old.edf").read_text() == "amended on the archive"
+
+    def test_an_older_snapshot_that_carries_them_does_not_put_them_back(self, fakebin, tmp_path):
+        root = _deploy_apart(fakebin, tmp_path)
+        snap = _restorable(root / "backups" / "pre-update-20200101-000000")
+        tree = tmp_path / "snapshot-tree"
+        for rel in ("linked/old.edf", "local/notes.md", "testdata/test.edf"):
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tree / rel).write_text("as snapshotted")
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("as it is now")
+        (tree / "docker-compose.yml").write_text("services: {}\n")
+        subprocess.run(["/usr/bin/tar", "-czf", str(snap / "code.tar.gz"), "-C", str(tree), "."], check=True)
+        (snap / ".env").write_text((root / ".env").read_text())
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        for rel in ("linked/old.edf", "local/notes.md", "testdata/test.edf"):
+            assert (root / rel).read_text() == "as it is now", f"{rel} was turned back"
+
+    def test_a_linked_tree_named_in_env_is_left_alone_too(self, fakebin, tmp_path):
+        root = _deploy_apart(fakebin, tmp_path, RECORDINGS_LINKED_HOST_PATH="./archive/eeg")
+        (root / "archive" / "eeg").mkdir(parents=True)
+        (root / "archive" / "eeg" / "old.edf").write_text("as linked")
+        result = _run_apart(fakebin, tmp_path, root, "--snapshot", "backup")
+        assert result.returncode == 0, result.stdout + result.stderr
+        snap = _restorable(next((root / "backups").glob("backup-*")))
+        listing = subprocess.run(
+            ["/usr/bin/tar", "-tzf", str(snap / "code.tar.gz")], capture_output=True, text=True, check=True
+        ).stdout
+        assert "archive/eeg/old.edf" not in listing
+        (root / "archive" / "eeg" / "old.edf").write_text("amended on the archive")
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--snapshot", snap.name, "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (root / "archive" / "eeg" / "old.edf").read_text() == "amended on the archive"
+
+    def test_what_the_update_added_goes_and_what_the_operator_added_stays(self, fakebin, tmp_path):
+        root = _deploy_apart(fakebin, tmp_path)
+        (root / ".epicurrents-files").write_text("docker-compose.yml\nepicurrents/version.py\n")
+        _build_package(root, files={"recordings/migrations/0002_added.py": "", "RELEASE_KEY.next.pub": "next"})
+        result = _run_apart(fakebin, tmp_path, root)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (root / "recordings" / "migrations" / "0002_added.py").exists()
+        snap = _restorable(next((root / "backups").glob("pre-update-*")))
+        (root / "docker-compose.override.yml").write_text("operator")
+        (root / "certs").mkdir()
+        (root / "certs" / "site.pem").write_text("operator")
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--snapshot", snap.name, "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (root / "recordings").exists(), "a migration the update added outlived the rollback"
+        assert "0.1.0" in (root / "epicurrents" / "version.py").read_text()
+        assert (root / "docker-compose.override.yml").read_text() == "operator"
+        assert (root / "certs" / "site.pem").read_text() == "operator"
+        # The successor key a package installs is not undone with the package.
+        assert (root / "RELEASE_KEY.next.pub").exists()
+        assert (root / ".epicurrents-files").read_text() == "docker-compose.yml\nepicurrents/version.py\n"
+
+    def test_a_file_the_release_made_a_directory_is_a_file_again(self, fakebin, tmp_path):
+        # The snapshot holds a file where the tree now holds a directory, which
+        # an overlay cannot make way for while the release's files are in it:
+        # they go first.
+        root = _deploy_apart(fakebin, tmp_path)
+        (root / "epicurrents" / "NOTICE").write_text("as snapshotted")
+        (root / ".epicurrents-files").write_text("epicurrents/NOTICE\nepicurrents/version.py\n")
+        _build_package(root, files={"epicurrents/NOTICE/first.txt": "", "epicurrents/NOTICE/second.txt": ""})
+        snapshot = _run_apart(fakebin, tmp_path, root, "--snapshot", "pre-update")
+        assert snapshot.returncode == 0, snapshot.stdout + snapshot.stderr
+        snap = _restorable(next((root / "backups").glob("pre-update-*")))
+        (root / "epicurrents" / "NOTICE").unlink()
+        result = _run_apart(fakebin, tmp_path, root, "--no-backup")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (root / "epicurrents" / "NOTICE" / "second.txt").exists()
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--snapshot", snap.name, "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (root / "epicurrents" / "NOTICE").read_text() == "as snapshotted"
+
+    def test_a_linked_tree_that_is_the_deployment_itself_excludes_nothing(self, fakebin, tmp_path):
+        root = _deploy_apart(fakebin, tmp_path, RECORDINGS_LINKED_HOST_PATH=".")
+        result = _run_apart(fakebin, tmp_path, root, "--snapshot", "backup")
+        assert result.returncode == 0, result.stdout + result.stderr
+        snap = next((root / "backups").glob("backup-*"))
+        listing = subprocess.run(
+            ["/usr/bin/tar", "-tzf", str(snap / "code.tar.gz")], capture_output=True, text=True, check=True
+        ).stdout
+        assert "epicurrents/version.py" in listing
+
+    def test_an_overlay_that_died_half_way_is_still_undone(self, fakebin, tmp_path):
+        # The installed list is replaced after the overlay, so a run that dies in
+        # it leaves the previous release's list in the tree; the package's own,
+        # kept beside the snapshot before the first file lands, is what names
+        # the files to take out again.
+        root = _deploy_apart(fakebin, tmp_path)
+        (root / ".epicurrents-files").write_text("docker-compose.yml\nepicurrents/version.py\n")
+        _build_package(root, files={"recordings/migrations/0002_added.py": ""})
+        fakebin.stub("rsync", body=REAL_RSYNC.replace("exec ", "") + "\nexit 23")
+        result = _run_apart(fakebin, tmp_path, root)
+        assert result.returncode != 0
+        assert (root / "recordings" / "migrations" / "0002_added.py").exists()
+        assert "0002_added" not in (root / ".epicurrents-files").read_text()
+        fakebin.stub("rsync", body=REAL_RSYNC)
+        snap = _restorable(next((root / "backups").glob("pre-update-*")))
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--snapshot", snap.name, "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (root / "recordings").exists()
+
+    def test_a_checkout_loses_the_tracked_files_the_snapshot_lacks(self, fakebin, tmp_path):
+        # Repo mode has no file list; what git tracks is what the pull brought.
+        root = _deploy_apart(fakebin, tmp_path)
+        result = _run_apart(fakebin, tmp_path, root, "--snapshot", "backup")
+        assert result.returncode == 0, result.stdout + result.stderr
+        snap = _restorable(next((root / "backups").glob("backup-*")))
+        (root / "recordings" / "migrations").mkdir(parents=True)
+        (root / "recordings" / "migrations" / "0002_pulled.py").write_text("")
+        (root / "notes.txt").write_text("untracked")
+        fakebin.stub(
+            "git",
+            body=(
+                'case "$*" in *ls-files*) printf "%s\\n" docker-compose.yml recordings/migrations/0002_pulled.py ;;'
+                " esac"
+            ),
+        )
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--snapshot", snap.name, "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (root / "recordings").exists()
+        assert (root / "notes.txt").read_text() == "untracked"
+        assert (root / "docker-compose.yml").exists()
+
+    def test_with_nothing_to_tell_them_apart_no_file_is_removed_and_the_run_says_so(self, fakebin, tmp_path):
+        root = _deploy_apart(fakebin, tmp_path)
+        result = _run_apart(fakebin, tmp_path, root, "--snapshot", "backup")
+        assert result.returncode == 0, result.stdout + result.stderr
+        snap = _restorable(next((root / "backups").glob("backup-*")))
+        (root / "added.py").write_text("")
+        fakebin.stub("git", body="exit 128")
+        result = _run_apart(fakebin, tmp_path, root, "--rollback", "--snapshot", snap.name, "--yes")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (root / "added.py").exists()
+        assert "no file list" in result.stdout + result.stderr
+
+
+class TestKeysEnvDoesNotCarry:
+    """A key that .env does not hold reads as empty. Read under ``pipefail``, the
+    lookup failed instead, and ended the run without a word at the first
+    assignment that had no ``|| true``: after the stack was back up, in the
+    health step of an update and of the rollback that followed it.
+    """
+
+    def test_a_rollback_checks_health_on_the_default_port(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        (tmp_path / ".env").write_text("DJANGO_MODE=production\n")
+        snap = TestRollback()._seed_snapshot(tmp_path)
+        (snap / ".env").write_text("DJANGO_MODE=production\n")
+        fakebin.stub("curl")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert fakebin.has_call("localhost:8000/api/v1/health")
+        assert "done" in _progress(result)
+
+    def test_a_package_is_checked_for_a_deployment_that_names_no_project(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        (tmp_path / ".env").write_text("DJANGO_MODE=production\nHOST_PORT=8000\n")
+        archive = _build_package(tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--check-archive", str(archive)])
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "version=0.2.0" in _progress(result)
+
+
 class TestBorgPause:
     """borg dumps the database on its own clock, inside the container, and a dump
     in progress holds share locks on every table. A migration's ALTER TABLE queues

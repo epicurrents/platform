@@ -80,6 +80,18 @@ describe('usePolling', () => {
         expect(read).toHaveBeenCalledTimes(2)
     })
 
+    it('cannot be started again once its component is gone', async () => {
+        // A page starts its poll when its first load answers. Left while that load was out, the page
+        // started a poll nothing would ever stop.
+        const read = vi.fn<() => Promise<boolean>>().mockResolvedValue(false)
+        const { app, handle } = mountPolling(read, { initial: 1000, immediate: false })
+        app.unmount()
+        handle.start()
+        expect(handle.active.value).toBe(false)
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(read).not.toHaveBeenCalled()
+    })
+
     it('does not start on mount when told not to', async () => {
         const read = vi.fn<() => Promise<boolean>>().mockResolvedValue(false)
         const { handle } = mountPolling(read, { initial: 1000, immediate: false })

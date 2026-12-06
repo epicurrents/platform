@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -288,8 +289,19 @@ def value_problem(setting: Setting, value) -> str | None:
 
 
 def delta_document(to_set: dict[str, str], to_clear) -> bytes:
-    """The bytes of a job's ``configuration.json``: the values a request carries, and nothing else that does."""
-    document = {"protocol": PROTOCOL, "set": dict(to_set), "clear": sorted(to_clear)}
+    """The bytes of a job's ``configuration.json``: the values a request carries, and nothing else that does.
+
+    The nonce is random and has no reader. The request names this document by
+    its digest, which is kept in the job row, the change log and every dump
+    long after the document is gone; without it, the digest of a change to one
+    secret would be a way to test guesses at that secret offline.
+    """
+    document = {
+        "protocol": PROTOCOL,
+        "set": dict(to_set),
+        "clear": sorted(to_clear),
+        "nonce": secrets.token_hex(32),
+    }
     return (json.dumps(document, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 

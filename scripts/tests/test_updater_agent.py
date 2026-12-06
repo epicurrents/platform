@@ -1090,6 +1090,109 @@ class TestStaleLock:
         assert staged.update_sh_calls() == []
 
 
+def _fail_writes(staged: Staged, needle: str) -> None:
+    """Make every JSON write carrying ``needle`` fail, as a full disk fails it; the rest go through."""
+    staged.fakebin.stub(
+        "python3",
+        body=f'for a in "$@"; do case "$a" in *{needle}*) exit 1 ;; esac; done\nexec {shutil.which("python3")} "$@"',
+    )
+
+
+def _heal_writes(staged: Staged) -> None:
+    staged.fakebin.stub("python3", body=f'exec {shutil.which("python3")} "$@"')
+
+
+class TestAStatusThatCouldNotBeWritten:
+    """The active lock is what the next tick recovers from, so it outlives every
+    status that replaces it: a write that fails, or a run killed on the way to
+    it, leaves the lock, and the job is picked up again. Released first, the
+    lock left a job in flight with nothing looking at it, for good.
+    """
+
+    def test_an_update_that_could_not_record_its_window_is_rolled_back(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        job_id = _request(staged, _package(staged))
+        _fail_writes(staged, "state=awaiting_verification")
+        _run(staged)
+        assert staged.state_status(job_id)["state"] == "running"
+        assert staged.active_lock.exists(), "the lock was released before the status that replaces it"
+        _heal_writes(staged)
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "stale"
+        assert staged.flag() is None and not staged.active_lock.exists()
+        # Nothing is left in flight, so the next request is taken.
+        second = _request(staged, _package(staged, b"another"))
+        _run(staged)
+        assert (staged.state_jobs / f"{second}.status.json").exists()
+
+    def test_a_settings_change_that_could_not_record_its_window_is_taken_back(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        job_id = _configure(staged, set={"EMAIL_HOST_PASSWORD": "a-new-password"})
+        _fail_writes(staged, "state=awaiting_verification")
+        _run(staged)
+        assert staged.active_lock.exists()
+        _heal_writes(staged)
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "stale"
+        assert "a-new-password" not in _env(staged)
+        assert _deltas(staged, job_id) == [], "the values outlived the job"
+        assert staged.flag() is None and not staged.active_lock.exists()
+
+    def test_a_refusal_that_could_not_be_recorded_is_made_again(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin, enabled=False)
+        job_id = _request(staged, _package(staged))
+        _fail_writes(staged, "state=failed")
+        _run(staged)
+        assert staged.state_status(job_id)["state"] == "requested"
+        assert staged.active_lock.exists()
+        _heal_writes(staged)
+        _run(staged)
+        assert staged.status(job_id)["state"] == "failed"
+        assert not staged.active_lock.exists()
+
+    def test_a_late_rollback_that_could_not_start_keeps_its_marker(self, fakebin, tmp_path):
+        # The marker is the request. Consumed before the rollback was on
+        # record, with the flag already up, a failure there left a confirmed
+        # job, a locked platform, and nothing that would ever lift the flag.
+        staged = _stage(tmp_path, fakebin)
+        job_id = _to_window(staged)
+        (staged.jobs / f"{job_id}.verify").write_text("{}")
+        _run(staged)
+        assert staged.status(job_id)["state"] == "succeeded"
+        (staged.jobs / f"{job_id}.rollback").write_text("{}")
+        _fail_writes(staged, "state=rolling_back")
+        _run(staged)
+        assert staged.state_status(job_id)["state"] == "succeeded"
+        assert (staged.jobs / f"{job_id}.rollback").exists(), "the request to roll back was consumed"
+        assert staged.flag() is None, "the flag went up for a rollback that never started"
+        _heal_writes(staged)
+        _run(staged)
+        _run(staged)
+        assert staged.status(job_id)["state"] == "rolled_back"
+        assert staged.flag() is None and not staged.active_lock.exists()
+
+    def test_a_failed_write_during_recovery_leaves_the_record_readable(self, fakebin, tmp_path):
+        # Recovery runs with errexit off, where a failed write used to go on to
+        # rename its empty temporary file over the status of record.
+        staged = _stage(tmp_path, fakebin)
+        (staged.root / "backups" / "pre-update-20260920-100000").mkdir(parents=True)
+        job_id = TestStaleLock()._in_state(staged, "running", snapshot="pre-update-20260920-100000")
+        staged.put_lock(job_id)
+        _fail_writes(staged, "state=rolled_back")
+        _run(staged)
+        record = staged.state_status(job_id)
+        assert record["state"] == "rolling_back"
+        assert staged.active_lock.exists()
+        assert not list(staged.state_jobs.glob(".*")), "a temporary file was left behind"
+        _heal_writes(staged)
+        _run(staged)
+        assert staged.status(job_id)["state"] == "rolled_back"
+        assert not staged.active_lock.exists()
+
+
 def _tarball(tmp_path, files: dict[str, str], *, top="epicurrents-0.2.0") -> bytes:
     """A real gzipped tarball of ``files`` (path → content) under one top directory."""
     import tarfile
@@ -2680,14 +2783,37 @@ class TestConfigureRefusals:
             b'{"protocol": 1, "set": {"EMAIL_HOST": 5}, "clear": []}',
             b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": ["EMAIL_HOST"]}',
             b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": [], "run": "id"}',
+            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": [], "nonce": 5}',
+            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": [], "nonce": "$(id)"}',
         ],
-        ids=["not-json", "not-an-object", "protocol", "empty", "non-string", "set-and-clear", "extra-field"],
+        ids=[
+            "not-json",
+            "not-an-object",
+            "protocol",
+            "empty",
+            "non-string",
+            "set-and-clear",
+            "extra-field",
+            "nonce-not-text",
+            "nonce-not-hex",
+        ],
     )
     def test_values_in_another_shape_are_refused(self, fakebin, tmp_path, body):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
         job_id = _configure(staged, keys=["EMAIL_HOST"], body=body)
         self._refused(staged, job_id, "refused_request")
+
+    def test_the_nonce_the_platform_adds_is_read_past(self, fakebin, tmp_path):
+        # It is there to make the digest unguessable, and the agent has no use
+        # for it beyond admitting it.
+        staged = _stage(tmp_path, fakebin)
+        _configurable(staged)
+        body = json.dumps({"protocol": 1, "set": {"EMAIL_HOST": "smtp.example.org"}, "clear": [], "nonce": "ab" * 32})
+        job_id = _configure(staged, keys=["EMAIL_HOST"], body=body.encode())
+        _run(staged)
+        assert staged.status(job_id)["state"] == "awaiting_verification", staged.log(job_id)
+        assert "EMAIL_HOST=smtp.example.org" in _env(staged)
 
     def test_the_request_must_name_the_settings_its_values_carry(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)

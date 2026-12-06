@@ -296,11 +296,24 @@ class TestValues:
     def test_the_delta_is_canonical_and_its_digest_is_of_its_bytes(self):
         import hashlib
 
-        first = configuration.delta_document({"B": "2", "A": "1"}, ["Z", "Y"])
-        second = configuration.delta_document({"A": "1", "B": "2"}, ["Y", "Z"])
-        assert first == second and first.endswith(b"\n")
-        assert json.loads(first) == {"protocol": 1, "set": {"A": "1", "B": "2"}, "clear": ["Y", "Z"]}
-        assert configuration.delta_digest(first) == hashlib.sha256(first).hexdigest()
+        first = json.loads(configuration.delta_document({"B": "2", "A": "1"}, ["Z", "Y"]))
+        second = json.loads(configuration.delta_document({"A": "1", "B": "2"}, ["Y", "Z"]))
+        assert list(first["set"]) == ["A", "B"] and first["clear"] == ["Y", "Z"]
+        first.pop("nonce"), second.pop("nonce")
+        assert first == second == {"protocol": 1, "set": {"A": "1", "B": "2"}, "clear": ["Y", "Z"]}
+        document = configuration.delta_document({"A": "1"}, [])
+        assert document.endswith(b"\n")
+        assert configuration.delta_digest(document) == hashlib.sha256(document).hexdigest()
+
+    def test_the_digest_of_a_change_cannot_be_guessed_from_its_values(self):
+        # The digest is kept in the job row, the change log and every dump. Over
+        # a document that holds nothing but one secret, it would let anyone who
+        # reads a dump test guesses at the secret offline.
+        first = configuration.delta_document({"EMAIL_HOST_PASSWORD": "hunter2"}, [])
+        second = configuration.delta_document({"EMAIL_HOST_PASSWORD": "hunter2"}, [])
+        assert configuration.delta_digest(first) != configuration.delta_digest(second)
+        nonce = json.loads(first)["nonce"]
+        assert len(nonce) == 64 and int(nonce, 16) >= 0
 
 
 class TestEnvExampleSaysTheSame:

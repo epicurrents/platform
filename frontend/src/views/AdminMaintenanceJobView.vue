@@ -40,6 +40,7 @@ import { t } from '#i18n'
 import { type AnsiSegment, ansiSegments } from '#lib/ansi'
 import { formatDateTime } from '#lib/datetime'
 import { errorDetail } from '#lib/http'
+import { needsAgentStatus } from '#lib/maintenanceJobs'
 import { jobReasonLabel } from '#lib/maintenanceLabels'
 import { stepUpBody } from '#lib/stepUp'
 import { showToast } from '#lib/toast'
@@ -335,7 +336,7 @@ async function loadJob (): Promise<boolean> {
     log.value = freshLog
     loadError.value = ''
     setPageTitle(operationName(fresh))
-    if (changed) {
+    if (needsAgentStatus(fresh, changed)) {
         const status = await maintenanceStore.refreshStatus()
         if (status) {
             clockOffset.value = Date.parse(status.server_now) - Date.now()
@@ -479,6 +480,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
     clearInterval(clockTimer)
+    // A read still out when the page is left must not set another page's title.
+    loadSeq += 1
 })
 </script>
 

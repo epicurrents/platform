@@ -110,6 +110,16 @@ describe('configurationChange', () => {
         expect(configurationChange([unset], initialDraft([unset]), { EXAMPLE_SECRET: true }).clear).toEqual([])
     })
 
+    it('carries the confirmation window that was typed, and none when the field is empty', () => {
+        const draft = { ...initialDraft(all), EXAMPLE_PORT: 465 }
+        expect(configurationChange(all, draft, {}, 45)).toEqual({
+            set: { EXAMPLE_PORT: '465' },
+            clear: [],
+            verify_window_minutes: 45,
+        })
+        expect(configurationChange(all, draft, {}, Number.NaN)).toEqual({ set: { EXAMPLE_PORT: '465' }, clear: [] })
+    })
+
     it('leaves out a setting the agent would refuse', () => {
         const unknown = setting({ key: 'EXAMPLE_NEW', on_agent: false })
         const twice = setting({ key: 'EXAMPLE_TWICE', duplicated: true, file_set: true, file_value: 'a' })

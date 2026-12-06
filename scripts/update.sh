@@ -325,6 +325,9 @@ UNFINISHED_SNAPSHOT=""
 # shipped and the new package does not. A root file, so the code snapshot
 # carries it and a rollback restores it with the code it describes.
 INSTALLED_FILELIST="./.epicurrents-files"
+# The list of the package an update is about to overlay, kept in its pre-update
+# snapshot: what a rollback to that snapshot takes out of the tree again.
+INCOMING_FILELIST="incoming-files"
 # How long the restore waits for the locks the schema drop needs before giving
 # up. Anything still connected — a backup dumping the database, a stray shell —
 # holds a share lock the drop cannot get past, and without a bound the rollback
@@ -352,7 +355,35 @@ confirm() {
 
 env_value() {
     # $1 = key in .env. Quotes and surrounding spaces dropped; empty if absent.
-    grep -E "^$1=" .env 2>/dev/null | sed -n '1{s/^[^=]*=//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/; p;}'
+    # `|| true`: grep finding nothing fails the pipeline under pipefail, and an
+    # assignment from it would end the run without a word.
+    grep -E "^$1=" .env 2>/dev/null | sed -n '1{s/^[^=]*=//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/; p;}' || true
+}
+
+linked_tree() {
+    # The linked-recordings tree when .env places it inside the deployment, as
+    # a path relative to the root; nothing when it is the default, lies
+    # elsewhere, or is spelled with a character a tar or rsync pattern reads.
+    local path
+    path="$(env_value RECORDINGS_LINKED_HOST_PATH)"
+    case "$path" in
+        "$ROOT_REAL"/*) path="${path#"$ROOT_REAL"/}" ;;
+    esac
+    path="${path#./}"
+    path="${path%/}"
+    case "$path" in
+        ""|/*|.|./*|*/.|*/./*|..|../*|*/..|*/../*|*//*|*[][*?\\]*) return 0 ;;
+    esac
+    printf '%s\n' "$path"
+}
+
+data_trees() {
+    # The directories under the root that hold the deployment's own files and
+    # never a release's: no snapshot carries them and no rollback writes them.
+    # The recordings linked in place are read where they lie, so a copy of an
+    # older one put back over it would change a recording under the database.
+    printf '%s\n' linked local testdata
+    linked_tree
 }
 
 service_running() {
@@ -891,7 +922,7 @@ check_archive() {
 is_protected() {
     # $1 = path relative to the deployment root.
     case "$1" in
-        .env|.env.*|RELEASE_KEY.pub|backups/*|update/*|static/*|frontend/vendor/*|frontend/node_modules/*|.git/*|local/*|testdata/*|recordings/converters/*/*)
+        .env|.env.*|RELEASE_KEY.pub|backups/*|update/*|static/*|frontend/vendor/*|frontend/node_modules/*|.git/*|linked/*|local/*|testdata/*|recordings/converters/*/*)
             return 0 ;;
         projects/*/*)
             # A project checked out by the operator is theirs; a copied one is
@@ -966,6 +997,61 @@ prune_orphans() {
     done < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$INSTALLED_FILELIST") <(LC_ALL=C sort -u "$1"))
     record_installed_filelist "$1"
     ok "Pruned $removed file(s) the previous release shipped and this one does not"
+}
+
+shipped_since() {
+    # $1 = the snapshot being restored. Every file a package put into the tree
+    # since: the list of the package whose overlay followed the snapshot, kept
+    # beside it, and the installed release's. The first covers a run that died
+    # in its overlay, before the installed list was replaced; the second, a
+    # release applied after that one. A checkout has neither, and what git
+    # tracks is what its pull brought. Read before the restore, which puts the
+    # snapshot's own installed list back.
+    local listed=false
+    if [ -f "$1/$INCOMING_FILELIST" ] && [ ! -L "$1/$INCOMING_FILELIST" ]; then
+        cat "$1/$INCOMING_FILELIST"
+        listed=true
+    fi
+    if [ -f "$INSTALLED_FILELIST" ] && [ ! -L "$INSTALLED_FILELIST" ]; then
+        cat "$INSTALLED_FILELIST"
+        listed=true
+    fi
+    if [ "$listed" = false ]; then
+        git ls-files 2>/dev/null || true
+    fi
+}
+
+remove_added() {
+    # $1 = what shipped_since listed, $2 = the extracted snapshot. Removes the
+    # listed files the snapshot does not hold: what a release added, a
+    # migration above all, which the recreate would otherwise apply again to
+    # the database just restored. A file no list names is the deployment's and
+    # stays, as it does through an update.
+    local removed=0 rel
+    if [ ! -s "$1" ]; then
+        warn "The tree holds no file list and is not a git checkout, so what a release added since the snapshot cannot be told from the deployment's own files, and none was removed."
+        warn "A migration newer than the snapshot is applied again by the recreate below; check the tree for one."
+        return 0
+    fi
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [ ! -f "$ROOT/$rel" ] || [ -L "$ROOT/$rel" ]; then
+            continue
+        fi
+        inside_tree "$rel" || { warn "Not removing '$rel': it does not name a file inside the deployment tree."; continue; }
+        is_protected "$rel" && continue
+        # The successor key a package installed stays, as the current one does.
+        [ "$rel" != RELEASE_KEY.next.pub ] || continue
+        # In the snapshot too, so the overlay puts its copy back. A directory
+        # there is not this file: the release put a file where one was.
+        if [ -f "$2/$rel" ] || [ -L "$2/$rel" ]; then
+            continue
+        fi
+        rm -f "$ROOT/$rel"
+        removed=$((removed + 1))
+        remove_empty_parents "$rel"
+    done < <(LC_ALL=C sort -u "$1")
+    ok "Removed $removed file(s) a release added since the snapshot"
 }
 
 report_orphan_candidates() {
@@ -1492,10 +1578,16 @@ snapshot_code() {
     # unprivileged restore cannot set their timestamps and tar fails the whole
     # extraction on "Cannot utime". static/ is regenerated by the collectstatic
     # step; frontend/vendor is not, which is why the vendoring step re-vendors
-    # it whenever the tree does not match its own lock.
+    # it whenever the tree does not match its own lock. The data trees are not
+    # code, and the linked recordings can be the size of an archive.
+    local data=() tree
+    while IFS= read -r tree; do
+        data+=(--exclude="./$tree")
+    done < <(data_trees)
     mkdir -p "$1"
     info "Snapshotting current code to $1"
     if tar -czf "$1/code.tar.gz" \
+            "${data[@]}" \
             --exclude="./backups" \
             --exclude="./update" \
             --exclude="./.env" \
@@ -1743,6 +1835,12 @@ if [ "$ROLLBACK" = true ]; then
     write_maintenance_flag rolling_back "The platform is being rolled back to the previous release."
     ensure_db_up
     stop_app_services
+    # From the .env in force now, before the snapshot's replaces it: where the
+    # deployment's data lies today is what the restore must keep off.
+    DATA_EXCLUDES=()
+    while IFS= read -r tree; do
+        DATA_EXCLUDES+=(--exclude="/$tree/")
+    done < <(data_trees)
     if [ "$CODE_ONLY" = false ]; then
         emit "step=restore-db"
         info "Restoring database (single transaction — all or nothing)"
@@ -1781,16 +1879,21 @@ if [ "$ROLLBACK" = true ]; then
     if [ -f "$latest/code.tar.gz" ]; then
         emit "step=restore-code"
         info "Restoring code"
-        # A replace, not an overlay. Extracting the snapshot over the tree would
-        # restore every old file and delete none of the new ones — so a
-        # migration added by the update survives, the recreate applies it again,
-        # and a rollback of a destructive migration destroys the data it just
-        # recovered. rsync --delete is what makes the tree actually match the
-        # snapshot.
+        # Out with what a release added since the snapshot, then the snapshot
+        # over the tree. In that order because the snapshot may hold a file
+        # where a release put a directory, which the overlay cannot make way
+        # for while the release's files are in it. The overlay alone would restore every old file and delete none of the
+        # new ones — so a migration added by the update survives, the recreate
+        # applies it again, and a rollback of a destructive migration destroys
+        # the data it just recovered. What goes is what a file list names and
+        # the snapshot lacks, never everything the snapshot lacks: rsync
+        # --delete at the root removed each recording linked since the snapshot
+        # and every file the operator had added, as the update's own overlay is
+        # careful not to.
         #
-        # The excludes are load-bearing in the other direction: --delete against
-        # the deployment root would otherwise remove the snapshot being restored
-        # from, the archive drop directory, and .env.
+        # The excludes keep the overlay off what is not a release's: .env, the
+        # snapshots, the archive drop directory, and the data trees, which a
+        # snapshot taken before they were left out of it still carries.
         #
         # -m on extraction: do not restore mtimes, so a root-owned path in a
         # future snapshot cannot fail an entire recovery on "Cannot utime".
@@ -1804,8 +1907,11 @@ if [ "$ROLLBACK" = true ]; then
         private_dir
         rtmp="$PRIVATE/restore"
         mkdir -p "$rtmp"
+        shipped_since "$latest" > "$PRIVATE/shipped"
         if tar -xzmf "$latest/code.tar.gz" -C "$rtmp" \
-            && rsync -a --delete \
+            && remove_added "$PRIVATE/shipped" "$rtmp" \
+            && rsync -a \
+                "${DATA_EXCLUDES[@]}" \
                 --exclude="/.env" \
                 --exclude="/backups/" \
                 --exclude="/update/" \
@@ -2077,6 +2183,13 @@ if [ "$MODE" = archive ]; then
     # overwriting this running script is safe — the shell keeps reading the
     # original inode. The excludes keep operator state from being overwritten
     # even if a future archive happens to carry one of these paths.
+    # The package's list goes beside the snapshot before its first file lands,
+    # so a rollback knows what to take out even when this run dies in the
+    # overlay, with the installed list still the previous release's.
+    if [ -d "$snap" ] && [ -f "$src/FILELIST" ] && [ ! -L "$src/FILELIST" ]; then
+        cp "$src/FILELIST" "$snap/$INCOMING_FILELIST"
+        hand_to_tree_owner "$snap/$INCOMING_FILELIST"
+    fi
     info "Updating files (preserving .env, data, backups, update)"
     # Handed to the tree's owner on the way in when this runs as root: tar
     # records the builder's uid, and a tree owned by it is one the containers

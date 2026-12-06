@@ -1,5 +1,6 @@
 import { createApp } from 'vue'
 import { registerSW } from 'virtual:pwa-register'
+import { watchForAppUpdate } from '#lib/appUpdate'
 import { showToast } from '#lib/toast'
 import waDirective from '#directives/wa'
 import { setBasePath } from '@awesome.me/webawesome/dist/utilities/base-path.js'
@@ -188,10 +189,10 @@ if ('serviceWorker' in navigator) {
             // Poll for a new deployment so the prompt can surface MID-SESSION, not only
             // on the next reload — reloading is the very disruption the prompt defers, so
             // waiting for one to discover the update would defeat the point. The browser's
-            // own update check is infrequent (~24h); an explicit hourly update() closes
-            // that gap. No-op when offline (update() just rejects, caught by workbox).
+            // own update check is infrequent (~24h); watchForAppUpdate asks hourly, and
+            // when a hidden tab is shown again.
             if (registration) {
-                setInterval(() => { void registration.update() }, 60 * 60 * 1000)
+                watchForAppUpdate(registration)
             }
         },
     })

@@ -666,11 +666,14 @@ json_write() {
     # $1 = target file, then key=value pairs. A value of @null, @true, @false,
     # @int:N, @list:a,b or @json:<document> is typed; everything else is a
     # string. Written to a fresh temporary file beside the target and renamed
-    # into place, so a reader never sees a partial file.
+    # into place, so a reader never sees a partial file. A write that fails
+    # leaves the target as it was and returns non-zero: where errexit is off,
+    # as it is throughout the recovery of a stale lock, the rename would
+    # otherwise put an empty file where the record was.
     local target="$1" tmp
     shift
-    tmp="$(mktemp "$(dirname "$target")/.$(basename "$target").XXXXXX")"
-    python3 - "$tmp" "$@" <<'PY'
+    tmp="$(mktemp "$(dirname "$target")/.$(basename "$target").XXXXXX")" || return 1
+    python3 - "$tmp" "$@" <<'PY' || { rm -f "$tmp"; return 1; }
 import json, sys
 out = sys.argv[1]
 data = {}
@@ -1006,9 +1009,14 @@ def refuse_duplicates(lines, names):
 def read_delta(path):
     delta = load_json(path, DELTA_CAP, "request", "the configuration file")
     sets, clears = delta.get("set", {}), delta.get("clear", [])
+    # The nonce is the platform's, there so that the digest a request names
+    # cannot be worked back to a value by guessing; nothing here uses it.
+    nonce = delta.get("nonce", "")
     shaped = (
         delta.get("protocol") == 1
-        and set(delta) <= {"protocol", "set", "clear"}
+        and set(delta) <= {"protocol", "set", "clear", "nonce"}
+        and isinstance(nonce, str)
+        and re.fullmatch(r"[0-9a-f]{0,64}", nonce) is not None
         and isinstance(sets, dict)
         and isinstance(clears, list)
         and all(isinstance(name, str) and isinstance(value, str) for name, value in sets.items())
@@ -1382,8 +1390,10 @@ migrations_applied_json() {
 
 write_status() {
     # $1 = state, $2 = reason (may be empty). Stamps updated_at from this
-    # clock; the platform applies a status only when it is newer than the one
-    # it has, so the stamp must move on every write.
+    # clock, to the second; the platform applies a status that is newer than
+    # the one it has, or as new and saying something else, so the stamp must
+    # never go back. Non-zero when the status of record could not be written,
+    # in which case nothing is published either.
     JOB_STATE="$1"
     JOB_REASON="${2:-}"
     json_write "$(job_status)" \
@@ -1404,7 +1414,7 @@ write_status() {
         "installed_version_before=$JOB_INSTALLED_BEFORE" \
         "target_version=$JOB_TARGET" \
         "running_version=$JOB_RUNNING" \
-        "retries=@int:$JOB_RETRIES"
+        "retries=@int:$JOB_RETRIES" || return 1
     if [ -f "$(job_log)" ]; then
         publish "jobs/$JOB_ID.status.json" "$(job_status)" "jobs/$JOB_ID.log" "$(job_log)" || true
     else
@@ -1456,6 +1466,17 @@ finish() {
     write_status "$1" "${2:-}"
 }
 
+settle() {
+    # $1 = terminal state, $2 = reason, for a job that holds the active lock.
+    # The status first and the lock after it. The lock is all the next tick
+    # recovers from, so it must outlive the status that replaces it: released
+    # first, a write that failed or a run killed between the two left the job
+    # in flight with nothing looking at it. Kept until the status is down, the
+    # worst case is a lock beside a settled job, which the next tick removes.
+    finish "$1" "${2:-}" || return 1
+    remove_active_lock
+}
+
 # ── The flag and the active-run lock ──────────────────────────────────────────
 
 write_flag() {
@@ -1471,7 +1492,7 @@ write_flag() {
         "job_id=$JOB_ID" \
         "since=$since" \
         "expected_until=$(opt "${3:-}")" \
-        "message=$2"
+        "message=$2" || return 1
     publish maintenance.json "$STATE_FLAG"
 }
 
@@ -1762,8 +1783,7 @@ refuse() {
     # leaves no work copy.
     job_note "refused: $2"
     rm -rf "${STATE_DIR:?}/work/$JOB_ID"
-    remove_active_lock
-    finish failed "refused_$1"
+    settle failed "refused_$1"
 }
 
 free_bytes() {
@@ -2070,10 +2090,11 @@ run_update() {
     JOB_DEADLINE="$(deadline_iso "$(window_minutes)")"
     write_flag verifying "The platform was updated and is waiting for a superuser to confirm it." "$JOB_DEADLINE" \
         || job_note "the maintenance flag could not be moved to verifying"
-    remove_active_lock
     JOB_STEP=""
     job_note "awaiting verification until $JOB_DEADLINE"
-    write_status awaiting_verification ""
+    # The window on record before the lock goes, as in settle.
+    write_status awaiting_verification "" || return 1
+    remove_active_lock
 }
 
 settle_failed() {
@@ -2081,9 +2102,8 @@ settle_failed() {
     # release, since nothing past the snapshot happened.
     remove_flag
     start_beat
-    remove_active_lock
     rm -rf "${STATE_DIR:?}/work/$JOB_ID"
-    finish failed "$1"
+    settle failed "$1"
 }
 
 package_top() {
@@ -2258,9 +2278,8 @@ settle_configure_failed() {
     # $1 = reason. Nothing was changed: .env is as it was and no container
     # was touched.
     remove_flag
-    remove_active_lock
     JOB_STEP=""
-    finish failed "$1"
+    settle failed "$1"
 }
 
 run_configure() {
@@ -2314,10 +2333,10 @@ run_configure() {
     fi
     JOB_DEADLINE="$(deadline_iso "$(window_minutes)")"
     remove_flag
-    remove_active_lock
     JOB_STEP=""
     job_note "awaiting verification until $JOB_DEADLINE; the platform stays open meanwhile"
-    write_status awaiting_verification ""
+    write_status awaiting_verification "" || return 1
+    remove_active_lock
 }
 
 handle_awaiting_configure() {
@@ -2343,11 +2362,13 @@ rollback_configure() {
     # drain.
     local reason="$1" rc
     write_active_lock
+    JOB_STEP=""
+    # On record before the flag goes up and the marker is consumed, as in
+    # rollback.
+    write_status rolling_back "$reason" || return 1
     write_flag rolling_back "The platform's configuration is being restored." "" \
         || job_note "the maintenance flag could not be raised; restoring regardless"
     remove_marker rollback
-    JOB_STEP=""
-    write_status rolling_back "$reason"
     if [ -z "$JOB_SNAPSHOT" ] || [ ! -f "$DEPLOY_ROOT/backups/$JOB_SNAPSHOT/.env" ]; then
         job_note "no pre-configure snapshot to restore .env from ('${JOB_SNAPSHOT:-none}'); the rollback needs a shell"
         settle_rollback_failed
@@ -2366,9 +2387,8 @@ rollback_configure() {
         return
     fi
     remove_flag
-    remove_active_lock
     JOB_STEP=""
-    finish rolled_back "$reason"
+    settle rolled_back "$reason"
 }
 
 # ── A snapshot on request ─────────────────────────────────────────────────────
@@ -2383,15 +2403,14 @@ run_backup() {
     run_update_sh --snapshot backup && rc=0 || rc=$?
     SNAPSHOT_INTO=""
     JOB_SNAPSHOT="$(snapshot_fact)"
-    remove_active_lock
     JOB_STEP=""
     if [ "$rc" -ne 0 ] || [ -z "$JOB_SNAPSHOT" ]; then
         job_note "update.sh --snapshot failed (exit $rc)"
-        finish failed snapshot_failed
+        settle failed snapshot_failed
         return
     fi
     prune_labelled_snapshots backup "$KEEP_BACKUP_SNAPSHOTS"
-    finish succeeded ""
+    settle succeeded ""
 }
 
 # ── A rollback on request ─────────────────────────────────────────────────────
@@ -2460,9 +2479,8 @@ run_standalone_rollback() {
     prune_labelled_snapshots pre-rollback "$KEEP_POST_SNAPSHOTS"
     remove_flag
     start_beat
-    remove_active_lock
     JOB_STEP=""
-    finish succeeded ""
+    settle succeeded ""
 }
 
 # ── The verification window ───────────────────────────────────────────────────
@@ -2550,11 +2568,16 @@ rollback() {
     # to preserve and the rollback goes ahead without it.
     local reason="$1" had_window="$2" rc
     write_active_lock
+    JOB_STEP=""
+    # On record before the flag goes up and the marker is consumed. The marker
+    # is the request: a run that dies here with the marker gone and the job
+    # still confirmed has a flag nothing will lift and a rollback nobody will
+    # make. With the status down first, a death at any later line leaves a
+    # lock beside a job that is rolling back, which the next tick retries.
+    write_status rolling_back "$reason" || return 1
     write_flag rolling_back "The platform is being rolled back to the previous release." "" \
         || job_note "the maintenance flag could not be raised; rolling back regardless"
     remove_marker rollback
-    JOB_STEP=""
-    write_status rolling_back "$reason"
     if [ -z "$JOB_SNAPSHOT" ] || [ ! -d "$DEPLOY_ROOT/backups/$JOB_SNAPSHOT" ]; then
         job_note "no pre-update snapshot to restore ('${JOB_SNAPSHOT:-none}'); the rollback needs a shell"
         settle_rollback_failed
@@ -2598,10 +2621,9 @@ rollback() {
     prune_labelled_snapshots post-update "$KEEP_POST_SNAPSHOTS"
     remove_flag
     start_beat
-    remove_active_lock
     rm -rf "${STATE_DIR:?}/work/$JOB_ID"
     JOB_STEP=""
-    finish rolled_back "$reason"
+    settle rolled_back "$reason"
 }
 
 # Snapshots update.sh names for their purpose are never pruned by update.sh
@@ -2631,9 +2653,8 @@ settle_rollback_failed() {
     # The flag stays: the platform is not serving reliably, and the message
     # is what tells anyone who reaches it why. The active lock goes, since
     # nothing is running any more.
-    remove_active_lock
     JOB_STEP=""
-    finish rollback_failed "$JOB_REASON"
+    settle rollback_failed "$JOB_REASON"
 }
 
 # ── A previous tick that died mid-way ─────────────────────────────────────────
@@ -2660,8 +2681,7 @@ handle_stale_lock() {
         JOB_OPERATION="$(json_get "$(job_request)" operation)"
         JOB_OPERATION="$(clean "${JOB_OPERATION:-unknown}")"
         job_note "the run that claimed this job (pid ${pid:-?}) is gone before it checked anything; nothing was changed"
-        remove_active_lock
-        finish failed stale
+        settle failed stale
         return 0
     fi
     reset_job "$job"
@@ -2672,15 +2692,13 @@ handle_stale_lock() {
             # A snapshot that did not complete is a directory update.sh
             # prunes as half-written; nothing else was touched.
             job_note "the snapshot did not complete; nothing was changed"
-            remove_active_lock
-            finish failed stale
+            settle failed stale
             return 0
             ;;
         "$OPERATION_ROLLBACK")
             if [ "$JOB_STATE" = requested ]; then
                 job_note "the request was interrupted while being checked; nothing was changed"
-                remove_active_lock
-                finish failed stale
+                settle failed stale
             elif [ "$JOB_RETRIES" -lt 1 ]; then
                 JOB_RETRIES=$((JOB_RETRIES + 1))
                 job_note "retrying the interrupted rollback"

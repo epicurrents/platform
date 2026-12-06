@@ -10,7 +10,8 @@
  *
  * Reads never overlap: a `refresh()` issued while a scheduled read is out
  * waits for it, so two answers cannot land out of order. A read that falls
- * due while the tab is hidden is held until the tab is shown again.
+ * due while the tab is hidden is held until the tab is shown again. Once the
+ * component is unmounted the poll cannot be started again.
  *
  * @package    epicurrents-platform
  */
@@ -64,6 +65,8 @@ export function usePolling(read: () => Promise<boolean>, options: PollingOptions
     let chain: Promise<unknown> = Promise.resolve()
     /** A read fell due while the tab was hidden. */
     let deferred = false
+    /** The component is gone. A caller that starts the poll when a read answers may do so after that. */
+    let unmounted = false
 
     function serialRead(): Promise<boolean> {
         const next = chain.then(() => read())
@@ -101,7 +104,7 @@ export function usePolling(read: () => Promise<boolean>, options: PollingOptions
     }
 
     function start() {
-        if (active.value) {
+        if (active.value || unmounted) {
             return
         }
         active.value = true
@@ -143,6 +146,7 @@ export function usePolling(read: () => Promise<boolean>, options: PollingOptions
     })
     onBeforeUnmount(() => {
         document.removeEventListener('visibilitychange', onVisibilityChange)
+        unmounted = true
         stop()
     })
 

@@ -71,6 +71,55 @@ class TestApplyStatus:
         job.refresh_from_db()
         assert job.state == "running"
 
+    def test_a_later_status_stamped_in_the_same_second_is_applied(self, spool_dir, superuser, write_status, no_push):
+        # The agent stamps to the second and writes a refusal within a second of
+        # picking the request up. A sync that lands between the two writes must
+        # not make the first one the last word: the row would stay in flight
+        # with nothing left that could settle it.
+        job = _host_job(superuser)
+        stamp = "2026-09-20T10:05:00Z"
+        write_status(job.job_id, "requested", step="check", updated_at=stamp)
+        assert spool.sync(force=True)["applied"] == 1
+        write_status(job.job_id, "failed", reason="refused_disabled", updated_at=stamp, finished_at=stamp)
+        assert spool.sync(force=True)["applied"] == 1
+        job.refresh_from_db()
+        assert job.state == "failed" and not job.in_flight and job.reason == "refused_disabled"
+        assert job.finished_at is not None
+
+    def test_a_step_that_moved_within_the_second_is_applied(self, spool_dir, superuser, write_status, no_push):
+        job = _host_job(superuser)
+        stamp = "2026-09-20T10:05:00Z"
+        write_status(job.job_id, "running", step="snapshot", updated_at=stamp)
+        spool.sync(force=True)
+        write_status(job.job_id, "running", step="backup", updated_at=stamp)
+        assert spool.sync(force=True)["applied"] == 1
+        job.refresh_from_db()
+        assert job.step == "backup"
+
+    def test_the_status_already_applied_is_not_applied_again(self, spool_dir, superuser, write_status, no_push):
+        job = _host_job(superuser)
+        write_status(job.job_id, "running", step="build", started_at="2026-09-20T10:01:00Z")
+        assert spool.sync(force=True)["applied"] == 1
+        changes = ObjectChangeLog.objects.count()
+        assert spool.sync(force=True)["applied"] == 0
+        assert ObjectChangeLog.objects.count() == changes
+
+    def test_a_row_the_platform_settled_ignores_the_status_it_had_already_read(
+        self, spool_dir, superuser, write_status, no_push, caplog
+    ):
+        # An abandoned job: the row is settled and the agent's last status, read
+        # long ago, still lies in the spool under the stamp the row carries.
+        job = _host_job(superuser)
+        write_status(job.job_id, "running", step="build")
+        spool.sync(force=True)
+        MaintenanceJob.objects.filter(pk=job.pk).update(state="failed", in_flight=False, reason="abandoned")
+        with caplog.at_level("WARNING", logger="maintenance.spool"):
+            assert spool.sync(force=True)["applied"] == 0
+        warnings = [record.getMessage() for record in caplog.records if record.name == "maintenance.spool"]
+        assert not warnings, warnings
+        job.refresh_from_db()
+        assert job.state == "failed" and job.reason == "abandoned"
+
     def test_a_terminal_status_clears_in_flight_and_stamps_finished(self, spool_dir, superuser, write_status, no_push):
         job = _host_job(superuser, state="running")
         write_status(job.job_id, "rolled_back", reason="deadline", finished_at="2026-09-20T10:40:00Z")
@@ -604,3 +653,34 @@ class TestErasureReapplyAfterRestore:
         with django_capture_on_commit_callbacks(execute=True):
             spool.sync(force=True)
         assert calls == [True]
+
+
+@pytest.mark.django_db
+class TestActivityRollbackIsRefused:
+    """A job moves by the agent's word or through an endpoint that asks for the
+    step-up, and a package row says what the spool holds. The activity rollback
+    writes rows past both, so it is refused for either model."""
+
+    def _change(self, model):
+        from django.contrib.contenttypes.models import ContentType
+
+        return ObjectChangeLog.objects.filter(content_type=ContentType.objects.get_for_model(model)).first()
+
+    def test_a_job_row(self, spool_dir, superuser, write_status, no_push):
+        from activity.audit import rollback_refusal
+
+        job = _host_job(superuser)
+        write_status(job.job_id, "running", step="build")
+        spool.sync(force=True)
+        change = self._change(MaintenanceJob)
+        assert change is not None
+        assert rollback_refusal(change)
+
+    def test_a_package_row(self, spool_dir, superuser, no_push):
+        from activity.audit import rollback_refusal
+
+        place_package_files("a" * 64)
+        spool.sync(force=True)
+        change = self._change(MaintenancePackage)
+        assert change is not None
+        assert rollback_refusal(change)

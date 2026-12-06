@@ -217,13 +217,9 @@ async function confirmChange () {
     if (!canReview.value || !windowValid.value) {
         return
     }
-    const change = configurationChange(settings.value, draft, clearing)
+    const change = configurationChange(settings.value, draft, clearing, windowForm.minutes)
     const job = await reviewDialog.run(
-        () => requestConfiguration({
-            ...change,
-            ...(Number.isNaN(windowForm.minutes) ? {} : { verify_windowFormminutes: windowForm.minutes }),
-            ...stepUpBody(credentials),
-        }),
+        () => requestConfiguration({ ...change, ...stepUpBody(credentials) }),
         // The server words every refusal, naming the setting and never the value.
         { fallback: t('The change could not be requested.', SCOPE) },
     )
