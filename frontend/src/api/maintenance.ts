@@ -171,6 +171,8 @@ export interface JobLog {
     log: string
     truncated: boolean
     bytes: number
+    /** For a host job, the agent's report of each failed run of update.sh: its step and last lines of output. */
+    failure: string | null
 }
 
 /** Credentials for a step-up confirmation; which ones are needed is what `StepUpInfo.method` says. */

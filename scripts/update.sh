@@ -91,8 +91,10 @@ set -euo pipefail
 # the database dump before the tree changes, and exits non-zero on a failed
 # health check; 5 added --prune-snapshots and the age limit
 # BACKUP_SNAPSHOT_MAX_AGE_DAYS sets on every snapshot; 6 appends to .env the
-# settings a package declares in env-additions; 7 added --config-only.
-UPDATER_SCRIPT_VERSION=7
+# settings a package declares in env-additions; 7 added --config-only; 8
+# removes a module under a migrations directory the package ships into that the
+# package does not carry.
+UPDATER_SCRIPT_VERSION=8
 
 info() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 ok()   { printf '    \033[32m✓\033[0m  %s\n'  "$*"; }
@@ -999,6 +1001,42 @@ prune_orphans() {
     ok "Pruned $removed file(s) the previous release shipped and this one does not"
 }
 
+unlisted_migrations() {
+    # $1 = a package's file list, as text. Every module in the tree under a
+    # migrations directory the package ships into that the list does not name.
+    # Django loads every module there, so one a package from before file lists
+    # left behind, which no list ever named, stops migrate with two leaf nodes.
+    local dirs
+    dirs="$(printf '%s\n' "$1" | grep -E '(^|/)migrations/[^/]+$' | sed 's|/[^/]*$||' | LC_ALL=C sort -u || true)"
+    [ -n "$dirs" ] || return 0
+    LC_ALL=C comm -23 \
+        <(while IFS= read -r dir; do
+            inside_tree "$dir/x" || continue
+            if [ -d "$ROOT/$dir" ] && [ ! -L "$ROOT/$dir" ]; then
+                (cd "$ROOT" && find "./$dir" -mindepth 1 -maxdepth 1 -type f -name '*.py' | sed 's|^\./||')
+            fi
+        done <<< "$dirs" | LC_ALL=C sort -u) \
+        <(printf '%s\n' "$1" | LC_ALL=C sort -u) \
+        | while IFS= read -r rel; do is_protected "$rel" || printf '%s\n' "$rel"; done
+}
+
+prune_unlisted_migrations() {
+    # $1 = the new package's FILELIST (in the extracted tree). Unlike
+    # prune_orphans, this needs no previous list, so it also runs on the first
+    # update that has one. After the snapshot, which keeps the module for a
+    # rollback to the release it ran beside.
+    local candidates count=0 rel
+    [ -f "$1" ] || return 0
+    candidates="$(unlisted_migrations "$(cat "$1")")"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        rm -f "$ROOT/$rel"
+        count=$((count + 1))
+        ok "Removed $rel: a migration the package does not carry"
+    done <<< "$candidates"
+    emit "migrations_pruned=$count"
+}
+
 shipped_since() {
     # $1 = the snapshot being restored. Every file a package put into the tree
     # since: the list of the package whose overlay followed the snapshot, kept
@@ -1060,7 +1098,7 @@ report_orphan_candidates() {
     # an update prunes only what the previous package listed — so an operator
     # with a shell can clean by hand. frontend/dist and viewer-dist are left
     # out: the update empties and refills those two.
-    local new tops top existing candidates count shown
+    local new tops top existing candidates migrations count shown
     new="$(archive_member FILELIST)"
     if [ -z "$new" ]; then
         warn "The package carries no FILELIST; nothing to compare the tree against."
@@ -1080,6 +1118,13 @@ report_orphan_candidates() {
     done <<< "$tops"
     candidates="$(LC_ALL=C comm -23 <(printf '%s' "$existing" | sed '/^$/d' | LC_ALL=C sort -u) <(printf '%s\n' "$new" | LC_ALL=C sort -u) \
         | while IFS= read -r rel; do is_protected "$rel" || printf '%s\n' "$rel"; done)"
+    migrations="$(unlisted_migrations "$new")"
+    count="$(printf '%s' "$migrations" | grep -c . || true)"
+    emit "orphan_migrations=$count"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        warn "  $rel is a migration the package does not carry; the update removes it"
+    done <<< "$migrations"
     count="$(printf '%s' "$candidates" | grep -c . || true)"
     emit "orphan_candidates=$count"
     if [ "$count" = 0 ]; then
@@ -2203,6 +2248,7 @@ if [ "$MODE" = archive ]; then
         "$src"/ "$ROOT"/
     ok "Files updated"
     prune_orphans "$src/FILELIST"
+    prune_unlisted_migrations "$src/FILELIST"
     apply_env_additions "$src/$ENV_ADDITIONS_FILE"
 else
     git rev-parse --is-inside-work-tree >/dev/null 2>&1 \

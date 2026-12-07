@@ -63,6 +63,8 @@ ORPHAN_GRACE = timedelta(seconds=60)
 AGENT_STALE_SECONDS = 120
 # Byte cap on the log tail an API caller receives.
 LOG_TAIL_BYTES = 64 * 1024
+# The agent bounds its failure report at this many characters (FAILURE_CAP in the agent).
+FAILURE_CAP = 8000
 # A snapshot name as the agent reports them; anything else in a heartbeat's
 # snapshot list is dropped rather than shown.
 SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]{8}-[0-9]{6}$")
@@ -272,6 +274,16 @@ def read_request(job_id) -> dict | None:
 def read_status(job_id) -> dict | None:
     """The agent's status file, parsed."""
     return read_json(status_path(job_id))
+
+
+def read_failure(job_id) -> str | None:
+    """The agent's report of why each failed run of ``update.sh`` in the job failed, from its status file.
+
+    Read at request time and never projected onto the row: it quotes the run's output, which a failed data
+    migration can fill with row values, and a row field would carry them into the change log.
+    """
+    value = (read_status(job_id) or {}).get("failure")
+    return value[:FAILURE_CAP] if isinstance(value, str) and value else None
 
 
 def read_agent() -> dict | None:

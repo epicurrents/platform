@@ -40,8 +40,10 @@ INSTALLER = SCRIPTS_DIR / "updater" / "install-updater.sh"
 # config-rollback-fail fails --rollback --config-only, which otherwise puts the
 # snapshot's .env back and gives every service a new container,
 # verified-by-next reports the second --release-key as the one that verified,
-# and prune-fail fails --prune-snapshots, which otherwise reports one pruned
-# snapshot.
+# prune-fail fails --prune-snapshots, which otherwise reports one pruned
+# snapshot, slow-snapshot makes --snapshot take three seconds, and
+# crash-migrate ends an update at its migrate step the way a failed command
+# under errexit does: coloured output and no ::failed= line.
 # Versions come from $FAKE_DIR/installed and /package.
 FAKE_UPDATE_SH = r"""#!/bin/sh
 UPDATER_SCRIPT_VERSION=3
@@ -149,6 +151,7 @@ if [ -n "$LABEL" ]; then
         echo "::failed=the stand-in could not snapshot"
         exit 1
     fi
+    [ ! -e "$FAKE_DIR/slow-snapshot" ] || sleep 3
     case "$LABEL" in
         post-update) stamp=20260920-120000 ;;
         pre-rollback) stamp=20260920-130000 ;;
@@ -184,6 +187,12 @@ if [ -e "$FAKE_DIR/chatty" ]; then
     done
 fi
 echo "::step=migrate"
+if [ -e "$FAKE_DIR/crash-migrate" ]; then
+    printf '\033[1;34m==> Applying database migrations\033[0m\n'
+    echo "CommandError: Conflicting migrations detected; multiple leaf nodes in the migration graph"
+    echo "(0002_maintenancejob_migrations_applied, 0002_new in maintenance)."
+    exit 1
+fi
 if [ -e "$FAKE_DIR/no-migrations" ]; then
     echo "::migrations=none"
 else
@@ -411,8 +420,8 @@ def _request(staged: Staged, sha: str, *, job_id=None, operation="platform.updat
     return job_id
 
 
-def _run(staged: Staged, **env) -> subprocess.CompletedProcess:
-    environment = {
+def _environment(staged: Staged, **env) -> dict[str, str]:
+    return {
         "PATH": f"{staged.fakebin.path}:{system_path(staged.fakebin.path, staged.fakebin.removed)}",
         "HOME": str(staged.root.parent),
         "LC_ALL": "C",
@@ -426,11 +435,14 @@ def _run(staged: Staged, **env) -> subprocess.CompletedProcess:
         "EPICURRENTS_UPDATER_PROC_LOCKS": str(staged.fake_dir / "proc-locks"),
         **env,
     }
+
+
+def _run(staged: Staged, **env) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", str(staged.lib_dir / "epicurrents-updater.sh")],
         check=False,
         cwd=str(staged.root.parent),
-        env=environment,
+        env=_environment(staged, **env),
         capture_output=True,
         text=True,
     )
@@ -465,6 +477,7 @@ STATUS_FIELDS = {
     "target_version",
     "running_version",
     "retries",
+    "failure",
 }
 
 
@@ -882,6 +895,64 @@ class TestFailedUpdates:
             c.startswith(f"--root {staged.root} --rollback --snapshot pre-update-") for c in staged.update_sh_calls()
         )
         assert staged.flag() is None
+
+    def test_a_crash_without_a_message_reports_the_step_and_its_last_output(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("crash-migrate")
+        job_id = _request(staged, _package(staged))
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rolled_back" and status["reason"] == "update_failed"
+        failure = status["failure"]
+        assert failure.startswith("update.sh failed at step migrate")
+        assert "Conflicting migrations detected" in failure and "0002_new in maintenance" in failure
+        assert "==> Applying database migrations" in failure and "\x1b" not in failure and "[0m" not in failure
+        # What the rollback printed afterwards is not the failure.
+        assert "restore-code" not in failure and "::" not in failure
+
+    def test_no_copy_of_the_output_is_left_in_the_work_directory(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("crash-migrate")
+        job_id = _request(staged, _package(staged))
+        _run(staged)
+        assert staged.status(job_id)["failure"]
+        assert sorted(p.name for p in (staged.state_dir / "work").glob(".facts.*")) == []
+
+    def test_a_named_failure_leads_the_report(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("fail-after")
+        job_id = _request(staged, _package(staged))
+        _run(staged)
+        failure = staged.status(job_id)["failure"]
+        assert failure.splitlines()[:2] == [
+            "update.sh failed at step build",
+            "the stand-in failed after the snapshot",
+        ]
+
+    def test_a_failed_rollback_adds_its_own_report(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("fail-after")
+        staged.mark("rollback-fail")
+        job_id = _request(staged, _package(staged))
+        _run(staged)
+        status = staged.status(job_id)
+        assert status["state"] == "rollback_failed"
+        failure = status["failure"]
+        assert failure.index("update.sh failed at step build") < failure.index(
+            "update.sh --rollback failed at step restore-db"
+        )
+        assert "the stand-in could not restore" in failure
+
+    def test_a_job_that_succeeds_or_is_refused_reports_no_failure(self, fakebin, tmp_path):
+        staged = _stage(tmp_path / "applied", fakebin)
+        job_id = _to_window(staged)
+        assert staged.status(job_id)["failure"] is None
+        staged = _stage(tmp_path / "refused", fakebin)
+        staged.mark("refuse-signature")
+        refused = _request(staged, _package(staged))
+        _run(staged)
+        assert staged.status(refused)["reason"] == "refused_signature"
+        assert staged.status(refused)["failure"] is None
 
     def test_a_gate_failure_after_a_clean_exit_rolls_back(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
@@ -1306,6 +1377,55 @@ class TestBackups:
         assert not fakebin.has_call("stop celery-beat") and not fakebin.has_call("inspect active")
         assert not staged.active_lock.exists()
         assert (staged.root / "backups" / "backup-20260920-140000").is_dir()
+
+    def test_the_heartbeat_stays_fresh_while_a_long_backup_runs(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("slow-snapshot")
+        job_id = self._backup(staged)
+        result = _run(staged, EPICURRENTS_UPDATER_HEARTBEAT_SECONDS="1")
+        assert result.returncode == 0, result.stderr
+        status = staged.status(job_id)
+        assert status["state"] == "succeeded"
+        # A heartbeat written once per tick would carry the tick's start, which
+        # precedes the job's; the platform would call the agent stale mid-job.
+        assert staged.heartbeat()["last_run"] > status["started_at"]
+        assert staged.heartbeat()["version"] == AGENT_VERSION
+
+    def test_the_heartbeat_keeper_does_not_outlive_the_tick(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("slow-snapshot")
+        self._backup(staged)
+        result = _run(staged, EPICURRENTS_UPDATER_HEARTBEAT_SECONDS="1")
+        assert result.returncode == 0, result.stderr
+        beat = staged.spool / "agent.json"
+        written = beat.stat().st_mtime_ns
+        time.sleep(2.5)
+        assert beat.stat().st_mtime_ns == written
+        assert staged.state_dir.joinpath("agent.json").stat().st_mtime_ns <= written
+
+    def test_the_heartbeat_stops_when_the_agent_is_killed(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("slow-snapshot")
+        self._backup(staged)
+        environment = _environment(staged, EPICURRENTS_UPDATER_HEARTBEAT_SECONDS="1")
+        agent = subprocess.Popen(
+            ["bash", str(staged.lib_dir / "epicurrents-updater.sh")],
+            cwd=str(staged.root.parent),
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            time.sleep(1.5)
+            agent.kill()
+            agent.wait()
+            time.sleep(2.5)
+            written = (staged.spool / "agent.json").stat().st_mtime_ns
+            time.sleep(2)
+            assert (staged.spool / "agent.json").stat().st_mtime_ns == written
+        finally:
+            if agent.poll() is None:
+                agent.kill()
 
     def test_a_failed_snapshot_fails_the_job(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
@@ -2013,9 +2133,52 @@ def test_the_agent_and_installer_parse_and_carry_a_version():
     for script in (AGENT, INSTALLER):
         subprocess.run(["bash", "-n", str(script)], check=True)
     body = AGENT.read_text()
-    assert "AGENT_VERSION=7" in body
+    assert "AGENT_VERSION=8" in body
     assert 'OPERATION_UPDATE="platform.update"' in body
     assert 'OPERATION_BACKUP="platform.backup"' in body and 'OPERATION_ROLLBACK="platform.rollback"' in body
+
+
+class TestStatePrune:
+    """The agent's own copies of a finished job's log and request go 90 days on; its status stays, without the
+    failure report, which quotes the same output the log held."""
+
+    def _finished(self, staged: Staged, *, days: int) -> str:
+        job_id = str(uuid.uuid4())
+        staged.put_status(
+            job_id,
+            {
+                "job_id": job_id,
+                "operation": "platform.update",
+                "state": "rolled_back",
+                "reason": "update_failed",
+                "snapshot": "pre-update-20260920-100000",
+                "failure": "update.sh failed at step migrate\n\nKey (email)=(someone@example.test) already exists.",
+            },
+            log="the job's output\n",
+        )
+        (staged.state_jobs / f"{job_id}.request.json").write_text("{}")
+        stamp = time.time() - days * 86400
+        for name in (f"{job_id}.log", f"{job_id}.request.json"):
+            os.utime(staged.state_jobs / name, (stamp, stamp))
+        return job_id
+
+    def test_an_old_jobs_log_and_request_go_and_its_status_loses_the_report(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        job_id = self._finished(staged, days=91)
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert not (staged.state_jobs / f"{job_id}.log").exists()
+        assert not (staged.state_jobs / f"{job_id}.request.json").exists()
+        status = staged.state_status(job_id)
+        assert status["failure"] is None
+        assert status["state"] == "rolled_back" and status["snapshot"] == "pre-update-20260920-100000"
+
+    def test_a_recent_job_keeps_everything(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        job_id = self._finished(staged, days=10)
+        _run(staged)
+        assert (staged.state_jobs / f"{job_id}.log").exists()
+        assert "someone@example.test" in staged.state_status(job_id)["failure"]
 
 
 class TestSnapshotPrune:

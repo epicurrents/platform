@@ -1842,6 +1842,16 @@ class TestCheckArchive:
         assert "epicurrents/stale.py" in result.stdout
         assert "old.css" not in result.stdout
 
+    def test_reports_an_unlisted_migration_as_one_the_update_removes(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        archive = _build_package(tmp_path, files={"maintenance/migrations/0002_new.py": ""})
+        (tmp_path / "maintenance" / "migrations").mkdir(parents=True)
+        (tmp_path / "maintenance" / "migrations" / "0002_stray.py").write_text("")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--check-archive", str(archive)])
+        assert result.returncode == 0, result.stderr
+        assert "orphan_migrations=1" in _progress(result)
+        assert (tmp_path / "maintenance" / "migrations" / "0002_stray.py").exists()
+
     def test_a_refusal_exits_nonzero_with_the_reason(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         archive = _build_package(tmp_path, version="0.1.0")
@@ -2039,6 +2049,36 @@ class TestOrphanPruning:
         assert result.returncode == 0, result.stderr
         assert (tmp_path / "epicurrents" / "dropped.py").exists()
         assert "no FILELIST" in result.stdout
+
+    def test_an_unlisted_migration_is_removed_even_on_the_first_listed_update(self, fakebin, tmp_path):
+        # Left by a build from before file lists, so no list names it; Django would
+        # load it beside the package's own and refuse to migrate with two leaves.
+        _deploy(fakebin, tmp_path)
+        migrations = tmp_path / "maintenance" / "migrations"
+        migrations.mkdir(parents=True)
+        (migrations / "0002_stray.py").write_text("old")
+        (migrations / "notes.txt").write_text("not a module")
+        (tmp_path / "projects" / "mine" / "migrations").mkdir(parents=True)
+        (tmp_path / "projects" / "mine" / "migrations" / "0001_local.py").write_text("not shipped into")
+        _build_package(
+            tmp_path,
+            files={"maintenance/migrations/__init__.py": "", "maintenance/migrations/0002_new.py": ""},
+        )
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert not (migrations / "0002_stray.py").exists()
+        assert (migrations / "notes.txt").exists()
+        assert (tmp_path / "projects" / "mine" / "migrations" / "0001_local.py").exists()
+        assert "maintenance/migrations/0002_stray.py" in result.stdout
+        assert "migrations_pruned=1" in _progress(result)
+
+    def test_the_migration_prune_follows_the_snapshot(self):
+        # The snapshot keeps the tree as it was, so a rollback puts the old
+        # release back with what it ran beside.
+        body = (SCRIPTS_DIR / "update.sh").read_text()
+        update = body.split('snap="$BACKUP_DIR/pre-update-$stamp"', 1)[1]
+        assert update.index('prune_unlisted_migrations "$src/FILELIST"') > update.index('emit "step=backup"')
 
     def test_the_installed_list_travels_with_the_code_snapshot(self):
         # A root file, so the snapshot's `tar -C . .` carries it and a rollback

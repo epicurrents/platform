@@ -299,6 +299,26 @@ class TestReadJobs:
         log = client.get(f"{BASE}/jobs/{job.job_id}/log").json()
         assert log["log"] == "secret-ish output" and log["truncated"] is False
 
+    def test_a_host_jobs_log_carries_the_agents_failure_report(
+        self, host_enabled, superuser_client, superuser, write_status
+    ):
+        job = _host_job(superuser, state=MaintenanceJob.State.RUNNING)
+        report = "update.sh failed at step migrate\n\nCommandError: Conflicting migrations detected"
+        write_status(job.job_id, "rolled_back", reason="update_failed", failure=report)
+        client, _ = superuser_client
+        body = client.get(f"{BASE}/jobs/{job.job_id}/log").json()
+        assert body["failure"] == report
+        job.refresh_from_db()
+        assert report not in str(job.__dict__.values()), "the report is read from the spool, never kept on the row"
+
+    def test_a_job_without_a_report_has_none(self, host_enabled, superuser_client, superuser, write_status):
+        job = _host_job(superuser, state=MaintenanceJob.State.RUNNING)
+        write_status(job.job_id, "succeeded")
+        client, _ = superuser_client
+        assert client.get(f"{BASE}/jobs/{job.job_id}/log").json()["failure"] is None
+        write_status(job.job_id, "succeeded", failure=["not", "text"])
+        assert client.get(f"{BASE}/jobs/{job.job_id}/log").json()["failure"] is None
+
     def test_responses_carry_no_primary_keys(self, enabled, staff_client, superuser):
         MaintenanceJob.objects.create(
             operation="a.b", executor="celery", state="succeeded", in_flight=False, requested_by=superuser

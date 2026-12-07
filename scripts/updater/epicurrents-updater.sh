@@ -55,7 +55,7 @@ set -euo pipefail
 # the files it publishes into the spool set their own mode.
 umask 077
 
-AGENT_VERSION=7
+AGENT_VERSION=8
 PROTOCOL=1
 OPERATION_UPDATE="platform.update"
 OPERATION_BACKUP="platform.backup"
@@ -86,6 +86,9 @@ POLL_SECONDS="${EPICURRENTS_UPDATER_POLL_SECONDS:-5}"
 STATUS_TIMEOUT="${EPICURRENTS_UPDATER_STATUS_TIMEOUT:-30}"
 # How many lines of update.sh output go by between two publications of the log.
 LOG_PUBLISH_LINES=100
+# Seconds between two heartbeats while a tick runs, well inside the platform's
+# AGENT_STALE_SECONDS. Tests set it to 1.
+HEARTBEAT_SECONDS="${EPICURRENTS_UPDATER_HEARTBEAT_SECONDS:-30}"
 
 UPDATE_SH="$LIB_DIR/update.sh"
 AGENT_SELF="$LIB_DIR/epicurrents-updater.sh"
@@ -1273,6 +1276,10 @@ write_configuration() {
 
 # ── The heartbeat ─────────────────────────────────────────────────────────────
 
+# The fields of the tick's heartbeat but last_run, kept for the keeper.
+HEARTBEAT_FIELDS=()
+KEEPER_PID=""
+
 write_heartbeat() {
     local enabled=@false self_update=@false key_id next_key_id capabilities keys_version
     [ "$ENABLED" = 1 ] && enabled=@true
@@ -1286,20 +1293,59 @@ write_heartbeat() {
     fi
     key_id="$(key_id_of "$RELEASE_KEY")"
     next_key_id="$(key_id_of "$RELEASE_KEY_NEXT")"
-    json_write "$STATE_HEARTBEAT" \
-        "protocol=@int:$PROTOCOL" \
-        "version=$AGENT_VERSION" \
-        "enabled=$enabled" \
-        "self_update=$self_update" \
-        "runtime=${CONTAINER_RUNTIME:-@null}" \
-        "last_run=$(now_iso)" \
-        "capabilities=@list:$capabilities" \
-        "configurable_keys=$(opt "$keys_version")" \
-        "updater_script=$(updater_script_version)" \
-        "key_id=$(opt "$key_id")" \
-        "next_key_id=$(opt "$next_key_id")" \
+    HEARTBEAT_FIELDS=(
+        "protocol=@int:$PROTOCOL"
+        "version=$AGENT_VERSION"
+        "enabled=$enabled"
+        "self_update=$self_update"
+        "runtime=${CONTAINER_RUNTIME:-@null}"
+        "capabilities=@list:$capabilities"
+        "configurable_keys=$(opt "$keys_version")"
+        "updater_script=$(updater_script_version)"
+        "key_id=$(opt "$key_id")"
+        "next_key_id=$(opt "$next_key_id")"
         "snapshots=@json:$(snapshots_json)"
+    )
+    json_write "$STATE_HEARTBEAT" "${HEARTBEAT_FIELDS[@]}" "last_run=$(now_iso)"
     publish agent.json "$STATE_HEARTBEAT" || true
+}
+
+start_heartbeat_keeper() {
+    # A tick that runs a job can outlast AGENT_STALE_SECONDS, and an agent the
+    # platform calls stale has its running job open to abandonment. The keeper
+    # re-writes the tick's heartbeat with a fresh last_run every
+    # HEARTBEAT_SECONDS. It carries the fields of the tick's first write rather
+    # than recomputing them, so the snapshot list a backup or rollback changes
+    # is brought up to date by the next tick, not mid-job. It closes the run
+    # lock's descriptor, so it can never hold the lock for a later tick, and
+    # stops writing as soon as the agent is gone, so a dead agent never looks
+    # alive. Its sleep is a child it waits for, killed with it, so no orphan
+    # sleep keeps the agent's output open.
+    [ "${#HEARTBEAT_FIELDS[@]}" -gt 0 ] || return 0
+    local parent=$$
+    (
+        exec 9>&-
+        set +e
+        sleeper=""
+        trap '[ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null; exit 0' TERM
+        while :; do
+            sleep "$HEARTBEAT_SECONDS" &
+            sleeper=$!
+            wait "$sleeper"
+            sleeper=""
+            kill -0 "$parent" 2>/dev/null || exit 0
+            json_write "$STATE_HEARTBEAT" "${HEARTBEAT_FIELDS[@]}" "last_run=$(now_iso)" \
+                && publish agent.json "$STATE_HEARTBEAT"
+        done
+    ) </dev/null &
+    KEEPER_PID=$!
+}
+
+stop_heartbeat_keeper() {
+    [ -n "$KEEPER_PID" ] || return 0
+    kill "$KEEPER_PID" 2>/dev/null || true
+    wait "$KEEPER_PID" 2>/dev/null || true
+    KEEPER_PID=""
 }
 
 # ── Job state ─────────────────────────────────────────────────────────────────
@@ -1325,6 +1371,13 @@ JOB_RETRIES=0
 JOB_WINDOW=""
 # What the update did to the schema: none, applied, or empty when unknown.
 JOB_MIGRATIONS=""
+# Why each failed run of update.sh in this job failed: its step, its message
+# and the last lines it printed, one paragraph per run. Empty while none has.
+JOB_FAILURE=""
+# How many lines of a failed run's output its report keeps, and the bound on
+# the whole report in characters.
+FAILURE_LINES=15
+FAILURE_CAP=8000
 
 job_log() {
     printf '%s\n' "$STATE_JOBS/$JOB_ID.log"
@@ -1414,7 +1467,8 @@ write_status() {
         "installed_version_before=$JOB_INSTALLED_BEFORE" \
         "target_version=$JOB_TARGET" \
         "running_version=$JOB_RUNNING" \
-        "retries=@int:$JOB_RETRIES" || return 1
+        "retries=@int:$JOB_RETRIES" \
+        "failure=$(opt "$JOB_FAILURE")" || return 1
     if [ -f "$(job_log)" ]; then
         publish "jobs/$JOB_ID.status.json" "$(job_status)" "jobs/$JOB_ID.log" "$(job_log)" || true
     else
@@ -1443,6 +1497,7 @@ load_status() {
     JOB_RUNNING="$(json_get "$path" running_version)"
     JOB_RETRIES="$(json_get "$path" retries)"
     [[ "$JOB_RETRIES" =~ ^[0-9]+$ ]] || JOB_RETRIES=0
+    JOB_FAILURE="$(json_get "$path" failure)"
     case "$(json_get "$path" migrations_applied)" in
         false) JOB_MIGRATIONS=none ;;
         true) JOB_MIGRATIONS=applied ;;
@@ -1456,7 +1511,7 @@ reset_job() {
     JOB_ID="$1"
     JOB_OPERATION="" JOB_STATE="" JOB_REASON="" JOB_STEP="" JOB_STARTED_AT="" JOB_FINISHED_AT="" JOB_DEADLINE=""
     JOB_SNAPSHOT="" JOB_POST_SNAPSHOT="" JOB_INSTALLED_BEFORE="" JOB_TARGET="" JOB_RUNNING=""
-    JOB_RETRIES=0 JOB_WINDOW="" JOB_MIGRATIONS=""
+    JOB_RETRIES=0 JOB_WINDOW="" JOB_MIGRATIONS="" JOB_FAILURE=""
 }
 
 finish() {
@@ -1694,6 +1749,7 @@ stream_log() {
     # Runs in the pipe's subshell, so it writes the status itself on each step
     # and leaves the rest to the facts file.
     local line size=0 capped=false key value lines=0 name
+    local -a tail=()
     while IFS= read -r line; do
         if [ "$capped" = false ]; then
             size=$((size + ${#line} + 1))
@@ -1736,9 +1792,45 @@ stream_log() {
                         ;;
                 esac
                 ;;
+            *[![:space:]]*)
+                tail+=("$line")
+                [ "${#tail[@]}" -le "$FAILURE_LINES" ] || tail=("${tail[@]:1}")
+                ;;
         esac
     done
+    # The last lines, for the report of a run that fails without saying why.
+    # Colour codes dropped first, so no remnant of one survives clean.
+    if [ "${#tail[@]}" -gt 0 ]; then
+        printf '%s\n' "${tail[@]}" | sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' > "$FACTS.tail"
+    fi
     publish_log
+}
+
+record_failure() {
+    # $@ = the arguments of the run that failed. Adds its paragraph to the
+    # job's failure report, which the next status write carries: the run, the
+    # step it reached, the message it ended on and its last lines of output.
+    # A refusal is not reported here; its reason token says what it was.
+    local run=update.sh section line
+    [ -z "$(fact refused)" ] || return 0
+    case " $* " in
+        *" --rollback "*) run="update.sh --rollback" ;;
+        *" --snapshot "*) run="update.sh --snapshot" ;;
+    esac
+    section="$run failed at step ${JOB_STEP:-unknown}"
+    [ -z "$(fact failed)" ] || section="$section"$'\n'"$(fact failed)"
+    if [ -s "$FACTS.tail" ]; then
+        section="$section"$'\n'
+        while IFS= read -r line; do
+            section="$section"$'\n'"$(clean "$line")"
+        done < "$FACTS.tail"
+    fi
+    if [ -n "$JOB_FAILURE" ]; then
+        JOB_FAILURE="$JOB_FAILURE"$'\n\n'"$section"
+    else
+        JOB_FAILURE="$section"
+    fi
+    JOB_FAILURE="${JOB_FAILURE:0:$FAILURE_CAP}"
 }
 
 fact() {
@@ -1757,11 +1849,23 @@ snapshot_fact() {
     fi
 }
 
+drop_facts() {
+    # The facts of the last run, and its last lines of output, which can quote
+    # row values; gone once the next run starts or the tick ends.
+    [ -z "$FACTS" ] || rm -f "$FACTS" "$FACTS.tail"
+    FACTS=""
+}
+
+end_tick() {
+    stop_heartbeat_keeper
+    drop_facts
+}
+
 run_update_sh() {
     # $@ = arguments. Runs the agent's own copy against the deployment root,
     # streaming into the job log. Returns update.sh's exit status.
     local rc
-    rm -f "$FACTS"
+    drop_facts
     FACTS="$(mktemp "$STATE_DIR/work/.facts.XXXXXX")"
     append_log "[updater] $(now_iso) update.sh $*"
     set +e
@@ -1773,6 +1877,7 @@ run_update_sh() {
     local last
     last="$(fact step)"
     [ -z "$last" ] || JOB_STEP="$last"
+    [ "$rc" = 0 ] || record_failure "$@"
     return "$rc"
 }
 
@@ -2899,7 +3004,9 @@ tick() {
 prune_state() {
     # The agent's copies of logs and requests of jobs finished more than 90
     # days ago; the status files stay, since they are what a late rollback is
-    # checked against and they are small.
+    # checked against and they are small. A status loses its failure report
+    # with the log, since the report quotes the same output, which a failed
+    # data migration can fill with row values.
     local path id state
     for path in "$STATE_JOBS"/*.log "$STATE_JOBS"/*.request.json; do
         [ -f "$path" ] || continue
@@ -2908,9 +3015,35 @@ prune_state() {
         id="${id%%.*}"
         state="$(json_get "$STATE_JOBS/$id.status.json" state)"
         case "$state" in
-            succeeded|failed|rolled_back|rollback_failed|cancelled) rm -f "$path" ;;
+            succeeded|failed|rolled_back|rollback_failed|cancelled)
+                rm -f "$path"
+                [ "${path%.log}" = "$path" ] || drop_failure_report "$STATE_JOBS/$id.status.json"
+                ;;
         esac
     done
+}
+
+drop_failure_report() {
+    # $1 = a status of record. Rewritten with failure null and every other
+    # field as it was, through a fresh file renamed into place; not published,
+    # since the platform prunes its copy of a finished job's files sooner.
+    local tmp
+    [ -n "$(json_get "$1" failure)" ] || return 0
+    tmp="$(mktemp "$(dirname "$1")/.$(basename "$1").XXXXXX")" || return 0
+    if python3 - "$1" "$tmp" <<'PY' 2>/dev/null; then
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+data["failure"] = None
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(data, fh, sort_keys=True, indent=2)
+    fh.write("\n")
+PY
+        mv -f "$tmp" "$1"
+    else
+        rm -f "$tmp"
+        log "could not drop the failure report from $1"
+    fi
 }
 
 # ── The snapshot age limit ────────────────────────────────────────────────────
@@ -3064,6 +3197,8 @@ main() {
         die "no container runtime found (Docker Engine or Podman with Compose v2)."
     fi
     write_heartbeat
+    trap end_tick EXIT
+    start_heartbeat_keeper
     handle_stale_lock || exit 0
     ping_uptime
     tick

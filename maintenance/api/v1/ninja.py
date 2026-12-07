@@ -229,12 +229,13 @@ class ConfirmIn(Schema):
 
 
 class LogOut(Schema):
-    """The tail of a job's log."""
+    """The tail of a job's log, and for a host job the agent's report of why each failed run failed."""
 
     job_id: str
     log: str
     truncated: bool
     bytes: int
+    failure: str | None = None
 
 
 class PackageOut(Schema):
@@ -709,12 +710,14 @@ def get_job_log(request, job_id: str):
     _gate_enabled(request)
     _require_superuser(request)
     job = _get_job(job_id)
+    failure = None
     if job.executor == MaintenanceJob.Executor.HOST:
         text, truncated, total = spool.read_log_tail(job.job_id, spool.LOG_TAIL_BYTES)
+        failure = spool.read_failure(job.job_id)
     else:
         text, truncated, total = job.output, job.output.startswith("…[truncated]…"), len(job.output.encode("utf-8"))
     log_activity(verb="maintenance.job.log", target=job, metadata={"bytes": total})
-    return {"job_id": str(job.job_id), "log": text, "truncated": truncated, "bytes": total}
+    return {"job_id": str(job.job_id), "log": text, "truncated": truncated, "bytes": total, "failure": failure}
 
 
 def _log_state(job) -> None:

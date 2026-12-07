@@ -598,6 +598,16 @@ onBeforeUnmount(() => {
                 </template>
             </dl>
 
+            <section v-if="canWrite && log?.failure" class="job-section">
+                <div class="section-header">
+                    <h2>{{ t('Why it failed', SCOPE) }}</h2>
+                </div>
+                <p class="job-hint">
+                    {{ t('Each failed step with the last lines it printed. The full log is below.', SCOPE) }}
+                </p>
+                <pre class="job-output job-failure">{{ log.failure }}</pre>
+            </section>
+
             <section v-if="canWrite" class="job-section">
                 <div class="section-header">
                     <h2>{{ job.executor === 'host' ? t('Agent log', SCOPE) : t('Output', SCOPE) }}</h2>
@@ -822,6 +832,11 @@ onBeforeUnmount(() => {
     overflow: auto;
     padding: var(--wa-space-s);
     white-space: pre-wrap;
+}
+
+.job-failure {
+    height: auto;
+    max-height: 40vh;
 }
 
 .job-output-bold {

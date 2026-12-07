@@ -2647,7 +2647,11 @@ export async function handleMock(
             if (suffix === '/log' && method === 'GET') {
                 if (!_state.user.is_superuser) return send(res, 403, { detail: 'Superuser access required.' })
                 const text = job.executor === 'host' && job.started_at ? mockAgentLog(job) : job.output
-                return send(res, 200, { job_id: job.job_id, log: text, truncated: false, bytes: text.length })
+                const failure = job.executor === 'host' && job.reason === 'update_failed'
+                    ? 'update.sh failed at step migrate\n\n==> Applying database migrations\n'
+                        + 'CommandError: Conflicting migrations detected; multiple leaf nodes in the migration graph'
+                    : null
+                return send(res, 200, { job_id: job.job_id, log: text, truncated: false, bytes: text.length, failure })
             }
 
             if (suffix === '/cancel' && method === 'POST') {
