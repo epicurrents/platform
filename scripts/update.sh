@@ -846,7 +846,8 @@ set_env_plugins() {
     # the key is replaced, any later one dropped, and the key appended when no
     # line sets it. Rewritten through the existing file, which keeps its owner
     # and mode. Called after the snapshot that holds the previous .env, so a
-    # rollback restores the plugin set with the code it belongs to.
+    # rollback restores the plugin set with the code it belongs to. No other
+    # setting a plugin reads is written, with the one exception below.
     [ "$PLUGINS_CHANGE" = true ] || return 0
     private_dir
     awk -v line="EPICURRENTS_PLUGINS=$ADOPTED_PLUGINS" '
@@ -854,9 +855,23 @@ set_env_plugins() {
         { print }
         END { if (!done) { print line } }
     ' .env > "$PRIVATE/env.plugins"
+    # The dicom plugin refuses every upload until its UID key is set, and says
+    # so only in a system check nothing here shows. One is generated when .env
+    # has none, as enable_plugin.sh does, and one it has is never replaced: a
+    # new key splits every study uploaded since from its later uploads.
+    local keyed=false
+    if grep -qxF dicom <<< "${ADOPTED_PLUGINS//,/$'\n'}" && [ -z "$(env_value DICOM_UID_KEY)" ]; then
+        # A line that sets the key to nothing goes, so the file sets it once.
+        { grep -v '^DICOM_UID_KEY=' "$PRIVATE/env.plugins" || true; } > "$PRIVATE/env.keyed"
+        printf 'DICOM_UID_KEY=%s\n' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')" \
+            >> "$PRIVATE/env.keyed"
+        mv -f "$PRIVATE/env.keyed" "$PRIVATE/env.plugins"
+        keyed=true
+    fi
     cat "$PRIVATE/env.plugins" > .env
     rm -f "$PRIVATE/env.plugins"
     ok "EPICURRENTS_PLUGINS=$ADOPTED_PLUGINS in .env"
+    [ "$keyed" = false ] || ok "DICOM_UID_KEY generated in .env"
     if [ -n "$DROPPED_PLUGINS" ]; then
         warn "No longer enabled: $DROPPED_PLUGINS. Their tables and data stay in the database; enabling them again finds them intact."
     fi

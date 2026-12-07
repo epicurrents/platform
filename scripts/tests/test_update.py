@@ -1961,10 +1961,15 @@ class TestAdoptPlugins:
         packaged="hedscore,dicom",
         args=("--adopt-plugins",),
         files=None,
+        env=None,
         **build,
     ):
         _deploy(
-            fakebin, tmp_path, installed_version=build.pop("installed_version", "0.1.0"), EPICURRENTS_PLUGINS=deployed
+            fakebin,
+            tmp_path,
+            installed_version=build.pop("installed_version", "0.1.0"),
+            EPICURRENTS_PLUGINS=deployed,
+            **(env or {}),
         )
         archive = _build_package(
             tmp_path, plugins=packaged, files=_plugin_files(*packaged.split(",")) if files is None else files, **build
@@ -1986,6 +1991,33 @@ class TestAdoptPlugins:
         assert "plugins_set=hedscore,dicom" in _progress(result)
         snapshot = next((tmp_path / "backups").glob("pre-update-*"))
         assert _env_plugins(snapshot / ".env") == ["EPICURRENTS_PLUGINS=dicom"], "the snapshot must hold the old list"
+
+    def test_adopting_dicom_generates_the_uid_key_it_cannot_work_without(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, deployed="hedscore")
+        assert result.returncode == 0, result.stderr
+        keys = [line for line in (tmp_path / ".env").read_text().splitlines() if line.startswith("DICOM_UID_KEY=")]
+        assert len(keys) == 1 and re.fullmatch(r"DICOM_UID_KEY=[A-Za-z0-9_-]{43}", keys[0])
+        assert "DICOM_UID_KEY generated" in result.stdout + result.stderr
+        # The key is a secret: the run says that it was made, never what it is.
+        assert keys[0].split("=", 1)[1] not in result.stdout + result.stderr
+
+    def test_a_uid_key_the_deployment_has_is_never_replaced(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, deployed="hedscore", env={"DICOM_UID_KEY": "the-key-in-use"})
+        assert result.returncode == 0, result.stderr
+        assert "DICOM_UID_KEY=the-key-in-use" in (tmp_path / ".env").read_text().splitlines()
+        assert (tmp_path / ".env").read_text().count("DICOM_UID_KEY=") == 1
+        assert "DICOM_UID_KEY generated" not in result.stdout + result.stderr
+
+    def test_an_empty_uid_key_line_is_replaced_not_joined_by_a_second(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, deployed="hedscore", env={"DICOM_UID_KEY": ""})
+        assert result.returncode == 0, result.stderr
+        keys = [line for line in (tmp_path / ".env").read_text().splitlines() if line.startswith("DICOM_UID_KEY=")]
+        assert len(keys) == 1 and len(keys[0]) > len("DICOM_UID_KEY=")
+
+    def test_no_uid_key_is_generated_without_dicom(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, deployed="hedscore", packaged="hedscore,emg")
+        assert result.returncode == 0, result.stderr
+        assert "DICOM_UID_KEY" not in (tmp_path / ".env").read_text()
 
     def test_the_list_is_in_env_before_the_migrations_run(self, fakebin, tmp_path):
         # The migrate container reads .env, and the new plugin's tables come from its migrations.

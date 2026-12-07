@@ -395,6 +395,19 @@ if [ -n "$SIGN_KEY" ]; then
     if [ -n "$NEWEST_TAG" ] && [ "$("$PYTHON" "$RELEASE_SIGN" vercmp "$PLATFORM_VERSION" "$NEWEST_TAG")" != 1 ]; then
         die "Refusing to sign version $PLATFORM_VERSION: the newest release tag is v$NEWEST_TAG, and a signed package must be newer than any release it could be applied over. Bump __version__ in epicurrents/version.py first."
     fi
+    # The other half: a version above every tag is not thereby a release. The
+    # tree carries the next version while it is being built, and a package
+    # signed from it then would leave every deployment that applied it
+    # refusing the release itself as no newer than what it runs. The changelog
+    # says which of the two this is. EPICURRENTS_CHANGELOG names another file
+    # for the tests, and must exist when it is set; a tree without a changelog
+    # of its own is not checked.
+    RELEASE_CHANGELOG="${EPICURRENTS_CHANGELOG:-$REPO_ROOT/CHANGELOG.md}"
+    [ -z "${EPICURRENTS_CHANGELOG:-}" ] || [ -f "$RELEASE_CHANGELOG" ] \
+        || die "EPICURRENTS_CHANGELOG names $RELEASE_CHANGELOG, which is not a file."
+    if [ -f "$RELEASE_CHANGELOG" ] && ! grep -Fq "## [$PLATFORM_VERSION]" "$RELEASE_CHANGELOG"; then
+        die "Refusing to sign version $PLATFORM_VERSION: $RELEASE_CHANGELOG has no '## [$PLATFORM_VERSION]' heading, so the version is still being built. A deployment that applied a signed package of it would refuse the release itself as no newer. Give the release its changelog heading first."
+    fi
 fi
 SUCCESSOR_KEY_ID=""
 if [ -n "$SUCCESSOR_KEY" ]; then
@@ -464,6 +477,14 @@ if [ ${#CONVERTERS[@]} -gt 0 ]; then
             || die "Converter not found: recordings/converters/$c. Clone it there first; see recordings/README.md."
         [ -f "$REPO_ROOT/recordings/converters/$c/pyproject.toml" ] || [ -f "$REPO_ROOT/recordings/converters/$c/setup.py" ] \
             || die "recordings/converters/$c has no pyproject.toml or setup.py, so the image could not pip install it."
+        # A package carries a checkout without its .git, so a build that reads
+        # the version from the repository fails in the image, on the deployment,
+        # long after this run could have said so.
+        if grep -Eqs 'setuptools[_-]scm|hatch-vcs|versioningit|setuptools-git-versioning|poetry-dynamic-versioning|dunamai' \
+            "$REPO_ROOT/recordings/converters/$c/pyproject.toml" "$REPO_ROOT/recordings/converters/$c/setup.py" \
+            "$REPO_ROOT/recordings/converters/$c/setup.cfg"; then
+            die "recordings/converters/$c takes its version from git, which a package does not carry, so the image could not build it. Give it a version its own files state."
+        fi
     done
 fi
 
@@ -874,6 +895,7 @@ mkdir -p "$DEST/bundled-converters"
 cp -p "$REPO_ROOT/bundled-converters/README.md" "$DEST/bundled-converters/README.md"
 ok "bundled-converters/README.md"
 ACTIVE_CONVERTERS=""
+CONVERTER_SOURCES=""
 for c in ${CONVERTERS[@]+"${CONVERTERS[@]}"}; do
     rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" \
         --exclude '/build/' --exclude '/dist/' --exclude '*.egg-info' --exclude '.venv' --exclude '.tox' \
@@ -882,6 +904,22 @@ for c in ${CONVERTERS[@]+"${CONVERTERS[@]}"}; do
         "$REPO_ROOT/recordings/converters/$c/pyproject.toml" 2>/dev/null || true)"
     ok "bundled-converters/$c/ (licence: ${_licence:-not read from pyproject.toml; check its LICENSE})"
     ACTIVE_CONVERTERS="${ACTIVE_CONVERTERS}${ACTIVE_CONVERTERS:+,}$c"
+    # Which revision this was, for the manifest: the package is the only record
+    # of what a deployment runs, and a source request for a copyleft converter
+    # is answered from it. A checkout that is no repository of its own has none
+    # to name, and one with uncommitted changes is not the commit it names.
+    _source=unversioned
+    _top="$(git -C "$REPO_ROOT/recordings/converters/$c" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [ -n "$_top" ] && [ "$(cd "$_top" && pwd -P)" = "$(cd "$REPO_ROOT/recordings/converters/$c" && pwd -P)" ]; then
+        _source="$(git -C "$_top" rev-parse --verify -q HEAD 2>/dev/null || echo unversioned)"
+        if [ "$_source" != unversioned ] && [ -n "$(git -C "$_top" status --porcelain 2>/dev/null)" ]; then
+            _source="$_source+modified"
+            echo "    WARNING: recordings/converters/$c has uncommitted changes; the manifest records its commit as modified." >&2
+        fi
+    else
+        echo "    WARNING: recordings/converters/$c is not a git checkout of its own; the manifest records no revision for it." >&2
+    fi
+    CONVERTER_SOURCES="${CONVERTER_SOURCES}${CONVERTER_SOURCES:+,}$c=$_source"
 done
 
 # State what the package runs rather than inheriting it. .env.example is copied
@@ -2413,6 +2451,7 @@ if [ "$TARBALL" = true ]; then
         --project "$ACTIVE_PROJECT" \
         --plugins "$ACTIVE_PLUGINS" \
         --converters "$ACTIVE_CONVERTERS" \
+        --converter-sources "$CONVERTER_SOURCES" \
         --min-updater-version "$MIN_UPDATER_VERSION" \
         --agent-version "${AGENT_VERSION:-0}" \
         --key-id "${SIGN_KEY_ID:-}" \

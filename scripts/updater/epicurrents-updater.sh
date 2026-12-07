@@ -89,6 +89,14 @@ LOG_PUBLISH_LINES=100
 # Seconds between two heartbeats while a tick runs, well inside the platform's
 # AGENT_STALE_SECONDS. Tests set it to 1.
 HEARTBEAT_SECONDS="${EPICURRENTS_UPDATER_HEARTBEAT_SECONDS:-30}"
+# The longest one run of update.sh may take, in seconds; 0 sets no ceiling. A
+# run past it is stopped and fails its job, and should it survive that, the
+# heartbeat is no longer repeated for it, so the platform sees the agent go
+# stale and lets the job be abandoned. RUN_TIMEOUT in the configuration file
+# overrides it for a deployment whose backups take longer.
+RUN_TIMEOUT="${EPICURRENTS_UPDATER_RUN_TIMEOUT:-21600}"
+# Seconds a stopped run is given to end before it is killed.
+RUN_KILL_SECONDS="${EPICURRENTS_UPDATER_RUN_KILL_SECONDS:-60}"
 
 UPDATE_SH="$LIB_DIR/update.sh"
 AGENT_SELF="$LIB_DIR/epicurrents-updater.sh"
@@ -112,6 +120,9 @@ STATE_JOBS="$STATE_DIR/jobs"
 ACTIVE_LOCK="$STATE_DIR/active.lock"
 STATE_FLAG="$STATE_DIR/maintenance.json"
 STATE_HEARTBEAT="$STATE_DIR/agent.json"
+# When the run of update.sh in progress should have ended, as epoch seconds;
+# absent between runs.
+RUN_DEADLINE="$STATE_DIR/run-deadline"
 STATE_CONFIGURATION="$STATE_DIR/configuration.json"
 # A snapshot name as update.sh writes them: a label, a UTC date and a time.
 SNAPSHOT_NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]{8}-[0-9]{6}$'
@@ -183,7 +194,23 @@ load_config() {
     [ -d "$DEPLOY_ROOT" ] || die "DEPLOY_ROOT $DEPLOY_ROOT does not exist."
     [ -f "$DEPLOY_ROOT/docker-compose.yml" ] || die "DEPLOY_ROOT $DEPLOY_ROOT is not a deployment (no docker-compose.yml)."
     DEPLOY_ROOT="$(cd "$DEPLOY_ROOT" && pwd -P)"
+    check_intervals
     return 0
+}
+
+check_intervals() {
+    # A heartbeat interval that is no positive number would make the keeper
+    # spin, and a ceiling that is no number would bound nothing; either falls
+    # back to its default.
+    if ! [[ "$HEARTBEAT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+        log "the heartbeat interval $HEARTBEAT_SECONDS is not a positive number of seconds; using 30"
+        HEARTBEAT_SECONDS=30
+    fi
+    if ! [[ "$RUN_TIMEOUT" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+        log "the run ceiling $RUN_TIMEOUT is not a number of seconds; using 21600"
+        RUN_TIMEOUT=21600
+    fi
+    [[ "$RUN_KILL_SECONDS" =~ ^(0|[1-9][0-9]{0,5})$ ]] || RUN_KILL_SECONDS=60
 }
 
 SPOOL=""
@@ -1319,14 +1346,17 @@ start_heartbeat_keeper() {
     # is brought up to date by the next tick, not mid-job. It closes the run
     # lock's descriptor, so it can never hold the lock for a later tick, and
     # stops writing as soon as the agent is gone, so a dead agent never looks
-    # alive. Its sleep is a child it waits for, killed with it, so no orphan
-    # sleep keeps the agent's output open.
+    # alive. It also stops while a run of update.sh is past its ceiling and
+    # the grace it was given to end: such a run could not be stopped, and the
+    # heartbeat going stale is what lets its job be abandoned. Its sleep is a
+    # child it waits for, killed with it, so no orphan sleep keeps the agent's
+    # output open.
     [ "${#HEARTBEAT_FIELDS[@]}" -gt 0 ] || return 0
     local parent=$$
     (
         exec 9>&-
         set +e
-        sleeper=""
+        sleeper="" deadline=""
         trap '[ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null; exit 0' TERM
         while :; do
             sleep "$HEARTBEAT_SECONDS" &
@@ -1334,6 +1364,10 @@ start_heartbeat_keeper() {
             wait "$sleeper"
             sleeper=""
             kill -0 "$parent" 2>/dev/null || exit 0
+            deadline="$(cat "$RUN_DEADLINE" 2>/dev/null)"
+            if [[ "$deadline" =~ ^[0-9]+$ ]] && [ "$(date +%s)" -ge "$deadline" ]; then
+                continue
+            fi
             json_write "$STATE_HEARTBEAT" "${HEARTBEAT_FIELDS[@]}" "last_run=$(now_iso)" \
                 && publish agent.json "$STATE_HEARTBEAT"
         done
@@ -1830,7 +1864,12 @@ record_failure() {
     else
         JOB_FAILURE="$section"
     fi
-    JOB_FAILURE="${JOB_FAILURE:0:$FAILURE_CAP}"
+    # Over the bound, the oldest lines go: the newest run is the one that says
+    # how the job ended.
+    if [ "${#JOB_FAILURE}" -gt "$FAILURE_CAP" ]; then
+        JOB_FAILURE="${JOB_FAILURE:$(( ${#JOB_FAILURE} - FAILURE_CAP ))}"
+        JOB_FAILURE="${JOB_FAILURE#*$'\n'}"
+    fi
 }
 
 fact() {
@@ -1859,19 +1898,38 @@ drop_facts() {
 end_tick() {
     stop_heartbeat_keeper
     drop_facts
+    rm -f "$RUN_DEADLINE"
 }
 
 run_update_sh() {
     # $@ = arguments. Runs the agent's own copy against the deployment root,
-    # streaming into the job log. Returns update.sh's exit status.
-    local rc
+    # streaming into the job log. Returns update.sh's exit status. The run is
+    # bounded by RUN_TIMEOUT where the host has timeout(1), and the keeper is
+    # told when it should have ended either way.
+    local rc started bound=()
     drop_facts
     FACTS="$(mktemp "$STATE_DIR/work/.facts.XXXXXX")"
     append_log "[updater] $(now_iso) update.sh $*"
+    if [ "$RUN_TIMEOUT" -gt 0 ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            bound=(timeout -k "$RUN_KILL_SECONDS" "$RUN_TIMEOUT")
+        fi
+        printf '%s\n' "$(( $(date +%s) + RUN_TIMEOUT + RUN_KILL_SECONDS ))" > "$RUN_DEADLINE"
+    fi
+    started="$(date +%s)"
     set +e
-    "$UPDATE_SH" --root "$DEPLOY_ROOT" "$@" 2>&1 | stream_log
+    ${bound[@]+"${bound[@]}"} "$UPDATE_SH" --root "$DEPLOY_ROOT" "$@" 2>&1 | stream_log
     rc=${PIPESTATUS[0]}
     set -e
+    rm -f "$RUN_DEADLINE"
+    # timeout(1) answers 124 for a run it stopped and 137 for one it killed. A
+    # run that ended on its own can answer either as well, so the time it took
+    # is what tells them apart.
+    if [ "${#bound[@]}" -gt 0 ] && { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } \
+        && [ "$(( $(date +%s) - started ))" -ge "$RUN_TIMEOUT" ]; then
+        printf 'failed=%s\n' "the run was stopped after $RUN_TIMEOUT seconds without ending" >> "$FACTS"
+        append_log "[updater] $(now_iso) update.sh was stopped after $RUN_TIMEOUT seconds"
+    fi
     # The steps were followed in the pipe's subshell; the last one is what
     # the job's status keeps.
     local last
@@ -3198,6 +3256,8 @@ main() {
     fi
     write_heartbeat
     trap end_tick EXIT
+    # One left by a run that was killed with its agent says nothing of this tick.
+    rm -f "$RUN_DEADLINE"
     start_heartbeat_keeper
     handle_stale_lock || exit 0
     ping_uptime

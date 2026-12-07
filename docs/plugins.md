@@ -62,8 +62,10 @@ On the build checkout, build the frontend with the complete list the deployment 
 
 ```bash
 cd frontend && VITE_PLUGINS=dicom,emg npm run build && npm run build:viewer && cd ..
-scripts/make-bootstrap-fixture.sh ~/epicurrents-site --dist --with-plugin dicom --with-plugin emg --tarball --sign-key ~/keys/release.key
+scripts/make-bootstrap-fixture.sh ~/epicurrents-site --dist --with-plugin dicom --with-plugin emg --with-converter converter-emg2edf --tarball --sign-key ~/keys/release.key
 ```
+
+A deployment that runs a project adds `VITE_PROJECT=NAME` to the build and `--with-project NAME` to the packager, and one with no bundled converter leaves `--with-converter` out.
 
 The order is the one the deployment runs them in, which sets their settings precedence. The version may be the one the deployment already runs. On the host, put the three files the packager wrote in `update/`, check the package, then apply it:
 
@@ -72,7 +74,7 @@ The order is the one the deployment runs them in, which sets their settings prec
 ./update.sh --adopt-plugins
 ```
 
-The flag needs update.sh 8 or later. A deployment whose copy is older runs the one at the package's root instead, extracted from the archive and pointed at the deployment with `--root DIR`. The update takes its snapshot first, then writes the package's list to `EPICURRENTS_PLUGINS` in `.env`, so the migrations that follow create the new plugin's tables and `./update.sh --rollback` restores the old list with the old code. A package that leaves a plugin out disables it the same way, and its tables stay. The settings a plugin reads are not added to `.env`; its README names them.
+The flag needs update.sh 8 or later. A deployment whose copy is older runs the one at the package's root instead, extracted from the archive and pointed at the deployment with `--root DIR`. The update takes its snapshot first, then writes the package's list to `EPICURRENTS_PLUGINS` in `.env`, so the migrations that follow create the new plugin's tables and `./update.sh --rollback` restores the old list with the old code. A package that leaves a plugin out disables it the same way, and its tables stay. The settings a plugin reads are not added to `.env`, and its README names them. The one exception is `DICOM_UID_KEY`, which the `dicom` plugin refuses every upload without: the update generates one when `.env` has none and never replaces one it has.
 
 Do not edit `EPICURRENTS_PLUGINS` before applying the package. The snapshot would then hold a `.env` enabling a plugin its code lacks, and a rollback to it would leave a stack that does not start, so [update.sh](../scripts/update.sh) refuses that rollback. The Maintenance tab refuses a package with another plugin set: `EPICURRENTS_PLUGINS` is a key the tab never writes.
 

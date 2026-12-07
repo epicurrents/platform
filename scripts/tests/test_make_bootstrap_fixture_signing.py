@@ -68,21 +68,28 @@ def release_tags(tmp_path):
     names and execs the real binary for everything else, so the rest of the build still has a working
     one. Each call gets a directory of its own: two overlays handed out in one test would otherwise
     both point at the same shim, and the second list would answer for both.
+
+    Signing also refuses a version the changelog gives no heading, which the tree's own changelog
+    lacks for as long as the next release is being built. The overlay therefore names a changelog of
+    its own that releases the tree's version, unless `released=False` asks for one that does not.
     """
     real_git = shutil.which("git")
     assert real_git, "the packager reads release tags through git"
     counter = itertools.count()
 
-    def tags(*names):
+    def tags(*names, released=True):
         bindir = tmp_path / f"tagbin{next(counter)}"
         bindir.mkdir()
+        changelog = bindir / "CHANGELOG.md"
+        heading = f"## [{_helper('version').stdout.strip()}] — 2026-01-01" if released else "## [Unreleased]"
+        changelog.write_text(f"# Changelog\n\n{heading}\n")
         git = bindir / "git"
         listing = "; ".join(f"echo {shlex.quote(name)}" for name in names)
         git.write_text(
             f'#!/bin/sh\ncase "$*" in *"tag -l"*) {listing} ;; *) exec {shlex.quote(real_git)} "$@" ;; esac\n'
         )
         git.chmod(0o755)
-        return {"PATH": f"{bindir}:{os.environ['PATH']}"}
+        return {"PATH": f"{bindir}:{os.environ['PATH']}", "EPICURRENTS_CHANGELOG": str(changelog)}
 
     return tags
 
@@ -130,6 +137,8 @@ class TestReleaseSignHelper:
             "b,a",
             "--converters",
             "emg2edf,natus2edf",
+            "--converter-sources",
+            "emg2edf=0123abc,natus2edf=unversioned",
             "--min-updater-version",
             "2",
             "--out",
@@ -141,6 +150,7 @@ class TestReleaseSignHelper:
         assert keys == sorted(keys)
         assert '  "plugins": ["b", "a"],' in lines, "update.sh reads a list from one line"
         assert '  "converters": ["emg2edf", "natus2edf"],' in lines
+        assert '  "converter_sources": {"emg2edf": "0123abc", "natus2edf": "unversioned"},' in lines
         assert '  "key_id": null,' in lines
         assert '  "project": "",' in lines
         assert json.loads(text)["manifest_version"] == 1
@@ -378,6 +388,20 @@ class TestSignedPackage:
         )
         assert result.returncode != 0
         assert f"newest release tag is v{version}" in result.stderr
+        assert not (tmp_path / "demo" / "docker-compose.yml").exists(), "refused before copying"
+
+    def test_signing_refuses_a_version_the_changelog_has_not_released(self, tmp_path, release_tags):
+        version = _helper("version").stdout.strip()
+        result = _run(
+            tmp_path / "demo",
+            "--demo",
+            "--tarball",
+            "--sign-key",
+            str(_key(tmp_path)),
+            env=release_tags("v0.0.1", released=False),
+        )
+        assert result.returncode != 0
+        assert f"has no '## [{version}]' heading" in result.stderr
         assert not (tmp_path / "demo" / "docker-compose.yml").exists(), "refused before copying"
 
     def test_a_pre_release_tag_does_not_poison_the_newest_tag(self, tmp_path, release_tags):

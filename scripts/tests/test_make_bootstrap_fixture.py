@@ -466,6 +466,37 @@ class TestWithConverter:
         assert result.returncode == 0, result.stderr
         manifest = json.loads((tmp_path / "fx.tar.gz.manifest.json").read_text())
         assert manifest["converters"] == [converter_checkout]
+        # The fixture's checkout is a plain directory, with no revision to name.
+        assert manifest["converter_sources"] == {converter_checkout: "unversioned"}
+
+    def test_the_manifest_records_the_commit_a_converter_was_packaged_from(self, tmp_path, converter_checkout):
+        checkout = REPO_ROOT / "recordings" / "converters" / converter_checkout
+        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.test"]
+        git += ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        (checkout / ".gitignore").write_text("build/\n*.egg-info/\n")
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "a converter"], check=True)
+        commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        result = _run(tmp_path / "clean", "--with-converter", converter_checkout, "--tarball")
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((tmp_path / "clean.tar.gz.manifest.json").read_text())
+        assert manifest["converter_sources"] == {converter_checkout: commit}
+        # An edit nobody committed ships too, so the commit alone would misname what was packaged.
+        (checkout / "src" / "zzconv" / "__init__.py").write_text('"""Edited."""\n')
+        result = _run(tmp_path / "edited", "--with-converter", converter_checkout, "--tarball")
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((tmp_path / "edited.tar.gz.manifest.json").read_text())
+        assert manifest["converter_sources"] == {converter_checkout: f"{commit}+modified"}
+        assert "uncommitted changes" in result.stdout + result.stderr
+
+    def test_a_converter_versioned_from_git_is_refused(self, tmp_path, converter_checkout):
+        pyproject = REPO_ROOT / "recordings" / "converters" / converter_checkout / "pyproject.toml"
+        pyproject.write_text(pyproject.read_text() + '\n[build-system]\nrequires = ["setuptools", "setuptools_scm"]\n')
+        result = _run(tmp_path / "fx", "--with-converter", converter_checkout)
+        assert result.returncode != 0
+        assert "takes its version from git" in result.stderr
+        assert not (tmp_path / "fx" / "docker-compose.yml").exists(), "refused before copying"
 
 
 @requires_built_frontend

@@ -41,7 +41,9 @@ INSTALLER = SCRIPTS_DIR / "updater" / "install-updater.sh"
 # snapshot's .env back and gives every service a new container,
 # verified-by-next reports the second --release-key as the one that verified,
 # prune-fail fails --prune-snapshots, which otherwise reports one pruned
-# snapshot, slow-snapshot makes --snapshot take three seconds, and
+# snapshot, slow-snapshot makes --snapshot take three seconds or as many as
+# $FAKE_DIR/slow-seconds says, long-crash ends
+# an update at its migrate step under more output than a report holds, and
 # crash-migrate ends an update at its migrate step the way a failed command
 # under errexit does: coloured output and no ::failed= line.
 # Versions come from $FAKE_DIR/installed and /package.
@@ -151,7 +153,7 @@ if [ -n "$LABEL" ]; then
         echo "::failed=the stand-in could not snapshot"
         exit 1
     fi
-    [ ! -e "$FAKE_DIR/slow-snapshot" ] || sleep 3
+    [ ! -e "$FAKE_DIR/slow-snapshot" ] || sleep "$(cat "$FAKE_DIR/slow-seconds" 2>/dev/null || echo 3)"
     case "$LABEL" in
         post-update) stamp=20260920-120000 ;;
         pre-rollback) stamp=20260920-130000 ;;
@@ -187,6 +189,15 @@ if [ -e "$FAKE_DIR/chatty" ]; then
     done
 fi
 echo "::step=migrate"
+if [ -e "$FAKE_DIR/long-crash" ]; then
+    i=0
+    while [ "$i" -lt 14 ]; do
+        printf '%0900d\n' 0
+        i=$((i + 1))
+    done
+    echo "the line that says why"
+    exit 1
+fi
 if [ -e "$FAKE_DIR/crash-migrate" ]; then
     printf '\033[1;34m==> Applying database migrations\033[0m\n'
     echo "CommandError: Conflicting migrations detected; multiple leaf nodes in the migration graph"
@@ -918,6 +929,17 @@ class TestFailedUpdates:
         assert staged.status(job_id)["failure"]
         assert sorted(p.name for p in (staged.state_dir / "work").glob(".facts.*")) == []
 
+    def test_a_report_over_its_bound_keeps_the_newest_lines(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("long-crash")
+        job_id = _request(staged, _package(staged))
+        _run(staged)
+        failure = staged.status(job_id)["failure"]
+        assert len(failure) <= 8000
+        assert failure.endswith("the line that says why")
+        # The cut falls between lines, never inside one.
+        assert all(len(line) in (0, 900) for line in failure.splitlines()[:-1])
+
     def test_a_named_failure_leads_the_report(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         staged.mark("fail-after")
@@ -1426,6 +1448,84 @@ class TestBackups:
         finally:
             if agent.poll() is None:
                 agent.kill()
+
+    def test_a_run_past_its_ceiling_is_stopped_and_fails_the_job(self, fakebin, tmp_path):
+        # A stand-in for a timeout that stopped the run it was given at its ceiling.
+        fakebin.stub("timeout", body="sleep 1\nexit 124")
+        staged = _stage(tmp_path, fakebin)
+        job_id = self._backup(staged)
+        result = _run(staged, EPICURRENTS_UPDATER_RUN_TIMEOUT="1", EPICURRENTS_UPDATER_RUN_KILL_SECONDS="3")
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("timeout -k 3 1 ")
+        status = staged.status(job_id)
+        assert status["state"] == "failed" and status["reason"] == "snapshot_failed"
+        assert "the run was stopped after 1 seconds without ending" in status["failure"]
+        assert "stopped after 1 seconds" in staged.log(job_id)
+        assert not (staged.state_dir / "run-deadline").exists()
+
+    def test_a_run_that_fails_early_with_the_same_status_is_not_called_stopped(self, fakebin, tmp_path):
+        # update.sh can end on 124 itself, from a bounded command of its own.
+        fakebin.stub("timeout", body="exit 124")
+        staged = _stage(tmp_path, fakebin)
+        job_id = self._backup(staged)
+        _run(staged, EPICURRENTS_UPDATER_RUN_TIMEOUT="600")
+        status = staged.status(job_id)
+        assert status["state"] == "failed" and status["reason"] == "snapshot_failed"
+        assert "stopped after" not in status["failure"] and "stopped after" not in staged.log(job_id)
+
+    def test_no_ceiling_is_set_when_it_is_zero(self, fakebin, tmp_path):
+        fakebin.stub("timeout", body="exit 124")
+        staged = _stage(tmp_path, fakebin)
+        job_id = self._backup(staged)
+        _run(staged, EPICURRENTS_UPDATER_RUN_TIMEOUT="0")
+        assert staged.status(job_id)["state"] == "succeeded"
+
+    def test_the_heartbeat_stops_for_a_run_that_outlives_its_ceiling(self, fakebin, tmp_path):
+        # A run that cannot be stopped: the stand-in for timeout lets it go on.
+        fakebin.stub("timeout", body='[ "$1" = -k ] && shift 2\nshift\nexec "$@"')
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("slow-snapshot")
+        (staged.fake_dir / "slow-seconds").write_text("5")
+        job_id = self._backup(staged)
+        environment = _environment(
+            staged,
+            EPICURRENTS_UPDATER_HEARTBEAT_SECONDS="1",
+            EPICURRENTS_UPDATER_RUN_TIMEOUT="1",
+            EPICURRENTS_UPDATER_RUN_KILL_SECONDS="0",
+        )
+        beat = staged.spool / "agent.json"
+        launched = time.monotonic()
+        agent = subprocess.Popen(
+            ["bash", str(staged.lib_dir / "epicurrents-updater.sh")],
+            cwd=str(staged.root.parent),
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # The run takes five seconds and its ceiling passes after one. A keeper
+        # that went on would write between the third second and the fifth.
+        writes: dict[int, float] = {}
+        try:
+            while agent.poll() is None:
+                if beat.exists():
+                    writes.setdefault(beat.stat().st_mtime_ns, time.monotonic() - launched)
+                time.sleep(0.05)
+        finally:
+            if agent.poll() is None:
+                agent.kill()
+        assert agent.returncode == 0
+        assert staged.status(job_id)["state"] == "succeeded"
+        assert [seen for seen in writes.values() if 2.5 < seen < 5.0] == []
+
+    def test_an_interval_that_is_no_number_falls_back_to_the_default(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("slow-snapshot")
+        job_id = self._backup(staged)
+        result = _run(staged, EPICURRENTS_UPDATER_HEARTBEAT_SECONDS="0", EPICURRENTS_UPDATER_RUN_TIMEOUT="soon")
+        assert result.returncode == 0, result.stderr
+        assert "is not a positive number of seconds; using 30" in result.stderr
+        assert "is not a number of seconds; using 21600" in result.stderr
+        assert staged.status(job_id)["state"] == "succeeded"
 
     def test_a_failed_snapshot_fails_the_job(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)

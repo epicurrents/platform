@@ -32,9 +32,11 @@ Two settings in the platform's `.env` are the other half: `REMOTE_MAINTENANCE_EN
 
 Every state is written to the agent's own status file, published into the spool, and logged to the journal (`journalctl -t epicurrents-updater`), which survives the database restore a rollback performs.
 
-A run of [update.sh](../update.sh) that fails without a refusal adds a paragraph to the status's `failure`: the run, the step it reached, the `::failed=` message when it gave one, and its last 15 lines of output with colour codes removed, the whole bounded at 8000 characters. A command that fails under `set -e`, `migrate` above all, gives no message, and the error is otherwise somewhere in the middle of a log the rollback output follows. A failed rollback after a failed update adds its own paragraph below the first.
+A run of [update.sh](../update.sh) that fails without a refusal adds a paragraph to the status's `failure`: the run, the step it reached, the `::failed=` message when it gave one, and its last 15 lines of output with colour codes removed, the whole bounded at 8000 characters. Over the bound the oldest lines go, since the newest run is the one that says how the job ended. A command that fails under `set -e`, `migrate` above all, gives no message, and the error is otherwise somewhere in the middle of a log the rollback output follows. A failed rollback after a failed update adds its own paragraph below the first.
 
 The heartbeat is written at the start of a tick and again every 30 seconds while the tick runs (`EPICURRENTS_UPDATER_HEARTBEAT_SECONDS`), so a backup or an update that outlasts the platform's two-minute staleness limit does not make the agent look dead and its job open to abandonment. The repeats carry the fields of the first write with a fresh `last_run`; a snapshot list a job changed is brought up to date by the next tick. They stop with the agent, a killed one included.
+
+One run of [update.sh](../update.sh) may take six hours, or `RUN_TIMEOUT` seconds from the config (0 sets no ceiling, and `EPICURRENTS_UPDATER_RUN_TIMEOUT` overrides the default). A run past it is stopped with `timeout(1)`, killed a minute later if it has not ended, and fails its job the way any failed run does: a stopped update is rolled back, and the report says the run was stopped. For a run that survives even that, or on a host without `timeout(1)`, the heartbeat is not repeated past the ceiling, so the agent goes stale in the Maintenance tab and the job can be abandoned there. Without this a backup hung on a dead mount held the one job slot for as long as the agent process lived. Raise the ceiling on a deployment whose backups take longer than it.
 
 ## States and reasons
 
@@ -113,7 +115,7 @@ The systemd unit sets `UMask=0077` and no mount-namespace sandboxing (`ProtectSy
 
 | Path | Owner | What |
 |---|---|---|
-| `/etc/epicurrents-updater/config` | root, 0600 | `DEPLOY_ROOT`, `ENABLED`, `ALLOW_CHECKOUT`, `SELF_UPDATE`, `MIN_FREE_BYTES`, `HEALTH_TIMEOUT`, `DRAIN_TIMEOUT`, `VERIFY_WINDOW_MINUTES`, `UPTIME_PING_URL`, `UPTIME_PING_INTERVAL` |
+| `/etc/epicurrents-updater/config` | root, 0600 | `DEPLOY_ROOT`, `ENABLED`, `ALLOW_CHECKOUT`, `SELF_UPDATE`, `MIN_FREE_BYTES`, `HEALTH_TIMEOUT`, `DRAIN_TIMEOUT`, `VERIFY_WINDOW_MINUTES`, `UPTIME_PING_URL`, `UPTIME_PING_INTERVAL`, `RUN_TIMEOUT` |
 | `/etc/epicurrents-updater/release.pub` | root, 0600 | the release public key |
 | `/etc/epicurrents-updater/release.pub.next` | root, 0600 | a successor key a release announced, until a package signed with it verifies |
 | `/etc/epicurrents-updater/configurable-keys` | root, 0600 | the settings a [configuration change](#configuration-changes) may touch, from the last verified package |
