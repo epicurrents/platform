@@ -618,6 +618,7 @@ trap cleanup EXIT
 ARCHIVE_TOP=""
 ARCHIVE_PREFIX=""
 ARCHIVE_UNPACKED_BYTES=0
+ARCHIVE_CONVERTERS=""
 PKG_MANIFEST=""
 PKG_VERSION=""
 PKG_SHA256=""
@@ -771,7 +772,31 @@ inspect_archive_listing() {
     # What the archive unpacks to, for the disk check before the overlay: the
     # size column of the verbose listing, summed.
     ARCHIVE_UNPACKED_BYTES="$(awk '{ total += $3 } END { printf "%d", total }' <<< "$verbose")"
+    # The converter checkouts the package carries, one name per line: what its
+    # image will install. Read from the listing rather than the manifest, so a
+    # package without one is held to the same rule.
+    ARCHIVE_CONVERTERS="$(sed -n 's|^bundled-converters/\([^/][^/]*\)/..*|\1|p' <<< "$inner" | LC_ALL=C sort -u)"
     ARCHIVE_TOP="$top"
+}
+
+check_bundled_converters() {
+    # The image installs every directory under bundled-converters/, so a
+    # package without one the deployment has rebuilds an image that has lost
+    # that format, and its uploads fail with nothing naming the cause. Adding
+    # one is allowed. Dropping one deliberately is a shell act: remove the
+    # directory, then apply the package.
+    local name missing=""
+    [ -d "$ROOT/bundled-converters" ] || return 0
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        grep -qxF -- "$name" <<< "$ARCHIVE_CONVERTERS" || missing="$missing${missing:+, }$name"
+    done < <(cd "$ROOT/bundled-converters" && find . -mindepth 1 -maxdepth 1 -type d | sed 's|^\./||' | LC_ALL=C sort)
+    if [ -n "$missing" ]; then
+        refuse incompatible "The package does not carry the converter(s) $missing that this deployment's image installs. Build it with --with-converter for each, or remove bundled-converters/<name> from the deployment first to drop one on purpose."
+    fi
+    if [ -n "$ARCHIVE_CONVERTERS" ]; then
+        ok "Package carries the converters $(paste -sd, - <<< "$ARCHIVE_CONVERTERS")"
+    fi
 }
 
 archive_member() {
@@ -877,6 +902,7 @@ check_archive() {
 
     inspect_archive_listing
     ok "Archive contents are safe to overlay (one directory: $ARCHIVE_TOP)"
+    check_bundled_converters
 
     if [ -z "$PKG_VERSION" ]; then
         PKG_VERSION="$(archive_member epicurrents/version.py | sed -n '/^__version__ = "/{s/^__version__ = "\([^"]*\)".*/\1/p;q;}')"

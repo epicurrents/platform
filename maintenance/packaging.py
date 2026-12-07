@@ -79,6 +79,8 @@ PLATFORM_COMPATIBLE_MAX_LENGTH = 64
 BUILT_AT_MAX_LENGTH = 64
 PLUGINS_MAX = 64
 PLUGIN_NAME_MAX_LENGTH = 64
+#: A converter is named by its checkout directory, which the packager restricts to these characters.
+_CONVERTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _KEY_ID_RE = re.compile(r"^[0-9a-f]{1,16}$")
 
 
@@ -103,6 +105,7 @@ class Manifest:
     size: int
     project: str
     plugins: tuple[str, ...]
+    converters: tuple[str, ...]
     platform_compatible: str
     built_at: str
     key_id: str
@@ -128,6 +131,17 @@ def normalise_plugins(value) -> tuple[str, ...]:
     else:
         parts = []
     return tuple(sorted({part.strip() for part in parts if part and part.strip()}))
+
+
+def bundled_converters() -> tuple[str, ...]:
+    """The converter checkouts this deployment's image installed: the directories under ``bundled-converters/``.
+
+    Read from the code tree the image was built from, which is what the runtime stage installed them from.
+    """
+    root = Path(settings.BASE_DIR) / "bundled-converters"
+    if not root.is_dir():
+        return ()
+    return tuple(sorted(child.name for child in root.iterdir() if child.is_dir()))
 
 
 def deployment_identity() -> tuple[str, tuple[str, ...]]:
@@ -280,6 +294,9 @@ def read_manifest(raw: bytes) -> Manifest:
         raise PackageRejected("manifest", "The manifest's key_id is not a key id of up to 16 hex digits.")
     if len(plugins) > PLUGINS_MAX or any(len(name) > PLUGIN_NAME_MAX_LENGTH for name in plugins):
         raise PackageRejected("manifest", "The manifest's plugin list is longer than any deployment runs.")
+    converters = normalise_plugins(data.get("converters"))
+    if len(converters) > PLUGINS_MAX or not all(_CONVERTER_NAME_RE.match(name) for name in converters):
+        raise PackageRejected("manifest", "The manifest's converter list is not a list of checkout names.")
     agent_version = data.get("agent_version")
     return Manifest(
         version=version,
@@ -287,6 +304,7 @@ def read_manifest(raw: bytes) -> Manifest:
         size=size,
         project=project,
         plugins=plugins,
+        converters=converters,
         platform_compatible=platform_compatible,
         built_at=built_at,
         key_id=key_id_claimed,
@@ -328,6 +346,15 @@ def check_manifest(manifest: Manifest) -> None:
             "incompatible",
             f"The package carries plugins '{','.join(manifest.plugins) or '<none>'}' and this deployment runs "
             f"'{','.join(plugins) or '<none>'}'.",
+        )
+    # The image installs the converters a package carries and no others, so one the deployment has and the package
+    # lacks is a format whose uploads would fail after the update. update.sh refuses the same from the archive.
+    dropped = sorted(set(bundled_converters()) - set(manifest.converters))
+    if dropped:
+        raise PackageRejected(
+            "incompatible",
+            f"The package does not carry the converter(s) {', '.join(dropped)} that this deployment's image "
+            "installs. Build it with --with-converter for each.",
         )
     # The package carries its own copy of the active project and of every plugin, and that copy's pin is the one
     # the new release boots against; the packager refuses a package whose bundled pins exclude its version. The

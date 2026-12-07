@@ -311,27 +311,25 @@ A WAV states no calibration, and the converter reads one at ±50,000 µV full sc
 
 Registering `.txt` and `.wav` makes every such file a candidate. A bulk import collects each one under its tree and skips those the converter declines, a notes file or the `Header.txt` of a KeyPoint folder. Two cases it cannot tell apart are the operator's to sort before the run: a text file holding whole numbers and nothing else is read as a KeyPoint curve, and a recording exported both as WAV and as text becomes two recordings, of which the text export is the more exact. On the upload page a selection of these files declared as another modality is flagged before it is sent, and the declaration still stands if the uploader keeps it.
 
-**Getting a converter into a container.** A converter checkout is excluded from the Docker build context as well as from git, so the image never carries one by default — which keeps a copyleft converter out of every image build, and out of the distribution obligations that would come with it.
+**Getting a converter into a container.** A checkout under [converters/](converters/) is excluded from the Docker build context as well as from git, so the image never carries one by default, which keeps a copyleft converter out of every image build and out of the distribution obligations that would come with it.
 
 `docker exec` is not a route, and it is worth saying why since it is the obvious thing to try: the image has no `git`, it runs as a non-root user so `pip install` cannot write to site-packages, and anything installed into a running container is lost the next time it is recreated — which an update does. Development is the exception, because the dev compose file bind-mounts the repository at `/code`; production runs the code baked into the image and has no such mount.
 
-Two routes that survive a rebuild:
+The route is the [bundled-converters/](../bundled-converters/) directory at the root of the tree. The image's runtime stage installs every directory in it, constrained to the versions the platform's lock pins, so a converter that needs another version of a platform dependency fails the build instead of replacing it. A distribution package fills it with the checkouts its builder names, `make-bootstrap-fixture.sh --with-converter NAME` for each, and records them in its manifest; an update refuses a package that drops one the deployment's image installs, both at upload in the Maintenance tab and in [update.sh](../scripts/update.sh), so the converter survives every later release. A git-checkout deployment copies the checkout into that directory itself. Either way the converter's licence travels with every image built from that tree.
 
-1. **Un-ignore it for your own build.** Delete the `recordings/converters/*` line from [.dockerignore](../.dockerignore) and add the install to the `runtime` stage of [Dockerfile](../Dockerfile). The image then carries the converter, and its licence travels with any image you distribute. Both files are tracked, so an update can clobber the edit — the deployment-local overlay entry in [ROADMAP.md](../ROADMAP.md) is the standing gap here.
+A downstream image is the alternative for an operator who would rather keep the converter out of the platform's image altogether:
 
-2. **Build a downstream image.** Leave the platform's files alone and layer on top, which keeps the converter out of the platform image and inside yours:
+```dockerfile
+FROM <your-platform-image>
+USER root
+COPY recordings/converters/e2edfconverter /opt/converters/e2edfconverter
+RUN pip install --no-cache-dir /opt/converters/e2edfconverter
+USER appuser
+```
 
-    ```dockerfile
-    FROM <your-platform-image>
-    USER root
-    COPY recordings/converters/e2edfconverter /opt/converters/e2edfconverter
-    RUN pip install --no-cache-dir /opt/converters/e2edfconverter
-    USER appuser
-    ```
+Copy the checkout in rather than cloning it, so the build needs no `git` and no network. Point the compose service's `build` at this file through an overlay.
 
-    Copy the checkout in rather than cloning it, so the build needs no `git` and no network. Point the compose service's `build` at this file through an overlay.
-
-Neither is required to develop against a converter: the dev stack's `/code` mount means a checkout under `recordings/converters/` is already inside the container, and `pip install ./recordings/converters/<name>` in the running service picks it up until the container is recreated.
+Neither route is needed to develop against a converter: the dev stack's `/code` mount means a checkout under `recordings/converters/` is already inside the container, and `pip install ./recordings/converters/<name>` in the running service picks it up until the container is recreated.
 
 ### CSV subconverters
 

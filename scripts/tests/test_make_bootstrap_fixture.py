@@ -7,6 +7,7 @@ copy (~200 MB) is deliberately not exercised here; the frontend exclude
 behaviour is covered by asserting the excludes on the cheaper default copy.
 """
 
+import itertools
 import json
 import os
 import re
@@ -380,6 +381,91 @@ class TestWithPlugin:
         body = (dest / "bootstrap-smoke.sh").read_text()
         assert 'ACTIVE_PROJECT="example"' in body
         assert _activated_plugins(body) == ["dicom"]
+
+
+_CONVERTER_COUNTER = itertools.count()
+
+
+@pytest.fixture
+def converter_checkout():
+    """A converter checkout under recordings/converters/, where a developer clones one.
+
+    Made in the repository itself because that is the only place the packager takes
+    converters from; git ignores the directory, and it is removed afterwards. The name
+    is unique per test so parallel runs never share one.
+    """
+    name = f"zz-test-converter-{os.getpid()}-{next(_CONVERTER_COUNTER)}"
+    checkout = REPO_ROOT / "recordings" / "converters" / name
+    (checkout / "src" / "zzconv").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text('[project]\nname = "zzconv"\nlicense = "GPL-3.0-only"\n')
+    (checkout / "src" / "zzconv" / "__init__.py").write_text('"""A test converter."""\n')
+    # What a local `pip install` leaves behind, and nothing a package should carry.
+    (checkout / "build" / "lib").mkdir(parents=True)
+    (checkout / "build" / "lib" / "stale.py").write_text("")
+    (checkout / "src" / "zzconv.egg-info").mkdir()
+    (checkout / "src" / "zzconv.egg-info" / "PKG-INFO").write_text("")
+    try:
+        yield name
+    finally:
+        shutil.rmtree(checkout, ignore_errors=True)
+
+
+class TestWithConverter:
+    """A package carries the converter checkouts it names and no others.
+
+    A checkout on the build machine may be copyleft, and a package distributes what it
+    carries, so one ships only when named; a named one goes where the image installs it.
+    """
+
+    def test_an_unnamed_checkout_is_left_behind(self, tmp_path, converter_checkout):
+        dest = tmp_path / "fx"
+        result = _run(dest)
+        assert result.returncode == 0, result.stderr
+        assert not list(dest.rglob(converter_checkout)), "a checkout nobody named was packaged"
+        # The platform's own converter modules still ship.
+        assert (dest / "recordings" / "converters" / "csv2edf.py").is_file()
+        # The marker ships either way, because the Dockerfile copies the directory.
+        assert (dest / "bundled-converters" / "README.md").is_file()
+        assert not [p for p in (dest / "bundled-converters").iterdir() if p.is_dir()]
+
+    def test_a_named_checkout_ships_where_the_image_installs_from(self, tmp_path, converter_checkout):
+        dest = tmp_path / "fx"
+        result = _run(dest, "--with-converter", converter_checkout)
+        assert result.returncode == 0, result.stderr
+        shipped = dest / "bundled-converters" / converter_checkout
+        assert (shipped / "pyproject.toml").is_file()
+        assert (shipped / "src" / "zzconv" / "__init__.py").is_file()
+        assert not (shipped / "build").exists(), "a local build directory was packaged"
+        assert not list(shipped.rglob("*.egg-info")), "install metadata was packaged"
+        assert not (dest / "recordings" / "converters" / converter_checkout).exists()
+
+    def test_the_licence_of_a_shipped_converter_is_said_out_loud(self, tmp_path, converter_checkout):
+        result = _run(tmp_path / "fx", "--with-converter", converter_checkout)
+        assert result.returncode == 0, result.stderr
+        assert "GPL-3.0-only" in result.stdout
+
+    def test_an_unknown_converter_is_refused(self, tmp_path):
+        result = _run(tmp_path / "fx", "--with-converter", "does-not-exist")
+        assert result.returncode != 0
+        assert "does-not-exist" in result.stderr
+
+    @pytest.mark.parametrize("name", ["../recordings", "a/b", ".hidden", "__pycache__"])
+    def test_a_name_that_is_not_a_checkout_name_is_refused(self, tmp_path, name):
+        result = _run(tmp_path / "fx", "--with-converter", name)
+        assert result.returncode != 0
+
+    def test_a_directory_pip_cannot_install_is_refused(self, tmp_path, converter_checkout):
+        (REPO_ROOT / "recordings" / "converters" / converter_checkout / "pyproject.toml").unlink()
+        result = _run(tmp_path / "fx", "--with-converter", converter_checkout)
+        assert result.returncode != 0
+        assert "pyproject.toml" in result.stderr
+
+    def test_the_manifest_names_the_shipped_converters(self, tmp_path, converter_checkout):
+        dest = tmp_path / "fx"
+        result = _run(dest, "--with-converter", converter_checkout, "--tarball")
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((tmp_path / "fx.tar.gz.manifest.json").read_text())
+        assert manifest["converters"] == [converter_checkout]
 
 
 @requires_built_frontend

@@ -178,6 +178,7 @@ def cmd_manifest(args: argparse.Namespace) -> None:
     than beside them.
     """
     plugins = [p for p in (args.plugins or "").split(",") if p]
+    converters = [c for c in (args.converters or "").split(",") if c]
     successor = None
     successor_id = None
     if args.successor_key:
@@ -187,6 +188,7 @@ def cmd_manifest(args: argparse.Namespace) -> None:
     fields = {
         "built_at": args.built_at or _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "agent_version": args.agent_version or None,
+        "converters": converters,
         "key_id": args.key_id or None,
         "manifest_version": MANIFEST_VERSION,
         "min_updater_version": args.min_updater_version,
@@ -410,6 +412,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--platform-compatible", required=True)
     p.add_argument("--project", default="")
     p.add_argument("--plugins", default="", help="comma-separated")
+    p.add_argument("--converters", default="", help="comma-separated: the bundled converter checkouts")
     p.add_argument("--min-updater-version", required=True, type=int)
     p.add_argument("--agent-version", default=0, type=int, help="the host agent the package ships; 0 for none")
     p.add_argument("--key-id", default="")

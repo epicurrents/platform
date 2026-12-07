@@ -45,6 +45,12 @@
 #                        is activated (EPICURRENTS_PLUGINS) so its migrations run
 #                        and its API mounts.
 #   --with-plugins       Copy and activate every plugins/* tree.
+#   --with-converter NAME  Ship the converter checkout recordings/converters/NAME
+#                        in bundled-converters/NAME, which the image installs.
+#                        Repeatable. A checkout not named here never ships: a
+#                        converter may be copyleft, and a package hands it to
+#                        whoever receives it. The manifest names what ships, and
+#                        an update refuses a package that drops one.
 #   --demo               Browsable base-UI package: prebuilt frontend/dist (run
 #                        `npm run build` in frontend/ first), no viewer-dist, no
 #                        project, no plugins; human start.sh + README.md. The
@@ -264,6 +270,7 @@ ACME_EMAIL_ARG=""
 FEDERATION=false
 PROJECTS=()
 PLUGINS=()
+CONVERTERS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -293,6 +300,11 @@ while [ $# -gt 0 ]; do
             shift
             [ $# -gt 0 ] || die "--with-plugin requires a plugin name."
             PLUGINS+=("$1")
+            ;;
+        --with-converter)
+            shift
+            [ $# -gt 0 ] || die "--with-converter requires a converter name."
+            CONVERTERS+=("$1")
             ;;
         --network-name)
             shift
@@ -436,6 +448,25 @@ if [ ${#PLUGINS[@]} -gt 0 ]; then
     PLUGINS=("${_dedup[@]}")
 fi
 
+# Converters: a name is a directory under recordings/converters/, where a
+# developer clones one, and nothing else. Checked before anything is copied,
+# since a name with a slash or a leading dot would reach outside that directory.
+if [ ${#CONVERTERS[@]} -gt 0 ]; then
+    _dedup=()
+    while IFS= read -r _c; do
+        [ -n "$_c" ] && _dedup+=("$_c")
+    done < <(printf '%s\n' "${CONVERTERS[@]}" | sort -u)
+    CONVERTERS=("${_dedup[@]}")
+    for c in "${CONVERTERS[@]}"; do
+        [[ "$c" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+            || die "--with-converter takes the name of a checkout under recordings/converters/, not '$c'."
+        [ -d "$REPO_ROOT/recordings/converters/$c" ] \
+            || die "Converter not found: recordings/converters/$c. Clone it there first; see recordings/README.md."
+        [ -f "$REPO_ROOT/recordings/converters/$c/pyproject.toml" ] || [ -f "$REPO_ROOT/recordings/converters/$c/setup.py" ] \
+            || die "recordings/converters/$c has no pyproject.toml or setup.py, so the image could not pip install it."
+    done
+fi
+
 # ── Mode validation ────────────────────────────────────────────────────────────
 # --demo and --dist are human-package modes; both ship the prebuilt frontend/dist
 # (not the source) and the dist must already be built on the host. --dist adds the
@@ -473,6 +504,8 @@ if [ "$DEMO" = true ]; then
         || die "--demo builds the base platform with no project; use --dist --with-project NAME for a project distributable."
     [ ${#PLUGINS[@]} -eq 0 ] \
         || die "--demo builds the base platform with no plugins; use --dist --with-plugin NAME to include one."
+    [ ${#CONVERTERS[@]} -eq 0 ] \
+        || die "--demo builds the base platform with no converters; use --dist --with-converter NAME to include one."
 fi
 if [ "$DIST" = true ]; then
     # The builder edition copied into viewer-dist/ names its UMD bundle .umd.js; the
@@ -703,7 +736,13 @@ fi
 info "Copying backend app trees"
 for d in "${PLATFORM_DIRS[@]}"; do
     [ -d "$REPO_ROOT/$d" ] || die "Expected directory missing from repo: $d/"
-    rsync -a "${COMMON_EXCLUDES[@]}" "$REPO_ROOT/$d/" "$DEST/$d/"
+    # The converter checkouts cloned under recordings/converters/ stay behind:
+    # only the ones named with --with-converter ship, and those to
+    # bundled-converters/ below. The platform's own converter modules are files
+    # and still go.
+    _app_excludes=()
+    [ "$d" != recordings ] || _app_excludes=(--exclude '/converters/*/')
+    rsync -a "${COMMON_EXCLUDES[@]}" ${_app_excludes[@]+"${_app_excludes[@]}"} "$REPO_ROOT/$d/" "$DEST/$d/"
     ok "$d/"
 done
 
@@ -822,6 +861,28 @@ if [ ${#PLUGINS[@]} -gt 0 ]; then
     ACTIVE_PLUGINS="${ACTIVE_PLUGINS%,}"
     ok "Active plugins: $ACTIVE_PLUGINS"
 fi
+
+# The converters the image installs. The marker ships in every package, as the
+# projects one does, because the Dockerfile copies the directory; each named
+# checkout goes beside it without what a local build or install leaves in one.
+# The licence is printed because shipping a converter distributes it, and the
+# builder is the one who can still decide otherwise.
+info "Copying the bundled converters"
+mkdir -p "$DEST/bundled-converters"
+[ -f "$REPO_ROOT/bundled-converters/README.md" ] \
+    || die "bundled-converters/README.md is missing from the repository; the package cannot build without it."
+cp -p "$REPO_ROOT/bundled-converters/README.md" "$DEST/bundled-converters/README.md"
+ok "bundled-converters/README.md"
+ACTIVE_CONVERTERS=""
+for c in ${CONVERTERS[@]+"${CONVERTERS[@]}"}; do
+    rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" \
+        --exclude '/build/' --exclude '/dist/' --exclude '*.egg-info' --exclude '.venv' --exclude '.tox' \
+        "$REPO_ROOT/recordings/converters/$c/" "$DEST/bundled-converters/$c/"
+    _licence="$(sed -n 's/^license[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$REPO_ROOT/recordings/converters/$c/pyproject.toml" 2>/dev/null || true)"
+    ok "bundled-converters/$c/ (licence: ${_licence:-not read from pyproject.toml; check its LICENSE})"
+    ACTIVE_CONVERTERS="${ACTIVE_CONVERTERS}${ACTIVE_CONVERTERS:+,}$c"
+done
 
 # State what the package runs rather than inheriting it. .env.example is copied
 # out of the checkout, where editing it is ordinary, and the generated runner
@@ -2242,6 +2303,9 @@ README
         else
             echo "- **Plugins**: \`$ACTIVE_PLUGINS\` (all activated by the runner so their migrations run)."
         fi
+        if [ -n "$ACTIVE_CONVERTERS" ]; then
+            echo "- **Converters**: \`$ACTIVE_CONVERTERS\` in \`bundled-converters/\`, installed by the image build."
+        fi
     } > "$DEST/FIXTURE_README.md"
     ok "FIXTURE_README.md"
 fi
@@ -2265,12 +2329,14 @@ if [ "$DIST" = true ]; then
     ok "Frontend: compiled dist + viewer-dist bundled"
     [ -n "$ACTIVE_PROJECT" ] && ok "Project:  $ACTIVE_PROJECT (activated on start)"
     [ -n "$ACTIVE_PLUGINS" ] && ok "Plugins:  $ACTIVE_PLUGINS (activated on start)"
+    [ -n "$ACTIVE_CONVERTERS" ] && ok "Converters: $ACTIVE_CONVERTERS (installed in the image)"
 elif [ "$DEMO" = true ]; then
     ok "Frontend: compiled dist bundled (viewer-dist omitted)"
 else
     [ "$WITH_FRONTEND" = true ] && ok "Frontend: source included"
     [ ${#PROJECTS[@]} -gt 0 ] && ok "Projects: ${PROJECTS[*]}"
     [ ${#PLUGINS[@]} -gt 0 ] && ok "Plugins:  ${PLUGINS[*]}"
+    [ -n "$ACTIVE_CONVERTERS" ] && ok "Converters: $ACTIVE_CONVERTERS"
 fi
 if [ "$TARBALL" = true ]; then
     if [ -n "$SIGN_KEY" ]; then
@@ -2346,6 +2412,7 @@ if [ "$TARBALL" = true ]; then
         --platform-compatible "$("$PYTHON" "$RELEASE_SIGN" compatible)" \
         --project "$ACTIVE_PROJECT" \
         --plugins "$ACTIVE_PLUGINS" \
+        --converters "$ACTIVE_CONVERTERS" \
         --min-updater-version "$MIN_UPDATER_VERSION" \
         --agent-version "${AGENT_VERSION:-0}" \
         --key-id "${SIGN_KEY_ID:-}" \

@@ -206,6 +206,51 @@ class TestStageLayout:
         assert "!**/.env.example" not in patterns, "a nested .env.example re-include reaches into excluded trees"
 
 
+class TestBundledConverters:
+    """The image installs the converter checkouts a package carries in bundled-converters/.
+
+    A deployment that needs a vendor converter otherwise had to edit the Dockerfile and
+    .dockerignore by hand, and the next update overwrote both and took the format away.
+    """
+
+    def _runtime(self) -> str:
+        return _stages()["runtime"]
+
+    def test_the_runtime_stage_installs_every_bundled_checkout(self):
+        runtime = self._runtime()
+        assert re.search(r"^COPY bundled-converters/ ", runtime, re.MULTILINE), "the checkouts never reach the stage"
+        assert "pip install" in runtime.split("COPY bundled-converters/", 1)[1]
+
+    def test_the_install_runs_before_the_source_copy(self):
+        # Keyed on the converters alone, so editing platform code does not reinstall them.
+        runtime = self._runtime()
+        assert runtime.index("COPY bundled-converters/") < runtime.index("COPY . .")
+
+    def test_a_converter_cannot_replace_a_package_the_lock_pinned(self):
+        # Installed after the lock, an unconstrained converter would win any version
+        # conflict with the platform's closure and succeed silently.
+        install = self._runtime().split("COPY bundled-converters/", 1)[1].split("COPY . .", 1)[0]
+        assert "--constraint" in install and "requirements.lock" in install
+
+    def test_the_test_image_installs_none(self):
+        assert "bundled-converters" not in _stages()["test"]
+
+    def test_the_directory_reaches_the_build_context(self):
+        # The web tier reads it from the image to know what a package must keep.
+        patterns = [
+            line.strip()
+            for line in (REPO / ".dockerignore").read_text().splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        assert not [p for p in patterns if p.lstrip("!").startswith("bundled-converters")]
+
+    def test_the_directory_exists_in_a_checkout_and_git_keeps_checkouts_out(self):
+        # A COPY of a missing source fails the build, so the marker is tracked; a
+        # checkout placed beside it is the deployment's, never the repository's.
+        assert (REPO / "bundled-converters" / "README.md").is_file()
+        assert "/bundled-converters/*/" in (REPO / ".gitignore").read_text().splitlines()
+
+
 class TestDependencyLock:
     """Version pins alone let two builds of one commit install different
     transitive trees, and make pip-audit report on a resolution nobody

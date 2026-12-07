@@ -128,6 +128,8 @@ class TestReleaseSignHelper:
             ">=0.1,<0.2",
             "--plugins",
             "b,a",
+            "--converters",
+            "emg2edf,natus2edf",
             "--min-updater-version",
             "2",
             "--out",
@@ -138,6 +140,7 @@ class TestReleaseSignHelper:
         keys = [line.split('"')[1] for line in lines[1:-1]]
         assert keys == sorted(keys)
         assert '  "plugins": ["b", "a"],' in lines, "update.sh reads a list from one line"
+        assert '  "converters": ["emg2edf", "natus2edf"],' in lines
         assert '  "key_id": null,' in lines
         assert '  "project": "",' in lines
         assert json.loads(text)["manifest_version"] == 1
@@ -269,7 +272,7 @@ class TestSignedPackage:
         assert manifest["package"] == archive.name
         assert manifest["version"] == _helper("version").stdout.strip()
         assert manifest["platform_compatible"] == _helper("compatible").stdout.strip()
-        assert manifest["project"] == "" and manifest["plugins"] == []
+        assert manifest["project"] == "" and manifest["plugins"] == [] and manifest["converters"] == []
         assert manifest["min_updater_version"] == 2
         agent = (SCRIPTS_DIR / "updater" / "epicurrents-updater.sh").read_text()
         assert manifest["agent_version"] == int(agent.split("AGENT_VERSION=", 1)[1].split()[0])

@@ -4,7 +4,8 @@
 #   project-reqs — the active project's requirements.lock, if it has one
 #   base         — system packages, production Python dependencies, the unprivileged user
 #   test         — base plus requirements-test.txt, for the `test` compose profile
-#   runtime      — base plus the source, and nothing from the test toolchain
+#   runtime      — base plus the bundled converters and the source, and nothing
+#                  from the test toolchain
 #
 # `runtime` is last on purpose: a bare `docker build .` with no --target builds
 # the final stage, so the default is the lean image and shipping pytest to
@@ -155,6 +156,30 @@ ENTRYPOINT ["/bin/sh", "/code/entrypoint.sh"]
 # The deployment image. Carries no pytest, coverage, model-bakery or
 # pytest-httpserver, so none of it is reachable from a production container.
 FROM base AS runtime
+
+# Format converters the deployment carries: every directory under
+# bundled-converters/, which a package fills with the checkouts its builder named
+# (make-bootstrap-fixture.sh --with-converter). A checkout is copied rather than
+# cloned, so the build needs no git, and installed before the source copy, so
+# editing platform code does not reinstall it.
+#
+# Constrained to the versions requirements.lock pins, derived the same way as the
+# digest above. Installed after the lock, an unconstrained converter would win
+# any version conflict with the platform's closure and succeed silently; with
+# the constraint the conflict fails the build. A dependency the lock does not
+# name still installs unpinned and unhashed from PyPI, the same residual as the
+# pip upgrade in base.
+#
+# Only the runtime image installs them: the test image exercises the
+# external-converter mechanism against a stub, never a real converter.
+COPY bundled-converters/ /tmp/bundled-converters/
+RUN sed -E 's/[[:space:]]*\\$//' requirements.lock | grep -E '^[a-zA-Z0-9._-]+==' > /tmp/platform-pins.txt \
+    && for dir in /tmp/bundled-converters/*/; do \
+        [ -d "$dir" ] || continue; \
+        echo "Installing the bundled converter $(basename "$dir")"; \
+        pip install --no-cache-dir --constraint /tmp/platform-pins.txt "$dir" || exit 1; \
+    done \
+    && rm -rf /tmp/bundled-converters /tmp/platform-pins.txt
 
 COPY . .
 

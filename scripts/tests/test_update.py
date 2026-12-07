@@ -1863,6 +1863,77 @@ class TestCheckArchive:
         assert "check=ok" not in _progress(result)
 
 
+class TestBundledConverters:
+    """A package may add a converter but never drop one the deployment's image installs.
+
+    The image installs every directory under bundled-converters/, so a package without
+    one of them rebuilds an image that has lost a format: uploads of it fail and nothing
+    names the cause. The package's set is read from the archive itself rather than its
+    manifest, so an unsigned package with no manifest is held to the same rule.
+    """
+
+    CONVERTER = {"bundled-converters/converter-emg2edf/pyproject.toml": "[project]\nname = 'emg2edf'\n"}
+
+    def _installed(self, tmp_path, name="converter-emg2edf"):
+        checkout = tmp_path / "bundled-converters" / name
+        checkout.mkdir(parents=True)
+        (checkout / "pyproject.toml").write_text("[project]\n")
+
+    def test_a_package_that_drops_a_converter_is_refused_before_anything_moves(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._installed(tmp_path)
+        _build_package(tmp_path)
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode != 0
+        assert "refused=incompatible" in _progress(result)
+        assert "converter-emg2edf" in result.stderr
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_a_package_without_a_manifest_is_held_to_the_same_rule(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._installed(tmp_path)
+        _build_package(tmp_path, manifest=False)
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode != 0
+        assert "converter-emg2edf" in result.stderr
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_check_archive_reports_the_refusal(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._installed(tmp_path)
+        archive = _build_package(tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--check-archive", str(archive)])
+        assert result.returncode != 0
+        assert "refused=incompatible" in _progress(result)
+
+    def test_a_package_that_keeps_the_converter_passes(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._installed(tmp_path)
+        _build_package(tmp_path, files=self.CONVERTER)
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+
+    def test_a_package_may_add_a_converter(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        _build_package(tmp_path, files=self.CONVERTER)
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+
+    def test_a_file_beside_the_checkouts_is_not_a_converter(self, fakebin, tmp_path):
+        # The marker README every package ships sits in the same directory.
+        _deploy(fakebin, tmp_path)
+        (tmp_path / "bundled-converters").mkdir()
+        (tmp_path / "bundled-converters" / "README.md").write_text("marker\n")
+        _build_package(tmp_path)
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+
+
 class TestEnvAdditions:
     """A package's env-additions name the settings its release introduces. Applying it appends to .env each
     one introduced after the release being replaced that .env lacks, after the snapshot that keeps the old

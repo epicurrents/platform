@@ -78,6 +78,7 @@ def plain_deployment(monkeypatch):
     monkeypatch.delenv("EPICURRENTS_PROJECT", raising=False)
     monkeypatch.delenv("EPICURRENTS_PLUGINS", raising=False)
     monkeypatch.setattr(packaging, "_pinned_apps", list)
+    monkeypatch.setattr(packaging, "bundled_converters", tuple)
 
 
 @pytest.fixture
@@ -314,6 +315,28 @@ class TestUpload:
         assert upload(ready).status_code == 400
         # Plugin order and spacing do not matter; the set does.
         assert upload(ready, project="somecourse", plugins=["other", "dicom"]).status_code == 201
+
+    def test_a_package_that_drops_a_bundled_converter_is_refused(self, ready, monkeypatch):
+        # The image installs what bundled-converters/ holds, so applying this package
+        # would take a format's upload away with nothing saying so.
+        monkeypatch.setattr(packaging, "bundled_converters", lambda: ("converter-emg2edf",))
+        response = upload(ready)
+        assert response.status_code == 400, response.content
+        assert response.json()["reason"] == "incompatible"
+        assert "converter-emg2edf" in response.json()["detail"]
+        assert not MaintenancePackage.objects.exists()
+
+    def test_a_package_that_keeps_the_bundled_converters_and_adds_one_passes(self, ready, monkeypatch):
+        monkeypatch.setattr(packaging, "bundled_converters", lambda: ("converter-emg2edf",))
+        response = upload(ready, converters=["natus2edf", "converter-emg2edf"])
+        assert response.status_code == 201, response.content
+
+    def test_the_bundled_converters_are_the_directories_the_image_was_built_with(self, settings, tmp_path):
+        bundled = tmp_path / "bundled-converters"
+        (bundled / "converter-emg2edf").mkdir(parents=True)
+        (bundled / "README.md").write_text("marker\n")
+        settings.BASE_DIR = tmp_path
+        assert packaging.bundled_converters() == ("converter-emg2edf",)
 
     def test_a_manifest_or_signature_part_that_is_far_too_large_is_refused_unread(self, ready):
         response = upload(ready, signature=b"A" * (packaging.SIGNATURE_LIMIT + 1))
@@ -822,6 +845,8 @@ class TestManifestBounds:
             {"platform_compatible": ">=" + "0" * 70},
             {"built_at": "yesterday"},
             {"plugins": [f"plugin{i}" for i in range(70)]},
+            {"converters": [f"converter{i}" for i in range(70)]},
+            {"converters": ["../escape"]},
         ],
     )
     def test_a_field_the_row_cannot_hold_is_refused_at_upload(self, ready, overrides):

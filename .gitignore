@@ -59,6 +59,11 @@ ENV/
 # re-included by name here, in the /* form the projects rule explains.
 /recordings/converters/*/
 
+# Converter checkouts the image installs (bundled-converters/README.md). A package
+# puts the ones it names here; the marker is tracked because the Dockerfile copies
+# the directory, and a COPY of a missing source fails the build.
+/bundled-converters/*/
+
 # The dicom plugin's built OHIF viewer (scripts/build_ohif.sh). A build output of
 # the pinned plugins/dicom/ohif-viewer submodule, and 126 MB of it.
 /plugins/dicom/ohif-dist/
