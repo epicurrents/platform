@@ -1,4 +1,5 @@
-# Evidence host stack — Caddy (auth) + Loki (sink + ruler) + Alertmanager.
+# Evidence host stack — Caddy (auth) + Loki (sink + ruler) + Alertmanager,
+# and the receiver for the audit chain's anchors.
 # STARTING TEMPLATE; review before relying on it.
 #
 # This file is NOT an overlay of the platform's compose stack. It runs on a
@@ -42,6 +43,27 @@ services:
     networks:
       - evidence
 
+  anchor-receiver:
+    # Stores the application host's signed audit-chain heads and writes a
+    # mismatch to Loki when the chain stops agreeing with them. See README.md ->
+    # Audit chain anchors. Built here from the clone, not pulled: the code is
+    # one file worth reading before trusting.
+    build: ./anchor-receiver
+    restart: unless-stopped
+    environment:
+      # The line `manage.py anchor_keygen` printed on stderr. Required: a
+      # receiver with no key would store whatever the shipping credential
+      # posts, which is the forgery the key exists to stop.
+      - ANCHOR_PUBLIC_KEY=${ANCHOR_PUBLIC_KEY:?set ANCHOR_PUBLIC_KEY; see README.md -> Audit chain anchors}
+      - LOKI_PUSH_URL=http://loki:3100/loki/api/v1/push
+    volumes:
+      - anchor-data:/data
+    # No ports: reachable only through Caddy, on the internal network.
+    depends_on:
+      - loki
+    networks:
+      - evidence
+
   alertmanager:
     image: prom/alertmanager:v0.27.0
     restart: unless-stopped
@@ -66,6 +88,7 @@ services:
       - evidence
 
 volumes:
+  anchor-data:
   loki-data:
   caddy-data:
   caddy-config:

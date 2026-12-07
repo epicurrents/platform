@@ -156,6 +156,30 @@ Event types in current use:
   time. Operational signal, not a tamper alarm: usually means a
   module deregistered a digester or a row predates a digester
   rename. Fields: ``change_id``, ``content_type``, ``digest_key``.
+- ``audit.anchor_mismatch`` — an audit-chain head published to the anchor
+  receiver no longer agrees with the chain: rows at or before it were
+  rewritten, possibly under a stolen HMAC key, or deleted. Emitted by
+  ``activity.anchoring`` before a bundle is sent, by ``manage.py
+  verify_anchors`` (``source="export"``), and by the evidence host's
+  receiver, which writes it to its own Loki. Fields: ``content_type``
+  (``app_label.model``), ``anchored_sequence_no``, ``kind``
+  (``history_rewritten``, ``chain_shortened``, ``shard_missing``,
+  ``prior_unconfirmed``), ``key_id``. A database restored from a backup
+  older than the newest anchor reports ``chain_shortened`` once per shard,
+  which is also what deleting the newest rows looks like.
+- ``audit.anchor_publish_failed`` — a run of the anchoring task could not
+  publish. ``reason`` is ``url_missing``, ``key_missing``, ``key_invalid``,
+  ``credential_missing``, ``unreachable``, ``refused`` or ``bad_response``.
+  Repeats every run until fixed; the receiver's absence rule fires too.
+
+The evidence host's anchor receiver writes two more tokens to its own Loki,
+never through this helper: ``audit.anchor_received`` for every bundle it
+stores (``shards``, ``key_id``), whose absence is the receiver-side alarm,
+and ``audit.anchor_rejected`` for a bundle it refused (``reason`` is
+``signature``, ``malformed`` or ``too_large``). A ``signature`` rejection
+means something holding the shipping credential but not the anchoring key
+tried to publish. They are named here so that no application event takes
+either token.
 - ``auth.stepup_failed`` — a step-up confirmation (``user.stepup``) before a
   sensitive request was refused. ``reason`` is ``password``, ``second_factor``
   or ``locked_out``; ``actor_id`` identifies the account, and ``attempts`` (on

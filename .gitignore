@@ -131,11 +131,13 @@ frontend/.env.*
 scripts-local/
 
 # Credentials created in place beside tracked templates, which is exactly the
-# arrangement that gets one committed by accident: the log-shipping password on
-# the application host and the SMTP password on the evidence host (see
+# arrangement that gets one committed by accident: the log-shipping password and
+# the audit-chain anchoring key on the application host, the SMTP password on
+# the evidence host (see
 # examples/evidence-host/README.md), and the Hetzner API tokens in the
 # per-machine provisioning configs under examples/hetzner/.
 /shipper-password
+/anchor-signing-key
 /examples/evidence-host/smtp-password
 /examples/evidence-host/shipper-password
 /examples/evidence-host/watchdog-url

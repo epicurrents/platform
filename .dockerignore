@@ -35,6 +35,15 @@ update/
 linked/
 .epicurrents-files
 
+# Credentials created in place, at the deployment root or beside the evidence
+# host templates (examples/evidence-host/README.md): the log shipper's password,
+# the audit-chain anchoring key, the evidence host's SMTP password and watchdog
+# URL. Baked into an image, each would be held by every container of it.
+**/shipper-password
+**/anchor-signing-key
+**/smtp-password
+**/watchdog-url
+
 # Logs
 *.log
 logs/

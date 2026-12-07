@@ -16,15 +16,17 @@ The deployment must couple to nothing. Deploy this from the same clone as the pl
 
 | File | Runs on | Purpose |
 |---|---|---|
-| `docker-compose.evidence.yml` | Evidence host | Caddy (auth) + Loki (sink + ruler) + Alertmanager. Standalone, not an overlay. |
-| `Caddyfile` | Evidence host | Two credentials in front of Loki: a write-only one for the application host, a read one for a human. |
+| `docker-compose.evidence.yml` | Evidence host | Caddy (auth) + Loki (sink + ruler) + Alertmanager + the anchor receiver. Standalone, not an overlay. |
+| `Caddyfile` | Evidence host | Two credentials in front of Loki and the anchor receiver: a write-only one for the application host, a read one for a human. |
+| `anchor-receiver/` | Evidence host | Stores the application host's signed audit-chain heads and writes a mismatch to Loki when the chain stops agreeing with them. |
 | `loki-config.yaml` | Evidence host | Receive, retain a year, evaluate rules. |
 | `rules.yaml` | Evidence host | Absence rules (the point) plus the security-event rules. |
 | `alertmanager.yml` | Evidence host | Email primary, webhook second, watchdog to an external dead-man's switch. |
 | `promtail-remote.yaml` | Application host | Ships the `epicurrents.security` stream — and nothing else — to the evidence host, authenticated, labelled `host=epicurrents-app`. |
 | `docker-compose.shipper.yml` | Application host | Runs the shipper on the `shipper` profile. |
+| `docker-compose.anchor.yml` | Application host | Switches on audit-chain anchoring and gives the celery worker, alone, its key and credential. |
 
-The two application-host files, and this README, are bundled into a distribution package at the same path; the four evidence-host ones are not, since building that machine needs a checkout anyway and a copy riding along in every deployment invites running the sink beside the thing it exists to outlive.
+The three application-host files, and this README, are bundled into a distribution package at the same path; the evidence-host ones are not, since building that machine needs a checkout anyway and a copy riding along in every deployment invites running the sink beside the thing it exists to outlive.
 
 The append-only Borg repository is host configuration rather than a container, and is set up below. Provisioning the machine itself is optional and provider-specific, so it lives apart: [examples/hetzner/](../hetzner/) will wait for an instance to come into stock in an EEA location and create it with a firewall already attached.
 
@@ -37,6 +39,7 @@ Two stores with different properties, and the difference matters more than the s
 | Borg repository | Encrypted | `repokey`: the key is **in the repository**, wrapped by `BORG_PASSPHRASE`, which lives in the application host's `.env` |
 | Loki chunks | **Not encrypted** | — |
 | Alertmanager state | Not encrypted | — |
+| Anchor log | Not encrypted | — |
 
 `repokey` is what [scripts/bootstrap.sh](../../scripts/bootstrap.sh) initialises, so a copied repository plus the passphrase is full read access — this is not a keypair whose decrypting half stays on the application host. Borg's `keyfile` mode is that arrangement, and it improves exactly the case this host introduces: someone who takes the evidence host and not the application host holds ciphertext with no key material anywhere near it. The price is that losing the keyfile loses the backups even with the passphrase, and that two secrets need escrow rather than one. Weigh it against the passphrase-custody problem in [docs/operations.md](../../docs/operations.md), and do not switch without arranging escrow first.
 
@@ -48,11 +51,13 @@ The cost is forensic reach: after an incident, the application logs that would r
 
 That narrowing is also why the deployment emits a **heartbeat**. A stream of security events alone is silent on a healthy system, so absence of traffic cannot mean anything; `epicurrents.tasks.emit_security_heartbeat` publishes `system.heartbeat` every five minutes, and its absence is what the dead-man rule fires on. The event carries `interval_seconds` and no identifier of any kind, so the alerting window is derived from the sender rather than written down twice.
 
+The anchor log holds hashes, sequence numbers and model names, and nothing about any person: a head is an HMAC over a row, which nobody without the application host's hash keys can reverse.
+
 ## What it does not hold
 
-**Audit chain heads.** Nothing here lets you detect that the audit trail was rewritten. An attacker holding `ACTIVITY_HASH_KEYS` on the application host can forge rows and re-seal the chain, and no store on this host contradicts them. That is Phase 7 anchoring in the design note — periodic signed publication of each shard's `(content_type, sequence_no, after_hash)`, under a signing key deliberately different from the hash keys, so forgery of rows and forgery of anchors require two separate thefts.
+**The audit trail itself.** The anchors let you detect that the trail was rewritten; they do not let you reconstruct what it said. That is what the Borg repository's database dumps are for.
 
-Shipped log lines are a weaker relative: what has already left the host cannot be retroactively changed. But a log line is a claim rather than a cryptographic head, and the integrity-check summary lines that would carry one come from Phase 1.
+**Application logs.** Only the security stream is sent, for the reasons above.
 
 ## Prerequisite: the application stack must run in production mode
 
@@ -152,6 +157,72 @@ Two limits decide whether this is enough for a given deployment. The proxy carri
 
 Weigh one thing before enabling it: the proxy has no per-client authorisation, so anything on the compose network can reach every node on the tailnet through it. A host-level install has the same reach via NAT, so this is not a reason to prefer one over the other — but it is worth knowing that neither arrangement confines the capability to the one container you meant to give it to.
 
+## Audit chain anchors
+
+An attacker holding `ACTIVITY_HASH_KEYS` on the application host can rewrite audit rows and re-seal the chain, and `verify_audit_integrity` there then passes. Anchoring is what contradicts them. Every five minutes the application host's celery worker publishes the newest `(sequence_no, after_hash)` of every shard of its audit chain, signed with an Ed25519 key that is not one of the hash keys, and the receiver here stores it where the application host cannot reach. A chain pins backwards, so each head fixes every row behind it: a rewrite of anything already anchored shows at the next bundle. The design is Phase 7 of [the intrusion-detection note](../../docs/engineering-notes/intrusion-detection-design.md), and the sending half is described in [activity/README.md](../../activity/README.md#chain-head-anchoring).
+
+Each bundle carries, beside every shard's newest head, the hash the chain holds now at the point this receiver last anchored. The receiver compares the two and writes one `audit.anchor_mismatch` per shard that disagrees, with a `kind`:
+
+| `kind` | Means |
+|---|---|
+| `history_rewritten` | The chain holds another hash at the anchored row: some row at or before it changed. |
+| `chain_shortened` | The chain no longer reaches the anchored row. Rows were deleted, or a database was restored from an older backup. |
+| `shard_missing` | A whole anchored shard is gone. |
+| `prior_unconfirmed` | The bundle did not report its hash at the anchored row, so nothing confirms it. |
+
+A bundle with a mismatch is stored all the same and becomes the new anchor, so each divergence pages once. Every stored bundle writes `audit.anchor_received`, and `AuditAnchorMissing` fires when none has arrived for 20 minutes; a bundle the receiver refuses writes `audit.anchor_rejected`. The receiver pushes these straight into this host's Loki under `{job="anchor-receiver"}`, so the three rules in [rules.yaml](rules.yaml) select lines nothing on the application host can write.
+
+**What it guarantees, and what it does not.** On one machine, host root can read the hash keys and the anchoring key alike. Keeping the anchoring key out of `.env` and out of the web container defends against a leaked `.env`, a leaked backup or a compromised web container; against root, what holds is that a published head cannot be withdrawn. The live comparison trusts the application host to report what its chain holds, and an attacker who also changes that reporting can keep it quiet. They cannot change what this receiver stored, so `manage.py verify_anchors` run against the export, on a database restored somewhere the attacker never reached, shows the rewrite. Detection then waits for that audit rather than for the next bundle.
+
+**Storage.** A bundle is about 150 bytes per shard, and a deployment has tens of shards: one per audited model, never one per row. Every bundle from the last 30 days is kept, then the first of each day, every one that recorded a mismatch and the newest; that keeps a year to roughly 50 MB. Thinning loses no detection, since a later head pins every row behind it; it only dates an old rewrite less precisely. `ANCHOR_KEEP_DAYS` changes the window.
+
+### Setting it up
+
+On the **application host**, generate the key with the stack's own image. The private key is the only thing on stdout; the public half and its id go to stderr:
+
+```bash
+(umask 077; docker compose run --rm -T celery python manage.py anchor_keygen > anchor-signing-key)
+sudo chown "${EPICURRENTS_UID:-1000}" anchor-signing-key shipper-password
+chmod 600 anchor-signing-key shipper-password
+echo "ACTIVITY_ANCHOR_URL=http://epicurrents-evidence.<tailnet>.ts.net:3100/anchors" >> .env
+```
+
+Both files are compose secrets, which are bind mounts keeping the host file's owner and mode; celery runs as `EPICURRENTS_UID`, so the files are that uid's. Promtail runs as root and still reads `shipper-password`. Keep a copy of the key somewhere off both hosts: a lost key means a new one and a receiver reconfigured to it, with the old bundles still verifying under the old public key.
+
+On the **evidence host**, put the `ANCHOR_PUBLIC_KEY=` line from stderr in the `.env` beside [docker-compose.evidence.yml](docker-compose.evidence.yml), and fill the shipper and reader hashes in the anchor blocks of the [Caddyfile](Caddyfile); they are the same two credentials as for Loki. Then `docker compose -f docker-compose.evidence.yml up -d --build`. The stack refuses to start without the key, since a receiver with none would store whatever the shipping credential posts.
+
+Back on the application host, add the overlay to the set the deployment runs and restart celery:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.proxy.yml \
+    -f examples/evidence-host/docker-compose.shipper.yml \
+    -f examples/evidence-host/docker-compose.anchor.yml \
+    --profile shipper up -d celery
+```
+
+A host reaching the tailnet through the compose `tailscale` container's proxy needs nothing more: the overlay passes `TAILNET_PROXY_URL` to the worker.
+
+Confirm from the evidence host, within five minutes:
+
+```bash
+curl -su reader:<password> 'http://127.0.0.1:3100/loki/api/v1/query' \
+    --data-urlencode 'query=count_over_time({job="anchor-receiver"} |= "audit.anchor_received" [15m])'
+```
+
+A publish that fails is logged on the application host as `audit.anchor_publish_failed` with a `reason` (`key_missing`, `credential_missing`, `unreachable`, `refused` and so on), and ships with the rest of the security stream.
+
+### Auditing against the anchors
+
+```bash
+curl -su reader:<password> http://127.0.0.1:3100/anchors/export > anchors.jsonl
+docker compose run --rm -T -v "$PWD/anchors.jsonl:/tmp/anchors.jsonl:ro" web \
+    python manage.py verify_anchors /tmp/anchors.jsonl --public-key <ANCHOR_PUBLIC_KEY>
+```
+
+Every distinct anchored head is checked against the chain as it stands, and the command exits non-zero on a mismatch or on a bundle whose signature does not verify. Run it on the live deployment to settle an alert, and on a database restored from the Borg repository on another machine to rule out a host that is lying about its own chain.
+
+**After restoring a database backup**, expect one `chain_shortened` per shard that changed since the dump was taken, and the page that comes with it. That is correct: deleting the newest rows looks the same, so the restore record is what tells the two apart.
+
 ## The append-only backup repository
 
 This closes a gap that exists independently of intrusion detection: `BORG_REMOTE_REPO` is unset in a default deployment, so there is no off-host backup at all.
@@ -215,6 +286,8 @@ An alerting path that has never delivered is indistinguishable from a quiet syst
 3. **Confirm backups are monitored separately.** Borgmatic logs to its own container stdout, which the narrowed shipper does not send, so nothing here watches backup liveness. That is `BORG_MONITOR_URL`'s job — see [docs/operations.md](../../docs/operations.md#know-when-a-backup-fails). Two mechanisms for two streams, rather than widening this one.
 
 A fourth check, learned the hard way on the first deployment: **confirm an alert actually arrives at Alertmanager, not merely that a rule fires.** Loki's ruler defaults to Alertmanager's v1 alerts API, which Alertmanager 0.27 removed; every alert is answered `410 Gone` and dropped. Nothing reports a problem — the rules evaluate, Alertmanager runs, `amtool check-config` passes. `enable_alertmanager_v2: true` in `loki-config.yaml` is what prevents it, and `curl .../api/v2/alerts` on the Alertmanager is what proves it.
+
+Anchoring has its own absence rule, and the same test applies: remove [docker-compose.anchor.yml](docker-compose.anchor.yml) from the set and restart celery, and `AuditAnchorMissing` should fire after 20 minutes.
 
 Re-run the first two after any change to the shipper's `external_labels`, or to the heartbeat's schedule — those two values are the whole of what ties the absence rule to reality, and neither end fails loudly when they stop agreeing.
 

@@ -1816,9 +1816,12 @@ PREPARE
         # in a tarball meant to be handed to someone else. An allowlist cannot
         # do that: a new file is absent from the package until it is named here,
         # which is the failure that gets noticed rather than the one that does not.
-        info "Bundling the log-shipper overlay"
+        # The anchoring overlay is the application half too; its receiver, under
+        # anchor-receiver/, runs on the evidence host and stays out.
+        info "Bundling the log-shipper and anchoring overlays"
         SHIPPER_FILES=(
             examples/evidence-host/README.md
+            examples/evidence-host/docker-compose.anchor.yml
             examples/evidence-host/docker-compose.shipper.yml
             examples/evidence-host/promtail-remote.yaml
         )

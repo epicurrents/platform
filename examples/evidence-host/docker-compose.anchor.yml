@@ -1,0 +1,40 @@
+# Audit chain anchoring overlay for the APPLICATION host. STARTING TEMPLATE.
+#
+# Switches on activity.tasks.publish_chain_anchor and gives the celery worker,
+# and nothing else, the two files it needs: the anchoring signing key and the
+# shipping credential the evidence host's Caddy admits. Added to whatever set
+# the deployment runs, beside the shipper overlay:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#     -f docker-compose.proxy.yml \
+#     -f examples/evidence-host/docker-compose.shipper.yml \
+#     -f examples/evidence-host/docker-compose.anchor.yml \
+#     --profile shipper up -d
+#
+# The key is a compose secret rather than a .env value because every service
+# receives .env: web would hold a key only celery uses, and a leaked .env
+# would carry it beside ACTIVITY_HASH_KEYS, which it exists to be separate
+# from. A file secret is a bind mount that keeps the host file's owner and
+# mode, and celery runs as EPICURRENTS_UID, so both files belong to that uid
+# with mode 600. See README.md -> Audit chain anchors.
+services:
+  celery:
+    environment:
+      - ACTIVITY_ANCHOR_ENABLED=true
+      # The receiver behind the evidence host's Caddy, e.g.
+      #   http://epicurrents-evidence.<tailnet>.ts.net:3100/anchors
+      - ACTIVITY_ANCHOR_URL=${ACTIVITY_ANCHOR_URL:?set ACTIVITY_ANCHOR_URL in .env}
+      # The same outbound proxy as the shipper, for a host not on the tailnet
+      # itself; empty sends direct.
+      - ACTIVITY_ANCHOR_PROXY_URL=${TAILNET_PROXY_URL:-}
+    secrets:
+      - activity_anchor_key
+      - anchor_shipper_password
+
+secrets:
+  # Written by `manage.py anchor_keygen`; see README.md for the command.
+  activity_anchor_key:
+    file: ./anchor-signing-key
+  # The log shipper's credential, the same file promtail-evidence mounts.
+  anchor_shipper_password:
+    file: ./shipper-password

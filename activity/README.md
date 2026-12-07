@@ -103,7 +103,7 @@ The `before_state → changes → after_hash` triple is enough to (a) reconstruc
 | DB write access, aware there's a hash but not the algorithm | ✅ Yes — preimage problem | ✅ Yes | ✅ Yes |
 | Code-level access (DBA reading [audit.py](audit.py); SQL injection executing Python; leaked Django shell) **without** the HMAC key | ❌ No — attacker re-runs `compute_audit_hash` and writes the matching hash | ✅ Yes — function needs the key | ✅ Yes — function needs the key |
 | Code-level access **with** the HMAC key, tampering one row + recomputing that row's hash | ❌ No | ❌ No — single-row check passes | ✅ Yes — the *next* row's `prev_hash` still references the old `after_hash`; the link check at row N+1 catches the tamper |
-| Code-level access **with** the HMAC key, willing to rewrite every row from the tampered point to the chain tail | ❌ No | ❌ No | ❌ No — attacker has everything the legitimate writer has |
+| Code-level access **with** the HMAC key, willing to rewrite every row from the tampered point to the chain tail | ❌ No | ❌ No | ❌ No — attacker has everything the legitimate writer has; with [anchoring](#chain-head-anchoring) on, ✅ yes for any row a published head already covers, at the next bundle |
 | Reorder or delete middle rows | ❌ No — each row's hash is independent | ❌ No — same | ✅ Yes — gap in `sequence_no` is reported by `verify_chain`; reorder breaks the prev_hash link |
 | Lift a row from another content_type's chain into this one | n/a | n/a | ✅ Yes — the per-shard genesis sentinel encodes `content_type_id`; mismatched sentinel on the first row fails the genesis check |
 | Replay an old row's contents with a new timestamp | ❌ No | ❌ No | ❌ No — row validates against its own contents |
@@ -116,6 +116,8 @@ The `before_state → changes → after_hash` triple is enough to (a) reconstruc
 **v3 rows** add a per-content_type chain. Each row's `prev_hash` references the previous row's `after_hash`; the link is checked when [`verify_chain`](audit.py) walks the shard. An attacker with the HMAC key can still forge a single row, but the next row's stored `prev_hash` references the *old* `after_hash` — to hide the tamper they must also rewrite every subsequent row's `after_hash`, and a chain-walk that finds zero breaks confirms either no tampering or end-to-end rewriting.
 
 **The key is the only piece of audit-trail integrity that does not live in the repo.** Treat it with the same care as `BORG_PASSPHRASE`: losing it means no past keyed row will verify. `init_env` generates `ACTIVITY_HASH_KEY_V1` on fresh deploys; the `rotate_activity_hash_key` management command rolls forward to a newly-staged version while keeping the old key reachable for past rows.
+
+**Anchoring is what answers the rewrite-to-the-tail row.** A forger holding the key re-seals the chain and `verify_chain` passes, but a head already published off-host still names the old hash. See [chain-head anchoring](#chain-head-anchoring).
 
 **Write-path serialisation.** v3 rows acquire a Postgres advisory lock per content_type during write (`pg_advisory_xact_lock(namespace, content_type_id)`), so the read-tail-then-insert sequence is serialised against concurrent writers on the same shard. SQLite is a no-op (whole-DB write serialisation already provides the property). Lock contention is bounded by per-shard write rate; shards do not block each other.
 
@@ -251,6 +253,10 @@ docker compose run --rm web python manage.py rollback_change <change_id> --user-
 ```
 
 The user must satisfy the same permission rules as the API. Errors raise `CommandError`; on success the command prints the restored model label and PK.
+
+### `anchor_keygen` and `verify_anchors`
+
+The key that signs [chain-head anchors](#chain-head-anchoring), and the audit against them. `anchor_keygen` prints the private key alone on stdout and the public key on stderr, so a redirect writes the secret and nothing else; `verify_anchors FILE --public-key KEY` checks every head in the receiver's export against the chain and exits non-zero on a mismatch or a bad signature. Both commands are spelled out in [examples/evidence-host/README.md](../examples/evidence-host/README.md#audit-chain-anchors).
 
 ## Known limitations
 
@@ -734,11 +740,30 @@ Clean runs log a single INFO line. Anomalies emit one `epicurrents.security` WAR
 
 The function is also callable directly for ad-hoc forensics: `python manage.py shell` → `from activity.integrity_check import run_integrity_check; run_integrity_check(derived_window_days=30)`.
 
+## Chain-head anchoring
+
+[anchoring.py](anchoring.py) publishes the chain's heads to a receiver on the evidence host, so that a chain rewritten under a stolen `ACTIVITY_HASH_KEYS` contradicts something its forger cannot reach. A chain pins backwards, so one published head fixes every row behind it; what gets published is therefore the newest head of each shard, again and again, and the five-minute cadence of `publish_chain_anchor` is the window in which a rewrite goes uncontradicted. The receiver, its rules and the setup are in [examples/evidence-host/README.md](../examples/evidence-host/README.md#audit-chain-anchors); the design is Phase 7 of [the intrusion-detection note](../docs/engineering-notes/intrusion-detection-design.md).
+
+Each run asks the receiver for the heads it holds, and builds a bundle carrying every chained shard, by `app_label.model`, with its newest `sequence_no` and `after_hash` and with `prior`: the hash the chain holds now at the receiver's anchored point, or null if the chain no longer reaches it. Unchanged shards are included, so that an absent shard means a deleted one. The run compares the two itself and logs `audit.anchor_mismatch` for each shard that disagrees, then signs the canonical JSON of the bundle with Ed25519 and posts it; the receiver makes the same comparison and alarms from the evidence host. `mismatches` here and `compare` in the receiver are the same function written twice, because the receiver imports nothing from the platform, and a test holds them to the same answers.
+
+- **`after_hash`, not the payload.** Subject erasure rewrites a row's payload and leaves `after_hash` as it was, so an erasure never trips an anchor.
+- **Nothing is kept locally.** The heads to answer come from the receiver on every run, so there is no anchoring state on the application host for an attacker to edit.
+- **A separate key.** The signing key is not an HMAC key of the chain. It is a compose secret mounted into the celery container only, never a `.env` value, which every container receives.
+- **Runs do not overlap.** A cache lock keeps a second run from answering the same anchor as the first, which the receiver would report as `prior_unconfirmed`.
+- **Failures are reported, never raised.** A run that cannot publish logs `audit.anchor_publish_failed` with a `reason` and no URL or credential.
+
+What it does not do: host root can read the anchoring key as well as the hash keys, and can change the code that reports the chain, so the live comparison catches a forger who rewrote rows and not one who also rewrote the reporter. Published heads cannot be withdrawn, which is what `verify_anchors` relies on when run against the export on a database restored elsewhere. A database restored from an older backup reports `chain_shortened` for every shard written since the dump, exactly as deleting those rows would.
+
 ## Settings consumed
 
 | Variable | Default | Source | Notes |
 |---|---|---|---|
 | `ACTIVITY_ARCHIVE_AFTER_DAYS` | `90` | `.env` / `epicurrents/settings/common.py` | `0` to disable Activity archive. |
+| `ACTIVITY_ANCHOR_ENABLED` | `False` | set by [the anchoring overlay](../examples/evidence-host/docker-compose.anchor.yml) | Switches on `publish_chain_anchor`. |
+| `ACTIVITY_ANCHOR_URL` | `""` | `.env`, passed to celery by the overlay | The receiver behind the evidence host's Caddy, ending in `/anchors`. |
+| `ACTIVITY_ANCHOR_KEY_FILE` | `/run/secrets/activity_anchor_key` | `epicurrents/settings/common.py` | The signing key; where the overlay mounts it. |
+| `ACTIVITY_ANCHOR_PASSWORD_FILE` | `/run/secrets/anchor_shipper_password` | `epicurrents/settings/common.py` | The shipping credential; where the overlay mounts it. |
+| `ACTIVITY_ANCHOR_PROXY_URL` | `""` | the overlay, from `TAILNET_PROXY_URL` | Outbound proxy to the tailnet; empty sends direct. |
 | `ACTIVITY_DERIVED_CHECK_WINDOW_DAYS` | `7` | `.env` / `epicurrents/settings/common.py` | Sliding-window length for the derived-state phase of `verify_audit_integrity`. `0` skips that phase. Chain verification is always full-scope. |
 | `ACTIVITY_PATH_SKIP_LIST` | the health and readiness probes, the VAPID public key, the login-method discovery, the maintenance lock probe and the maintenance change token | `epicurrents/settings/common.py` | Exact-match paths that bypass `Activity`-row creation in `ApiActivityLoggingMiddleware`. Used for operational endpoints whose volume would drown the data-interaction signal. Per-endpoint policy in [`.review/exemptions/audit-trail-completeness.md`](../.review/exemptions/audit-trail-completeness.md). |
 | `EPICURRENTS_PROJECT` | `""` | `.env` | Read by `ApiActivityLoggingMiddleware`; populates `Activity.project` on requests to `/project/api/`. |
@@ -772,6 +797,7 @@ Patterns to follow:
 
 - **`test_audit.py`** — direct use of `record_*_change` helpers + `rollback_change`. Good model for testing audit coverage of new endpoints.
 - **`test_api.py`** — `client.force_login(user)` + `post_json` (fixture in [conftest.py](../conftest.py)). Includes the pre-flight semantics of bulk rollback.
+- **`test_anchor_receiver.py`** — loads the evidence host's receiver by path, and holds its comparison and the application's to the same answers.
 - **`test_tasks.py`** — exercises `archive_old_activity`. Uses `_backdate` to set `created_at` on existing rows (regular `.save()` doesn't override `auto_now_add`; use `.update()` instead — see [signals.py](signals.py) gotcha below).
 
 ## Gotchas

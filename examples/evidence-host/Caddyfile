@@ -30,6 +30,49 @@
 		reverse_proxy loki:3100
 	}
 
+	# Audit chain anchors (README.md -> Audit chain anchors). The application
+	# host's celery worker posts a signed bundle and reads back the newest
+	# heads, under the same write credential as the log shipper: both are the
+	# application host writing here. The heads it reads are hashes of its own
+	# chain, so the read gives it nothing it does not hold.
+	@anchor_write {
+		method POST
+		path /anchors
+	}
+	@anchor_heads {
+		method GET
+		path /anchors/heads
+	}
+
+	handle @anchor_write {
+		basic_auth {
+			# FILL: the same hash as the push block above.
+			shipper $2a$14$REPLACE_WITH_BCRYPT_HASH_FOR_SHIPPER
+		}
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy anchor-receiver:8080
+	}
+
+	handle @anchor_heads {
+		basic_auth {
+			# FILL: the same hash as the push block above.
+			shipper $2a$14$REPLACE_WITH_BCRYPT_HASH_FOR_SHIPPER
+		}
+		reverse_proxy anchor-receiver:8080
+	}
+
+	# Every stored bundle, for `manage.py verify_anchors`. A human's credential:
+	# the application host never needs the history, only the newest heads.
+	handle /anchors/export {
+		basic_auth {
+			# FILL: replace with the output of `caddy hash-password`.
+			reader $2a$14$REPLACE_WITH_BCRYPT_HASH_FOR_READER
+		}
+		reverse_proxy anchor-receiver:8080
+	}
+
 	# Everything else is the read/query surface, behind a different
 	# credential. Listed second so the push matcher wins for that one path.
 	handle {

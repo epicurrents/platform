@@ -205,6 +205,19 @@ class TestStageLayout:
             assert pattern in patterns, f"{pattern} is not excluded from the build context"
         assert "!**/.env.example" not in patterns, "a nested .env.example re-include reaches into excluded trees"
 
+    def test_credentials_created_beside_the_tree_never_reach_the_build_context(self):
+        """The evidence host's shipping credential and the anchoring key are created at the deployment root
+        (examples/evidence-host/README.md), and `COPY . .` would bake each into every image rebuilt on that host,
+        where any container of it holds them; the anchoring key is mounted into celery alone for that reason.
+        """
+        patterns = [
+            line.strip()
+            for line in (REPO / ".dockerignore").read_text().splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        for pattern in ("**/shipper-password", "**/anchor-signing-key", "**/smtp-password", "**/watchdog-url"):
+            assert pattern in patterns, f"{pattern} is not excluded from the build context"
+
 
 class TestBundledConverters:
     """The image installs the converter checkouts a package carries in bundled-converters/.

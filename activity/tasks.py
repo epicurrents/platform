@@ -22,6 +22,29 @@ def verify_audit_integrity():
     return run_integrity_check()
 
 
+# Longer than any run can take with the receiver's 15-second timeouts, shorter than the five-minute cadence.
+_ANCHOR_LOCK_SECONDS = 240
+
+
+@shared_task
+def publish_chain_anchor():
+    """Publish the audit chain's heads to the anchor receiver; see ``activity.anchoring``.
+
+    Runs are kept from overlapping: two runs reading the same receiver heads would post two bundles answering the
+    same anchor, and the second would be compared against the first and reported as ``prior_unconfirmed``.
+    """
+    from django.core.cache import cache
+
+    from activity.anchoring import publish_anchor
+
+    if not cache.add("activity:publish-chain-anchor", 1, timeout=_ANCHOR_LOCK_SECONDS):
+        return {"published": False, "reason": "already_running"}
+    try:
+        return publish_anchor()
+    finally:
+        cache.delete("activity:publish-chain-anchor")
+
+
 # Rows are archived in batches to avoid one enormous UPDATE holding a lock.
 _BATCH_SIZE = 1000
 

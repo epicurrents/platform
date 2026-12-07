@@ -237,6 +237,13 @@ CELERY_BEAT_SCHEDULE = {
         # ACTIVITY_DERIVED_CHECK_WINDOW_DAYS (default 7).
         "schedule": 24 * 60 * 60,
     },
+    "publish-chain-anchor": {
+        "task": "activity.tasks.publish_chain_anchor",
+        # Every 5 minutes, and returns at once unless ACTIVITY_ANCHOR_ENABLED. The cadence is the security parameter
+        # of anchoring: the window in which a rewritten audit chain goes uncontradicted. The bundle publishes it so
+        # the receiver's absence rule can be set from it.
+        "schedule": 300,
+    },
     "prune-federation-audit-log": {
         "task": "federation.tasks.prune_federation_audit_log",
         # Runs daily. Controlled by FEDERATION_AUDIT_RETENTION_DAYS
@@ -257,6 +264,17 @@ FEDERATION_AUDIT_RETENTION_DAYS = config("FEDERATION_AUDIT_RETENTION_DAYS", defa
 # rehashing every ``SignalInfo`` row for an audited ``Recording``). Set
 # to 0 to skip the derived-state phase entirely.
 ACTIVITY_DERIVED_CHECK_WINDOW_DAYS = config("ACTIVITY_DERIVED_CHECK_WINDOW_DAYS", default=7, cast=int)
+
+# Chain-head anchoring (activity.anchoring): the audit chain's heads published to the evidence host's anchor receiver.
+# Switched on by examples/evidence-host/docker-compose.anchor.yml, which sets ENABLED and mounts the two files into
+# the celery container alone; the defaults are where that overlay mounts them. The signing key is deliberately not
+# in .env, which every container receives.
+ACTIVITY_ANCHOR_ENABLED = env_bool("ACTIVITY_ANCHOR_ENABLED", default=False)
+ACTIVITY_ANCHOR_URL = config("ACTIVITY_ANCHOR_URL", default="")
+ACTIVITY_ANCHOR_KEY_FILE = config("ACTIVITY_ANCHOR_KEY_FILE", default="/run/secrets/activity_anchor_key")
+ACTIVITY_ANCHOR_PASSWORD_FILE = config("ACTIVITY_ANCHOR_PASSWORD_FILE", default="/run/secrets/anchor_shipper_password")
+# The compose tailscale container's outbound proxy, for a host not itself on the tailnet; empty sends direct.
+ACTIVITY_ANCHOR_PROXY_URL = config("ACTIVITY_ANCHOR_PROXY_URL", default="")
 
 WEBPUSH_VAPID_PUBLIC_KEY = config("WEBPUSH_VAPID_PUBLIC_KEY", default="")
 WEBPUSH_VAPID_PRIVATE_KEY = config("WEBPUSH_VAPID_PRIVATE_KEY", default="")

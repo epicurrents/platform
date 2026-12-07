@@ -742,12 +742,14 @@ class TestDistTailnet:
         shipped = dest / "examples" / "evidence-host"
         assert (shipped / "docker-compose.shipper.yml").is_file()
         assert (shipped / "promtail-remote.yaml").is_file()
+        assert (shipped / "docker-compose.anchor.yml").is_file()
         assert (shipped / "README.md").is_file()
         # The sink belongs on a different machine, built from a checkout.
         assert not (shipped / "docker-compose.evidence.yml").exists()
         assert not (shipped / "loki-config.yaml").exists()
         assert not (shipped / "alertmanager.yml").exists()
         assert not (shipped / "rules.yaml").exists()
+        assert not (shipped / "anchor-receiver").exists()
 
     def test_packages_no_examples_file_that_was_not_named(self, tmp_path):
         # examples/ accumulates deployment secrets that are gitignored but sitting
@@ -760,6 +762,7 @@ class TestDistTailnet:
         packaged = {str(p.relative_to(dest)) for p in (dest / "examples").rglob("*") if p.is_file()}
         assert packaged == {
             "examples/evidence-host/README.md",
+            "examples/evidence-host/docker-compose.anchor.yml",
             "examples/evidence-host/docker-compose.shipper.yml",
             "examples/evidence-host/promtail-remote.yaml",
         }

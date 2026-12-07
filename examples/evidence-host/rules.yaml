@@ -154,3 +154,61 @@ groups:
           severity: info
         annotations:
           summary: "Permission-denial rate elevated"
+
+  # Audit chain anchors (README.md -> Audit chain anchors). These select the
+  # anchor receiver's own lines, which it pushes into this Loki directly under
+  # {job="anchor-receiver"}; nothing the application host ships can write them.
+  # Running the evidence host without anchoring makes AuditAnchorMissing fire
+  # permanently: wire anchoring up rather than deleting the rule, since an
+  # unwatched receiver is the one way anchoring stops without anyone noticing.
+  - name: audit-anchors
+    rules:
+      # The audit chain no longer agrees with a head it published. Some row at
+      # or before the anchored sequence number was rewritten or deleted, by
+      # someone able to re-seal the chain: verify_chain on the application host
+      # passes. The kind label says which. chain_shortened after a database
+      # restore from an older backup is expected once per shard; check the
+      # restore log before treating it as one.
+      - alert: AuditAnchorMismatch
+        expr: |
+          sum by (content_type, kind) (count_over_time(
+            {job="anchor-receiver"} | json
+              | security_event_type="audit.anchor_mismatch"
+            [5m]
+          )) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Audit chain contradicts its anchor ({{ $labels.kind }}, {{ $labels.content_type }})"
+          description: "A published head of the audit hash chain no longer matches the chain. Treat as tampering until shown otherwise: run manage.py verify_anchors against this host's /anchors/export, on a database restored somewhere the application host could not reach. See activity/README.md."
+
+      # A bundle arrived and was not stored. "signature" means something with
+      # the shipping credential but not the anchoring key tried to publish.
+      - alert: AuditAnchorRejected
+        expr: |
+          sum by (reason) (count_over_time(
+            {job="anchor-receiver"} | json
+              | security_event_type="audit.anchor_rejected"
+            [15m]
+          )) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Anchor bundle rejected ({{ $labels.reason }})"
+
+      # No bundle stored for 20 minutes against a 5-minute cadence. The
+      # anchoring task, its key, the network or this receiver has stopped,
+      # and for as long as it lasts a rewritten chain is not contradicted.
+      - alert: AuditAnchorMissing
+        expr: |
+          absent_over_time(
+            {job="anchor-receiver"} | json | security_event_type="audit.anchor_received" [20m]
+          )
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No audit chain anchor stored for 20 minutes"
+          description: "The application host has stopped publishing its audit-chain heads, or this receiver has stopped storing them. Check audit.anchor_publish_failed on the application host and the anchor-receiver container here."
