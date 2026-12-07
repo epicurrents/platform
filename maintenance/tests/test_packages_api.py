@@ -233,6 +233,12 @@ class TestUpload:
         (event,) = security_events(caplog, "maintenance.package_rejected")
         assert event.reason == reason and event.actor_id == ready.user.pk
 
+    def test_a_plugin_change_is_refused_with_the_shell_route_named(self, ready):
+        # The tab never changes EPICURRENTS_PLUGINS; the refusal says what does.
+        response = upload(ready, plugins=["dicom"])
+        assert response.status_code == 400 and response.json()["reason"] == "incompatible"
+        assert "--adopt-plugins" in response.json()["detail"]
+
     def test_a_json_manifest_that_is_not_an_object_is_refused(self, ready):
         manifest = b"[1, 2]\n"
         response = upload(ready, manifest=manifest)

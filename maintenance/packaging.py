@@ -345,7 +345,8 @@ def check_manifest(manifest: Manifest) -> None:
         raise PackageRejected(
             "incompatible",
             f"The package carries plugins '{','.join(manifest.plugins) or '<none>'}' and this deployment runs "
-            f"'{','.join(plugins) or '<none>'}'.",
+            f"'{','.join(plugins) or '<none>'}'. A package that changes the plugin set is applied from the host's "
+            "shell with --adopt-plugins; see docs/plugins.md.",
         )
     # The image installs the converters a package carries and no others, so one the deployment has and the package
     # lacks is a format whose uploads would fail after the update. update.sh refuses the same from the archive.

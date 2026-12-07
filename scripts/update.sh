@@ -56,6 +56,11 @@
 #                                        otherwise)
 #   ./update.sh --allow-downgrade        apply a package older than the installed
 #                                        release (refused otherwise)
+#   ./update.sh --adopt-plugins          apply a package built with another plugin
+#                                        set and make its list this deployment's
+#                                        EPICURRENTS_PLUGINS (refused otherwise); the
+#                                        way to enable or drop a plugin on a
+#                                        distribution
 #   ./update.sh --from repo              repo mode, git pull + frontend build
 #   ./update.sh --from repo --no-pull    repo mode, rebuild the current checkout
 #   ./update.sh --no-backup              skip the pre-update snapshot (not advised —
@@ -93,7 +98,8 @@ set -euo pipefail
 # BACKUP_SNAPSHOT_MAX_AGE_DAYS sets on every snapshot; 6 appends to .env the
 # settings a package declares in env-additions; 7 added --config-only; 8
 # removes a module under a migrations directory the package ships into that the
-# package does not carry.
+# package does not carry, added --adopt-plugins and refuses a rollback that
+# would enable a plugin its code lacks.
 UPDATER_SCRIPT_VERSION=8
 
 info() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
@@ -153,6 +159,7 @@ REQUIRE_SIGNATURE=false
 REQUIRE_NEWER=false
 ALLOW_UNSIGNED=false
 ALLOW_DOWNGRADE=false
+ADOPT_PLUGINS=false
 RELEASE_KEYS=()
 CODE_ONLY=false
 CONFIG_ONLY=false
@@ -189,6 +196,7 @@ while [ $# -gt 0 ]; do
         --require-newer)     REQUIRE_NEWER=true; shift ;;
         --allow-unsigned)    ALLOW_UNSIGNED=true; shift ;;
         --allow-downgrade)   ALLOW_DOWNGRADE=true; shift ;;
+        --adopt-plugins)     ADOPT_PLUGINS=true; shift ;;
         --yes|-y)    ASSUME_YES=true; shift ;;
         -h|--help)   usage; exit 0 ;;
         *)           die "Unknown argument: $1 (try --help)" ;;
@@ -214,6 +222,14 @@ if [ "$CONFIG_ONLY" = true ]; then
     # The newest snapshot is the newest pre-update one, which is rarely the
     # .env a configuration change replaced, so the snapshot is always named.
     [ -n "$SNAPSHOT" ] || die "--config-only needs --snapshot NAME: the snapshot whose .env is restored."
+fi
+if [ "$ADOPT_PLUGINS" = true ]; then
+    if [ "$ROLLBACK" = true ] || [ "$SNAPSHOT_ONLY" = true ] || [ "$PRUNE_ONLY" = true ]; then
+        die "--adopt-plugins applies to an update or --check-archive only."
+    fi
+    # A checkout changes its plugin set with its own scripts, which also
+    # rebuild the frontend that repo mode builds on the host.
+    [ "$MODE" != repo ] || die "--adopt-plugins is for a distribution package. In a git checkout, enable or disable a plugin with scripts/enable_plugin.sh or scripts/disable_plugin.sh."
 fi
 if [ "$PRUNE_ONLY" = true ]; then
     if [ "$ROLLBACK" = true ] || [ -n "$SNAPSHOT" ] || [ "$MODE_GIVEN" = true ] || [ -n "$ARCHIVE" ] || [ -n "$CHECK_ARCHIVE" ]; then
@@ -357,9 +373,14 @@ confirm() {
 
 env_value() {
     # $1 = key in .env. Quotes and surrounding spaces dropped; empty if absent.
+    env_file_value .env "$1"
+}
+
+env_file_value() {
+    # $1 = an env file, $2 = key. As env_value, for a file other than .env.
     # `|| true`: grep finding nothing fails the pipeline under pipefail, and an
     # assignment from it would end the run without a word.
-    grep -E "^$1=" .env 2>/dev/null | sed -n '1{s/^[^=]*=//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/; p;}' || true
+    grep -E "^$2=" "$1" 2>/dev/null | sed -n '1{s/^[^=]*=//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/; p;}' || true
 }
 
 linked_tree() {
@@ -623,6 +644,11 @@ PKG_MANIFEST=""
 PKG_VERSION=""
 PKG_SHA256=""
 INSTALLED_VERSION=""
+# Set by check_archive when --adopt-plugins changes the plugin set: the list to
+# write, in the manifest's order, and the plugins it no longer enables.
+PLUGINS_CHANGE=false
+ADOPTED_PLUGINS=""
+DROPPED_PLUGINS=""
 SIGNATURE_STATE=unsigned
 
 manifest_value() {
@@ -776,6 +802,8 @@ inspect_archive_listing() {
     # image will install. Read from the listing rather than the manifest, so a
     # package without one is held to the same rule.
     ARCHIVE_CONVERTERS="$(sed -n 's|^bundled-converters/\([^/][^/]*\)/..*|\1|p' <<< "$inner" | LC_ALL=C sort -u)"
+    # The plugin directories it carries, for --adopt-plugins.
+    ARCHIVE_PLUGINS="$(sed -n 's|^plugins/\([^/][^/]*\)/..*|\1|p' <<< "$inner" | LC_ALL=C sort -u)"
     ARCHIVE_TOP="$top"
 }
 
@@ -796,6 +824,41 @@ check_bundled_converters() {
     fi
     if [ -n "$ARCHIVE_CONVERTERS" ]; then
         ok "Package carries the converters $(paste -sd, - <<< "$ARCHIVE_CONVERTERS")"
+    fi
+}
+
+check_adopted_plugins() {
+    # A plugin list --adopt-plugins is about to write must name only plugins
+    # the package carries: the platform refuses to boot with one it cannot
+    # find. The packager never builds such a package; a manifest is still only
+    # what someone signed.
+    local name missing=""
+    [ "$PLUGINS_CHANGE" = true ] || return 0
+    for name in ${ADOPTED_PLUGINS//,/ }; do
+        grep -qxF -- "$name" <<< "$ARCHIVE_PLUGINS" || missing="$missing${missing:+, }$name"
+    done
+    [ -z "$missing" ] || refuse incompatible "The manifest names the plugin(s) $missing, which the package does not carry."
+    emit "plugins_set=$ADOPTED_PLUGINS"
+}
+
+set_env_plugins() {
+    # Writes ADOPTED_PLUGINS as EPICURRENTS_PLUGINS: the first line that sets
+    # the key is replaced, any later one dropped, and the key appended when no
+    # line sets it. Rewritten through the existing file, which keeps its owner
+    # and mode. Called after the snapshot that holds the previous .env, so a
+    # rollback restores the plugin set with the code it belongs to.
+    [ "$PLUGINS_CHANGE" = true ] || return 0
+    private_dir
+    awk -v line="EPICURRENTS_PLUGINS=$ADOPTED_PLUGINS" '
+        /^[[:space:]]*(export[[:space:]]+)?EPICURRENTS_PLUGINS=/ { if (!done) print line; done = 1; next }
+        { print }
+        END { if (!done) { print line } }
+    ' .env > "$PRIVATE/env.plugins"
+    cat "$PRIVATE/env.plugins" > .env
+    rm -f "$PRIVATE/env.plugins"
+    ok "EPICURRENTS_PLUGINS=$ADOPTED_PLUGINS in .env"
+    if [ -n "$DROPPED_PLUGINS" ]; then
+        warn "No longer enabled: $DROPPED_PLUGINS. Their tables and data stay in the database; enabling them again finds them intact."
     fi
 }
 
@@ -891,11 +954,22 @@ check_archive() {
         if [ "$pkg_project" != "$my_project" ]; then
             refuse incompatible "The package is built for project '${pkg_project:-<none>}' and this deployment runs '${my_project:-<none>}'. Build a package for this deployment's project."
         fi
-        if [ "$pkg_plugins" != "$my_plugins" ]; then
-            refuse incompatible "The package carries plugins '${pkg_plugins:-<none>}' and this deployment runs '${my_plugins:-<none>}'. Build a package with this deployment's plugins."
+        if [ "$pkg_plugins" = "$my_plugins" ]; then
+            ok "Package is for project '${pkg_project:-<none>}', plugins '${pkg_plugins:-<none>}' — matches this deployment"
+        elif [ "$ADOPT_PLUGINS" = true ]; then
+            # In the manifest's order, which is the builder's: it sets the
+            # plugins' settings precedence and mount order.
+            PLUGINS_CHANGE=true
+            ADOPTED_PLUGINS="$(manifest_value "$manifest" plugins)"
+            [[ "$ADOPTED_PLUGINS" =~ ^([A-Za-z_][A-Za-z0-9_]*(,[A-Za-z_][A-Za-z0-9_]*)*)?$ ]] \
+                || refuse manifest "The manifest's plugin list '$ADOPTED_PLUGINS' is not a list of plugin names."
+            DROPPED_PLUGINS="$(LC_ALL=C comm -23 <(tr ',' '\n' <<< "$my_plugins" | sed '/^$/d') <(tr ',' '\n' <<< "$pkg_plugins" | sed '/^$/d') | paste -sd, - || true)"
+            ok "Package is for project '${pkg_project:-<none>}'; it changes this deployment's plugins from '${my_plugins:-<none>}' to '${ADOPTED_PLUGINS:-<none>}' (--adopt-plugins)"
+        else
+            refuse incompatible "The package carries plugins '${pkg_plugins:-<none>}' and this deployment runs '${my_plugins:-<none>}'. Build a package with this deployment's plugins, or pass --adopt-plugins to make the package's list this deployment's."
         fi
-        ok "Package is for project '${pkg_project:-<none>}', plugins '${pkg_plugins:-<none>}' — matches this deployment"
     else
+        [ "$ADOPT_PLUGINS" = false ] || refuse manifest "--adopt-plugins takes the plugin list from the package's manifest, and there is none beside the archive ($manifest)."
         [ "$REQUIRE_SIGNATURE" = false ] || refuse signature "No manifest beside the archive ($manifest), and a release key is present (or --require-signature is set). A signed package ships as three files: the tarball, .manifest.json and .manifest.sig."
         warn "No manifest beside the archive ($manifest); the package cannot be verified. Its contents are still checked."
     fi
@@ -903,6 +977,7 @@ check_archive() {
     inspect_archive_listing
     ok "Archive contents are safe to overlay (one directory: $ARCHIVE_TOP)"
     check_bundled_converters
+    check_adopted_plugins
 
     if [ -z "$PKG_VERSION" ]; then
         PKG_VERSION="$(archive_member epicurrents/version.py | sed -n '/^__version__ = "/{s/^__version__ = "\([^"]*\)".*/\1/p;q;}')"
@@ -1540,6 +1615,34 @@ snapshot_complete() {
     return 0
 }
 
+check_rollback_plugins() {
+    # $1 = the .env a rollback leaves in force, $2 = the code archive it
+    # restores, or empty when it keeps the tree as it is, $3 = what to do
+    # instead. The platform refuses to boot with an enabled plugin whose
+    # directory it cannot find, so a rollback that pairs a .env with code
+    # lacking one of its plugins ends in a stack that does not start. An
+    # update that enabled a plugin by editing .env before its snapshot leaves
+    # exactly that pairing in the snapshot. Checked before anything is touched.
+    local plugins listing name names missing=""
+    plugins="$(normalise_list "$(env_file_value "$1" EPICURRENTS_PLUGINS)")"
+    [ -n "$plugins" ] || return 0
+    if [ -n "$2" ]; then
+        listing="$(tar -tzf "$2" 2>/dev/null | sed 's|^\./||')" || die "Cannot list $2."
+    fi
+    # Split without word splitting: the value is the operator's text, and an
+    # unquoted expansion would glob it against the working directory.
+    IFS=, read -r -a names <<< "$plugins"
+    for name in "${names[@]}"; do
+        if [ -n "$2" ]; then
+            awk -v p="plugins/$name/" 'index($0, p) == 1 { found = 1 } END { exit !found }' <<< "$listing" \
+                || missing="$missing${missing:+, }$name"
+        elif [ ! -d "plugins/$name" ]; then
+            missing="$missing${missing:+, }$name"
+        fi
+    done
+    [ -z "$missing" ] || die "The rollback would leave EPICURRENTS_PLUGINS enabling $missing without the code for it, and the platform does not start with a plugin it cannot find. Nothing was changed. $3"
+}
+
 find_latest_complete_snapshot() {
     # The newest snapshot that can actually be restored from — not simply the
     # newest. A run that dies between the code snapshot (step 0) and the
@@ -1833,6 +1936,7 @@ if [ "$ROLLBACK" = true ] && [ "$CONFIG_ONLY" = true ]; then
     if [ ! -f "$latest/.env" ] || [ -L "$latest/.env" ]; then
         die "Snapshot $SNAPSHOT holds no .env to restore."
     fi
+    check_rollback_plugins "$latest/.env" "" "The code in the tree does not carry it; restore a snapshot that holds the code as well, or remove it from EPICURRENTS_PLUGINS in $latest/.env first."
     info "Restoring .env from $(basename "$latest")"
     confirm "Restore .env from this snapshot and recreate the application containers? The database and the code are kept." \
         || die "Rollback aborted."
@@ -1876,6 +1980,13 @@ if [ "$ROLLBACK" = true ]; then
     fi
     info "Rolling back to $(basename "$latest")"
     [ -f "$latest/MANIFEST" ] && cat "$latest/MANIFEST"
+    rollback_code=""
+    [ ! -f "$latest/code.tar.gz" ] || rollback_code="$latest/code.tar.gz"
+    if [ "$CODE_ONLY" = true ]; then
+        check_rollback_plugins ./.env "$rollback_code" "The snapshot's code predates it; roll back without --code-only, which restores the snapshot's .env as well."
+    else
+        check_rollback_plugins "$latest/.env" "$rollback_code" "The snapshot's .env names a plugin its code lacks. Remove the plugin from EPICURRENTS_PLUGINS in $latest/.env and roll back again, or roll back to another snapshot with --snapshot NAME."
+    fi
     if [ "$CODE_ONLY" = true ]; then
         # The database is kept only while it is the one the snapshot's code ran
         # against: the set of applied migrations must not have moved since the
@@ -2276,6 +2387,7 @@ if [ "$MODE" = archive ]; then
     prune_orphans "$src/FILELIST"
     prune_unlisted_migrations "$src/FILELIST"
     apply_env_additions "$src/$ENV_ADDITIONS_FILE"
+    set_env_plugins
 else
     git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
         || die "repo mode needs a git checkout. In a distribution deployment use archive mode (the default)."

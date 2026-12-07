@@ -54,6 +54,28 @@ This removes the plugin from both lists and rebuilds the frontend. It does **not
 drop the plugin's database tables — disabling is reversible and a later
 re-enable expects its data intact.
 
+## On a deployment installed from a package
+
+The two scripts above work in a git checkout. A deployment installed from a distribution package has no frontend toolchain to rebuild with, and [update.sh](../scripts/update.sh) refuses a package whose plugins differ from `EPICURRENTS_PLUGINS` in its `.env`. The plugin set changes there with a package built for the new set, applied once with `--adopt-plugins`.
+
+On the build checkout, build the frontend with the complete list the deployment will run, then package with a `--with-plugin` for each, in the same order, along with the project and the converters the deployment already has:
+
+```bash
+cd frontend && VITE_PLUGINS=dicom,emg npm run build && npm run build:viewer && cd ..
+scripts/make-bootstrap-fixture.sh ~/epicurrents-site --dist --with-plugin dicom --with-plugin emg --tarball --sign-key ~/keys/release.key
+```
+
+The order is the one the deployment runs them in, which sets their settings precedence. The version may be the one the deployment already runs. On the host, put the three files the packager wrote in `update/`, check the package, then apply it:
+
+```bash
+./update.sh --check-archive update/epicurrents-site.tar.gz --adopt-plugins
+./update.sh --adopt-plugins
+```
+
+The flag needs update.sh 8 or later. A deployment whose copy is older runs the one at the package's root instead, extracted from the archive and pointed at the deployment with `--root DIR`. The update takes its snapshot first, then writes the package's list to `EPICURRENTS_PLUGINS` in `.env`, so the migrations that follow create the new plugin's tables and `./update.sh --rollback` restores the old list with the old code. A package that leaves a plugin out disables it the same way, and its tables stay. The settings a plugin reads are not added to `.env`; its README names them.
+
+Do not edit `EPICURRENTS_PLUGINS` before applying the package. The snapshot would then hold a `.env` enabling a plugin its code lacks, and a rollback to it would leave a stack that does not start, so [update.sh](../scripts/update.sh) refuses that rollback. The Maintenance tab refuses a package with another plugin set: `EPICURRENTS_PLUGINS` is a key the tab never writes.
+
 ## What happens at startup
 
 1. **Settings merge.** Each enabled plugin's `settings.py` is merged into Django

@@ -1934,6 +1934,237 @@ class TestBundledConverters:
         assert result.returncode == 0, result.stderr
 
 
+def _plugin_files(*names):
+    """Package files that make each named plugin present in the tree."""
+    return {f"plugins/{name}/apps.py": "# app\n" for name in names}
+
+
+def _env_plugins(env_file):
+    """Every EPICURRENTS_PLUGINS line of an env file, in order."""
+    return [line for line in env_file.read_text().splitlines() if "EPICURRENTS_PLUGINS=" in line]
+
+
+class TestAdoptPlugins:
+    """--adopt-plugins applies a package built with another plugin set and makes its list the deployment's.
+
+    The plugin set is otherwise fixed: a package must carry exactly the plugins .env enables, so enabling one on
+    a distribution has no other route. The new list is written to .env after the snapshot, which keeps the old
+    one, so a rollback restores the plugin set together with the code that matches it.
+    """
+
+    def _apply(
+        self,
+        fakebin,
+        tmp_path,
+        *,
+        deployed="dicom",
+        packaged="hedscore,dicom",
+        args=("--adopt-plugins",),
+        files=None,
+        **build,
+    ):
+        _deploy(
+            fakebin, tmp_path, installed_version=build.pop("installed_version", "0.1.0"), EPICURRENTS_PLUGINS=deployed
+        )
+        archive = _build_package(
+            tmp_path, plugins=packaged, files=_plugin_files(*packaged.split(",")) if files is None else files, **build
+        )
+        fakebin.stub("rsync")
+        return archive, run_script("update.sh", fakebin, cwd=tmp_path, args=list(args))
+
+    def test_without_the_flag_another_plugin_set_is_refused_and_the_message_names_it(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, args=())
+        assert result.returncode != 0
+        assert "refused=incompatible" in _progress(result)
+        assert "--adopt-plugins" in result.stderr
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_the_packages_list_replaces_the_deployments_in_its_own_order(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS=hedscore,dicom"]
+        assert "plugins_set=hedscore,dicom" in _progress(result)
+        snapshot = next((tmp_path / "backups").glob("pre-update-*"))
+        assert _env_plugins(snapshot / ".env") == ["EPICURRENTS_PLUGINS=dicom"], "the snapshot must hold the old list"
+
+    def test_the_list_is_in_env_before_the_migrations_run(self, fakebin, tmp_path):
+        # The migrate container reads .env, and the new plugin's tables come from its migrations.
+        capture = tmp_path / "env-at-migrate"
+        _deploy(fakebin, tmp_path, EPICURRENTS_PLUGINS="dicom")
+        fakebin.stub("docker", body=_docker_stub(f'*"manage.py migrate"*) /bin/cp .env "{capture}" ;;'))
+        _build_package(tmp_path, plugins="hedscore,dicom", files=_plugin_files("hedscore", "dicom"))
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--adopt-plugins"])
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(capture) == ["EPICURRENTS_PLUGINS=hedscore,dicom"]
+
+    def test_a_plugin_may_be_dropped_and_its_tables_are_said_to_stay(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, deployed="dicom,hedscore", packaged="dicom")
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS=dicom"]
+        assert "hedscore" in result.stdout and "tables" in result.stdout
+
+    def test_the_same_version_is_accepted_for_a_plugin_change(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, installed_version="0.2.0", version="0.2.0")
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS=hedscore,dicom"]
+
+    def test_a_missing_key_is_appended_and_duplicates_collapse_to_one_line(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        env = tmp_path / ".env"
+        env.write_text(env.read_text().replace("EPICURRENTS_PLUGINS=\n", "") + "KEEP=1")
+        _build_package(tmp_path, plugins="dicom", files=_plugin_files("dicom"))
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--adopt-plugins"])
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(env) == ["EPICURRENTS_PLUGINS=dicom"]
+        assert "KEEP=1\n" in env.read_text()
+
+        shutil.rmtree(tmp_path / "pkg-tree")
+        shutil.rmtree(tmp_path / "update")
+        shutil.rmtree(tmp_path / "backups")
+        env.write_text(env.read_text() + "export EPICURRENTS_PLUGINS=dicom\n")
+        _build_package(tmp_path, version="0.3.0", plugins="hedscore", files=_plugin_files("hedscore"))
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--adopt-plugins"])
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(env) == ["EPICURRENTS_PLUGINS=hedscore"]
+
+    def test_env_keeps_its_mode(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, EPICURRENTS_PLUGINS="dicom")
+        (tmp_path / ".env").chmod(0o600)
+        _build_package(tmp_path, plugins="hedscore,dicom", files=_plugin_files("hedscore", "dicom"))
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--adopt-plugins"])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600
+
+    def test_a_package_without_a_manifest_cannot_name_its_plugins(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, manifest=False)
+        assert result.returncode != 0
+        assert "refused=manifest" in _progress(result)
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_a_plugin_the_archive_does_not_carry_is_refused(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, files=_plugin_files("dicom"))
+        assert result.returncode != 0
+        assert "refused=incompatible" in _progress(result) and "hedscore" in result.stderr
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_a_name_env_cannot_hold_is_refused(self, fakebin, tmp_path):
+        _, result = self._apply(fakebin, tmp_path, packaged="dicom,no-such.plugin", files=_plugin_files("dicom"))
+        assert result.returncode != 0
+        assert "refused=manifest" in _progress(result)
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS=dicom"]
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_check_archive_reports_the_change_and_touches_nothing(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, EPICURRENTS_PLUGINS="dicom")
+        archive = _build_package(tmp_path, plugins="hedscore,dicom", files=_plugin_files("hedscore", "dicom"))
+        result = run_script(
+            "update.sh", fakebin, cwd=tmp_path, args=["--check-archive", str(archive), "--adopt-plugins"]
+        )
+        assert result.returncode == 0, result.stderr
+        assert "plugins_set=hedscore,dicom" in _progress(result)
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS=dicom"]
+
+    def test_repo_mode_has_its_own_route(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--adopt-plugins"])
+        assert result.returncode != 0 and "enable_plugin.sh" in result.stderr
+
+
+class TestRollbackLeavesNoMissingPlugin:
+    """A rollback is refused when the .env it leaves in force enables a plugin the code it leaves lacks.
+
+    The platform refuses to boot with a plugin directory it cannot find, so such a rollback ends in a stack that
+    does not start. A full rollback is checked against the snapshot's .env and code, --code-only against the
+    current .env and the snapshot's code, --config-only against the snapshot's .env and the current tree.
+    """
+
+    def _snapshot(self, tmp_path, *, env_plugins, code_plugins=None, name="pre-update-20200101-000000"):
+        snap = tmp_path / "backups" / name
+        snap.mkdir(parents=True)
+        with gzlib.open(snap / "db.sql.gz", "wt") as fh:
+            fh.write("-- dump\nSELECT 1;\n")
+        (snap / ".env").write_text(f"HOST_PORT=8000\nEPICURRENTS_PLUGINS={env_plugins}\n")
+        (snap / "migrations.txt").write_text("")
+        if code_plugins is not None:
+            tree = tmp_path / f"{name}-tree"
+            tree.mkdir()
+            (tree / "docker-compose.yml").write_text("services: {}\n")
+            for plugin in code_plugins:
+                (tree / "plugins" / plugin).mkdir(parents=True)
+                (tree / "plugins" / plugin / "apps.py").write_text("# app\n")
+            # A same-named directory deeper in the tree is not the plugin.
+            (tree / "frontend" / "src" / "plugins" / "hedscore").mkdir(parents=True)
+            (tree / "frontend" / "src" / "plugins" / "hedscore" / "index.ts").write_text("//\n")
+            subprocess.run(["/usr/bin/tar", "-czf", str(snap / "code.tar.gz"), "-C", str(tree), "."], check=True)
+        return snap
+
+    def _refused_untouched(self, fakebin, tmp_path, result, env_before):
+        assert result.returncode != 0
+        assert "hedscore" in result.stderr
+        assert not fakebin.has_call("psql -v ON_ERROR_STOP=1 -U") and not fakebin.has_call("--force-recreate")
+        assert not fakebin.has_call("stop web")
+        assert not (tmp_path / "update" / "maintenance.json").exists()
+        assert (tmp_path / ".env").read_text() == env_before
+
+    def test_a_full_rollback_to_a_snapshot_whose_env_outruns_its_code_is_refused(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, EPICURRENTS_PLUGINS="dicom,hedscore")
+        fakebin.stub("rsync")
+        self._snapshot(tmp_path, env_plugins="dicom,hedscore", code_plugins=["dicom"])
+        before = (tmp_path / ".env").read_text()
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        self._refused_untouched(fakebin, tmp_path, result, before)
+
+    def test_a_full_rollback_whose_snapshot_carries_the_plugins_proceeds(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        fakebin.stub("rsync")
+        self._snapshot(tmp_path, env_plugins="dicom,hedscore", code_plugins=["dicom", "hedscore"])
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+
+    def test_a_snapshot_without_code_is_checked_against_the_tree(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._snapshot(tmp_path, env_plugins="hedscore")
+        before = (tmp_path / ".env").read_text()
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        self._refused_untouched(fakebin, tmp_path, result, before)
+        (tmp_path / "plugins" / "hedscore").mkdir(parents=True)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+
+    def test_code_only_checks_the_current_env_against_the_snapshots_code(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, EPICURRENTS_PLUGINS="hedscore")
+        fakebin.stub("rsync")
+        self._snapshot(tmp_path, env_plugins="", code_plugins=[])
+        before = (tmp_path / ".env").read_text()
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes", "--code-only"])
+        self._refused_untouched(fakebin, tmp_path, result, before)
+        assert "without --code-only" in result.stderr
+
+    def test_a_name_in_env_is_never_globbed(self, fakebin, tmp_path):
+        # An unquoted expansion of '*' would match plugins/ itself in the working directory and pass the check.
+        _deploy(fakebin, tmp_path)
+        (tmp_path / "plugins").mkdir()
+        self._snapshot(tmp_path, env_plugins="*")
+        before = (tmp_path / ".env").read_text()
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode != 0 and "enabling *" in result.stderr
+        assert (tmp_path / ".env").read_text() == before
+
+    def test_config_only_checks_the_snapshots_env_against_the_tree(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        snap = self._snapshot(tmp_path, env_plugins="hedscore", name="pre-configure-20200101-000000")
+        before = (tmp_path / ".env").read_text()
+        args = ["--rollback", "--yes", "--config-only", "--snapshot", snap.name]
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=args)
+        self._refused_untouched(fakebin, tmp_path, result, before)
+        (tmp_path / "plugins" / "hedscore").mkdir(parents=True)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=args)
+        assert result.returncode == 0, result.stderr
+
+
 class TestEnvAdditions:
     """A package's env-additions name the settings its release introduces. Applying it appends to .env each
     one introduced after the release being replaced that .env lacks, after the snapshot that keeps the old
