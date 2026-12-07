@@ -624,6 +624,9 @@ services:
     # owned correctly, or absent in unusual partial-build modes). A flat
     # `... && chown ... || true` chain instead would let `|| true` swallow
     # earlier failures and ship a clean exit with broken or stale bundles.
+    # Keep one command per line: set -e ignores a failure of any member of an
+    # && list but the last, so `cd viewer && npm ci && ...` let a failed npm ci
+    # through to a clean exit (TestFrontendBuildStopsAtTheFirstFailure).
     #
     # The builder edition is the deployment's only viewer the fetch can supply:
     # `manage.py vendor_viewer` installs it from the release pinned in
@@ -637,7 +640,9 @@ services:
       - -ec
       - |
         npm ci
-        cd viewer && npm ci && npm run build:tsc-all
+        cd viewer
+        npm ci
+        npm run build:tsc-all
         cd /repo/frontend
         if [ ! -s viewer-dist/epicurrents-lib.umd.js ]; then npm run build:edition; fi
         npm run build:viewer

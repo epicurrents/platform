@@ -1314,7 +1314,7 @@ which sends the reader after a missing binary rather than a missing checkout. Th
 
 Run the viewer's package setup as part of the build — inside the same container, since the deploy host has no Node. `npm run setup -- --profile full` does fetch the packages and write the lockfile; on the instance where this was diagnosed it then failed building `@epicurrents/interface`, which is a separate problem in the viewer repository and needs settling there first.
 
-Whatever shape the fix takes, the `sh -ec` hole is worth closing at the same time: either split the `&&` chain onto separate lines or make the failure explicit, so the next breakage names itself.
+The `sh -ec` hole is closed (2026-12-07): the chain is one command per line, and `TestFrontendBuildStopsAtTheFirstFailure` runs the service's script with each `npm` step failing in turn. A clean clone now stops at the viewer's `npm ci` with its own error, which is the setup half above still to do.
 
 ### How this was found, and what else it means
 

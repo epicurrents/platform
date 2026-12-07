@@ -304,3 +304,66 @@ class TestFrontendBuildSeesTheProject:
         for mount in self._frontend_build()["volumes"]:
             if mount.startswith("./projects"):
                 assert not mount.endswith(":ro"), "projects/ is mounted read-only, so link:projects cannot run"
+
+
+class TestFrontendBuildStopsAtTheFirstFailure:
+    """Every step of the frontend build aborts it when it fails.
+
+    The script runs under ``sh -ec``, but ``set -e`` ignores a failure of any member of an ``&&`` list but the last,
+    so ``cd viewer && npm ci && npm run build:tsc-all`` let a failed ``npm ci`` through: the build went on and died
+    at ``build:viewer`` with "Vite not found", far from the cause. These run the service's own script with a stub
+    ``npm`` that fails at one step and assert nothing after it ran.
+    """
+
+    @staticmethod
+    def _script() -> str:
+        command = _services()["frontend-build"]["command"]
+        assert command[:2] == ["sh", "-ec"], "the build no longer runs under sh -ec"
+        return command[2]
+
+    def _run(self, tmp_path, fail_on: str):
+        """Run the script with ``npm`` logging ``<dir>: npm <args>`` and failing on the call logged as ``fail_on``."""
+        import subprocess
+
+        root = tmp_path / "frontend"
+        (root / "viewer").mkdir(parents=True)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        log = tmp_path / "calls.log"
+        (bin_dir / "npm").write_text(
+            "#!/bin/sh\n"
+            'call="$(basename "$PWD"): npm $*"\n'
+            f'echo "$call" >> {log}\n'
+            f'[ "$call" = "{fail_on}" ] && exit 1\n'
+            "exit 0\n"
+        )
+        (bin_dir / "npm").chmod(0o755)
+        (bin_dir / "chown").write_text(f'#!/bin/sh\necho "chown" >> {log}\n')
+        (bin_dir / "chown").chmod(0o755)
+        script = self._script().replace("/repo/frontend", str(root))
+        result = subprocess.run(
+            ["sh", "-ec", script],
+            cwd=root,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        calls = log.read_text().splitlines() if log.exists() else []
+        return result.returncode, calls
+
+    def test_a_clean_run_reaches_every_step(self, tmp_path):
+        code, calls = self._run(tmp_path, fail_on="none")
+        assert code == 0
+        assert calls[-1] == "chown"
+        assert "viewer: npm ci" in calls
+        assert "frontend: npm run build" in calls
+
+    @pytest.mark.parametrize("index", range(6))
+    def test_a_failing_step_is_the_last_one_run(self, tmp_path, index):
+        _code, clean = self._run(tmp_path / "clean", fail_on="none")
+        steps = [c for c in clean if c != "chown"]
+        assert len(steps) == 6, f"the build has {len(steps)} npm steps now; update the parametrisation"
+        code, calls = self._run(tmp_path / "failing", fail_on=steps[index])
+        assert code != 0, f"the build exited 0 after {steps[index]} failed"
+        assert calls[-1] == steps[index], f"{steps[index]} failed and the build went on to {calls[-1]}"
