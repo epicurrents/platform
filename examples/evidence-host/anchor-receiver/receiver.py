@@ -5,7 +5,8 @@ newest ``(sequence_no, after_hash)`` and the hash its chain holds now at the poi
 service checks the bundle's Ed25519 signature, appends it to a log the application host cannot rewrite, and compares
 it with the heads it already holds. Any disagreement is written to the evidence host's Loki as
 ``audit.anchor_mismatch``, where a rule pages; every accepted bundle is written as ``audit.anchor_received``, whose
-absence is the other alarm.
+absence is the other alarm. A mismatch is reported once, so it is queued on disk before the bundle is stored and
+pushed until Loki takes it.
 
 It imports nothing from the platform. It runs from a clone on another machine, and the comparison is short enough to
 keep in one file that can be read in full before it is trusted. ``activity/anchoring.py`` in the platform holds the
@@ -19,13 +20,15 @@ Endpoints, all behind the evidence host's Caddy, which decides who may call each
 
 Configuration is by environment: ``ANCHOR_PUBLIC_KEY`` (required; the line ``manage.py anchor_keygen`` prints),
 ``ANCHOR_DATA_DIR`` (default ``/data``), ``ANCHOR_KEEP_DAYS`` (default 30), ``LOKI_PUSH_URL`` (default
-``http://loki:3100/loki/api/v1/push``) and ``ANCHOR_LISTEN_PORT`` (default 8080).
+``http://loki:3100/loki/api/v1/push``), ``ANCHOR_LISTEN_PORT`` (default 8080) and ``ANCHOR_RETRY_SECONDS`` (default
+60; how often queued mismatches are pushed again).
 """
 
 import base64
 import hashlib
 import json
 import os
+import shutil
 import sys
 import threading
 import urllib.request
@@ -42,6 +45,8 @@ BUNDLE_FORMAT = 1
 # A bundle of a few hundred shards is tens of kilobytes; anything near this is not a bundle.
 MAX_BODY_BYTES = 1024 * 1024
 LOKI_LABELS = {"host": "epicurrents-evidence", "job": "anchor-receiver"}
+# A request that stops sending is dropped after this long, so it cannot hold a thread for good.
+SOCKET_TIMEOUT_SECONDS = 30
 
 
 class Rejected(Exception):
@@ -183,13 +188,33 @@ class Store:
     Each line is ``{"received_at", "envelope", "mismatches"}``, with the envelope exactly as posted so its signature
     still verifies. The heads need no file of their own: every bundle carries every shard, so the last line holds
     them. ``thin`` is the only writer that removes anything, and the application host has no route to it.
+
+    A line that does not parse is what a crash or a full disk leaves mid-append. It is never dropped: the heads come
+    from the newest line that does parse, ``unreadable`` counts the rest, and ``thin`` and the export carry them
+    along. ``pending.jsonl`` beside the log is the outbox of mismatch events Loki has not taken yet.
     """
 
     def __init__(self, directory, *, keep_days: int = 30):
         self.path = Path(directory) / "bundles.jsonl"
+        self.outbox_path = Path(directory) / "pending.jsonl"
         self.keep_days = keep_days
+        self.unreadable = 0
+        self._end_last_line(self.path)
+        self._end_last_line(self.outbox_path)
         self.heads = self._load_heads()
         self._thinned_on = None
+
+    @staticmethod
+    def _end_last_line(path: Path) -> None:
+        """Close a final line left without its newline, so the next append does not run on from it."""
+        if not path.exists() or path.stat().st_size == 0:
+            return
+        with path.open("rb+") as handle:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
 
     def _last_line(self) -> str | None:
         if not self.path.exists() or self.path.stat().st_size == 0:
@@ -208,11 +233,29 @@ class Store:
                     return lines[-1].decode()
         return None
 
+    @staticmethod
+    def _heads_in(line: str) -> dict | None:
+        try:
+            return heads_of(json.loads(json.loads(line)["envelope"]["bundle"]))
+        except (ValueError, KeyError, TypeError):
+            return None
+
     def _load_heads(self) -> dict:
         line = self._last_line()
         if line is None:
             return {}
-        return heads_of(json.loads(json.loads(line)["envelope"]["bundle"]))
+        heads = self._heads_in(line)
+        if heads is not None:
+            return heads
+        # The newest line is damaged: read the whole log for the newest one that is not.
+        heads = {}
+        for stored in self.export():
+            found = self._heads_in(stored)
+            if found is None:
+                self.unreadable += 1
+            else:
+                heads = found
+        return heads
 
     def append(self, raw: str, bundle: dict, mismatches: list[dict], *, now: datetime) -> None:
         """Append one accepted envelope and make its shards the anchored heads."""
@@ -228,10 +271,46 @@ class Store:
         """Every stored line, oldest first."""
         if not self.path.exists():
             return
-        with self.path.open(encoding="utf-8") as handle:
+        with self.path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if line.strip():
                     yield line.rstrip("\n")
+
+    def queue(self, events: list[dict]) -> None:
+        """Add events to the outbox, on disk before this returns."""
+        if not events:
+            return
+        self.outbox_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.outbox_path.open("a", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(event, separators=(",", ":")) + "\n" for event in events))
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def queued(self) -> list[dict]:
+        """The outbox, oldest first. A line that does not parse is skipped: it was never a whole event."""
+        if not self.outbox_path.exists():
+            return []
+        events = []
+        for line in self.outbox_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                events.append(event)
+        return events
+
+    def settle(self, remaining: list[dict]) -> None:
+        """Replace the outbox with ``remaining``."""
+        if not remaining:
+            self.outbox_path.unlink(missing_ok=True)
+            return
+        temporary = self.outbox_path.with_suffix(".jsonl.tmp")
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(event, separators=(",", ":")) + "\n" for event in remaining))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, self.outbox_path)
 
     def thin(self, *, now: datetime) -> int:
         """Keep every bundle from the last ``keep_days``, the first of each older day, every one that recorded a
@@ -246,8 +325,12 @@ class Store:
         lines = list(self.export())
         kept, days_seen = [], set()
         for index, line in enumerate(lines):
-            record = json.loads(line)
-            received = _parse_stamp(record["received_at"])
+            try:
+                record = json.loads(line)
+                received = _parse_stamp(record["received_at"])
+            except (ValueError, KeyError, TypeError):
+                kept.append(line)
+                continue
             day = received.date()
             if received >= cutoff or record.get("mismatches") or index == len(lines) - 1 or day not in days_seen:
                 kept.append(line)
@@ -275,14 +358,14 @@ def loki_payload(event_type: str, fields: dict, *, now: datetime) -> dict:
     return {"streams": [{"stream": dict(LOKI_LABELS), "values": [[str(int(now.timestamp() * 1e9)), line]]}]}
 
 
-def loki_emitter(push_url: str) -> Callable[..., None]:
-    """Return an emitter that writes each event to stdout and pushes it to Loki.
+def loki_emitter(push_url: str) -> Callable[..., bool]:
+    """Return an emitter that writes each event to stdout, pushes it to Loki and returns whether Loki took it.
 
-    A failed push is reported on stdout and not retried: the absence rule notices a receiver whose events stop
-    arriving, and retrying inside a request would hold the sender's connection open.
+    The emitter itself does not retry, which would hold the sender's connection open. ``Receiver`` retries the one
+    event that is reported once, the mismatch, from its outbox; the absence rule covers the others.
     """
 
-    def emit(event_type: str, **fields) -> None:
+    def emit(event_type: str, **fields) -> bool:
         payload = loki_payload(event_type, fields, now=datetime.now(UTC))
         print(payload["streams"][0]["values"][0][1], flush=True)
         request = urllib.request.Request(
@@ -293,6 +376,8 @@ def loki_emitter(push_url: str) -> Callable[..., None]:
                 pass
         except OSError as error:
             print(f"anchor-receiver: Loki push failed: {error}", file=sys.stderr, flush=True)
+            return False
+        return True
 
     return emit
 
@@ -306,29 +391,98 @@ class Receiver:
         self.key_id = key_id(public_key)
         self.emit = emit
         self._lock = threading.Lock()
+        self._outbox_lock = threading.Lock()
 
     def receive(self, raw: bytes) -> list[dict]:
         """Open, compare and store one envelope; emit a mismatch per shard and one ``audit.anchor_received``.
 
         A bundle with mismatches is still stored and becomes the new heads, so each divergence alarms once rather
-        than on every bundle after it; the stored line records what was found.
+        than on every bundle after it; the stored line records what was found. Because it alarms once, each mismatch
+        is queued before the bundle is stored: a crash between the two repeats the alarm at the next bundle, where
+        the other order would lose it.
         """
         _envelope, bundle = open_envelope(raw, self.public_key)
+        try:
+            text = raw.decode()
+        except UnicodeDecodeError:
+            raise Rejected("malformed") from None
         now = datetime.now(UTC)
         with self._lock:
             found = compare(self.store.heads, bundle)
-            self.store.append(raw.decode(), bundle, found, now=now)
+            # Under the outbox lock: a flush that read the outbox before this write would otherwise settle it
+            # without the new events.
+            with self._outbox_lock:
+                self.store.queue(
+                    [
+                        {"event": "audit.anchor_mismatch", **entry, "key_id": self.key_id, "detected_at": _stamp(now)}
+                        for entry in found
+                    ]
+                )
+            self.store.append(text, bundle, found, now=now)
             self.store.thin_daily(now=now)
-        for entry in found:
-            self.emit("audit.anchor_mismatch", **entry, key_id=self.key_id)
+        self.flush()
         self.emit("audit.anchor_received", shards=len(bundle["shards"]), key_id=self.key_id)
         return found
+
+    def flush(self) -> int:
+        """Push the queued events in order, stopping at the first Loki does not take; return how many remain.
+
+        An emitter that returns nothing is taken to have delivered; only ``False`` keeps an event queued.
+        """
+        with self._outbox_lock:
+            events = self.store.queued()
+            sent = 0
+            for event in events:
+                fields = {name: value for name, value in event.items() if name != "event"}
+                if self.emit(event["event"], **fields) is False:
+                    break
+                sent += 1
+            if sent:
+                self.store.settle(events[sent:])
+            return len(events) - sent
+
+    def report_damage(self) -> None:
+        """Say once, at start, that the log holds lines that do not parse: a bundle that arrived and was not kept."""
+        if self.store.unreadable:
+            self.emit("audit.anchor_rejected", reason="store_truncated", lines=self.store.unreadable)
+
+    def retry_forever(self, interval_seconds: float, stop: threading.Event | None = None) -> threading.Thread:
+        """Start a daemon thread that flushes the outbox every ``interval_seconds``, bundles arriving or not."""
+        stop = stop or threading.Event()
+
+        def run():
+            while not stop.wait(interval_seconds):
+                try:
+                    self.flush()
+                except OSError as error:
+                    print(f"anchor-receiver: outbox retry failed: {error}", file=sys.stderr, flush=True)
+
+        thread = threading.Thread(target=run, name="anchor-outbox", daemon=True)
+        thread.start()
+        return thread
+
+
+class _Bounded:
+    """A reader that stops after ``size`` bytes of ``handle``."""
+
+    def __init__(self, handle, size: int):
+        self.handle = handle
+        self.left = size
+
+    def read(self, count: int = -1) -> bytes:
+        if self.left <= 0:
+            return b""
+        block = self.handle.read(self.left if count < 0 else min(count, self.left))
+        self.left -= len(block)
+        return block
 
 
 def make_server(app: Receiver, host: str, port: int) -> ThreadingHTTPServer:
     """An HTTP server for ``app``. Authentication is Caddy's; this serves whoever reaches it."""
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = SOCKET_TIMEOUT_SECONDS
+
         def _send(self, status: int, body: bytes = b"", content_type: str = "application/json") -> None:
             self.send_response(status)
             if body:
@@ -343,10 +497,26 @@ def make_server(app: Receiver, host: str, port: int) -> ThreadingHTTPServer:
                 body = json.dumps({"format": BUNDLE_FORMAT, "shards": app.store.heads}).encode()
                 self._send(200, body)
             elif self.path == "/anchors/export":
-                body = "".join(line + "\n" for line in app.store.export()).encode()
-                self._send(200, body, "application/x-ndjson")
+                self._send_export()
             else:
                 self._send(404)
+
+        def _send_export(self):
+            """Stream the log as it stands now. The size is fixed first, so a bundle appended meanwhile is left
+            for the next export, and thinning replaces the file without touching the one open here.
+            """
+            try:
+                handle = app.store.path.open("rb")
+            except FileNotFoundError:
+                self._send(200, b"", "application/x-ndjson")
+                return
+            with handle:
+                size = os.fstat(handle.fileno()).st_size
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                shutil.copyfileobj(_Bounded(handle, size), self.wfile)
 
         def do_POST(self):
             if self.path != "/anchors":
@@ -368,6 +538,9 @@ def make_server(app: Receiver, host: str, port: int) -> ThreadingHTTPServer:
                 return
             try:
                 app.receive(self.rfile.read(length))
+            except TimeoutError:
+                self.close_connection = True
+                return
             except Rejected as rejected:
                 app.emit("audit.anchor_rejected", reason=rejected.reason)
                 self._send(403 if rejected.reason == "signature" else 400)
@@ -399,6 +572,8 @@ def main() -> None:
     )
     port = int(os.environ.get("ANCHOR_LISTEN_PORT", "8080"))
     print(f"anchor-receiver: listening on {port}, key {app.key_id}, {len(app.store.heads)} anchored shards", flush=True)
+    app.report_damage()
+    app.retry_forever(float(os.environ.get("ANCHOR_RETRY_SECONDS", "60")))
     make_server(app, "0.0.0.0", port).serve_forever()
 
 

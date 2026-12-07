@@ -226,8 +226,9 @@ def _request(method: str, url: str, *, password: str, body: dict | None = None):
     try:
         with opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             payload = response.read()
-    except urllib.error.HTTPError:
-        raise AnchorError("refused") from None
+    except urllib.error.HTTPError as error:
+        # A 5xx is the evidence host failing, its proxy included; anything else is this host turned away.
+        raise AnchorError("receiver_error" if error.code >= 500 else "refused") from None
     except (urllib.error.URLError, OSError):
         raise AnchorError("unreachable") from None
     if not payload:

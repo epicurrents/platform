@@ -659,6 +659,11 @@ detect_runtime() {
     if [ -f "$DEPLOY_ROOT/.env" ] && grep -qE '^PROXY_DOMAIN=[^[:space:]]' "$DEPLOY_ROOT/.env"; then
         COMPOSE+=(-f docker-compose.proxy.yml)
     fi
+    if [ -f "$DEPLOY_ROOT/.env" ] && grep -qE '^ACTIVITY_ANCHOR_URL=[^[:space:]]' "$DEPLOY_ROOT/.env" \
+        && [ -f "$DEPLOY_ROOT/examples/evidence-host/docker-compose.anchor.yml" ] \
+        && [ -f "$DEPLOY_ROOT/anchor-signing-key" ] && [ -f "$DEPLOY_ROOT/shipper-password" ]; then
+        COMPOSE+=(-f examples/evidence-host/docker-compose.anchor.yml)
+    fi
     return 0
 }
 

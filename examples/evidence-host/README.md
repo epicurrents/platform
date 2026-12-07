@@ -170,7 +170,9 @@ Each bundle carries, beside every shard's newest head, the hash the chain holds 
 | `shard_missing` | A whole anchored shard is gone. |
 | `prior_unconfirmed` | The bundle did not report its hash at the anchored row, so nothing confirms it. |
 
-A bundle with a mismatch is stored all the same and becomes the new anchor, so each divergence pages once. Every stored bundle writes `audit.anchor_received`, and `AuditAnchorMissing` fires when none has arrived for 20 minutes; a bundle the receiver refuses writes `audit.anchor_rejected`. The receiver pushes these straight into this host's Loki under `{job="anchor-receiver"}`, so the three rules in [rules.yaml](rules.yaml) select lines nothing on the application host can write.
+A bundle with a mismatch is stored all the same and becomes the new anchor, so each divergence is reported once. The receiver therefore queues the event on disk before it stores the bundle and pushes it until Loki takes it, at each later bundle and every `ANCHOR_RETRY_SECONDS` (60), and `AuditAnchorMismatch` reads a day's window so the page does not resolve itself minutes later. `AuditAnchorMismatchReported` pages on the application host's own report of the same finding, from the stream it ships, as a second path. Every stored bundle writes `audit.anchor_received`, and `AuditAnchorMissing` fires when none has arrived for 20 minutes; a bundle the receiver does not keep writes `audit.anchor_rejected`, as do stored lines a crash left unreadable, which the receiver reports at its start as `store_truncated` and reads past.
+
+The receiver pushes its lines straight into this host's Loki under `{job="anchor-receiver"}`. That label is no boundary: Loki here runs without tenants, and the shipping credential may push a line under any label, so its holder can add lines the anchor rules read, a forged `audit.anchor_received` included, which would keep `AuditAnchorMissing` quiet while the real task is stopped. It can remove none, and it cannot forge a stored bundle, so `manage.py verify_anchors` is unaffected. Separating the two writers needs Loki tenants, which the [ROADMAP](../../ROADMAP.md) records with the multi-instance work.
 
 **What it guarantees, and what it does not.** On one machine, host root can read the hash keys and the anchoring key alike. Keeping the anchoring key out of `.env` and out of the web container defends against a leaked `.env`, a leaked backup or a compromised web container; against root, what holds is that a published head cannot be withdrawn. The live comparison trusts the application host to report what its chain holds, and an attacker who also changes that reporting can keep it quiet. They cannot change what this receiver stored, so `manage.py verify_anchors` run against the export, on a database restored somewhere the attacker never reached, shows the rewrite. Detection then waits for that audit rather than for the next bundle.
 
@@ -209,7 +211,9 @@ curl -su reader:<password> 'http://127.0.0.1:3100/loki/api/v1/query' \
     --data-urlencode 'query=count_over_time({job="anchor-receiver"} |= "audit.anchor_received" [15m])'
 ```
 
-A publish that fails is logged on the application host as `audit.anchor_publish_failed` with a `reason` (`key_missing`, `credential_missing`, `unreachable`, `refused` and so on), and ships with the rest of the security stream.
+A publish that fails is logged on the application host as `audit.anchor_publish_failed` with a `reason` (`key_missing`, `credential_missing`, `unreachable`, `refused`, `receiver_error` for a 5xx from the evidence host, and so on), and ships with the rest of the security stream.
+
+**Updates keep the overlay.** [update.sh](../../scripts/update.sh) and the host agent add [docker-compose.anchor.yml](docker-compose.anchor.yml) to the compose set whenever `.env` carries an `ACTIVITY_ANCHOR_URL` value and the overlay, `anchor-signing-key` and `shipper-password` are all in place, so the recreate at the end of an update leaves anchoring on. With the URL set and one of the files missing, the update goes through without the overlay and says so; `AuditAnchorMissing` follows.
 
 ### Auditing against the anchors
 

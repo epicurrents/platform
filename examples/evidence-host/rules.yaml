@@ -157,7 +157,11 @@ groups:
 
   # Audit chain anchors (README.md -> Audit chain anchors). These select the
   # anchor receiver's own lines, which it pushes into this Loki directly under
-  # {job="anchor-receiver"}; nothing the application host ships can write them.
+  # {job="anchor-receiver"}. The label is no boundary: Loki here has no
+  # tenants, and the shipping credential may push a line under any label. A
+  # holder of it can therefore add lines these rules read, a forged
+  # audit.anchor_received among them, but can remove none, and cannot forge a
+  # stored bundle, which is what manage.py verify_anchors reads.
   # Running the evidence host without anchoring makes AuditAnchorMissing fire
   # permanently: wire anchoring up rather than deleting the rule, since an
   # unwatched receiver is the one way anchoring stops without anyone noticing.
@@ -169,12 +173,16 @@ groups:
       # passes. The kind label says which. chain_shortened after a database
       # restore from an older backup is expected once per shard; check the
       # restore log before treating it as one.
+      #
+      # The receiver writes the event once, so the window is a day: over five
+      # minutes the alert would resolve itself, and the resolved notice would
+      # read as an all-clear nobody gave.
       - alert: AuditAnchorMismatch
         expr: |
           sum by (content_type, kind) (count_over_time(
             {job="anchor-receiver"} | json
               | security_event_type="audit.anchor_mismatch"
-            [5m]
+            [24h]
           )) > 0
         for: 0m
         labels:
@@ -183,8 +191,30 @@ groups:
           summary: "Audit chain contradicts its anchor ({{ $labels.kind }}, {{ $labels.content_type }})"
           description: "A published head of the audit hash chain no longer matches the chain. Treat as tampering until shown otherwise: run manage.py verify_anchors against this host's /anchors/export, on a database restored somewhere the application host could not reach. See activity/README.md."
 
-      # A bundle arrived and was not stored. "signature" means something with
-      # the shipping credential but not the anchoring key tried to publish.
+      # The same finding as the application host reported it, in the stream it
+      # ships: a second path for the page, since the receiver's line is written
+      # once. An attacker on the application host can silence this one, so it
+      # adds to the rule above and replaces nothing. verify_anchors run by hand
+      # logs with source="export" and is left out.
+      - alert: AuditAnchorMismatchReported
+        expr: |
+          sum by (content_type, kind) (count_over_time(
+            {host="epicurrents-app"} | json
+              | security_event_type="audit.anchor_mismatch"
+              | source!="export"
+            [24h]
+          )) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Application host reports its audit chain contradicts an anchor ({{ $labels.kind }}, {{ $labels.content_type }})"
+          description: "The anchoring task saw the mismatch before it published. See AuditAnchorMismatch."
+
+      # A bundle arrived and was not kept. "store_truncated" is written at the
+      # receiver's start for stored lines a crash left unreadable; "signature"
+      # means something with the shipping credential but not the anchoring key
+      # tried to publish.
       - alert: AuditAnchorRejected
         expr: |
           sum by (reason) (count_over_time(

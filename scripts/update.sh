@@ -328,6 +328,17 @@ if [ -f .env ] && grep -qE '^PROXY_DOMAIN=[^[:space:]]' .env; then
     COMPOSE+=(-f docker-compose.proxy.yml)
     PROXY_ENABLED=true
 fi
+# The audit-chain anchoring overlay follows the same rule, keyed off an
+# ACTIVITY_ANCHOR_URL value in .env: the recreate at the end of an update drops
+# whatever the compose set does not name, and celery recreated without this
+# overlay stops publishing anchors with nothing logged. The two secret files are
+# part of the condition because compose refuses a secret whose file is missing,
+# which would fail the update of a deployment that set the URL ahead of the key.
+ANCHOR_OVERLAY=examples/evidence-host/docker-compose.anchor.yml
+if [ -f .env ] && grep -qE '^ACTIVITY_ANCHOR_URL=[^[:space:]]' .env \
+    && [ -f "$ANCHOR_OVERLAY" ] && [ -f anchor-signing-key ] && [ -f shipper-password ]; then
+    COMPOSE+=(-f "$ANCHOR_OVERLAY")
+fi
 UPDATE_DIR="./update"
 BACKUP_DIR="./backups"
 KEEP_BACKUPS=3
@@ -1514,6 +1525,11 @@ recreate_stack() {
     # a bind source that does not exist.
     mkdir -p linked
     "${COMPOSE[@]}" up -d --force-recreate "${services[@]}"
+    if grep -qE '^ACTIVITY_ANCHOR_URL=[^[:space:]]' .env 2>/dev/null \
+        && [[ " ${COMPOSE[*]} " != *" $ANCHOR_OVERLAY "* ]]; then
+        warn "ACTIVITY_ANCHOR_URL is set, but $ANCHOR_OVERLAY, anchor-signing-key or shipper-password is missing:"
+        warn "  celery was recreated without audit-chain anchoring, and the evidence host will report it missing."
+    fi
     SERVICES_STOPPED=false
     WORKERS_STOPPED=false
     # Caddy serves /assets/, /viewer/ and /static/ straight off bind mounts, so

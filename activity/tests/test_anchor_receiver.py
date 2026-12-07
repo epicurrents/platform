@@ -9,6 +9,7 @@ import base64
 import http.client
 import importlib.util
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -32,6 +33,8 @@ def _load_receiver():
 
 
 receiver = _load_receiver()
+
+NOW = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
 
 
 def _b64(raw: bytes) -> str:
@@ -251,12 +254,179 @@ class TestStore:
         assert receiver.Store(tmp_path).heads == {"a.b": {"sequence_no": 9, "after_hash": "9" * 32}}
 
 
+class TestDamagedStore:
+    """A crash or a full disk mid-append leaves a line that does not parse; the receiver must still start."""
+
+    def _damaged(self, tmp_path):
+        store = receiver.Store(tmp_path)
+        store.append(_raw(_bundle(_shard("a.b", 3, "3" * 32))), _bundle(_shard("a.b", 3, "3" * 32)), [], now=NOW)
+        with store.path.open("a") as handle:
+            handle.write('{"received_at":"2026-12-07T10:05:00Z","envelope":{"bund')
+        return receiver.Store(tmp_path)
+
+    def test_the_heads_come_from_the_newest_line_that_parses(self, tmp_path):
+        store = self._damaged(tmp_path)
+        assert store.heads == {"a.b": {"sequence_no": 3, "after_hash": "3" * 32}}
+        assert store.unreadable == 1
+
+    def test_the_next_bundle_lands_on_a_line_of_its_own(self, tmp_path):
+        store = self._damaged(tmp_path)
+        store.append(_raw(_bundle(_shard("a.b", 4, "4" * 32))), _bundle(_shard("a.b", 4, "4" * 32)), [], now=NOW)
+        lines = list(store.export())
+        assert len(lines) == 3
+        assert json.loads(lines[2])["envelope"]
+        assert receiver.Store(tmp_path).heads == {"a.b": {"sequence_no": 4, "after_hash": "4" * 32}}
+
+    def test_thinning_keeps_a_line_it_cannot_read(self, tmp_path):
+        store = self._damaged(tmp_path)
+        for seq in (4, 5, 6):
+            bundle = _bundle(_shard("a.b", seq, str(seq) * 32))
+            store.append(_raw(bundle), bundle, [], now=NOW)
+        store.thin(now=NOW + timedelta(days=90))
+        assert any("bund" in line and not line.endswith("}") for line in store.export())
+
+    def test_the_damage_is_reported_once_at_start(self, tmp_path):
+        sink = _Sink()
+        key = Ed25519PrivateKey.generate()
+        app = receiver.Receiver(
+            store=self._damaged(tmp_path), public_key=receiver.load_public_key(_public_b64(key)), emit=sink
+        )
+        app.report_damage()
+        assert sink.events == [("audit.anchor_rejected", {"reason": "store_truncated", "lines": 1})]
+
+    def test_a_sound_store_reports_nothing(self, tmp_path):
+        sink = _Sink()
+        key = Ed25519PrivateKey.generate()
+        app = receiver.Receiver(
+            store=receiver.Store(tmp_path), public_key=receiver.load_public_key(_public_b64(key)), emit=sink
+        )
+        app.report_damage()
+        assert sink.events == []
+
+
 class _Sink:
     def __init__(self):
         self.events = []
+        self.refuse = set()
 
     def __call__(self, event_type, **fields):
+        if event_type in self.refuse:
+            return False
         self.events.append((event_type, fields))
+        return True
+
+
+class TestMismatchOutbox:
+    """A mismatch alarms once, so it is kept until Loki takes it."""
+
+    REWRITTEN = _bundle(_shard("a.b", 4, "4" * 32, prior={"sequence_no": 3, "after_hash": "x" * 32}))
+
+    def _app(self, tmp_path, key, sink):
+        return receiver.Receiver(
+            store=receiver.Store(tmp_path), public_key=receiver.load_public_key(_public_b64(key)), emit=sink
+        )
+
+    def _mismatch(self, tmp_path):
+        key, sink = Ed25519PrivateKey.generate(), _Sink()
+        app = self._app(tmp_path, key, sink)
+        app.receive(_envelope_bytes(_bundle(_shard("a.b", 3, "3" * 32)), key))
+        sink.events.clear()
+        sink.refuse = {"audit.anchor_mismatch"}
+        app.receive(_envelope_bytes(self.REWRITTEN, key))
+        return key, sink, app
+
+    def test_a_mismatch_loki_did_not_take_stays_queued(self, tmp_path):
+        _key, sink, app = self._mismatch(tmp_path)
+        assert [event_type for event_type, _ in sink.events] == ["audit.anchor_received"]
+        (queued,) = app.store.queued()
+        assert queued["event"] == "audit.anchor_mismatch" and queued["kind"] == "history_rewritten"
+
+    def test_it_is_delivered_by_a_later_flush_and_only_once(self, tmp_path):
+        _key, sink, app = self._mismatch(tmp_path)
+        sink.refuse = set()
+        assert app.flush() == 0
+        assert app.flush() == 0
+        assert [event_type for event_type, _ in sink.events].count("audit.anchor_mismatch") == 1
+        assert not app.store.outbox_path.exists()
+
+    def test_it_survives_a_restart(self, tmp_path):
+        key, _sink, _app = self._mismatch(tmp_path)
+        sink = _Sink()
+        self._app(tmp_path, key, sink).flush()
+        (event,) = sink.events
+        assert event[0] == "audit.anchor_mismatch" and event[1]["anchored_sequence_no"] == 3
+
+    def test_the_next_bundle_delivers_it(self, tmp_path):
+        key, sink, app = self._mismatch(tmp_path)
+        sink.refuse = set()
+        grown = _bundle(_shard("a.b", 5, "5" * 32, prior={"sequence_no": 4, "after_hash": "4" * 32}))
+        app.receive(_envelope_bytes(grown, key))
+        assert [event_type for event_type, _ in sink.events] == [
+            "audit.anchor_received",
+            "audit.anchor_mismatch",
+            "audit.anchor_received",
+        ]
+
+    def test_it_is_queued_before_the_bundle_is_stored(self, tmp_path, monkeypatch):
+        key, sink = Ed25519PrivateKey.generate(), _Sink()
+        app = self._app(tmp_path, key, sink)
+        app.receive(_envelope_bytes(_bundle(_shard("a.b", 3, "3" * 32)), key))
+
+        def fail(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(app.store, "append", fail)
+        with pytest.raises(OSError):
+            app.receive(_envelope_bytes(self.REWRITTEN, key))
+        assert [event["kind"] for event in app.store.queued()] == ["history_rewritten"]
+
+    def test_a_mismatch_arriving_during_a_flush_is_not_settled_away(self, tmp_path):
+        key, sink, app = self._mismatch(tmp_path)
+        later = _bundle(_shard("a.b", 5, "5" * 32, prior={"sequence_no": 4, "after_hash": "y" * 32}))
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(event_type, **fields):
+            if event_type == "audit.anchor_mismatch" and not release.is_set():
+                entered.set()
+                release.wait(5)
+            sink.events.append((event_type, fields))
+            return True
+
+        app.emit = slow
+        flushing = threading.Thread(target=app.flush)
+        flushing.start()
+        assert entered.wait(5)
+        receiving = threading.Thread(target=app.receive, args=(_envelope_bytes(later, key),))
+        receiving.start()
+        release.set()
+        flushing.join(5)
+        receiving.join(5)
+        mismatches = [fields["anchored_sequence_no"] for kind, fields in sink.events if kind == "audit.anchor_mismatch"]
+        assert sorted(mismatches) == [3, 4]
+        assert app.store.queued() == []
+
+    def test_an_outbox_line_cut_short_does_not_swallow_the_next_event(self, tmp_path):
+        store = receiver.Store(tmp_path)
+        store.outbox_path.write_text('{"event":"audit.anchor_mism')
+        store = receiver.Store(tmp_path)
+        store.queue([{"event": "audit.anchor_mismatch", "kind": "shard_missing"}])
+        assert store.queued() == [{"event": "audit.anchor_mismatch", "kind": "shard_missing"}]
+
+    def test_the_retry_thread_flushes_without_a_bundle_arriving(self, tmp_path):
+        _key, sink, app = self._mismatch(tmp_path)
+        sink.refuse = set()
+        stop = threading.Event()
+        thread = app.retry_forever(0.05, stop)
+        try:
+            for _ in range(100):
+                if not app.store.queued():
+                    break
+                threading.Event().wait(0.05)
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+        assert app.store.queued() == []
+        assert "audit.anchor_mismatch" in [event_type for event_type, _ in sink.events]
 
 
 @pytest.fixture
@@ -303,15 +473,14 @@ class TestHttp:
         status, _ = _call("POST", base + "/anchors", _envelope_bytes(rewritten, key))
 
         assert status == 204
-        assert (
-            "audit.anchor_mismatch",
-            {
-                "content_type": "a.b",
-                "anchored_sequence_no": 3,
-                "kind": "history_rewritten",
-                "key_id": anchoring_key_id(key),
-            },
-        ) in sink.events
+        (fields,) = [fields for event_type, fields in sink.events if event_type == "audit.anchor_mismatch"]
+        assert fields.pop("detected_at").endswith("Z")
+        assert fields == {
+            "content_type": "a.b",
+            "anchored_sequence_no": 3,
+            "kind": "history_rewritten",
+            "key_id": anchoring_key_id(key),
+        }
         assert app.store.heads == {"a.b": {"sequence_no": 4, "after_hash": "4" * 32}}
 
     def test_a_bad_signature_is_refused_stored_nowhere_and_emitted(self, server):
@@ -346,6 +515,31 @@ class TestHttp:
         assert status == 200
         lines = body.decode().splitlines()
         assert len(lines) == 2
+        assert body == _app.store.path.read_bytes()
+
+    def test_an_empty_store_exports_nothing(self, server):
+        base, _key, _sink, _app = server
+        assert _call("GET", base + "/anchors/export") == (200, b"")
+
+    def test_a_request_that_stops_sending_is_dropped(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(receiver, "SOCKET_TIMEOUT_SECONDS", 0.3)
+        key, sink = Ed25519PrivateKey.generate(), _Sink()
+        app = receiver.Receiver(
+            store=receiver.Store(tmp_path), public_key=receiver.load_public_key(_public_b64(key)), emit=sink
+        )
+        httpd = receiver.make_server(app, "127.0.0.1", 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+            connection.putrequest("POST", "/anchors")
+            connection.putheader("Content-Length", "100")
+            connection.endheaders()
+            with pytest.raises((http.client.RemoteDisconnected, ConnectionError)):
+                connection.getresponse()
+            connection.close()
+        finally:
+            httpd.shutdown()
+        assert sink.events == []
 
     def test_an_unknown_path_is_not_found(self, server):
         base, _key, _sink, _app = server
@@ -386,3 +580,11 @@ def test_a_content_length_that_is_not_a_number_is_a_bad_request(server):
     status = connection.getresponse().status
     connection.close()
     assert status == 400
+
+
+def test_the_image_pins_the_cryptography_the_platform_locks():
+    """The receiver's Dockerfile says its pin is the platform's, so the two check a signature with one library."""
+    repo = RECEIVER_PATH.parents[3]
+    locked = re.search(r"^cryptography==(\S+)", (repo / "requirements.lock").read_text(), re.MULTILINE).group(1)
+    pinned = re.search(r"cryptography==(\S+)", (RECEIVER_PATH.parent / "Dockerfile").read_text()).group(1)
+    assert pinned == locked

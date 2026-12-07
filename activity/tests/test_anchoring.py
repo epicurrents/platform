@@ -307,6 +307,15 @@ class TestRequest:
                 anchoring._request("GET", "http://h/anchors/heads", password="pw")
         assert raised.value.reason == "refused"
 
+    def test_a_server_error_is_the_receiver_failing(self):
+        import urllib.error
+
+        error = urllib.error.HTTPError("http://h", 502, "bad gateway", {}, None)
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=error):
+            with pytest.raises(anchoring.AnchorError) as raised:
+                anchoring._request("GET", "http://h/anchors/heads", password="pw")
+        assert raised.value.reason == "receiver_error"
+
     def test_a_connection_failure_is_unreachable(self):
         import urllib.error
 
@@ -448,6 +457,18 @@ class TestEvidenceHostRules:
         rule = self._rules()["AuditAnchorMismatch"]
         assert '{job="anchor-receiver"}' in rule["expr"]
         assert "audit.anchor_mismatch" in rule["expr"]
+        assert rule["labels"]["severity"] == "critical"
+
+    def test_a_mismatch_stays_firing_for_a_day(self):
+        # The event is written once. Over a short window the alert would resolve itself minutes later, and the
+        # resolved notice would read as an all-clear.
+        assert "[24h]" in self._rules()["AuditAnchorMismatch"]["expr"]
+
+    def test_the_application_hosts_own_report_pages_too(self):
+        rule = self._rules()["AuditAnchorMismatchReported"]
+        assert '{host="epicurrents-app"}' in rule["expr"]
+        assert "audit.anchor_mismatch" in rule["expr"]
+        assert 'source!="export"' in rule["expr"]
         assert rule["labels"]["severity"] == "critical"
 
     def test_a_rejected_bundle_warns(self):

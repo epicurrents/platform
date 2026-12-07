@@ -55,6 +55,18 @@ def _set_runtime(fakebin, case, *, root=False):
         fakebin.stub("id", body="echo 0")
 
 
+ANCHOR_OVERLAY = "examples/evidence-host/docker-compose.anchor.yml"
+ANCHOR_ENV = "ACTIVITY_ANCHOR_URL=http://evidence:3100/anchors\n"
+
+
+def _configure_anchoring(root):
+    """Give ``root`` what switches the anchoring overlay on: the URL in ``.env``, the overlay and its two secrets."""
+    (root / "examples" / "evidence-host").mkdir(parents=True)
+    for name in (ANCHOR_OVERLAY, "anchor-signing-key", "shipper-password"):
+        (root / name).write_text("")
+    (root / ".env").write_text(ANCHOR_ENV)
+
+
 def _bash(fakebin, cwd, code):
     """Run ``code`` under ``set -euo pipefail`` with the fake binaries leading PATH."""
     script = cwd / "snippet.sh"
@@ -204,6 +216,24 @@ class TestProductionOverlays:
         words = self._overlaid(fakebin, tmp_path, 'compose_add_production_overlays "deployment/.env"')
         assert words == [*self.BASE, "-f", "docker-compose.proxy.yml"]
 
+    def test_an_anchor_url_with_its_files_adds_the_anchoring_overlay_last(self, fakebin, tmp_path):
+        _configure_anchoring(tmp_path)
+        (tmp_path / ".env").write_text("PROXY_DOMAIN=eeg.example.org\n" + ANCHOR_ENV)
+        assert self._overlaid(fakebin, tmp_path) == [*self.BASE, "-f", "docker-compose.proxy.yml", "-f", ANCHOR_OVERLAY]
+
+    @pytest.mark.parametrize("missing", [ANCHOR_OVERLAY, "anchor-signing-key", "shipper-password"])
+    def test_anchoring_with_a_file_missing_adds_nothing(self, fakebin, tmp_path, missing):
+        # Compose refuses a secret whose file is missing, so a half-configured deployment must still update.
+        _configure_anchoring(tmp_path)
+        (tmp_path / missing).unlink()
+        assert self._overlaid(fakebin, tmp_path) == self.BASE
+
+    @pytest.mark.parametrize("line", ["ACTIVITY_ANCHOR_URL=", "# ACTIVITY_ANCHOR_URL=http://evidence:3100/anchors"])
+    def test_a_blank_anchor_url_adds_nothing(self, fakebin, tmp_path, line):
+        _configure_anchoring(tmp_path)
+        (tmp_path / ".env").write_text(line + "\n")
+        assert self._overlaid(fakebin, tmp_path) == self.BASE
+
 
 class TestCommandLine:
     def test_plain_words_print_as_typed(self, fakebin, tmp_path):
@@ -230,8 +260,10 @@ class TestPinnedCopies:
     @staticmethod
     def _update_sh():
         script = SCRIPTS_DIR / "update.sh"
-        return _slice(script, "if command -v docker >/dev/null 2>&1 && ! docker --version", "fi") + _slice(
-            script, "PROXY_ENABLED=false", "fi"
+        return (
+            _slice(script, "if command -v docker >/dev/null 2>&1 && ! docker --version", "fi")
+            + _slice(script, "PROXY_ENABLED=false", "fi")
+            + _slice(script, "ANCHOR_OVERLAY=", "fi")
         )
 
     @staticmethod
@@ -265,6 +297,18 @@ class TestPinnedCopies:
         (tmp_path / ".env").write_text("PROXY_DOMAIN=eeg.example.org\n" if proxy else "OTHER=1\n")
         code = f'DEPLOY_ROOT="{tmp_path}"\n' + self._agent() + "detect_runtime\n"
         assert _settled(fakebin, tmp_path, code) == self._helper_production(fakebin, tmp_path)
+
+    @pytest.mark.parametrize("missing", [None, "anchor-signing-key"])
+    def test_update_sh_and_the_agent_add_the_anchoring_overlay_as_the_helper_does(self, fakebin, tmp_path, missing):
+        _set_runtime(fakebin, "docker")
+        _configure_anchoring(tmp_path)
+        if missing:
+            (tmp_path / missing).unlink()
+        expected = self._helper_production(fakebin, tmp_path)
+        assert (ANCHOR_OVERLAY in expected[1]) is (missing is None)
+        assert _settled(fakebin, tmp_path, self._update_sh()) == expected
+        agent = f'DEPLOY_ROOT="{tmp_path}"\n' + self._agent() + "detect_runtime\n"
+        assert _settled(fakebin, tmp_path, agent) == expected
 
     def test_the_agent_reports_no_runtime_where_the_helper_names_none(self, fakebin, tmp_path):
         # The agent's copy returns 1 and its caller dies; the helper leaves the name empty and

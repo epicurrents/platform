@@ -169,17 +169,22 @@ Event types in current use:
   which is also what deleting the newest rows looks like.
 - ``audit.anchor_publish_failed`` — a run of the anchoring task could not
   publish. ``reason`` is ``url_missing``, ``key_missing``, ``key_invalid``,
-  ``credential_missing``, ``unreachable``, ``refused`` or ``bad_response``.
-  Repeats every run until fixed; the receiver's absence rule fires too.
+  ``credential_missing``, ``unreachable``, ``refused`` (the evidence host
+  turned the request away), ``receiver_error`` (it answered 5xx) or
+  ``bad_response``. Repeats every run until fixed; the receiver's absence
+  rule fires too.
 
 The evidence host's anchor receiver writes two more tokens to its own Loki,
 never through this helper: ``audit.anchor_received`` for every bundle it
 stores (``shards``, ``key_id``), whose absence is the receiver-side alarm,
-and ``audit.anchor_rejected`` for a bundle it refused (``reason`` is
-``signature``, ``malformed`` or ``too_large``). A ``signature`` rejection
-means something holding the shipping credential but not the anchoring key
-tried to publish. They are named here so that no application event takes
-either token.
+and ``audit.anchor_rejected`` for a bundle it did not keep (``reason`` is
+``signature``, ``malformed``, ``too_large``, or ``store_truncated`` at start
+for stored lines a crash left unreadable, counted in ``lines``). A
+``signature`` rejection means something holding the shipping credential but
+not the anchoring key tried to publish. The receiver's own
+``audit.anchor_mismatch`` carries ``detected_at`` beside the fields above,
+since a line its Loki did not take is pushed again later. The two tokens
+are named here so that no application event takes either.
 - ``auth.stepup_failed`` — a step-up confirmation (``user.stepup``) before a
   sensitive request was refused. ``reason`` is ``password``, ``second_factor``
   or ``locked_out``; ``actor_id`` identifies the account, and ``attempts`` (on

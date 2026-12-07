@@ -62,12 +62,21 @@ compose_require_runtime() {
 # overlay when the .env named in $1 (default ./.env) carries a PROXY_DOMAIN
 # value. The file names are relative, so the caller has changed into the
 # deployment root. A stack brought up with the proxy overlay has to be driven
-# with it, or `up -d` treats the running caddy container as an orphan.
+# with it, or `up -d` treats the running caddy container as an orphan. The
+# audit-chain anchoring overlay is added when .env carries an
+# ACTIVITY_ANCHOR_URL value and the overlay and its two secret files exist:
+# celery recreated without it stops publishing anchors, and compose refuses a
+# secret whose file is missing.
 compose_add_production_overlays() {
     local env_file="${1:-.env}"
     COMPOSE+=(-f docker-compose.yml -f docker-compose.prod.yml)
     if [ -f "$env_file" ] && grep -qE '^PROXY_DOMAIN=[^[:space:]]' "$env_file"; then
         COMPOSE+=(-f docker-compose.proxy.yml)
+    fi
+    if [ -f "$env_file" ] && grep -qE '^ACTIVITY_ANCHOR_URL=[^[:space:]]' "$env_file" \
+        && [ -f examples/evidence-host/docker-compose.anchor.yml ] \
+        && [ -f anchor-signing-key ] && [ -f shipper-password ]; then
+        COMPOSE+=(-f examples/evidence-host/docker-compose.anchor.yml)
     fi
     return 0
 }
