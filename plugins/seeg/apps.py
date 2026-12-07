@@ -10,7 +10,7 @@ class SeegConfig(PluginConfig):
     name = "plugins.seeg"
     label = "seeg"
     verbose_name = "Stereo-EEG"
-    requires_platform = ">=0.2,<0.3"
+    requires_platform = ">=0.3,<0.4"
     requires: list[str] = ["recordings"]
 
     def ready(self):

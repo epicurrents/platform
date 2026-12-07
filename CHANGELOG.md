@@ -8,6 +8,8 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+Every project and plugin moves its pin to `>=0.3,<0.4` after checking the points below that reach it: the change-log and annotation lists answer a page with a cursor, `attached_read_candidate_ids` answers with a queryset where it answered a set, `RECORDING_CONVERTERS` and `RECORDING_CHANNEL_RULES` extend the earlier layers rather than replacing them, a recording's modality can no longer change to or from `seeg`, and `manage.py check` warns of a read-permission extension registered without `candidate_ids` or `batch`.
+
 ### Changed
 
 - **A distribution package carries only the converter checkouts it names, and the image installs them.** The packager copied every checkout under [recordings/converters/](recordings/converters/) into a package, where the image ignored it, so a converter on the build machine was distributed whatever its licence, and a deployment needing one edited [Dockerfile](Dockerfile) and [.dockerignore](.dockerignore) by hand, which the next update overwrote. `make-bootstrap-fixture.sh --with-converter NAME` now ships the named checkout in `bundled-converters/NAME`, the manifest lists it under `converters`, and the runtime image installs every directory there, constrained to the platform's locked versions. Both the Maintenance tab and [update.sh](scripts/update.sh) refuse a package that drops a converter the deployment's image installs. A deployment carrying a hand-installed converter builds its next package with `--with-converter` for it, or loses the format at that update.
