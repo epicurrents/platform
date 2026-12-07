@@ -5,9 +5,16 @@
 # literal, which is why the SMTP password is read from a mounted file
 # instead: putting it in this file would commit a credential.
 #
-# Delivery is deliberately two-channel with email primary. A single channel
-# that fails silently is the same failure the dead-man rules exist to catch,
-# one level up.
+# Delivery is deliberately two-channel. A single channel that fails silently
+# is the same failure the dead-man rules exist to catch, one level up. Email,
+# Pushover and ntfy are written out under `oncall` below; pick two. Every
+# credential is read from a file beside this one, created with umask 077 and
+# owned by 65534:65534 (Alertmanager runs as nobody), and mounted in
+# docker-compose.evidence.yml, where the lines for the optional ones are
+# commented out until a receiver here uses them.
+#
+# Running without email: delete the email_configs block under `oncall`, the
+# smtp_* lines below, and the smtp-password mount in the compose file.
 global:
   resolve_timeout: 5m
   # Port 587 with authentication, not 25: cloud providers commonly block
@@ -52,15 +59,54 @@ receivers:
     email_configs:
       - to: "[FILL: the address a human actually reads]"
         send_resolved: true
-    webhook_configs:
-      # Second channel. Teams, Slack and ntfy all accept a webhook POST;
-      # Teams and Slack need their own payload shape, so put a small
-      # adapter (alertmanager-webhook-* or Prometheus msteams) in front
-      # rather than pointing this straight at a Teams connector URL.
-      - url: "[FILL: webhook URL, or delete this block to run email-only]"
-        send_resolved: true
+
+    # Pushover: a push to a phone, with the alert's summary as the text.
+    # Needs an account's user key and an application token created for this
+    # host (pushover.net -> Create an Application). The default priority is 2
+    # (emergency) while firing: the phone repeats it every minute until it is
+    # acknowledged, for an hour. Uncomment the two mounts in the compose file.
+    #   umask 077; printf '%s' 'the-user-key' > pushover-user-key
+    #   umask 077; printf '%s' 'the-app-token' > pushover-token
+    #   chown 65534:65534 pushover-user-key pushover-token
+    # pushover_configs:
+    #   - user_key_file: /etc/alertmanager/pushover-user-key
+    #     token_file: /etc/alertmanager/pushover-token
+    #     send_resolved: true
+
+    # ntfy: a push to the ntfy app, from ntfy.sh or a self-hosted server.
+    # template=alertmanager makes the server format the alert itself (ntfy
+    # server 2.14 or later); without it the message is Alertmanager's raw
+    # JSON. The URL names the topic, and anyone holding a topic name on a
+    # server that allows anonymous publishing can post to it or read it, so
+    # the URL is a credential like the watchdog's. Protect the topic with an
+    # access token (ntfy token add, or the web app's Account page) and give
+    # it as a bearer token. Uncomment the two mounts in the compose file.
+    #   umask 077; printf '%s' 'https://ntfy.example/epicurrents-alerts?template=alertmanager' > ntfy-url
+    #   umask 077; printf '%s' 'tk_...' > ntfy-token
+    #   chown 65534:65534 ntfy-url ntfy-token
+    # webhook_configs:
+    #   - url_file: /etc/alertmanager/ntfy-url
+    #     http_config:
+    #       authorization:
+    #         type: Bearer
+    #         credentials_file: /etc/alertmanager/ntfy-token
+    #     send_resolved: true
+
+    # Telegram works too and is left out of the suggestion above; weigh where
+    # a channel's provider keeps message content before choosing it. The bot
+    # token comes from @BotFather, the chat id from the chat the bot posts to.
+    # telegram_configs:
+    #   - bot_token_file: /etc/alertmanager/telegram-bot-token
+    #     chat_id: 0  # FILL
+    #     send_resolved: true
+
+    # Teams and Slack need their own payload shape: put an adapter
+    # (alertmanager-webhook-* or Prometheus msteams) in front of their
+    # connector URL rather than pointing a webhook_configs entry at it.
 
   - name: chat
+    # Informational alerts. A second ntfy topic at low priority suits this,
+    # with ?template=alertmanager&priority=2 in its URL file.
     webhook_configs:
       - url: "[FILL: webhook URL]"
         send_resolved: true

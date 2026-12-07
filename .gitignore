@@ -141,6 +141,11 @@ scripts-local/
 /examples/evidence-host/smtp-password
 /examples/evidence-host/shipper-password
 /examples/evidence-host/watchdog-url
+/examples/evidence-host/pushover-user-key
+/examples/evidence-host/pushover-token
+/examples/evidence-host/ntfy-url
+/examples/evidence-host/ntfy-token
+/examples/evidence-host/telegram-bot-token
 
 /examples/hetzner/*.env
 !/examples/hetzner/*.env.example

@@ -81,6 +81,14 @@ services:
       - ./smtp-password:/etc/alertmanager/smtp-password:ro
       # The dead-man's-switch ping URL, same reasoning as the password above.
       - ./watchdog-url:/etc/alertmanager/watchdog-url:ro
+      # Credentials of the optional receivers in alertmanager.yml. Uncomment
+      # the lines for each one used: a mount whose file is missing becomes an
+      # empty directory, and Alertmanager then fails to read it.
+      # - ./pushover-user-key:/etc/alertmanager/pushover-user-key:ro
+      # - ./pushover-token:/etc/alertmanager/pushover-token:ro
+      # - ./ntfy-url:/etc/alertmanager/ntfy-url:ro
+      # - ./ntfy-token:/etc/alertmanager/ntfy-token:ro
+      # - ./telegram-bot-token:/etc/alertmanager/telegram-bot-token:ro
       - alertmanager-data:/alertmanager
     ports:
       - "${BIND_ADDR:-127.0.0.1}:9093:9093"

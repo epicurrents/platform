@@ -21,7 +21,7 @@ The deployment must couple to nothing. Deploy this from the same clone as the pl
 | `anchor-receiver/` | Evidence host | Stores the application host's signed audit-chain heads and writes a mismatch to Loki when the chain stops agreeing with them. |
 | `loki-config.yaml` | Evidence host | Receive, retain a year, evaluate rules. |
 | `rules.yaml` | Evidence host | Absence rules (the point) plus the security-event rules. |
-| `alertmanager.yml` | Evidence host | Email primary, webhook second, watchdog to an external dead-man's switch. |
+| `alertmanager.yml` | Evidence host | Two of email, Pushover and ntfy to a person, a webhook for informational alerts, the watchdog to an external dead-man's switch. |
 | `promtail-remote.yaml` | Application host | Ships the `epicurrents.security` stream — and nothing else — to the evidence host, authenticated, labelled `host=epicurrents-app`. |
 | `docker-compose.shipper.yml` | Application host | Runs the shipper on the `shipper` profile. |
 | `docker-compose.anchor.yml` | Application host | Switches on audit-chain anchoring and gives the celery worker, alone, its key and credential. |
@@ -86,13 +86,13 @@ Then:
 2. Close the public firewall to everything. Administrative access over the tailnet only; there is no reason for this machine to answer the internet at all.
 3. Set `BIND_ADDR` to its tailnet address before starting the stack. It defaults to loopback, so an unconfigured start publishes nothing — but on a public cloud VM, `0.0.0.0` would put the log sink and Alertmanager on the internet.
 4. Generate the two Caddy credentials (`caddy hash-password`), put the hashes in `Caddyfile` and the shipper's plaintext on the application host.
-5. Fill in every `[FILL]` in `alertmanager.yml`, create `smtp-password`, and start the stack.
+5. Choose two delivery channels in [alertmanager.yml](alertmanager.yml): email, Pushover or ntfy. Email needs an SMTP account of the evidence host's own, never the application's, since a compromised application host could otherwise suppress or forge the mail that reports it; without one, delete the email block, the `smtp_*` lines and the `smtp-password` mount. Fill in every `[FILL]` that remains, create the credential file of each channel chosen and uncomment its mount in [docker-compose.evidence.yml](docker-compose.evidence.yml), create `watchdog-url`, and start the stack.
 
 **Ownership of the bind-mounted files matters**, because none of these images run as root and a `600 root:root` config is invisible inside the container:
 
 | File | Owner | Mode |
 |---|---|---|
-| `alertmanager.yml`, `smtp-password` | `65534:65534` (nobody) | 600 |
+| `alertmanager.yml`, `smtp-password`, `watchdog-url` and the Pushover, ntfy or Telegram credential files | `65534:65534` (nobody) | 600 |
 | `loki-config.yaml`, `rules.yaml` | `10001:10001` (loki) | 640 |
 | `Caddyfile` | `0:0` | 600 |
 
