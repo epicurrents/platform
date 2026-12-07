@@ -40,6 +40,7 @@ import {
     createJob,
     deletePackage,
     erasureConflict,
+    fetchChangeToken,
     listJobs,
     listOperations,
     listPackages,
@@ -208,7 +209,7 @@ const runReady = computed(() => {
     return true
 })
 
-/** A stable fingerprint of what the list shows, so the poll can tell a change from a repeat. */
+/** A stable fingerprint of what the list shows: it moves only when a job is added or changes state, step or end. */
 function fingerprint (rows: MaintenanceJob[]) {
     return rows.map(job => `${job.job_id}:${job.state}:${job.step}:${job.finished_at ?? ''}`).join('|')
 }
@@ -217,22 +218,12 @@ async function loadPackages () {
     packages.value = await listPackages()
 }
 
-/** Refresh the job list; a change also refreshes the status and packages, since a settled job may have applied one. */
-async function loadJobs (): Promise<boolean> {
-    const rows = await listJobs()
-    const changed = fingerprint(rows) !== fingerprint(jobs.value)
-    jobs.value = rows
-    const verifying = packages.value.some(pkg => pkg.state === 'unverified')
-    if (changed) {
-        await Promise.all([maintenanceStore.refreshStatus(), loadPackages()])
-    } else if (verifying) {
-        // The worker settles an unverified package by itself; watch for it.
-        await loadPackages()
-    }
-    return changed
-}
+/** The change token as of the last full read; the poll reads the page again only once it has moved. */
+let seenToken: string | null = null
 
 async function loadAll () {
+    // Taken before the reads, so a change that lands while they are out moves the token past what they saw.
+    const token = await fetchChangeToken()
     const [ops, rows] = await Promise.all([
         listOperations(),
         listJobs(),
@@ -242,15 +233,26 @@ async function loadAll () {
     operations.value = ops
     jobs.value = rows
     loadError.value = ''
+    seenToken = token
 }
 
-/** The poll's read: the job list once the page has loaded, the whole page while it has not. */
+/**
+ * The poll's read: the change token, and the jobs, the status and the packages once it has moved; the whole page while
+ * it has not loaded. Asking for the token is not audited and the reads are, so an idle tab adds nothing to the trail.
+ */
 async function pollRead (): Promise<boolean> {
     if (loadError.value) {
         await loadAll()
         return true
     }
-    return loadJobs()
+    const token = await fetchChangeToken()
+    if (token === seenToken) {
+        return false
+    }
+    const [rows] = await Promise.all([listJobs(), maintenanceStore.refreshStatus(), loadPackages()])
+    jobs.value = rows
+    seenToken = token
+    return true
 }
 
 const poll = usePolling(pollRead, { immediate: false })

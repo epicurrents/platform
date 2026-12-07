@@ -397,6 +397,14 @@ def configuration_report() -> dict:
     return report
 
 
+def log_size(job_id) -> int:
+    """The size of the agent's log for the job in bytes, 0 when there is none."""
+    try:
+        return log_path(job_id).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 def read_log_tail(job_id, limit: int = LOG_TAIL_BYTES) -> tuple[str, bool, int]:
     """The last ``limit`` bytes of the agent's log: ``(text, truncated, total_bytes)``."""
     path = log_path(job_id)

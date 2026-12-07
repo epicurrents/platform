@@ -27,6 +27,7 @@ import {
     abandonJob,
     cancelJob,
     erasureConflict,
+    fetchChangeToken,
     fetchJob,
     fetchJobLog,
     rollbackJob,
@@ -315,13 +316,23 @@ function stillMoving (current: MaintenanceJob) {
     return current.rollback_requested_at !== null && current.state === 'succeeded'
 }
 
-async function loadJob (): Promise<boolean> {
+/** The change token as of the last full read of this job; the poll reads the job again only once it has moved. */
+let seenToken: string | null = null
+
+/**
+ * Read the job, its log and when needed the status.
+ *
+ * @param token - the change token already asked for; taken here otherwise, before the reads, so a change that lands
+ *     while they are out moves the token past what they saw.
+ */
+async function loadJob (token?: string): Promise<boolean> {
     const seq = ++loadSeq
     const id = jobId.value
+    const current = token ?? await fetchChangeToken(id)
     const fresh = await fetchJob(id)
     let freshLog: JobLog | null = null
     if (canWrite.value) {
-        // The log grows while the job runs; a read per poll keeps it current.
+        // The log grows while the job runs, and the change token moves with it for a superuser.
         try {
             freshLog = await fetchJobLog(id)
         } catch {
@@ -331,6 +342,7 @@ async function loadJob (): Promise<boolean> {
     if (seq !== loadSeq) {
         return false
     }
+    seenToken = current
     const changed = fingerprint(fresh) !== fingerprint(job.value)
     job.value = fresh
     log.value = freshLog
@@ -350,10 +362,27 @@ async function loadJob (): Promise<boolean> {
     return changed
 }
 
-const poll = usePolling(loadJob, { immediate: false })
+/**
+ * The poll's read: the change token, and the job once it has moved. Asking for the token is not audited and the reads
+ * are, so a job left open that has stopped moving adds nothing to the trail. Reports a change of the job itself, not of
+ * its log, so a running step's output does not hold the interval at its shortest.
+ */
+async function pollRead (): Promise<boolean> {
+    if (job.value === null || loadError.value) {
+        return loadJob()
+    }
+    const token = await fetchChangeToken(jobId.value)
+    if (token === seenToken) {
+        return false
+    }
+    return loadJob(token)
+}
+
+const poll = usePolling(pollRead, { immediate: false })
 
 async function load () {
     poll.stop()
+    seenToken = null
     job.value = null
     log.value = null
     loading.value = true

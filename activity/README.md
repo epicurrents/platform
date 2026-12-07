@@ -740,7 +740,7 @@ The function is also callable directly for ad-hoc forensics: `python manage.py s
 |---|---|---|---|
 | `ACTIVITY_ARCHIVE_AFTER_DAYS` | `90` | `.env` / `epicurrents/settings/common.py` | `0` to disable Activity archive. |
 | `ACTIVITY_DERIVED_CHECK_WINDOW_DAYS` | `7` | `.env` / `epicurrents/settings/common.py` | Sliding-window length for the derived-state phase of `verify_audit_integrity`. `0` skips that phase. Chain verification is always full-scope. |
-| `ACTIVITY_PATH_SKIP_LIST` | `("/api/v1/health", "/annotations/api/v1/health", "/api/v1/notifications/vapid-public-key")` | `epicurrents/settings/common.py` | Exact-match paths that bypass `Activity`-row creation in `ApiActivityLoggingMiddleware`. Used for operational endpoints whose volume would drown the data-interaction signal. Per-endpoint policy in [`.review/exemptions/audit-trail-completeness.md`](../.review/exemptions/audit-trail-completeness.md). |
+| `ACTIVITY_PATH_SKIP_LIST` | the health and readiness probes, the VAPID public key, the login-method discovery, the maintenance lock probe and the maintenance change token | `epicurrents/settings/common.py` | Exact-match paths that bypass `Activity`-row creation in `ApiActivityLoggingMiddleware`. Used for operational endpoints whose volume would drown the data-interaction signal. Per-endpoint policy in [`.review/exemptions/audit-trail-completeness.md`](../.review/exemptions/audit-trail-completeness.md). |
 | `EPICURRENTS_PROJECT` | `""` | `.env` | Read by `ApiActivityLoggingMiddleware`; populates `Activity.project` on requests to `/project/api/`. |
 
 ## Project plugin extension points

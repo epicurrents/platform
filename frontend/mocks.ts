@@ -29,6 +29,7 @@
  *   PUT    /api/v1/user/admin/groups/{id}/members
  *   GET    /api/v1/maintenance/lock
  *   GET    /api/v1/maintenance/status
+ *   GET    /api/v1/maintenance/changes
  *   GET    /api/v1/maintenance/operations
  *   GET    /api/v1/maintenance/jobs
  *   POST   /api/v1/maintenance/jobs
@@ -2423,6 +2424,23 @@ export async function handleMock(
                     }
                     : { method: stepUpMethod(), available: true, reason: null },
             })
+        }
+
+        if (tail === 'changes' && method === 'GET') {
+            // Not a hash, as the real token is, but it moves on the same things: the jobs, the packages, the flag
+            // and, for a superuser following one host job, its log.
+            const followed = new URL(req.url ?? path, 'http://mock').searchParams.get('job')
+            const job = followed ? _state.jobs.find(j => j.job_id === followed) : undefined
+            if (followed && !job) return send(res, 404, { detail: 'No such job' })
+            const log = job && _state.user.is_superuser && job.executor === 'host' && job.started_at
+                ? mockAgentLog(job).length
+                : null
+            const state = JSON.stringify([_state.jobs.map(jobOut), _state.packages.map(packageOut), lock, log])
+            let token = 0
+            for (let i = 0; i < state.length; i++) {
+                token = (Math.imul(token, 31) + state.charCodeAt(i)) | 0
+            }
+            return send(res, 200, { token: (token >>> 0).toString(16) })
         }
 
         if (tail === 'operations' && method === 'GET') {

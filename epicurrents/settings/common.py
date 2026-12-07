@@ -473,6 +473,8 @@ ACTIVITY_PATH_SKIP_LIST: tuple[str, ...] = (
     "/api/v1/user/auth-config",  # public login-method discovery
     "/api/v1/maintenance/lock",  # maintenance flag probe the SPA polls
     "/api/v1/maintenance/lock/",
+    "/api/v1/maintenance/changes",  # change token the maintenance pages poll; the reads it gates are audited
+    "/api/v1/maintenance/changes/",
 )
 
 

@@ -17,6 +17,7 @@ Endpoints
 ---------
 GET  /lock                   the maintenance flag, for the SPA to poll              (public, ungated)
 GET  /status                 flags, versions, spool and agent state, step-up method   (staff)
+GET  /changes                an opaque token that moves when anything the pages show does (staff, unaudited)
 GET  /operations             the registry with a JSON schema per operation           (staff)
 GET  /jobs                   recent jobs                                              (staff)
 POST /jobs                   request an operation                                     (superuser, step-up)
@@ -33,6 +34,8 @@ GET  /configuration          the configurable settings and what each holds      
 POST /configuration          request a change of settings                              (superuser, step-up)
 """
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -236,6 +239,12 @@ class LogOut(Schema):
     truncated: bool
     bytes: int
     failure: str | None = None
+
+
+class ChangesOut(Schema):
+    """A token that differs whenever what the maintenance pages show has changed, and means nothing else."""
+
+    token: str
 
 
 class PackageOut(Schema):
@@ -643,6 +652,54 @@ def get_status(request):
         "in_flight_job": str(in_flight.job_id) if in_flight is not None else None,
         "step_up": _step_up_status(user),
     }
+
+
+@api.get("/changes", response=ChangesOut)
+def get_changes(request, job: str | None = None):
+    """A token over what the tab and a job page show, for them to poll instead of the audited reads.
+
+    The pages read the audited endpoints only when the token moves, so an idle
+    tab left open does not write an ``Activity`` row every few seconds. That is
+    why this path is on ``ACTIVITY_PATH_SKIP_LIST``; the sync it runs, like any
+    other caller's, opens its own audited scope when it writes.
+
+    The token covers the newest jobs as the caller would see them, the
+    packages, the maintenance flag, whether the spool is writable, the
+    installed version and the agent's heartbeat apart from its time, so the
+    keeper that refreshes the heartbeat during a long job does not move it,
+    while the agent going stale does.
+    ``job`` adds that job, listed or not, and for a superuser the size of its
+    log, which only a superuser can read. A hash, so that it carries none of
+    what it covers.
+    """
+    _gate_enabled(request)
+    user = _require_staff(request)
+    synced = _sync_for_read()
+    followed = _get_job(job) if job is not None else None
+    jobs = list(MaintenanceJob.objects.select_related("requested_by", "package")[:JOB_LIST_LIMIT])
+    if followed is not None:
+        jobs = [row for row in jobs if row.pk != followed.pk] + [followed]
+    if not synced:
+        spool.overlay(jobs)
+    agent = spool.agent_summary()
+    agent.pop("last_run", None)
+    lock = current_lock()
+    state = {
+        "version": __version__,
+        "host_tier": _host_tier_enabled(),
+        "spool_writable": spool.is_writable(),
+        "lock": [lock.phase, lock.since, lock.expected_until, lock.message, lock.job_id] if lock is not None else None,
+        "agent": agent,
+        "jobs": [_serialize_job(row, for_superuser=user.is_superuser) for row in jobs],
+        "packages": [
+            _serialize_package(package)
+            for package in MaintenancePackage.objects.select_related("uploaded_by")[:JOB_LIST_LIMIT]
+        ],
+    }
+    if followed is not None and user.is_superuser and followed.executor == MaintenanceJob.Executor.HOST:
+        state["log_bytes"] = spool.log_size(followed.job_id)
+    document = json.dumps(state, sort_keys=True, default=str).encode("utf-8")
+    return {"token": hashlib.sha256(document).hexdigest()[:32]}
 
 
 @api.get("/operations", response=list[OperationOut])

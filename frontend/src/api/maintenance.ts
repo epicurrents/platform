@@ -308,6 +308,19 @@ export async function fetchMaintenanceStatus(): Promise<MaintenanceStatus> {
     return response.data
 }
 
+/**
+ * A token that moves whenever what the maintenance pages show has changed, and means nothing else. The pages poll it
+ * and read the audited endpoints only when it moves, so an open tab does not write an audit row every few seconds.
+ *
+ * @param jobId - a job to follow besides the newest ones; for a superuser the token then also moves as its log grows.
+ */
+export async function fetchChangeToken(jobId?: string): Promise<string> {
+    const response = await http.get<{ token: string }>(`${BASE}/changes`, {
+        params: jobId === undefined ? undefined : { job: jobId },
+    })
+    return response.data.token
+}
+
 export async function listOperations(): Promise<MaintenanceOperation[]> {
     const response = await http.get<MaintenanceOperation[]>(`${BASE}/operations`)
     return response.data
