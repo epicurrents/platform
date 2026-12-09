@@ -20,8 +20,8 @@ be added without reshaping the file::
         "repository": "epicurrents/builder",
         "artifacts": {
             "public": {
-                "tag": "full-v0.1.0",
-                "archive": "epicurrents-full-v0.1.0.tar.gz",
+                "tag": "full-v1.3.0",
+                "archive": "full-1.3.0.zip",
                 "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
                 "target": "."
             }
@@ -37,7 +37,9 @@ produced in place.
 One archive per edition rather than a list of loose assets: the edition emits a
 content-hashed worker chunk, so a file list needs re-pinning whenever a chunk name changes,
 and a file *missing* from such a list is silently not fetched instead of being an error. A
-single archive with one checksum makes the whole tree the unit.
+single archive with one checksum makes the whole tree the unit. The archive is a zip, the form
+the builder's edition release publishes, or a tar in any compression tarfile reads; the two are
+screened alike before anything is written.
 
 Usage
 -----
@@ -59,9 +61,11 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import stat
 import tarfile
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path, PurePosixPath
 
 from django.conf import settings
@@ -249,6 +253,8 @@ class Command(BaseCommand):
         it would turn a traversing member into an innocuous one and install it silently
         rather than refuse the archive.
         """
+        if zipfile.is_zipfile(io.BytesIO(payload)):
+            return self._unpack_zip(payload, target)
         written = []
         with tarfile.open(fileobj=io.BytesIO(payload), mode="r:*") as archive:
             members = [member for member in archive.getmembers() if member.isfile() or member.isdir()]
@@ -256,7 +262,7 @@ class Command(BaseCommand):
                 raise CommandError("The archive contains no files.")
             for member in members:
                 self._reject_unsafe(member.name)
-            prefix = self._common_prefix(members)
+            prefix = self._common_prefix([(member.name, member.isfile()) for member in members])
             if prefix:
                 self.stdout.write(f"    stripping leading '{prefix}/' from the archive")
             for member in members:
@@ -271,6 +277,50 @@ class Command(BaseCommand):
             raise CommandError("The archive contained no regular files after stripping.")
         return sorted(written)
 
+    def _unpack_zip(self, payload: bytes, target: Path) -> list:
+        """Extract a verified zip, the form the builder's edition release publishes, into ``target``.
+
+        The screening and the wrapper strip are the tar path's. zipfile has no extraction filter, so
+        only regular files and directories are taken, a symbolic link or special file among them is
+        left out the way the tar path leaves it out, and each file is written by this method after
+        its resolved path is checked to lie inside ``target``.
+        """
+        written = []
+        root = target.resolve()
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            members = [info for info in archive.infolist() if self._zip_regular(info)]
+            if not members:
+                raise CommandError("The archive contains no files.")
+            for info in members:
+                self._reject_unsafe(info.filename)
+            prefix = self._common_prefix([(info.filename, not info.is_dir()) for info in members])
+            if prefix:
+                self.stdout.write(f"    stripping leading '{prefix}/' from the archive")
+            for info in members:
+                relative = self._strip(info.filename, prefix)
+                if relative is None:
+                    continue
+                path = target / relative
+                if root not in path.resolve().parents:
+                    raise CommandError(f"Refusing archive member {info.filename!r}: the path escapes the destination.")
+                if info.is_dir():
+                    path.mkdir(parents=True, exist_ok=True)
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(archive.read(info))
+                written.append(relative)
+        if not written:
+            raise CommandError("The archive contained no regular files after stripping.")
+        return sorted(written)
+
+    @staticmethod
+    def _zip_regular(info: zipfile.ZipInfo) -> bool:
+        """Whether a zip member is a regular file or a directory; one with no Unix file type counts as regular."""
+        mode = info.external_attr >> 16
+        if info.create_system != 3 or not stat.S_IFMT(mode):
+            return True
+        return stat.S_ISREG(mode) or stat.S_ISDIR(mode)
+
     @staticmethod
     def _reject_unsafe(name: str) -> None:
         """Refuse an archive member whose path could resolve outside the destination."""
@@ -281,14 +331,17 @@ class Command(BaseCommand):
 
     @staticmethod
     def _common_prefix(members) -> str:
-        """The single top-level directory every member shares, or an empty string."""
-        tops = {member.name.strip("/").split("/", 1)[0] for member in members}
+        """The single top-level directory every member shares, or an empty string.
+
+        ``members`` is a list of ``(name, is_file)`` pairs, so a tar and a zip are read alike.
+        """
+        tops = {name.strip("/").split("/", 1)[0] for name, _ in members}
         tops.discard("")
         if len(tops) != 1:
             return ""
         top = tops.pop()
         # Only a directory wrapper is strippable; a single-file archive at the root is not.
-        if any(member.name.strip("/") == top and member.isfile() for member in members):
+        if any(name.strip("/") == top and is_file for name, is_file in members):
             return ""
         return top
 

@@ -1,4 +1,11 @@
 {
     "repository": "epicurrents/builder",
-    "artifacts": {}
+    "artifacts": {
+        "public": {
+            "tag": "full-v1.3.0",
+            "archive": "full-1.3.0.zip",
+            "sha256": "665d521a222d153708bd1a97f967e5897f6f7b8bbfa029fce2e17737cf53e871",
+            "target": "."
+        }
+    }
 }

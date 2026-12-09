@@ -24,7 +24,7 @@ Vue 3 + TypeScript frontend scaffolded with Vite.
 
 The edition is fetched rather than built because building it means running the builder's `npm run setup`, which clones every workspace package from its own repository and builds them in dependency order. [frontend/viewer-pin.json](viewer-pin.json) names one archive per edition by release tag and SHA-256; the fetch verifies the checksum before unpacking and records what it installed, so a later edition removes exactly its own files and leaves the other two writers alone. Nothing in this directory may be cleared wholesale — an `rm -rf` or a vite `emptyOutDir` at the top level takes another writer's output with it, and the symptom is a 404 for one viewer while the other keeps working.
 
-While the pin is empty nothing is fetched and the deploy host builds the edition from the checkout, which is the state the platform is in until the builder tags its first edition release.
+The pin names the full edition the builder's release publishes as `full-<x.y.z>.zip`; a new edition is pinned by its tag, the archive's name and the SHA-256 of the downloaded zip, after its release run has finished. With an empty pin nothing is fetched and the deploy host builds the edition from the checkout.
 
 ## What the SPA takes from the viewer
 

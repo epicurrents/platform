@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import stat
 import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -220,6 +222,64 @@ class TestArchiveSafety:
         pin = _pin(tmp_path, archive, target="../elsewhere")
         with pytest.raises(CommandError, match="outside"):
             _run(pin, out_dir)
+
+
+def _zip_archive(tmp_path: Path, files: dict, *, prefix: str = "", name: str = "edition.zip") -> Path:
+    """Write a zip of ``files`` (relative path -> text), the form the builder's edition release publishes."""
+    path = tmp_path / name
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for relative, content in files.items():
+            archive.writestr(f"{prefix}/{relative}" if prefix else relative, content)
+    return path
+
+
+class TestZipArchive:
+    def test_installs_a_zip_release(self, tmp_path, out_dir):
+        archive = _zip_archive(tmp_path, {LIB: "lib", "index.html": "page", "manifest.json": "{}"})
+        _run(_pin(tmp_path, archive), out_dir)
+        assert (out_dir / LIB).read_text() == "lib"
+        stamp = json.loads((out_dir / STAMP_NAME).read_text())
+        assert stamp["artifacts"]["public"]["files"] == sorted([LIB, "index.html", "manifest.json"])
+
+    def test_strips_a_single_wrapping_directory(self, tmp_path, out_dir):
+        archive = _zip_archive(tmp_path, {LIB: "lib", "workers/w.js": "worker"}, prefix="full")
+        _run(_pin(tmp_path, archive), out_dir)
+        assert (out_dir / LIB).is_file()
+        assert (out_dir / "workers" / "w.js").read_text() == "worker"
+        assert not (out_dir / "full").exists()
+
+    def test_a_new_zip_replaces_the_previous_files(self, tmp_path, out_dir):
+        first = _zip_archive(tmp_path, {LIB: "one", "chunk-a.js": "a"}, name="one.zip")
+        _run(_pin(tmp_path, first, tag="full-v1.0.0"), out_dir)
+        second = _zip_archive(tmp_path, {LIB: "two", "chunk-b.js": "b"}, name="two.zip")
+        _run(_pin(tmp_path, second, tag="full-v1.1.0"), out_dir)
+        assert (out_dir / LIB).read_text() == "two"
+        assert not (out_dir / "chunk-a.js").exists()
+
+    def test_a_traversing_member_is_refused(self, tmp_path, out_dir):
+        archive = _zip_archive(tmp_path, {"../escaped.js": "pwned"})
+        with pytest.raises(CommandError, match="escapes the destination"):
+            _run(_pin(tmp_path, archive), out_dir)
+        assert not (out_dir.parent / "escaped.js").exists()
+        assert not (out_dir / "escaped.js").exists()
+
+    def test_an_absolute_member_is_refused(self, tmp_path, out_dir):
+        archive = _zip_archive(tmp_path, {"/etc/passwd": ""})
+        with pytest.raises(CommandError, match="absolute"):
+            _run(_pin(tmp_path, archive), out_dir)
+
+    def test_a_symbolic_link_is_not_installed(self, tmp_path, out_dir):
+        path = tmp_path / "link.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(LIB, "lib")
+            link = zipfile.ZipInfo("escape.js")
+            link.create_system = 3
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(link, "/etc/passwd")
+        _run(_pin(tmp_path, path), out_dir)
+        assert (out_dir / LIB).is_file()
+        assert not (out_dir / "escape.js").exists()
+        assert not (out_dir / "escape.js").is_symlink()
 
 
 class TestPinValidation:
