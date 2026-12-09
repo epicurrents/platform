@@ -8,6 +8,8 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-09
+
 Every project and plugin moves its pin to `>=0.3,<0.4` after checking the points below that reach it: the change-log and annotation lists answer a page with a cursor, `attached_read_candidate_ids` answers with a queryset where it answered a set, `RECORDING_CONVERTERS` and `RECORDING_CHANNEL_RULES` extend the earlier layers rather than replacing them, a recording's modality can no longer change to or from `seeg`, and `manage.py check` warns of a read-permission extension registered without `candidate_ids` or `batch`.
 
 ### Changed
@@ -499,7 +501,8 @@ Started at 0.x rather than 1.0.0 deliberately. The code is not early — it is f
 - `recordings.processors.edf._build_header` is now `build_header`. It was private with sixteen call sites across the federation middleware, the FUSE filesystem and a project. Its de-identifying counterpart `_build_clean_header` stays private on purpose: its blanking values are a PHI contract, not parameters.
 - `pandas` and `PyWavelets` left the platform's dependency closure for the one project that used them. A deployment needing them gets them from that project.
 
-[Unreleased]: https://github.com/epicurrents/platform/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/epicurrents/platform/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/epicurrents/platform/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/epicurrents/platform/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/epicurrents/platform/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/epicurrents/platform/compare/v0.1.3...v0.2.0
