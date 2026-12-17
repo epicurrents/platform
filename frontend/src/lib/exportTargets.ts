@@ -21,6 +21,7 @@ import type {
 import {
     submitFile,
     uploadRecording,
+    type RecordingUpload,
     type SubmissionPool,
     type SubmissionProfile,
     type SubmissionViolation,
@@ -190,15 +191,22 @@ export function profileConstraints(profile: SubmissionProfile): SignalExportCons
  * The upload to the person's own recordings. The file travels as the container the platform ingests, the
  * de-identified EDF with its sidecar as a footer, so the codes of its events arrive with it.
  * @param label - User-facing label; "My recordings" when omitted.
+ * @param onUploaded - Called with the platform's answer once the upload is accepted, before the outcome is reported; the new recording's hash is the stem of its `stored_name`.
  */
-export function createUploadTarget(label?: string): SignalExportTarget {
+export function createUploadTarget(
+    label?: string,
+    onUploaded?: (upload: RecordingUpload) => void,
+): SignalExportTarget {
     return {
         format: 'edf',
         label: label ?? t('My recordings', SCOPE),
         options: { deidentify: true, embedFooter: true },
         async submit(file: SignalExportFile): Promise<SignalExportTargetResult> {
             try {
-                await uploadRecording(new File([file.data], 'recording.edf', { type: 'application/octet-stream' }))
+                const upload = await uploadRecording(
+                    new File([file.data], 'recording.edf', { type: 'application/octet-stream' }),
+                )
+                onUploaded?.(upload)
                 return {
                     message: t('The recording was added to your recordings and is being processed.', SCOPE),
                     success: true,
