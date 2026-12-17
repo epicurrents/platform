@@ -104,10 +104,20 @@ describe('createUploadTarget', () => {
         expect(new Uint8Array(await sent.arrayBuffer())).toEqual(new Uint8Array(bytes))
     })
 
+    it('hands the accepted upload to the caller', async () => {
+        const upload = { stored_name: 'ABCDEF.edf', status: 'pending' }
+        mockUpload.mockResolvedValue(upload as never)
+        const onUploaded = vi.fn()
+        await createUploadTarget(undefined, onUploaded).submit({ data: bytes, sidecar: null })
+        expect(onUploaded).toHaveBeenCalledWith(upload)
+    })
+
     it('reports the refusal detail rather than throwing', async () => {
         mockUpload.mockRejectedValue({ response: { data: { detail: 'Quota exceeded.' } } })
-        const result = await createUploadTarget().submit({ data: bytes, sidecar: null })
+        const onUploaded = vi.fn()
+        const result = await createUploadTarget(undefined, onUploaded).submit({ data: bytes, sidecar: null })
         expect(result).toEqual({ message: 'Quota exceeded.', success: false })
+        expect(onUploaded).not.toHaveBeenCalled()
     })
 
     it('reports the violations of an upload a closed direct route refused, once per code', async () => {
