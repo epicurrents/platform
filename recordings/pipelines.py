@@ -252,7 +252,7 @@ def converter_extensions(*, available_only: bool = False) -> set[str]:
     declared.
 
     Resolve this at call time rather than at import. ``RECORDING_CONVERTERS`` is assembled by
-    the plugin loader from ``common < plugins < project < .env``, so a set captured at module
+    the plugin loader from ``common < plugins < project``, so a set captured at module
     import would miss every converter a project or plugin registers.
     """
 
