@@ -1010,9 +1010,13 @@ VENDOR_DIR = Path(config("VENDOR_DIR", default=str(BASE_DIR / "frontend" / "vend
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Merge enabled plugins' settings on top of the base settings, then the active
-# project's on top of those. Order fixes precedence: common < plugins < project
-# < .env, so a project always has the last word over any plugin it composes
-# with. Both are no-ops when their env vars are unset.
+# project's on top of those. Order fixes precedence: common < plugins < project,
+# so a project always has the last word over any plugin it composes with. A
+# value common reads from .env is replaced by a plugin or project that assigns
+# the same name, except the list and dict settings the loader names
+# (_LIST_KEYS, _DICT_KEYS in project_loader), which merge; .env decides such a
+# setting only where the plugin or project module reads it from the
+# environment itself. Both are no-ops when their env vars are unset.
 #   EPICURRENTS_PLUGINS — comma-separated plugin names (zero or more).
 #   EPICURRENTS_PROJECT — single active project name.
 from epicurrents.plugin_loader import apply_plugin_settings

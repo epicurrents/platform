@@ -61,7 +61,9 @@ in two phases:
 
 1. **Settings time** — `apply_plugin_settings` registers each `plugins.<name>`
    app and merges its `settings.py`. Precedence is
-   `common < plugins < project < .env`.
+   `common < plugins < project`; a value a plugin assigns replaces the one
+   `common` read from `.env`, except the list and dict settings the loader
+   merges.
 2. **Apps-ready time** — `validate_plugins` (called from
    `EpicurrentsConfig.ready`) checks that every `requires` entry is satisfied
    and that no two plugins claim the same URL namespace. Violations raise

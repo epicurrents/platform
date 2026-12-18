@@ -20,8 +20,10 @@ Two entry points:
 - :func:`apply_plugin_settings` runs at *settings-import* time (called from
   ``epicurrents/settings/common.py``). It registers each plugin app and merges
   its ``settings.py``. Settings precedence is
-  ``common < plugins < project < .env``: plugins merge before the active
-  project so a project always has the last word.
+  ``common < plugins < project``: plugins merge before the active
+  project so a project always has the last word. A merged value replaces one
+  ``common`` read from ``.env``, except the ``_LIST_KEYS`` / ``_DICT_KEYS``
+  settings, which merge.
 - :func:`validate_plugins` runs at *apps-ready* time (called from
   ``EpicurrentsConfig.ready``). It resolves declared ``requires`` dependencies
   and checks for URL-namespace collisions, raising a clear

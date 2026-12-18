@@ -82,8 +82,12 @@ Do not edit `EPICURRENTS_PLUGINS` before applying the package. The snapshot woul
 
 1. **Settings merge.** Each enabled plugin's `settings.py` is merged into Django
    settings between the base `common` settings and the active project's, so
-   precedence is `common < plugins < project < .env`. A project always has the
-   last word over a plugin it composes with.
+   precedence is `common < plugins < project`. A project always has the
+   last word over a plugin it composes with. A plugin or project that assigns a
+   setting replaces the value `common` read from `.env` (the list and dict
+   settings the loader names, such as `INSTALLED_APPS`, merge instead), so
+   `.env` decides it only where the plugin's or project's own settings module
+   reads it from the environment.
 2. **URL mounting.** Each plugin's `urls.py` mounts at
    `/plugin/<namespace>/api/v1/` and its `public_urls.py` at
    `/plugin/<namespace>/`. The namespace is the plugin's directory name unless

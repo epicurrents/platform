@@ -138,7 +138,7 @@ ANNOTATION_CODE_STRICT_VOCABULARY = True
 HEDSCORE_ALLOWED_BRANCHES = ["Modulator"]
 ```
 
-Plugin settings merge before the active project's (`common < plugins < project < .env`), so a project overriding a plugin's default branch list is the loader working as designed rather than a special case. Every `Code` write must then name a registered standard, and every `hed` value must resolve inside `Modulator`. The vocabulary that remains is manual eye closure and opening, intermittent photic and auditory stimulation, hyperventilation with four effort grades, sleep deprivation and induction, awakening, and the medication modulators — which is the condition-marker set such a project states, plus a more precise version of it.
+Plugin settings merge before the active project's (`common < plugins < project`), so a project overriding a plugin's default branch list is the loader working as designed rather than a special case. Every `Code` write must then name a registered standard, and every `hed` value must resolve inside `Modulator`. The vocabulary that remains is manual eye closure and opening, intermittent photic and auditory stimulation, hyperventilation with four effort grades, sleep deprivation and induction, awakening, and the medication modulators — which is the condition-marker set such a project states, plus a more precise version of it.
 
 Strict mode also forces a decision such a project has to make anyway: its own `epicurrents.<project>.<concept>` standard becomes unregistered under strict mode, so the project registers that vocabulary through the same registry — a small win in its own right wherever the values were validated in an endpoint and nowhere else.
 
