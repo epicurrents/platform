@@ -89,6 +89,8 @@ pytest
 
 Collection policy lives in the root [`conftest.py`](../conftest.py) rather than a remembered set of flags: each project/plugin's own test tree is excluded from the default sweep there, and `require_fuse`-marked tests (e.g. `federation/tests/test_fuse_fs.py`) skip automatically when `fuse` does not import — no manual `--ignore` needed.
 
+A bare `pytest` leaves out the route authorisation matrix, which takes about six minutes; `pytest -m route_matrix` runs it, and CI runs it in a job of its own. When a change adds a route or changes what a caller gets, regenerate its tables as [its README](../epicurrents/tests/route_matrix/README.md) describes.
+
 **Container (recommended on macOS / Windows, or whenever you need libfuse2):**
 
 ```bash

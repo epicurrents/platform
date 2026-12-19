@@ -122,7 +122,27 @@ jobs:
       # A bare pytest: conftest.py decides what the platform suite collects
       # (foreign project and plugin trees are pruned, FUSE tests skip themselves),
       # so there is no --ignore list here to drift from the README's.
+      # pytest.ini deselects the route matrix; it runs in its own job below.
       - run: pytest --cov --cov-fail-under=70 -q
+
+  route-matrix:
+    # Every mounted operation × caller class × object state against the tables in
+    # epicurrents/tests/route_matrix/expected/. About a minute per state, so it runs
+    # beside the suite rather than inside it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DJANGO_SETTINGS_MODULE: epicurrents.settings.test_platform
+      EPICURRENTS_PROJECT: ""
+      EPICURRENTS_PLUGINS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt -r requirements-dev.txt -r requirements-test.txt
+      - run: pytest -q -m route_matrix epicurrents/tests/test_route_matrix.py
 
   test-example:
     # The example project's suite runs under its own settings module, which adds

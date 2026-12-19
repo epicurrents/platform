@@ -10,6 +10,9 @@ The table pins recording-scoped surfaces (detail, file, status, annotations, and
 app's generic PK-addressed listing). Extend it
 with a row when adding a caller class, a column when adding a surface — the review pass that
 walks an app adds its combinations here.
+
+:mod:`epicurrents.tests.test_route_matrix` is the resolver-walked counterpart: every mounted route, by status and
+planted string. This table stays for the value rules it asserts on bodies and bytes.
 """
 
 from datetime import datetime
