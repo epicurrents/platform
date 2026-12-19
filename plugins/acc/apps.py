@@ -10,7 +10,7 @@ class AccConfig(PluginConfig):
     name = "plugins.acc"
     label = "acc"
     verbose_name = "Accelerometry"
-    requires_platform = ">=0.3,<0.4"
+    requires_platform = ">=0.4,<0.5"
     requires: list[str] = ["recordings"]
 
     def ready(self):

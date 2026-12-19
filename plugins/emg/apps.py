@@ -10,5 +10,5 @@ class EmgConfig(PluginConfig):
     name = "plugins.emg"
     label = "emg"
     verbose_name = "EMG"
-    requires_platform = ">=0.3,<0.4"
+    requires_platform = ">=0.4,<0.5"
     requires: list[str] = ["recordings"]
