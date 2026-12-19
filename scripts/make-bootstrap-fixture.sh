@@ -2275,6 +2275,19 @@ trap cleanup EXIT
 # bring-up reads the real secret init_env writes into .env.
 export REDIS_PASSWORD="bootstrap-placeholder"
 
+# Every container runs as EPICURRENTS_UID and reads .env through the `.:/code`
+# bind mount, and .env is private (0600) to the account that writes it. On Linux
+# the containers must therefore run as this account, as start.sh arranges: export
+# its ids for every compose call, the image build included, and record them in
+# .env below. Outside Linux the VM maps ownership and the default stands.
+RECORD_DEPLOY_IDS=false
+if command -v getent >/dev/null 2>&1; then
+    EPICURRENTS_UID="$(id -u)"
+    EPICURRENTS_GID="$(id -g)"
+    export EPICURRENTS_UID EPICURRENTS_GID
+    RECORD_DEPLOY_IDS=true
+fi
+
 echo "==> Building the web image"
 $COMPOSE build web
 
@@ -2289,6 +2302,12 @@ $COMPOSE run --rm --no-deps --entrypoint python \
     --user "$(id -u):$(id -g)" web manage.py init_env
 
 unset REDIS_PASSWORD
+
+if [ "$RECORD_DEPLOY_IDS" = true ]; then
+    echo "==> Recording the deployment account: uid ${EPICURRENTS_UID}, gid ${EPICURRENTS_GID}"
+    (umask 077 && grep -v -E '^EPICURRENTS_(UID|GID)=' .env > .env.tmp) && mv .env.tmp .env
+    printf 'EPICURRENTS_UID=%s\nEPICURRENTS_GID=%s\n' "$EPICURRENTS_UID" "$EPICURRENTS_GID" >> .env
+fi
 
 # Activate the copied project and plugins so migrate applies their migrations and
 # their APIs mount — the point of copying an add-on into the fixture is to prove

@@ -567,9 +567,11 @@ ensure_backup_dir() {
 
 protect_env_file() {
     # .env holds every secret the deployment has. It is the owner's alone:
-    # compose reads it on the host as the invoking account, and no container
-    # mounts it. Tightened on every mutating run, and after a restore that
-    # may have recreated the file from an older snapshot.
+    # compose reads it on the host as the invoking account, the production
+    # overlay mounts no checkout, and the dev bind mount reads it as
+    # EPICURRENTS_UID, the account that owns the tree. Tightened on every
+    # mutating run, and after a restore that may have recreated the file
+    # from an older snapshot.
     [ -f .env ] || return 0
     chmod 0600 .env 2>/dev/null || warn "Could not make .env private (chmod 0600); it is readable by $(stat -c %A .env 2>/dev/null || echo others)."
 }

@@ -282,6 +282,20 @@ class TestDefaultFixture:
         assert "WITH_FRONTEND=false" in body
         assert (dest / "FIXTURE_README.md").is_file()
 
+    def test_runner_runs_the_containers_as_the_owner_of_the_private_env(self, tmp_path):
+        # .env is 0600 to the account that writes it, and the dev compose reads it
+        # through the `.:/code` bind mount as EPICURRENTS_UID. A runner that left the
+        # default 1000 in place broke on any CI runner whose uid differs (migrate
+        # exited 1 reading .env), so the ids are exported before the first compose
+        # call and recorded in .env after init_env writes it.
+        dest = tmp_path / "fx"
+        assert _run(dest).returncode == 0
+        body = (dest / "bootstrap-smoke.sh").read_text()
+        export = body.index("export EPICURRENTS_UID EPICURRENTS_GID")
+        assert export < body.index("$COMPOSE build web")
+        record = body.index("printf 'EPICURRENTS_UID=%s\\nEPICURRENTS_GID=%s\\n'")
+        assert body.index("manage.py init_env") < record < body.index("$COMPOSE up")
+
 
 class TestProjectsPackageMarker:
     """projects/ ships in every package, because the bundled Dockerfile copies it."""
