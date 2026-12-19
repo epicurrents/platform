@@ -177,7 +177,7 @@ def test_a_packaged_archive_carries_no_member_update_sh_refuses(tmp_path):
     forbidden = re.compile(match.group(1))
     dest = tmp_path / "pkg"
     result = subprocess.run(
-        ["bash", str(FIXTURE), str(dest), "--demo", "--tarball", "--force"],
+        ["bash", str(FIXTURE), str(dest), "--demo", "--tarball", "--unsigned", "--force"],
         check=False,
         cwd=str(REPO_ROOT),
         capture_output=True,

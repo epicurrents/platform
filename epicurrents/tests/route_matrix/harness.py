@@ -6,18 +6,23 @@ world cannot fill must be named in :data:`UNFILLED` with the reason, or the cont
 
 Each cell is sent inside a savepoint that is rolled back, so every cell sees the same world. Writes send the smallest
 body the operation's schema accepts, or the hand-written one in :func:`requests_for` where that body would only reach
-validation.
+validation or would name no object. A write that reached the database is marked in its cell, so a bulk route that
+answers 200 and skips every object reads differently from one that applied them.
 """
 
 import enum
+import functools
 import json
 import re
+import shutil
 import types
 import typing
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.core.cache import cache
 from django.db import connection, transaction
 from django.test import Client
@@ -30,6 +35,22 @@ from .world import CALLERS, TOKENS, World, _ct, restore_files
 # Operations the world cannot address, by view function, with the reason. A new operation that cannot be filled must be
 # added here deliberately; an entry whose operation is gone fails as stale.
 UNFILLED: dict[tuple[str, str], str] = {}
+
+# Resolver leaves that are not Ninja operations, by view, with the reason they are outside the matrix. A leaf that is
+# neither a Ninja operation nor named here fails the contract test, so a view a decorator hides from the walk cannot
+# drop out of the table in silence; an entry whose view is gone fails as stale.
+NOT_NINJA: dict[tuple[str, str], str] = {
+    ("ninja.openapi.views", "default_home"): "a Ninja API's root, which answers 404 or the docs page",
+    ("federation.views", "federation_well_known"): "the public key document, public by design",
+    ("epicurrents.views", "public_viewer_view"): "the viewer's static shell",
+    ("epicurrents.views", "viewer_view"): "viewer bundle assets",
+    ("epicurrents.views", "vendor_view"): "vendored static assets",
+    ("django.contrib.staticfiles.views", "serve"): "static files",
+    ("epicurrents.views", "api_not_found"): "the 404 for an unknown API path",
+    ("epicurrents.views", "frontend_view"): "the SPA shell",
+}
+
+SPOOL_DIR_NAME = "route_matrix_spool"
 
 # Tables a GET may write: the request's own audit row and the session machinery.
 _GET_WRITE_ALLOWED = ("activity_", "django_session", "django_cache")
@@ -56,15 +77,15 @@ class Cell:
 
     status: int | str
     leaks: tuple[str, ...] = ()
+    wrote: bool = False
 
     def render(self) -> str:
-        """The cell as the tables write it: ``403``, or ``200 rhash,mhash``."""
-        return f"{self.status} {','.join(self.leaks)}" if self.leaks else str(self.status)
+        """The cell as the tables write it: ``403``, ``200 rhash,mhash``, or ``200 +db`` for a write that ran SQL."""
+        marks = (("+db",) if self.wrote else ()) + self.leaks
+        return f"{self.status} {','.join(marks)}" if marks else str(self.status)
 
 
-def iter_operations() -> Iterator[Operation]:
-    """Every mounted Ninja operation, deduplicated, in resolver order."""
-
+def _leaves() -> list[tuple[str, object]]:
     def walk(patterns, prefix, out):
         for pattern in patterns:
             if hasattr(pattern, "url_patterns"):
@@ -74,16 +95,39 @@ def iter_operations() -> Iterator[Operation]:
 
     leaves: list = []
     walk(get_resolver().url_patterns, "", leaves)
+    return leaves
+
+
+def _path_view(callback) -> PathView | None:
+    for closure_cell in getattr(callback, "__closure__", None) or []:
+        if isinstance(closure_cell.cell_contents, PathView):
+            return closure_cell.cell_contents
+    return None
+
+
+def view_key(callback) -> tuple[str, str]:
+    """(module, name) of a resolver leaf's view, looking through ``functools.partial``."""
+    func = callback.func if isinstance(callback, functools.partial) else callback
+    return (func.__module__, getattr(func, "__name__", repr(func)))
+
+
+def iter_operations() -> Iterator[Operation]:
+    """Every mounted Ninja operation, deduplicated, in resolver order."""
     seen: set[int] = set()
-    for path, callback in leaves:
-        for closure_cell in getattr(callback, "__closure__", None) or []:
-            candidate = closure_cell.cell_contents
-            if isinstance(candidate, PathView):
-                for op in candidate.operations:
-                    if id(op) in seen:
-                        continue
-                    seen.add(id(op))
-                    yield Operation(path=path, methods=tuple(sorted(op.methods)), op=op)
+    for path, callback in _leaves():
+        view = _path_view(callback)
+        if view is None:
+            continue
+        for op in view.operations:
+            if id(op) in seen:
+                continue
+            seen.add(id(op))
+            yield Operation(path=path, methods=tuple(sorted(op.methods)), op=op)
+
+
+def unwalked_leaves() -> dict[tuple[str, str], str]:
+    """Resolver leaves the walk does not send, keyed by view, with one pattern each."""
+    return {view_key(callback): path for path, callback in _leaves() if _path_view(callback) is None}
 
 
 def route_label(path: str) -> str:
@@ -129,7 +173,7 @@ def fill_path(path: str, w: World) -> str | None:
         if name == "code_id":
             return str(w.code.pk)
         if name == "change_id":
-            return "1"
+            return str(w.change_id)
         if name == "ct_id":
             return str(_ct(w.rec).pk)
         if name == "object_id":
@@ -213,12 +257,17 @@ def _default_body(op) -> object:
     return None
 
 
-def requests_for(method: str, url: str, op, w: World) -> list[tuple[str, dict, object]]:
-    """(variant label, query, body) for each request the cell sends. The base request has the empty label.
+def requests_for(method: str, url: str, op, w: World) -> list[tuple[str, str, dict, object]]:
+    """(variant label, url, query, body) for each request the cell sends. The base request has the empty label.
 
     The annotation listings and creates are sent a second time with the attachment M as the target, labelled
-    ``target M``, because the terms a reader holds on an attachment come through its parent.
+    ``target M``, because the terms a reader holds on an attachment come through its parent. The by-hash event routes
+    are sent a second time at the write grantee's own event, labelled ``grantee's``.
     """
+    return [(variant, url_, query, body) for variant, url_, query, body in _requests(method, url, op, w)]
+
+
+def _requests(method: str, url: str, op, w: World):
     body = _default_body(op)
     rec_target = {"target_content_type_id": _ct(w.rec).pk, "target_object_id": str(w.rec.pk)}
     media_target = {"target_content_type_id": _ct(w.media).pk, "target_object_id": str(w.media.pk)}
@@ -226,11 +275,15 @@ def requests_for(method: str, url: str, op, w: World) -> list[tuple[str, dict, o
     on_annotations = url.startswith("/annotations/api/v1/")
 
     if method == "GET" and on_annotations and last in ("annotations", "events", "interruptions", "labels"):
-        return [("", rec_target, None), ("target M", media_target, None)]
+        return [("", url, rec_target, None), ("target M", url, media_target, None)]
+    if on_annotations and url.endswith(f"/events/{w.event.object_hash}") and method in ("PATCH", "DELETE"):
+        grantee_url = url.replace(w.event.object_hash, w.grantee_event.object_hash)
+        patch = {"name": "renamed"} if method == "PATCH" else None
+        return [("", url, {}, patch), ("grantee's", grantee_url, {}, patch)]
     if method == "POST" and on_annotations:
         if last == "codes":
             code = {"content_type_id": _ct(w.event).pk, "object_id": str(w.event.pk), "standard": "x", "value": "v"}
-            return [("", {}, code)]
+            return [("", url, {}, code)]
         extra = {
             "annotations": {"content": {"t": "new"}},
             "events": {"name": "new", "timestamp": 0.2},
@@ -239,8 +292,8 @@ def requests_for(method: str, url: str, op, w: World) -> list[tuple[str, dict, o
         }.get(last)
         if extra is not None:
             return [
-                ("", {}, dict(rec_target, object_hash="N" * 32, **extra)),
-                ("target M", {}, dict(media_target, object_hash="N" * 32, **extra)),
+                ("", url, {}, dict(rec_target, object_hash="N" * 32, **extra)),
+                ("target M", url, {}, dict(media_target, object_hash="N" * 32, **extra)),
             ]
 
     query: dict = {}
@@ -264,15 +317,37 @@ def requests_for(method: str, url: str, op, w: World) -> list[tuple[str, dict, o
         body = {"access_target_id": w.callers["unr"].pk, "can_read": True, "apply_middleware": False}
     elif "/collections/" in url and url.endswith("/move"):
         body = {"target_collection_id": w.coll.pk}
-    return [("", query, body)]
+    # Bulk routes name the world's objects, so the per-object check runs rather than a loop over nothing.
+    elif url.endswith("/set-mains"):
+        body = {"hashes": [w.rec_hash], "power_line_frequency": 50.0}
+    elif url.endswith("/channel-check"):
+        body = {"labels": ["Fp1"]}
+    elif url.endswith("/rollback/bulk"):
+        body = {"change_ids": [w.change_id]}
+    elif url.endswith("/members") and "/groups/" in url and method == "PUT":
+        body = {"user_ids": [w.callers["unr"].pk]}
+    elif url.endswith("/groups") and "/accounts/" in url and method == "PUT":
+        body = {"group_ids": [w.group.pk]}
+    elif url == "/api/v1/library/datasets/" and method == "POST":
+        body = {"name": "x-matrix", "recording_hashes": [w.rec_hash]}
+    return [("", url, query, body)]
 
 
-def _token_for(url: str) -> str:
-    if url.startswith("/media/"):
-        return TOKENS["M"]
-    if "/library/" in url:
-        return TOKENS["D"]
-    return TOKENS["R"]
+def _token_for(url: str, caller: str) -> str:
+    """The share token a token caller presents: the route's own object's, or for ``xtok`` another object's."""
+    own = "M" if url.startswith("/media/") else "D" if "/library/" in url else "R"
+    if caller == "tok":
+        return TOKENS[own]
+    return TOKENS["R" if own in ("M", "D") else "D"]
+
+
+def _clear_spool() -> None:
+    """Empty the maintenance spool a cell wrote, so the next cell sees none of its files."""
+    spool = Path(getattr(settings, "MAINTENANCE_SPOOL_PATH", "") or ".")
+    # The test points the spool at a directory of this name under its tmp_path; never empty any other.
+    if spool.name == SPOOL_DIR_NAME:
+        shutil.rmtree(spool, ignore_errors=True)
+        spool.mkdir()
 
 
 @dataclass
@@ -304,27 +379,27 @@ def run_state(w: World) -> StateResult:
             unfilled.append(operation)
             continue
         for method in operation.methods:
-            for variant, query, body in requests_for(method, url, operation.op, w):
+            for variant, cell_url, query, body in requests_for(method, url, operation.op, w):
                 route = route_label(operation.path) + (f" [{variant}]" if variant else "")
                 cells: dict[str, Cell] = {}
                 for caller in CALLERS:
                     client = Client()
-                    if caller not in ("anon", "tok"):
+                    if caller not in ("anon", "tok", "xtok"):
                         client.force_login(w.callers[caller])
                     params = dict(query)
-                    if caller == "tok":
-                        params["share_token"] = _token_for(url)
+                    if caller in ("tok", "xtok"):
+                        params["share_token"] = _token_for(cell_url, caller)
                     writes.clear()
                     savepoint = transaction.savepoint()
                     try:
                         send = getattr(client, method.lower())
-                        if method == "GET":
-                            with connection.execute_wrapper(record_writes):
-                                response = send(url, params)
-                        else:
-                            target = url + (f"?{urlencode(params)}" if params else "")
-                            payload = json.dumps(body if body is not None else {})
-                            response = send(target, data=payload, content_type="application/json")
+                        with connection.execute_wrapper(record_writes):
+                            if method == "GET":
+                                response = send(cell_url, params)
+                            else:
+                                target = cell_url + (f"?{urlencode(params)}" if params else "")
+                                payload = json.dumps(body if body is not None else {})
+                                response = send(target, data=payload, content_type="application/json")
                         status: int | str = response.status_code
                         leaks: tuple[str, ...] = ()
                         if not getattr(response, "streaming", False):
@@ -338,10 +413,12 @@ def run_state(w: World) -> StateResult:
                         # Throttle and rate-limit counters live in the cache; without this a cell's answer would
                         # depend on how many callers went before it.
                         cache.clear()
+                        _clear_spool()
                     restore_files(w)
+                    wrote = bool(writes) and method != "GET"
                     if method == "GET" and writes:
                         get_writes.extend(f"GET {route} as {caller}: {write}" for write in sorted(set(writes)))
-                    cells[caller] = Cell(status, leaks)
+                    cells[caller] = Cell(status, leaks, wrote)
                 if (method, route) in rows:
                     raise AssertionError(f"two operations render as {method} {route}; the table could hold only one")
                 rows[method, route] = cells

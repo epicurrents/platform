@@ -18,8 +18,17 @@ from pathlib import Path
 import pytest
 
 from epicurrents.tests.route_matrix.defects import KNOWN_DEFECTS, Defect
-from epicurrents.tests.route_matrix.harness import UNFILLED, StateResult, parse_table, render_table, run_state
-from epicurrents.tests.route_matrix.world import CALLERS, STATES, build_world
+from epicurrents.tests.route_matrix.harness import (
+    NOT_NINJA,
+    SPOOL_DIR_NAME,
+    UNFILLED,
+    StateResult,
+    parse_table,
+    render_table,
+    run_state,
+    unwalked_leaves,
+)
+from epicurrents.tests.route_matrix.world import CALLERS, NEVER_SERVED, STATES, World, build_world
 
 EXPECTED_DIR = Path(__file__).parent / "route_matrix" / "expected"
 UPDATE = os.environ.get("ROUTE_MATRIX_UPDATE") == "1"
@@ -85,6 +94,38 @@ def _compare(state: str, result: StateResult, expected: dict) -> list[str]:
     return problems
 
 
+def _needle_problems(state: str, world: World, result: StateResult) -> list[str]:
+    """A needle must be one the world planted, distinct from the others, and able to fire.
+
+    In ``ready`` every needle outside :data:`NEVER_SERVED` must be served to somebody, or it is checking nothing; in
+    every state a never-served needle must be served to nobody.
+    """
+    problems: list[str] = []
+    needles = dict(world.needles())
+    for label, value in needles.items():
+        if not value:
+            problems.append(f"needle {label} is empty: the world did not plant it")
+        for other, other_value in needles.items():
+            if other != label and value and value in other_value:
+                problems.append(f"needle {label} is part of needle {other}, so one would fire for the other")
+    problems += [f"NEVER_SERVED names {label}, which is no needle" for label in NEVER_SERVED if label not in needles]
+    fired: dict[str, list[str]] = {}
+    for (method, route), cells in result.rows.items():
+        for caller, cell in cells.items():
+            for label in cell.leaks:
+                fired.setdefault(label, []).append(f"{method} {route} as {caller}")
+    for label in NEVER_SERVED:
+        problems += [f"needle {label} must be served to nobody, but was: {where}" for where in fired.get(label, [])]
+    if state == "ready":
+        problems += [
+            f"needle {label} is served to nobody in ready: it can no longer fire; fix the world or name it in "
+            "NEVER_SERVED with the reason"
+            for label in needles
+            if label not in NEVER_SERVED and label not in fired
+        ]
+    return problems
+
+
 def _write_table(state: str, result: StateResult) -> None:
     """Rewrite the state's table from the run, with the correct answer in each cell a known defect covers."""
     defects = _defects_by_cell(state)
@@ -104,7 +145,21 @@ def _write_table(state: str, result: StateResult) -> None:
 @pytest.mark.django_db
 @pytest.mark.parametrize("state", STATES)
 def test_route_matrix(state, make_user, make_superuser, tmp_path, settings):
+    if UPDATE:
+        foreign = [app for app in settings.INSTALLED_APPS if app.startswith(("plugins.", "projects."))]
+        assert not foreign, (
+            f"ROUTE_MATRIX_UPDATE with a project or plugin active would write their rows into the platform's tables: "
+            f"{foreign}. Blank EPICURRENTS_PROJECT and EPICURRENTS_PLUGINS."
+        )
     settings.API_THROTTLE_ENABLED = False
+    # Features a deployment opts into are on, so their rows pin the tier check and not the feature flag. OIDC stays
+    # off: a configured provider would send the login routes to a network discovery document.
+    settings.REMOTE_MAINTENANCE_ENABLED = True
+    settings.REMOTE_UPDATE_ENABLED = True
+    settings.MAINTENANCE_SPOOL_PATH = str(tmp_path / SPOOL_DIR_NAME)
+    (tmp_path / SPOOL_DIR_NAME).mkdir()
+    settings.LIBRARY_PUBLIC_DATASET_LISTING = True
+    settings.MEDIA_ALLOWED_UPLOAD_EXTENSIONS = ["pdf"]
     world = build_world(make_user, make_superuser, tmp_path, state)
     result = run_state(world)
 
@@ -117,6 +172,7 @@ def test_route_matrix(state, make_user, make_superuser, tmp_path, settings):
     ]
     problems += [f"UNFILLED entry with no unfillable operation: {key}" for key in UNFILLED if key not in unfilled]
     problems += [f"a GET wrote a table other than the audit trail: {line}" for line in result.get_writes]
+    problems += _needle_problems(state, world, result)
 
     if UPDATE:
         _write_table(state, result)
@@ -141,6 +197,15 @@ def test_defect_entries_are_well_formed():
             seen[defect.state, defect.method, defect.route, caller].append(defect.finding)
     duplicated = {key: findings for key, findings in seen.items() if len(findings) > 1}
     assert not duplicated, duplicated
+
+
+def test_every_resolver_leaf_is_walked_or_named():
+    """A view the walk cannot see, such as a Ninja operation behind a decorator, must not drop out of the table."""
+    leaves = unwalked_leaves()
+    unnamed = {key: path for key, path in leaves.items() if key not in NOT_NINJA}
+    assert not unnamed, f"resolver leaves that are no Ninja operation and not in NOT_NINJA: {unnamed}"
+    stale = [key for key in NOT_NINJA if key not in leaves]
+    assert not stale, f"NOT_NINJA entries with no such view: {stale}"
 
 
 def test_expected_tables_cover_every_state():
