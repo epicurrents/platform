@@ -10,6 +10,7 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ### Changed
 
+- **The vendored Pyodide tree is held to committed digests.** [epicurrents/pyodide-pin.json](epicurrents/pyodide-pin.json) records the SHA-256 of every runtime file, every wheel and the written lock, and the PyPI versions of mne and its dependencies, per Pyodide version. `vendor_pyodide` refuses a wheel set, a core file or a lock that differs, and `--check` now fails a tree that carries a file the pin does not name; before, the runtime core was unverified and the wheel hashes came from the lock fetched in the same run. `--update-pin` rewrites the pin on a development machine, and `--package` needs it. A project that moves `PYODIDE_ASSET_PATH` to another Pyodide version has to commit a pin entry for it.
 - **The submission gate refuses text in a signal's transducer, unit and prefiltering fields.** `recordings.submissions.validate_file` now requires a blank transducer, a unit the platform reads and prefiltering in the de-identifier's `HP: LP: N:` form, on the pool submission route and on every project route that calls it. The viewer's de-identified export writes them that way from the edf-reader build shipped with this version; a file prepared by an older build that carried the source's transducer string is refused, so the platform and the viewer bundle are deployed together.
 
 ### Added

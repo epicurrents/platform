@@ -18,7 +18,14 @@ Only pure-Python wheels are accepted: anything needing compilation has to come f
 Pyodide distribution, and a dependency that satisfies neither is an error rather than a
 silent omission that surfaces as an ImportError in a browser months later.
 
-Idempotent. A file already on disk with the recorded hash is left alone, so re-running
+Nothing is trusted on the strength of the network alone. ``epicurrents/pyodide-pin.json``
+commits the SHA-256 of every runtime file, of every wheel and of the written lock, per
+Pyodide version, and the command refuses anything the pin does not name. The lock that
+upstream serves describes its own wheels, so on its own it proves nothing; the pin is the
+repository's statement of what the tree must contain. ``--update-pin`` is the one
+deliberate way to change it, and its diff is what a reviewer reads.
+
+Idempotent. A file already on disk with the pinned hash is left alone, so re-running
 after a partial download resumes rather than restarts.
 
 Usage
@@ -27,14 +34,18 @@ Vendor the version the settings name::
 
     docker compose run --rm --no-deps web python manage.py vendor_pyodide
 
-Verify an existing tree without downloading anything::
+Verify an existing tree against the pin without downloading anything::
 
     ... vendor_pyodide --check
 
 Other versions, packages, or a mirror of the distribution::
 
-    ... vendor_pyodide --pyodide-version 314.0.2 --package mne==1.12.1
+    ... vendor_pyodide --update-pin --pyodide-version 314.0.2 --package mne==1.12.1
     ... vendor_pyodide --index-url https://cdn.jsdelivr.net/pyodide/v314.0.2/full/
+
+Changing the pin (a new Pyodide version, a new mne) is a development-machine step, not a
+deploy step: run with ``--update-pin``, read the diff of ``epicurrents/pyodide-pin.json``
+and commit it.
 """
 
 from __future__ import annotations
@@ -91,6 +102,12 @@ FRONTEND_VERSION_SITES = (
     Path("frontend") / "src" / "App.vue",
 )
 
+#: The committed digests. One entry per Pyodide version: ``core`` (runtime file -> SHA-256),
+#: ``wheels`` (wheel file name -> SHA-256), ``pypi`` (PyPI package -> pinned version) and
+#: ``lock_sha256`` (the written ``pyodide-lock.json``). It lives in the Python package so
+#: the image and the release archive carry it without a rule of their own.
+PIN_FILE = Path(__file__).resolve().parents[2] / "pyodide-pin.json"
+
 _VERSION_IN_PATH = re.compile(r"/vendor/pyodide/(?P<version>[^/]+)/")
 
 
@@ -131,7 +148,15 @@ class Command(BaseCommand):
         parser.add_argument(
             "--check",
             action="store_true",
-            help="Verify the existing tree against its lock and exit; download nothing.",
+            help="Verify the existing tree against the pin and its lock and exit; download nothing.",
+        )
+        parser.add_argument(
+            "--update-pin",
+            action="store_true",
+            help=(
+                "Trust what upstream serves right now and rewrite the pin for this version from it. "
+                "Deliberate: review the diff of the pin file before committing it."
+            ),
         )
         parser.add_argument(
             "--force",
@@ -143,6 +168,9 @@ class Command(BaseCommand):
 
     #: Memoised wheel payloads, keyed by URL. See ``_fetch``.
     _payloads: dict
+
+    #: PyPI package -> version the pin fixes it to; empty while the pin is being rewritten.
+    _pinned_pypi: dict = {}
 
     def handle(self, *args, **options):
         self._payloads = {}
@@ -162,14 +190,25 @@ class Command(BaseCommand):
             Path(options["output_dir"]) if options["output_dir"] else Path(settings.VENDOR_DIR) / "pyodide" / version
         )
 
+        update_pin = options["update_pin"]
+        pin = None if update_pin else self._load_pin(version)
+
         if options["check"]:
-            self._check(out_dir)
+            if update_pin:
+                raise CommandError("--check and --update-pin cannot be combined.")
+            self._check(out_dir, pin)
             return
 
         index_url = options["index_url"] or UPSTREAM_INDEX_TEMPLATE.format(version=version)
         if not index_url.endswith("/"):
             index_url += "/"
-        specs = options["package"] if options["package"] is not None else list(DEFAULT_PYPI_PACKAGES)
+        if options["package"] is not None and not update_pin:
+            raise CommandError("--package changes what the tree contains and so needs --update-pin.")
+        if pin is not None:
+            specs = sorted(pin["pypi"])
+        else:
+            specs = options["package"] if options["package"] is not None else list(DEFAULT_PYPI_PACKAGES)
+        self._pinned_pypi = {} if pin is None else {_normalize(n): v for n, v in pin["pypi"].items()}
 
         self._warn_on_frontend_drift(version)
 
@@ -195,9 +234,18 @@ class Command(BaseCommand):
         wanted = self._closure(available, seeds)
         self.stdout.write(f"  distribution closure: {len(wanted)} of {len(available)} packages")
 
+        wheels = {available[name]["file_name"]: available[name]["sha256"] for name in wanted}
+        wheels |= {entry["file_name"]: entry["sha256"] for entry in added}
+        if pin is not None:
+            self._require_pinned_wheels(wheels, pin)
+
         force = options["force"]
+        core_digests = {}
         for name in CORE_FILES:
-            self._download(index_url + name, out_dir / name, expected_sha256=None, force=force)
+            expected = None if pin is None else pin["core"].get(name)
+            if pin is not None and expected is None:
+                raise CommandError(f"The pin for Pyodide {version} names no digest for {name}.")
+            core_digests[name] = self._download(index_url + name, out_dir / name, expected, force=force)
         for pkg in sorted(wanted):
             meta = available[pkg]
             self._download(
@@ -220,9 +268,26 @@ class Command(BaseCommand):
                 {name: available[name] for name in sorted(wanted)} | {entry["name"]: entry for entry in added}
             ),
         }
-        (out_dir / "pyodide-lock.json").write_text(json.dumps(pruned, indent=1, sort_keys=True) + "\n")
+        lock_text = json.dumps(pruned, indent=1, sort_keys=True) + "\n"
+        lock_digest = hashlib.sha256(lock_text.encode()).hexdigest()
+        if pin is None:
+            self._write_pin(
+                version,
+                {
+                    "core": core_digests,
+                    "lock_sha256": lock_digest,
+                    "pypi": {entry["name"]: entry["version"] for entry in added},
+                    "wheels": dict(sorted(wheels.items())),
+                },
+            )
+        elif lock_digest != pin["lock_sha256"]:
+            raise CommandError(
+                f"The lock this run produces hashes to {lock_digest}, the pin records {pin['lock_sha256']}: "
+                "upstream's package metadata differs from what was reviewed. The lock was not written."
+            )
+        (out_dir / "pyodide-lock.json").write_text(lock_text)
 
-        self._check(out_dir)
+        self._check(out_dir, self._load_pin(version))
         total = sum(f.stat().st_size for f in out_dir.iterdir() if f.is_file())
         self.stdout.write(
             self.style.SUCCESS(
@@ -359,6 +424,15 @@ class Command(BaseCommand):
         from packaging.version import InvalidVersion, Version
 
         name = requirement.name
+        pinned = self._pinned_pypi.get(_normalize(name))
+        if pinned is not None:
+            # A reviewed release is installed whatever has been published since; the
+            # requirement still has to accept it, or the pin and the metadata disagree.
+            if requirement.specifier and pinned not in requirement.specifier:
+                raise CommandError(f"The pin fixes {name} to {pinned}, which '{requirement}' does not allow.")
+            from packaging.requirements import Requirement
+
+            requirement = Requirement(f"{name}=={pinned}")
         data = self._fetch_json(PYPI_JSON.format(name=name))
         candidates = []
         for raw_version, files in data.get("releases", {}).items():
@@ -438,17 +512,71 @@ class Command(BaseCommand):
     def _fetch_json(self, url: str):
         return json.loads(self._fetch(url))
 
-    def _download(self, url: str, target: Path, expected_sha256, force: bool) -> None:
-        if not force and target.is_file() and (expected_sha256 is None or self._sha256(target) == expected_sha256):
-            return
+    def _download(self, url: str, target: Path, expected_sha256, force: bool) -> str:
+        """Fetch ``url`` into ``target`` and return its SHA-256.
+
+        ``expected_sha256`` is ``None`` only while the pin is being rewritten, so a file
+        already on disk is then re-fetched: its hash is the thing being established.
+        """
+        if not force and expected_sha256 is not None and target.is_file() and self._sha256(target) == expected_sha256:
+            return expected_sha256
         payload = self._fetch(url)
         digest = hashlib.sha256(payload).hexdigest()
         if expected_sha256 is not None and digest != expected_sha256:
             raise CommandError(
-                f"Checksum mismatch for {target.name}: the lock records {expected_sha256}, "
-                f"the download hashes to {digest}."
+                f"Checksum mismatch for {target.name}: the pin or lock records {expected_sha256}, "
+                f"the download hashes to {digest}. Nothing was written for it."
             )
         target.write_bytes(payload)
+        return digest
+
+    def _load_pin(self, version: str) -> dict:
+        """The committed digests for ``version``, or an error naming how to create them."""
+        try:
+            pins = json.loads(PIN_FILE.read_text())
+        except FileNotFoundError:
+            pins = {}
+        except json.JSONDecodeError as exc:
+            raise CommandError(f"{PIN_FILE} is not valid JSON: {exc}") from exc
+        pin = pins.get(version)
+        if not isinstance(pin, dict) or not {"core", "lock_sha256", "pypi", "wheels"} <= pin.keys():
+            raise CommandError(
+                f"No pin for Pyodide {version} in {PIN_FILE}. A tree is only vendored against committed "
+                "digests; on a development machine run `vendor_pyodide --update-pin`, review the diff and "
+                "commit it."
+            )
+        return pin
+
+    def _write_pin(self, version: str, entry: dict) -> None:
+        """Rewrite ``version``'s entry in the pin file, keeping every other version."""
+        try:
+            pins = json.loads(PIN_FILE.read_text())
+        except FileNotFoundError:
+            pins = {}
+        pins[version] = entry
+        PIN_FILE.write_text(json.dumps(pins, indent=1, sort_keys=True) + "\n")
+        self.stdout.write(self.style.WARNING(f"  rewrote the pin for {version} in {PIN_FILE}; review its diff."))
+
+    def _require_pinned_wheels(self, wheels: dict, pin: dict) -> None:
+        """Refuse a wheel set that is not exactly the pinned one.
+
+        A newer release, a new transitive dependency or a swapped file all surface here,
+        before anything is downloaded, with the names that differ.
+        """
+        pinned = pin["wheels"]
+        problems = [f"{name} is not in the pin" for name in sorted(wheels.keys() - pinned.keys())]
+        problems += [f"{name} is pinned but no longer resolved" for name in sorted(pinned.keys() - wheels.keys())]
+        problems += [
+            f"{name} is listed with digest {wheels[name]}, the pin records {pinned[name]}"
+            for name in sorted(wheels.keys() & pinned.keys())
+            if wheels[name] != pinned[name]
+        ]
+        if problems:
+            raise CommandError(
+                "The wheel set differs from the pin; nothing was downloaded.\n  "
+                + "\n  ".join(problems)
+                + "\nIf the change is intended, rerun with --update-pin and review the diff."
+            )
 
     @staticmethod
     def _sha256(path: Path) -> str:
@@ -458,8 +586,12 @@ class Command(BaseCommand):
                 digest.update(block)
         return digest.hexdigest()
 
-    def _check(self, out_dir: Path) -> None:
-        """Assert the tree matches its own lock, so a broken vendoring fails here.
+    def _check(self, out_dir: Path, pin: dict) -> None:
+        """Assert the tree matches the pin and its own lock, so a broken vendoring fails here.
+
+        The lock alone proves nothing, because it sits in the tree it describes: a swapped
+        wheel with a matching lock entry passes a lock-only check forever. The pin is
+        committed, so the runtime files, the lock and the wheel set are held to it.
 
         The alternative place to discover it is a browser console on a deployment, where a
         missing wheel and an un-vendored tree produce the same 404.
@@ -472,6 +604,17 @@ class Command(BaseCommand):
         for name in CORE_FILES:
             if not (out_dir / name).is_file():
                 problems.append(f"missing runtime file {name}")
+            elif self._sha256(out_dir / name) != pin["core"].get(name):
+                problems.append(f"runtime file {name} does not match the pin")
+        if self._sha256(lock_path) != pin["lock_sha256"]:
+            problems.append("pyodide-lock.json does not match the pin")
+        expected_files = {*CORE_FILES, "pyodide-lock.json", *pin["wheels"]}
+        problems += [
+            f"unexpected file {entry.name}" for entry in sorted(out_dir.iterdir()) if entry.name not in expected_files
+        ]
+        locked = {meta["file_name"]: meta["sha256"] for meta in lock["packages"].values()}
+        if locked != pin["wheels"]:
+            problems.append("the lock's wheel set differs from the pin")
         for name, meta in sorted(lock["packages"].items()):
             wheel = out_dir / meta["file_name"]
             if not wheel.is_file():
