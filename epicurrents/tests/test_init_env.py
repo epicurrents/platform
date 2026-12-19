@@ -9,6 +9,7 @@ modes:
   are filled in unless ``--force`` is passed.
 """
 
+import os
 from pathlib import Path
 
 import pytest
@@ -142,3 +143,27 @@ class TestInitEnvUpdateInPlace:
         second = _parse((env_dir / ".env").read_text())
         assert first["SECRET_KEY"] != second["SECRET_KEY"]
         assert first["ADMIN_PASSWORD"] != second["ADMIN_PASSWORD"]
+
+
+class TestInitEnvFileMode:
+    """The written ``.env`` is the owner's alone (review finding B-02): any other local account on the host must not
+    read the secrets, whatever the umask or the mode ``cp .env.example .env`` left.
+    """
+
+    def test_a_created_file_is_0600_under_a_permissive_umask(self, env_dir):
+        _write_example(env_dir)
+        old = os.umask(0o022)
+        try:
+            call_command("init_env")
+        finally:
+            os.umask(old)
+        assert (env_dir / ".env").stat().st_mode & 0o777 == 0o600
+
+    def test_an_existing_world_readable_file_is_narrowed(self, env_dir):
+        _write_example(env_dir)
+        existing = env_dir / ".env"
+        existing.write_text(_ENV_EXAMPLE)
+        existing.chmod(0o644)
+        call_command("init_env")
+        assert existing.stat().st_mode & 0o777 == 0o600
+        assert _parse(existing.read_text())["SECRET_KEY"] != "change-me"
