@@ -1,0 +1,43 @@
+{
+ "314.0.2": {
+  "core": {
+   "pyodide.asm.mjs": "c7eccdfeb7a8419d61f910f0685b45cd5610b7ff5bbe844c3c1050ee6623b641",
+   "pyodide.asm.wasm": "f7a8a169e513791e18fa0790fb69d6f2656b779e9012ba57e03e973f0df0b39f",
+   "pyodide.mjs": "955d2088bbb7fc79a73c4802aca2370c1d95bfdfaffa4121e0faebda2b0ea3f9",
+   "python_stdlib.zip": "101a9c94ca6304c1478c89b7b595136b9a51b4289bdc5b467d86db553efee9b3"
+  },
+  "lock_sha256": "e02ce538e28c1da502e40d9d5f4cd4453dcabd6afadf8c67a747a0099637b588",
+  "pypi": {
+   "mne": "1.13.2",
+   "pooch": "1.9.0"
+  },
+  "wheels": {
+   "certifi-2026.4.22-py3-none-any.whl": "93071d4b932b2c9d0f4aa9a74c8b320135d0cf9f8f8a2c8575b59ee57621d801",
+   "charset_normalizer-3.4.7-py3-none-any.whl": "fdb1aad0f2606f2c05b27de59beabd9c4fc897795996492ccc5e2b7ef2967248",
+   "contourpy-1.3.3-cp314-cp314-pyemscripten_2026_0_wasm32.whl": "8af5f4338988b30a65f5c81c0a3f335353546809538e81d35b572ed4595f80b6",
+   "cycler-0.12.1-py3-none-any.whl": "3569bab200be7f85520bf64a3ff334b016e19441ba89b588d2625c3b89da09c7",
+   "decorator-5.2.1-py3-none-any.whl": "791060972d212b89d6b64c646d940bd647d26d4e5ab3c8e1e8adbae4f1309f8b",
+   "fonttools-4.62.1-py3-none-any.whl": "6d8caa09c191f26c47403499d6cff62f3fb9685b978baa047bf791862bcb298a",
+   "idna-3.11-py3-none-any.whl": "1c8df7b3fbc3e2767635c9fd38a8e970ddc0bb36d94ff223250a348e1dfa0e7d",
+   "jinja2-3.1.6-py3-none-any.whl": "e92e71ef947608f60ab57f223b3c9ffedfa261a649d0301524a940ed393ee833",
+   "kiwisolver-1.5.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl": "7591db9cc1181815eeefb2e7c5b5622a18a3fa334788e1b49eb3e8ad7f90186f",
+   "lazy_loader-0.5-py3-none-any.whl": "7c11bbbabb45eb8cf9b9674d4d9defc24ae63e0f66baa2ea538deedb5bceec41",
+   "markupsafe-3.0.3-cp314-cp314-pyemscripten_2026_0_wasm32.whl": "70d3fb95b0946e2b4a2c182b4e10ddff5e498ebe2bb596a0aa179f0844c56c67",
+   "matplotlib-3.10.8-cp314-cp314-pyemscripten_2026_0_wasm32.whl": "2867b2003ee66d0d2478423f783ec035d432c6560ae86d0e58d096ff98cab6a8",
+   "mne-1.13.2-py3-none-any.whl": "36bbdd9fdc68431309a75e9dc6331b9de085cb6836688ac50b7b89f141a83cc3",
+   "numpy-2.4.3-cp314-cp314-pyemscripten_2026_0_wasm32.whl": "0cad9c1b91f0082e4f959bc0e0bf5835a2efbba6ab3b1e9d1fe6e7e564cca98e",
+   "packaging-26.1-py3-none-any.whl": "2719239437268bcea22845651a242f2c252e2ed984645161dd203546f2a52219",
+   "pillow-12.2.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl": "a50d83a8a76d646768e99e93ed5bf365d0b83563fd8b597e77562e75c8f575a9",
+   "platformdirs-4.9.4-py3-none-any.whl": "df6b888248eaf3d0ae8938f73c00a57755d66df97b6f8a280f5332cae626aa12",
+   "pooch-1.9.0-py3-none-any.whl": "f265597baa9f760d25ceb29d0beb8186c243d6607b0f60b83ecf14078dbc703b",
+   "pyparsing-3.3.2-py3-none-any.whl": "101eece4e324f842bf46e6f821fe5bc62d79b9ebfa3b399b6aff0e0ab0ee400f",
+   "python_dateutil-2.9.0.post0-py2.py3-none-any.whl": "e0dad39eec43965d30ef0dbe870617bd5a7ca795c65fda722a7ab2bbd2b747e3",
+   "pytz-2026.1.post1-py2.py3-none-any.whl": "b746aea4d621b01e8c9c5e8e3a6498daecec99f5bffa429beaf3cd6483b14f61",
+   "requests-2.33.1-py3-none-any.whl": "6a7c3f883c3b3daa44f03430d812e0b2ff7b9c1714d64aef6418be0e18b51780",
+   "scipy-1.18.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl": "4ef1569eac793bec84a92fa2eaf24eafb4529ff10c5ed87d1e335063f26142f3",
+   "six-1.17.0-py2.py3-none-any.whl": "c6681057bd87fdec57e811b8e4007bad38deea284052817fa400d542c6423e2d",
+   "tqdm-4.67.3-py3-none-any.whl": "acf8cffe10944a27f1689b3498cf1e5e426b27018f609a05b058812b52b74226",
+   "urllib3-2.6.3-py3-none-any.whl": "890b138aa020e1f17842d735901a8869585894b994a3d6a8636f704551de29b3"
+  }
+ }
+}
