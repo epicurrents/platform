@@ -282,7 +282,8 @@ class TestResolverSteps:
         register_read_permission_extension(grants_both)
 
         found = get_read_access_results(reader, [first, second, neither])
-        assert found == {str(first.pk): DEIDENTIFIED, str(second.pk): RAW}
+        # A plain True from the second grants on the withholding terms, as the per-object resolver reads it.
+        assert found == {str(first.pk): DEIDENTIFIED, str(second.pk): DEIDENTIFIED}
         assert asked_second == [second.pk, neither.pk]
         assert_batch_read_parity(reader, [first, second, neither])
 

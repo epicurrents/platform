@@ -42,7 +42,10 @@ class ExampleConfig(AppConfig):
         # ── Read-permission extensions ─────────────────────────────────────────
         # Register a custom read-permission extension if this project needs
         # access-control logic beyond the built-in AccessRight / Dataset checks.
-        # The callable receives (user, obj, share_token) and returns bool.
+        # The callable receives (user, obj, share_token) and returns
+        # ReadAccessTerms(granted=..., apply_middleware=...), stating whether the
+        # grant de-identifies; a bare True grants de-identified read, never raw.
+        # It is asked about objects of every model, so test isinstance first.
         # It is only consulted when no direct AccessRight row matches. Pass
         # candidate_ids, (user, content_type) -> set of ids or None, so listings
         # can narrow their rows; without it they check every object one by one.

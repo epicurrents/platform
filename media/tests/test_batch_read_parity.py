@@ -26,7 +26,8 @@ from recordings.models import Recording
 
 pytestmark = pytest.mark.django_db
 
-GRANTED = ReadAccessTerms(granted=True)
+RAW = ReadAccessTerms(granted=True, apply_middleware=False)
+DEIDENTIFIED = ReadAccessTerms(granted=True, apply_middleware=True)
 CALLERS = ["author", "grantee", "group_reader", "dataset_reader", "outsider", "superuser", "anonymous", "nobody"]
 TOKEN = "parity-media-parent-token"
 TOKENS = [None, TOKEN, "not-a-token"]
@@ -145,7 +146,7 @@ def world(make_user, make_superuser):
     media["dataset_parent"] = _media(author, attach_to=shared)
     # Media on media: the parent inherits from its own parent, so the child does too.
     media["media_parent"] = _media(author, attach_to=media["ready"])
-    # A trashed file attached to a readable parent: nothing of this model hides it from the resolver.
+    # A trashed file attached to a readable parent conveys nothing through it.
     media["trashed_file"] = _media(author, attach_to=ready, deleted_at=timezone.now())
     # A media file with a direct row of its own, which is taken before the extension.
     media["own_row"] = _media(author, attach_to=_recording(author))
@@ -165,27 +166,27 @@ class TestParityOverTheCast:
     def test_the_batch_form_against_the_extension_alone(self, world, caller, token):
         user = world["callers"][caller]
         media = [obj for name, obj in world["media"].items() if name != "unreadable_parent_id"]
-        expected = {str(obj.pk): GRANTED for obj in media if can_read_via_attachment(user, obj, share_token=token)}
+        answers = {str(obj.pk): can_read_via_attachment(user, obj, share_token=token) for obj in media}
+        expected = {key: terms for key, terms in answers.items() if terms.granted}
         assert read_via_attachment_batch(permissions._read_caller(user, token), media) == expected
 
-    def test_grantee_reads_media_on_the_parents_they_read(self, world):
+    def test_grantee_reads_media_on_the_parents_they_read_on_the_parents_terms(self, world):
         names = {str(obj.pk): name for name, obj in world["media"].items()}
         media = [obj for name, obj in world["media"].items() if name != "unreadable_parent_id"]
         found = assert_batch_read_parity(world["callers"]["grantee"], media)
         assert {names[key]: terms for key, terms in found.items()} == {
-            "ready": GRANTED,
-            "second_on_one_parent": GRANTED,
-            "padded_parent_id": GRANTED,
-            "processing_parent": GRANTED,
-            "released_parent": GRANTED,
-            "media_parent": GRANTED,
-            "trashed_file": GRANTED,
-            "own_row": ReadAccessTerms(granted=True, apply_middleware=True),
+            "ready": DEIDENTIFIED,
+            "second_on_one_parent": DEIDENTIFIED,
+            "padded_parent_id": DEIDENTIFIED,
+            "processing_parent": DEIDENTIFIED,
+            "released_parent": DEIDENTIFIED,
+            "media_parent": DEIDENTIFIED,
+            "own_row": DEIDENTIFIED,
         }
 
     def test_author_reads_media_on_a_failed_parent_and_nobody_else_does(self, world):
         failed = world["media"]["failed_parent"]
-        assert assert_batch_read_parity(world["callers"]["author"], [failed]) == {str(failed.pk): GRANTED}
+        assert assert_batch_read_parity(world["callers"]["author"], [failed]) == {str(failed.pk): RAW}
         for caller in ("grantee", "group_reader", "dataset_reader"):
             assert assert_batch_read_parity(world["callers"][caller], [failed]) == {}
 
@@ -193,7 +194,7 @@ class TestParityOverTheCast:
         """The rule is the extension's own, for the day the gate's registration regresses, in both forms."""
         monkeypatch.setattr(permissions, "_READ_VISIBILITY_GATES", {})
         failed = world["media"]["failed_parent"]
-        assert assert_batch_read_parity(world["callers"]["author"], [failed]) == {str(failed.pk): GRANTED}
+        assert assert_batch_read_parity(world["callers"]["author"], [failed]) == {str(failed.pk): RAW}
         for caller in ("grantee", "group_reader", "dataset_reader"):
             assert assert_batch_read_parity(world["callers"][caller], [failed]) == {}
 
@@ -206,14 +207,13 @@ class TestParityOverTheCast:
             "second_on_one_parent",
             "padded_parent_id",
             "media_parent",
-            "trashed_file",
         }
 
     def test_a_parent_id_of_the_wrong_shape_grants_nothing(self, world):
         """The per-object form raises on such a row; the batch form leaves it out and still answers for the rest."""
         media = [world["media"]["unreadable_parent_id"], world["media"]["ready"]]
         found = get_read_access_results(world["callers"]["grantee"], media)
-        assert found == {str(world["media"]["ready"].pk): GRANTED}
+        assert found == {str(world["media"]["ready"].pk): DEIDENTIFIED}
 
     def test_registered_beside_the_per_object_form(self):
         assert permissions._READ_EXTENSION_BATCH_FORMS[can_read_via_attachment] is read_via_attachment_batch

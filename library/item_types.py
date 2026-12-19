@@ -146,7 +146,7 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
     superuser = signed_in and getattr(user, "is_superuser", False)
     token_value = (share_token or "").strip()
     if superuser:
-        terms = ReadAccessTerms(granted=True)
+        terms = ReadAccessTerms(granted=True, apply_middleware=False)
     else:
         terms = get_read_access_result(user, dataset, share_token=share_token)
     # What the session reaches with the token set aside, for the types that serve none.

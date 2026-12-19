@@ -314,6 +314,131 @@ class TestRecordingBundleEndpoint:
         assert row["text"] == "clinical summary"
 
 
+@pytest.fixture
+def attached(make_user):
+    """An owner's recording with a media file attached, each carrying an event of the owner's with the same text.
+
+    The grantee holds a row on the recording only, so the media file is read through the attachment extension, on
+    whatever terms the recording is read on.
+    """
+    from media.models import MediaFile
+
+    owner = make_user(username="attach-owner")
+    grantee = make_user(username="attach-grantee")
+    recording = _recording(owner)
+    media = baker.make(
+        MediaFile,
+        author=owner,
+        attachment_content_type=_ct(recording),
+        attachment_object_id=str(recording.pk),
+        deleted_at=None,
+    )
+    for target in (recording, media):
+        common = {"target_content_type": _ct(target), "target_object_id": str(target.pk)}
+        baker.make(
+            Event, author=owner, name="John Doe seizes", value={"note": "left temporal"}, timestamp=1.0, **common
+        )
+        baker.make(Label, author=owner, name="John Doe reviewed", **common)
+        baker.make(Annotation, author=owner, content={"text": "John Doe summary"}, **common)
+    return {"owner": owner, "grantee": grantee, "recording": recording, "media": media}
+
+
+@pytest.mark.django_db
+class TestAttachmentsAreReadOnTheParentsTerms:
+    """Review findings 0a-01 and 2c-01: text on an attached media file reached a de-identified reader of its parent.
+
+    The attachment extension decided the parent with its terms and then granted the attachment on bare terms, which
+    read as raw, so the listings served the text on the media file that they withheld on the recording.
+    """
+
+    @pytest.mark.parametrize("url", [EVENTS_URL, LABELS_URL, ANNOTATIONS_URL])
+    def test_a_de_identified_reader_of_the_parent_gets_no_text_on_the_attachment(self, client, attached, url):
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=True)
+        client.force_login(attached["grantee"])
+        for target in (attached["recording"], attached["media"]):
+            resp = _list(client, url, target)
+            assert resp.status_code == 200
+            assert "John Doe" not in resp.content.decode(), f"text served on {type(target).__name__}"
+
+    @pytest.mark.parametrize("url", [EVENTS_URL, LABELS_URL, ANNOTATIONS_URL])
+    def test_a_raw_reader_of_the_parent_gets_the_text_on_the_attachment(self, client, attached, url):
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=False)
+        client.force_login(attached["grantee"])
+        resp = _list(client, url, attached["media"])
+        assert resp.status_code == 200
+        assert "John Doe" in resp.content.decode()
+
+    def test_a_media_file_in_a_de_identifying_dataset_is_withheld_too(self, client, attached):
+        """The dataset path already carried its terms; it and the attachment path now agree."""
+        from library.models import Dataset, DatasetItem
+
+        dataset = Dataset.objects.create(author=attached["owner"], name="attach-set")
+        DatasetItem.objects.create(
+            dataset=dataset, content_type=_ct(attached["media"]), object_id=str(attached["media"].pk)
+        )
+        AccessRight.objects.create(
+            content_type=_ct(dataset),
+            object_id=str(dataset.pk),
+            access_giver=attached["owner"],
+            access_target=attached["grantee"],
+            can_read=True,
+            apply_middleware=True,
+        )
+        client.force_login(attached["grantee"])
+        resp = _list(client, EVENTS_URL, attached["media"])
+        assert resp.status_code == 200
+        assert "John Doe" not in resp.content.decode()
+
+    def test_the_parents_author_keeps_the_text(self, client, attached):
+        _grant(attached["recording"], attached["owner"], attached["owner"], apply_middleware=False)
+        client.force_login(attached["owner"])
+        resp = _list(client, EVENTS_URL, attached["media"])
+        assert resp.status_code == 200
+        assert "John Doe" in resp.content.decode()
+
+
+@pytest.mark.django_db
+class TestATrashedAttachmentIsNoTarget:
+    """Review finding 2c-04: a trashed media file answered 404 on the media API and stayed an annotation target."""
+
+    def _trash(self, media):
+        from django.utils import timezone
+
+        type(media).objects.filter(pk=media.pk).update(deleted_at=timezone.now())
+
+    @pytest.mark.parametrize("raw", [True, False])
+    def test_listing_answers_404_to_every_reader(self, client, attached, make_superuser, raw):
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=not raw)
+        self._trash(attached["media"])
+        for caller in (attached["grantee"], attached["owner"], make_superuser()):
+            client.force_login(caller)
+            assert _list(client, EVENTS_URL, attached["media"]).status_code == 404
+
+    def test_create_answers_404(self, client, attached):
+        import json
+
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=False)
+        self._trash(attached["media"])
+        client.force_login(attached["grantee"])
+        payload = {
+            "target_content_type_id": _ct(attached["media"]).pk,
+            "target_object_id": str(attached["media"].pk),
+            "object_hash": "N" * 32,
+            "name": "new",
+            "timestamp": 0.5,
+        }
+        resp = client.post(EVENTS_URL, json.dumps(payload), content_type="application/json")
+        assert resp.status_code == 404
+
+    def test_the_extension_conveys_nothing_for_a_trashed_file(self, attached):
+        from epicurrents.permissions import get_read_access_result
+
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=False)
+        self._trash(attached["media"])
+        attached["media"].refresh_from_db()
+        assert get_read_access_result(attached["grantee"], attached["media"]).granted is False
+
+
 class TestEverySerialiserCallDecides:
     """No call may serialise annotation text without saying whose text it is.
 

@@ -30,59 +30,9 @@ _REC = "/recordings/api/v1/<hash>"
 _MEDIA_LIST = "/media/api/v1/"
 _MEDIA_DETAIL = "/media/api/v1/<content_hash>"
 _DS_ACCESS = "/api/v1/library/datasets/<dataset_id>/access/"
-_ON_MEDIA = "/annotations/api/v1/{kind}/ [target M]"
 
 # Readers of M who are not its author or a superuser.
 _M_READERS = ("rd", "raw", "grp", "dsr", "wr", "shr")
-
-
-def _attachment_text() -> list[Defect]:
-    """S-H1 (0a-01, 2c-01): a de-identified reader of R reads the text of annotations on M, which hangs off R.
-
-    ``rcr`` holds a de-identifying row on R only and reaches M through the attachment extension, which drops the
-    parent's terms. ``rd`` and the others hold a de-identifying row on M as well and see no text, so the two paths
-    disagree. In ``media_trashed`` the cells are 2c-04's instead.
-    """
-    out = []
-    for state in ("ready", "ds_trashed"):
-        for kind, needle in (("events", "m_evname"), ("labels", "m_lbname"), ("annotations", "m_antext")):
-            out.append(
-                Defect(
-                    finding="0a-01",
-                    fixed_by="PR 1",
-                    state=state,
-                    method="GET",
-                    route=_ON_MEDIA.format(kind=kind),
-                    callers=("rcr",),
-                    today=f"200 mhash,{needle}",
-                    correct="200 mhash",
-                )
-            )
-    return out
-
-
-def _trashed_media_target() -> list[Defect]:
-    """2c-04: a trashed media file is 404 on the media API but stays an annotation target for every reader.
-
-    A trashed recording answers 404 on the annotation routes to everyone, its author and superusers included; a
-    trashed attachment takes the same answer.
-    """
-    out = []
-    for kind in ("annotations", "events", "labels", "interruptions"):
-        route = _ON_MEDIA.format(kind=kind)
-        listed = {"events": "m_evname", "labels": "m_lbname", "annotations": "m_antext"}.get(kind)
-        get_body = "200" if kind == "interruptions" else "200 mhash"
-        raw_get = f"200 mhash,{listed}" if listed else get_body
-        out.append(
-            Defect("2c-04", "PR 1", "media_trashed", "GET", route, ("rd", "grp", "dsr", "wr", "shr"), get_body, "404")
-        )
-        out.append(Defect("2c-04", "PR 1", "media_trashed", "GET", route, ("raw", "rcr", "auth", "su"), raw_get, "404"))
-        out.append(
-            Defect(
-                "2c-04", "PR 1", "media_trashed", "POST", route, (*_M_READERS, "rcr", "auth", "su"), "200 mhash", "404"
-            )
-        )
-    return out
 
 
 def _hidden_recording_writes() -> list[Defect]:
@@ -121,8 +71,6 @@ def _tokens_to_writers() -> list[Defect]:
 
 
 KNOWN_DEFECTS: tuple[Defect, ...] = (
-    *_attachment_text(),
-    *_trashed_media_target(),
     *_hidden_recording_writes(),
     *_attached_to_hidden_recording(),
     *_tokens_to_writers(),

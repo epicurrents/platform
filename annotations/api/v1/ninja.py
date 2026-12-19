@@ -132,7 +132,8 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     Callers store and filter by ``str(target.pk)``, never by *object_id*, so a row is keyed the same way whichever
     form named its target. A recording *user* may not see — trashed, FAILED and not theirs, or a release-gated
     member hidden from them — answers 404 like one that does not exist, as on the recordings API: the permission
-    check would answer 403, which confirms the recording exists to whoever holds its hash.
+    check would answer 403, which confirms the recording exists to whoever holds its hash. Any other soft-deleted
+    target, a trashed media file or study, answers 404 to everyone as well, as its own API does.
     """
     content_type = ContentType.objects.filter(id=content_type_id).first()
     if content_type is None:
@@ -146,7 +147,7 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
         target = model_class.objects.filter(**_target_lookup(model_class, object_id)).first()
     except (ValueError, TypeError):
         target = None
-    if target is None or _recording_hidden(target, user):
+    if target is None or getattr(target, "deleted_at", None) is not None or _recording_hidden(target, user):
         raise HttpError(404, "Target object not found")
 
     return content_type, target
