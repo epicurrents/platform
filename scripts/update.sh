@@ -1430,11 +1430,51 @@ apply_env_additions() {
     emit "env_added=$(IFS=,; printf '%s' "${added[*]}")"
 }
 
+# ── Unsigned packages and update/ ─────────────────────────────────────────────
+# Defined here because --check-archive below applies the same refusal as an
+# update: a check must not pass a file the update would refuse.
+
+ARCHIVE_PICKED=false
+
+in_spool() {
+    # $1 = a path. True when the directory holding it is update/ or lies
+    # beneath it, links followed: what the containers can write.
+    local spool dir
+    spool="$(cd "$UPDATE_DIR" 2>/dev/null && pwd -P)" || return 1
+    dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || return 1
+    case "$dir/" in
+        "$spool/"*) return 0 ;;
+    esac
+    return 1
+}
+
+refuse_unsigned_from_spool() {
+    # --allow-unsigned waives the signature for a file the operator names
+    # from a place the containers cannot write, never for one in update/:
+    # there the waiver would apply whatever a compromised web tier left.
+    #
+    # Where the file sits now is not enough: a package moved out of update/
+    # keeps a second name there if a container hard-linked it first, and
+    # through that name its contents can still change until it is copied.
+    # So the waiver also needs a file with a single link. The cure is the
+    # same either way: copy the package from where it was built.
+    local links
+    [ "$ALLOW_UNSIGNED" = true ] || return 0
+    if [ "$ARCHIVE_PICKED" = true ] || in_spool "$ARCHIVE"; then
+        refuse signature "--allow-unsigned does not apply to an archive in $UPDATE_DIR/, which the web and celery containers can write. Copy the package from where it was built, not from $UPDATE_DIR/, to a directory only you can write and name it there: ./update.sh --archive /path/to/$(basename "$ARCHIVE") --allow-unsigned"
+    fi
+    links="$(stat -c %h "$ARCHIVE" 2>/dev/null || stat -f %l "$ARCHIVE" 2>/dev/null || echo 0)"
+    if [ "$links" != 1 ]; then
+        refuse signature "--allow-unsigned needs a package with exactly one name, and $ARCHIVE has ${links/#0/an unknown number of} links. Another name, such as one in $UPDATE_DIR/, could change its contents. Copy the package from where it was built to a directory only you can write and name the copy."
+    fi
+}
+
 # ── --check-archive ───────────────────────────────────────────────────────────
 
 if [ -n "$CHECK_ARCHIVE" ]; then
     ARCHIVE="$CHECK_ARCHIVE"
     [ -f "$ARCHIVE" ] || die "Archive not found: $ARCHIVE"
+    refuse_unsigned_from_spool
     check_archive
     report_orphan_candidates
     report_env_additions
@@ -2370,28 +2410,6 @@ pick_archive_from_spool() {
     now="$(date +%s)"
     if [ "$mtime" -gt $((now + SPOOL_MTIME_SKEW)) ]; then
         die "$ARCHIVE has a modification time $((mtime - now)) seconds in the future. A file dated ahead was not copied there in the ordinary way; check where it came from, then name it with --archive FILE."
-    fi
-}
-
-in_spool() {
-    # $1 = a path. True when the directory holding it is update/ or lies
-    # beneath it, links followed: what the containers can write.
-    local spool dir
-    spool="$(cd "$UPDATE_DIR" 2>/dev/null && pwd -P)" || return 1
-    dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || return 1
-    case "$dir/" in
-        "$spool/"*) return 0 ;;
-    esac
-    return 1
-}
-
-refuse_unsigned_from_spool() {
-    # --allow-unsigned waives the signature for a file the operator names
-    # from a place the containers cannot write, never for one in update/:
-    # there the waiver would apply whatever a compromised web tier left.
-    [ "$ALLOW_UNSIGNED" = true ] || return 0
-    if [ "$ARCHIVE_PICKED" = true ] || in_spool "$ARCHIVE"; then
-        refuse signature "--allow-unsigned does not apply to an archive in $UPDATE_DIR/, which the web and celery containers can write. Move the package to a directory only you can write and name it there: ./update.sh --archive /path/to/$(basename "$ARCHIVE") --allow-unsigned"
     fi
 }
 

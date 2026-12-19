@@ -138,6 +138,43 @@ class TestAPlantedArchiveIsNeverApplied:
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
 
+    def test_a_hard_link_out_of_the_spool_is_still_the_spool(self, fakebin, tmp_path):
+        # Re-review finding 1: a container links the planted file to a second name in update/, and the operator
+        # moves the first name out. The file is outside update/ by path, yet its contents still change through the
+        # name left behind, so the waiver needs a file with a single link.
+        _deploy(fakebin, tmp_path, release_key=False)
+        planted = _plant(tmp_path)
+        os.link(planted, tmp_path / "update" / ".keep")
+        private = tmp_path / "incoming"
+        private.mkdir()
+        moved = private / planted.name
+        os.rename(planted, moved)
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(moved), "--allow-unsigned"])
+        assert result.returncode != 0
+        assert "exactly one name" in result.stderr
+        assert "refused=signature" in _progress(result)
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_the_refusal_says_copy_from_where_it_was_built(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, release_key=False)
+        planted = _plant(tmp_path)
+        fakebin.stub("rsync")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(planted), "--allow-unsigned"])
+        assert "Copy the package from where it was built" in result.stderr
+        assert "Move the package" not in result.stderr
+
+    def test_check_archive_agrees_with_the_update_about_the_spool(self, fakebin, tmp_path):
+        # Re-review finding 2: a check must not pass a file the update refuses.
+        _deploy(fakebin, tmp_path, release_key=False)
+        planted = _plant(tmp_path)
+        result = run_script(
+            "update.sh", fakebin, cwd=tmp_path, args=["--check-archive", str(planted), "--allow-unsigned"]
+        )
+        assert result.returncode != 0
+        assert "does not apply to an archive in ./update/" in result.stderr
+        assert "Archive check passed" not in result.stdout
+
     def test_an_unsigned_package_named_outside_the_spool_applies_on_the_waiver(self, fakebin, tmp_path):
         # The closed site without a key: it builds with --unsigned and applies by name, from a private directory.
         _deploy(fakebin, tmp_path, release_key=False)
@@ -149,6 +186,15 @@ class TestAPlantedArchiveIsNeverApplied:
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(archive), "--allow-unsigned"])
         assert result.returncode == 0, result.stderr
         assert "signature=unsigned" in _progress(result)
+
+    def test_check_archive_passes_the_waiver_outside_the_spool(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, release_key=False)
+        archive = _outside_spool(tmp_path, _build_package(tmp_path, sign_key=None))
+        result = run_script(
+            "update.sh", fakebin, cwd=tmp_path, args=["--check-archive", str(archive), "--allow-unsigned"]
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Archive check passed" in result.stdout
 
 
 #: The harness's docker stub drains stdin for ``exec``, which on a terminal never ends; an update pipes nothing in.
