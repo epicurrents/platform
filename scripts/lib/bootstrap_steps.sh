@@ -211,8 +211,10 @@ step_envgen() {
     # The web service declares `env_file: ./.env`, and docker compose treats a
     # missing env_file as a hard error — so .env must exist before this `run`.
     # Seed it from .env.example (giving every key a placeholder); init_env then
-    # fills the empty/placeholder secrets in place.
-    cp .env.example .env
+    # fills the empty/placeholder secrets in place. The owner's alone from the
+    # start: it is about to receive every secret the stack has.
+    (umask 077 && cp .env.example .env)
+    chmod 600 .env
     $COMPOSE run --rm --no-deps \
         --entrypoint python \
         --user "$(id -u):$(id -g)" \
@@ -222,7 +224,7 @@ step_envgen() {
     # update.sh. Linux only, the same probe the distribution's start.sh uses;
     # Docker Desktop maps ownership in its own VM and keeps the default of 1000.
     if command -v getent >/dev/null 2>&1; then
-        grep -v -E '^EPICURRENTS_(UID|GID)=' .env > .env.tmp && mv .env.tmp .env
+        (umask 077 && grep -v -E '^EPICURRENTS_(UID|GID)=' .env > .env.tmp) && mv .env.tmp .env
         printf 'EPICURRENTS_UID=%s\nEPICURRENTS_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
         step_note "containers run as uid $(id -u), gid $(id -g)"
     fi
