@@ -6,6 +6,7 @@ the example placeholder).  ``--force`` regenerates every secret regardless
 — destructive, no backup is taken.
 """
 
+import os
 import secrets
 import string
 from pathlib import Path
@@ -15,6 +16,26 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.core.management.utils import get_random_secret_key
 from py_vapid import Vapid01, b64urlencode
+
+
+def _write_private(path: Path, text: str) -> bool:
+    """Write ``text`` to ``path`` readable and writable by its owner only.
+
+    The file holds every secret the deployment has. A new file is created 0600 whatever the umask, and an existing
+    one, which ``cp .env.example .env`` leaves at the template's 0644, is narrowed to 0600 before it is rewritten.
+    Returns False when the mode could not be narrowed (a file this account can write but does not own).
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        # Narrowed before the old contents are cut, so a refusal (a file this account does not own) loses nothing.
+        try:
+            os.fchmod(fh.fileno(), 0o600)
+            narrowed = True
+        except PermissionError:
+            narrowed = False
+        fh.truncate()
+        fh.write(text)
+    return narrowed
 
 
 def _random_passphrase(words: int = 5) -> str:
@@ -274,9 +295,11 @@ class Command(BaseCommand):
             else:
                 out_lines.append(line)
 
-        output_path.write_text("".join(out_lines))
+        narrowed = _write_private(output_path, "".join(out_lines))
 
         self.stdout.write(self.style.SUCCESS(f"\nWritten to {output_path}"))
+        if not narrowed:
+            self.stdout.write(self.style.WARNING(f"Could not make {output_path} private; run: chmod 600 {output_path}"))
         if generated:
             self.stdout.write("\nGenerated secrets:")
             for key, value in generated:

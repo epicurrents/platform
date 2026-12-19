@@ -20,6 +20,8 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -88,8 +90,34 @@ OPENSSL_REJECTS = 'case "$1" in version) echo "OpenSSL 3.0.13 30 Jan 2024"; exit
 OPENSSL_TOO_OLD = 'case "$1" in version) echo "LibreSSL 3.3.6" ;; esac'
 
 
-def _deploy(fakebin, tmp_path, *, installed_version="0.1.0", **env):
-    """Set up a fake deployment root: a .env plus running-container stubs."""
+_DEFAULT_KEYS: list[Path] = []
+
+
+def _default_key():
+    """The release key pair every deployment in this module trusts unless a test says otherwise.
+
+    update.sh applies only packages whose signature verifies, so the harness signs by default, the way the packager
+    does. One pair per test process: key generation is a subprocess, and nothing here depends on the key being fresh.
+    Returns (private, public) paths.
+    """
+    if not _DEFAULT_KEYS:
+        key = Path(tempfile.mkdtemp(prefix="update-test-key-")) / "release.key"
+        _helper("keygen", str(key))
+        _DEFAULT_KEYS.extend([key, key.with_name("release.key.pub")])
+    return _DEFAULT_KEYS[0], _DEFAULT_KEYS[1]
+
+
+#: Sentinel for ``_build_package``: sign with the module's default key.
+DEFAULT_KEY = object()
+
+
+def _deploy(fakebin, tmp_path, *, installed_version="0.1.0", release_key=True, **env):
+    """Set up a fake deployment root: a .env plus running-container stubs.
+
+    With ``release_key`` (the default) the deployment trusts the module's default key as ``RELEASE_KEY.pub``, and
+    openssl is the machine's own OpenSSL 3 when it has one, or a stub that verifies everything when it does not
+    (macOS ships LibreSSL, which cannot check Ed25519). The tests of real verification name their own binary.
+    """
     make_env(tmp_path, **env)
     # update.sh refuses a tree uid 1000 cannot write, and pytest's tmp_path belongs
     # to whoever runs the suite. World-writable satisfies the check without needing
@@ -102,6 +130,10 @@ def _deploy(fakebin, tmp_path, *, installed_version="0.1.0", **env):
     if installed_version:
         (tmp_path / "epicurrents").mkdir(exist_ok=True)
         (tmp_path / "epicurrents" / "version.py").write_text(f'__version__ = "{installed_version}"\n')
+    if release_key:
+        shutil.copy(_default_key()[1], tmp_path / "RELEASE_KEY.pub")
+    openssl = _real_openssl3()
+    fakebin.stub("openssl", body=f'exec {openssl} "$@"' if openssl else OPENSSL_VERIFIES)
 
 
 def _helper(*args):
@@ -127,7 +159,7 @@ def _build_package(
     manifest=True,
     project="",
     plugins="",
-    sign_key=None,
+    sign_key=DEFAULT_KEY,
     min_updater_version=2,
     tar_args=(),
 ):
@@ -136,8 +168,11 @@ def _build_package(
     The tree holds a compose file and a version module, plus ``files`` (relative
     path → content), wrapped in one top-level directory the way the packager
     wraps a package. Returns the archive path; the manifest and signature sit
-    beside it under the names update.sh looks for.
+    beside it under the names update.sh looks for. Signed with the module's
+    default key unless ``sign_key`` names another or is None.
     """
+    if sign_key is DEFAULT_KEY:
+        sign_key = _default_key()[0]
     tree = tmp_path / "pkg-tree" / top
     tree.mkdir(parents=True)
     (tree / "docker-compose.yml").write_text("services: {}\n")
@@ -198,6 +233,27 @@ def _write_manifest(archive, *, version, project="", plugins="", min_updater_ver
         signature = manifest.with_name(archive.name + ".manifest.sig")
         signature.write_text(_helper("sign", str(sign_key), str(manifest)))
     return manifest
+
+
+def _sign(archive, *, version="0.2.0"):
+    """Write a manifest signed with the default key beside an archive a test built by hand.
+
+    The content screen must hold for a signed package too: a signature says who built it, not what is in it.
+    """
+    _write_manifest(archive, version=version, sign_key=_default_key()[0])
+    return archive
+
+
+def _outside_spool(tmp_path, archive):
+    """Move ``archive`` and its sidecars to a directory the containers cannot write, and return its new path.
+
+    Where an operator keeps a package that ``--allow-unsigned`` may apply.
+    """
+    dest = tmp_path / "incoming"
+    dest.mkdir(exist_ok=True)
+    for path in archive.parent.glob(archive.name + "*"):
+        shutil.move(str(path), dest / path.name)
+    return dest / archive.name
 
 
 def _progress(result):
@@ -1578,44 +1634,81 @@ class TestArchiveVerification:
 
     def test_an_unsigned_package_is_refused_when_a_signature_is_required(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
-        _build_package(tmp_path)
+        _build_package(tmp_path, sign_key=None)
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--require-signature"])
         assert result.returncode != 0
         assert "not signed" in result.stderr
         _nothing_touched(fakebin, tmp_path)
 
-    def test_an_unsigned_package_applies_with_a_warning_on_the_manual_path(self, fakebin, tmp_path):
+    def test_an_unsigned_package_is_refused_by_default(self, fakebin, tmp_path):
+        # Signing is the default (review S-H11, owner's ruling): no flag, no key, no unsigned package.
+        for release_key in (True, False):
+            _deploy(fakebin, tmp_path, release_key=release_key)
+            if not release_key:
+                (tmp_path / "RELEASE_KEY.pub").unlink()
+            archive = _build_package(tmp_path, sign_key=None)
+            fakebin.stub("rsync")
+            for args in ([], ["--archive", str(archive)]):
+                result = run_script("update.sh", fakebin, cwd=tmp_path, args=args)
+                assert result.returncode != 0
+                assert "not signed" in result.stderr
+                assert "refused=signature" in _progress(result)
+                _nothing_touched(fakebin, tmp_path)
+            shutil.rmtree(tmp_path / "update")
+            shutil.rmtree(tmp_path / "pkg-tree")
+
+    def test_an_unsigned_package_applies_with_a_warning_only_when_named_outside_the_spool(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
-        _build_package(tmp_path)
+        archive = _outside_spool(tmp_path, _build_package(tmp_path, sign_key=None))
         fakebin.stub("rsync")
-        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(archive), "--allow-unsigned"])
         assert result.returncode == 0, result.stderr
         assert "not signed" in result.stdout
         assert "signature=unsigned" in _progress(result)
 
-    def test_a_package_with_no_manifest_still_applies_but_cannot_be_required(self, fakebin, tmp_path):
+    def test_a_package_with_no_manifest_applies_only_on_the_explicit_waiver(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
-        _build_package(tmp_path, manifest=False)
+        archive = _build_package(tmp_path, manifest=False)
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode != 0
+        assert "No manifest" in result.stderr
+        archive = _outside_spool(tmp_path, archive)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(archive), "--allow-unsigned"])
         assert result.returncode == 0, result.stderr
         assert "No manifest" in result.stdout
         assert "manifest=none" in _progress(result)
         # The version still comes out of the tarball itself.
         assert "version=0.2.0" in _progress(result)
-        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--require-signature"])
+        result = run_script(
+            "update.sh",
+            fakebin,
+            cwd=tmp_path,
+            args=["--archive", str(archive), "--allow-unsigned", "--require-signature"],
+        )
         assert result.returncode != 0
         assert "No manifest" in result.stderr
 
-    def test_a_signed_package_without_a_key_on_the_host_warns_or_refuses(self, fakebin, tmp_path):
-        self._signed(fakebin, tmp_path)
+    def test_a_signed_package_without_a_key_on_the_host_is_refused_unless_waived(self, fakebin, tmp_path):
+        archive, _ = self._signed(fakebin, tmp_path)
         (tmp_path / "RELEASE_KEY.pub").unlink()
         result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode != 0
+        assert "no release key" in result.stderr
+        # The refusal says how a closed site without a key gets one.
+        assert "RELEASE_KEY.pub (see docs/operations.md)" in result.stderr
+        archive = _outside_spool(tmp_path, archive)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(archive), "--allow-unsigned"])
         assert result.returncode == 0, result.stderr
         assert "no release key" in result.stdout
         assert "signature=unverifiable" in _progress(result)
-        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--require-signature"])
+        result = run_script(
+            "update.sh",
+            fakebin,
+            cwd=tmp_path,
+            args=["--archive", str(archive), "--allow-unsigned", "--require-signature"],
+        )
         assert result.returncode != 0
         assert "no release key" in result.stderr
 
@@ -1634,14 +1727,15 @@ class TestArchiveVerification:
         # cryptography: the signature is reported as unverifiable. With a
         # release key present that is a refusal; --allow-unsigned applies the
         # package regardless, with the warning.
-        self._signed(fakebin, tmp_path)
+        archive, _ = self._signed(fakebin, tmp_path)
         fakebin.stub("openssl", body=OPENSSL_TOO_OLD)
         fakebin.stub("python3", exit_code=1)
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode != 0
         assert "nothing on this host can check" in result.stderr
         assert "refused=signature" in _progress(result)
-        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--allow-unsigned"])
+        archive = _outside_spool(tmp_path, archive)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(archive), "--allow-unsigned"])
         assert result.returncode == 0, result.stderr
         assert "nothing on this host can check" in result.stdout
         assert "signature=unverifiable" in _progress(result)
@@ -1725,6 +1819,7 @@ class TestArchiveContents:
         archive = tmp_path / "update" / "epicurrents-test.tar.gz"
         archive.parent.mkdir()
         subprocess.run(["/usr/bin/tar", "-czf", str(archive), "-C", str(tree.parent), tree.name], check=True)
+        _sign(archive)
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode != 0
@@ -1746,6 +1841,7 @@ class TestArchiveContents:
             info = tarfile.TarInfo("epicurrents-test/../escape")
             info.size = 0
             tf.addfile(info)
+        _sign(archive)
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode != 0
@@ -1763,6 +1859,7 @@ class TestArchiveContents:
                 info = tarfile.TarInfo(name)
                 info.size = 0
                 tf.addfile(info)
+        _sign(archive)
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode != 0
@@ -1779,6 +1876,7 @@ class TestArchiveContents:
                 info = tarfile.TarInfo(name)
                 info.size = 0
                 tf.addfile(info)
+        _sign(archive)
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode != 0
@@ -1786,7 +1884,7 @@ class TestArchiveContents:
 
     def test_deployment_owned_files_in_a_package_are_refused(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
-        _build_package(tmp_path, files={".env": "SECRET=1\n"}, manifest=False)
+        _build_package(tmp_path, files={".env": "SECRET=1\n"})
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode != 0
@@ -1802,6 +1900,7 @@ class TestArchiveContents:
         archive = tmp_path / "update" / "epicurrents-test.tar.gz"
         archive.parent.mkdir()
         subprocess.run(["/usr/bin/tar", "-czf", str(archive), "-C", str(tree.parent), "."], check=True)
+        _sign(archive)
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
@@ -1893,9 +1992,9 @@ class TestBundledConverters:
     def test_a_package_without_a_manifest_is_held_to_the_same_rule(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         self._installed(tmp_path)
-        _build_package(tmp_path, manifest=False)
+        archive = _outside_spool(tmp_path, _build_package(tmp_path, manifest=False))
         fakebin.stub("rsync")
-        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(archive), "--allow-unsigned"])
         assert result.returncode != 0
         assert "converter-emg2edf" in result.stderr
         _nothing_touched(fakebin, tmp_path)
@@ -2954,10 +3053,12 @@ class TestPruningStaysInsideTheTree:
         _deploy(fakebin, tmp_path)
         (tmp_path / "RELEASE_KEY.pub").write_text("key")
         self._lists(tmp_path, "epicurrents/version.py", "RELEASE_KEY.pub")
+        (tmp_path / "update" / "epicurrents-test.tar.gz.manifest.sig").unlink()
+        archive = _outside_spool(tmp_path, tmp_path / "update" / "epicurrents-test.tar.gz")
         fakebin.stub("rsync")
-        # Unsigned beside a present key is now a refusal; the operator's flag
-        # is what lets this package through.
-        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--allow-unsigned"])
+        # The package is unsigned; the operator's waiver, for a file named outside update/, is what lets it
+        # through.
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--archive", str(archive), "--allow-unsigned"])
         assert result.returncode == 0, result.stderr
         assert (tmp_path / "RELEASE_KEY.pub").exists()
 
@@ -2980,11 +3081,11 @@ class TestListingHardeningEdges:
                     info.mode = 0o4755
                 info.size = 0
                 tf.addfile(info)
-        return archive
+        return _sign(archive)
 
     def test_a_wrapper_name_with_a_regex_metacharacter_is_accepted(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
-        _build_package(tmp_path, top="epicurrents+dist(1)", manifest=False)
+        _build_package(tmp_path, top="epicurrents+dist(1)")
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
@@ -3034,7 +3135,7 @@ class TestListingHardeningEdges:
         _deploy(fakebin, deployment)
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
-        _build_package(elsewhere, manifest=False)
+        _build_package(elsewhere)
         result = run_script(
             "update.sh",
             fakebin,

@@ -331,7 +331,7 @@ class TestSignedPackage:
         key = _key(tmp_path)
         pub = key.with_name("release.key.pub")
         old = release_tags("v0.0.1")
-        result = _run(tmp_path / "demo", "--demo", "--tarball", "--successor-key", str(pub))
+        result = _run(tmp_path / "demo", "--demo", "--tarball", "--unsigned", "--successor-key", str(pub))
         assert result.returncode != 0 and "needs --sign-key" in result.stderr
         result = _run(
             tmp_path / "demo", "--demo", "--tarball", "--sign-key", str(key), "--successor-key", str(pub), env=old
@@ -352,9 +352,25 @@ class TestSignedPackage:
         with tarfile.open(archive) as tf:
             assert "demo/FILELIST" in tf.getnames()
 
-    def test_an_unsigned_build_still_writes_a_manifest_and_warns(self, tmp_path):
+    def test_a_tarball_is_signed_unless_the_builder_says_otherwise(self, tmp_path):
+        # Signing is the default (review S-H11, owner's ruling): a tarball without a key is refused before anything
+        # is copied, and the refusal names both ways forward.
         dest = tmp_path / "demo"
         result = _run(dest, "--demo", "--tarball")
+        assert result.returncode != 0
+        assert "--sign-key PATH" in result.stderr and "--unsigned" in result.stderr
+        assert not dest.exists() or not any(dest.iterdir())
+
+    def test_unsigned_contradicts_a_key_and_needs_a_tarball(self, tmp_path):
+        key = _key(tmp_path)
+        result = _run(tmp_path / "demo", "--demo", "--tarball", "--unsigned", "--sign-key", str(key))
+        assert result.returncode != 0 and "contradict" in result.stderr
+        result = _run(tmp_path / "demo2", "--demo", "--unsigned")
+        assert result.returncode != 0 and "--unsigned applies to --tarball only" in result.stderr
+
+    def test_an_unsigned_build_still_writes_a_manifest_and_warns(self, tmp_path):
+        dest = tmp_path / "demo"
+        result = _run(dest, "--demo", "--tarball", "--unsigned")
         assert result.returncode == 0, result.stderr
         archive = tmp_path / "demo.tar.gz"
         assert _manifest(archive)["key_id"] is None

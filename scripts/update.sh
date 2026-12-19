@@ -4,12 +4,14 @@
 # Two source modes, then a shared tail (back up → build → migrate → recreate),
 # always on the production compose overlay.
 #
-#   --from archive   (default) Apply a distribution tarball. The newest
-#                    ./update/epicurrents*.tar.gz is extracted over the
-#                    deployment, preserving .env and runtime data. No host
-#                    toolchain needed — the distribution ships prebuilt bundles.
-#                    A package's manifest and signature, when they sit beside
-#                    it, are verified before anything is extracted.
+#   --from archive   (default) Apply a distribution tarball, the one named by
+#                    --archive or else the single ./update/epicurrents*.tar.gz,
+#                    over the deployment, preserving .env and runtime data. No
+#                    host toolchain needed — the distribution ships prebuilt
+#                    bundles. A package's manifest and signature are verified
+#                    before anything is extracted, and a package without a
+#                    signature that verifies against a release key is refused
+#                    unless --allow-unsigned names a file outside update/.
 #   --from repo      Pull from git and rebuild the frontend on the host (the
 #                    path a git-checkout deployment or CI uses).
 #
@@ -38,13 +40,18 @@
 # drives this script.
 #
 # Usage:
-#   ./update.sh                          archive mode, newest ./update/epicurrents*.tar.gz
+#   ./update.sh                          archive mode, the one ./update/epicurrents*.tar.gz;
+#                                        refused when there are several, when its
+#                                        modification time is in the future, or when
+#                                        its signature does not verify; at a terminal
+#                                        it is shown and confirmed first (--yes skips)
 #   ./update.sh --archive ./foo.tar.gz   archive mode, explicit file
 #   ./update.sh --check-archive FILE     verify a package — signature, hash, contents,
 #                                        version — and report what an update would
 #                                        prune, without touching the deployment
 #   ./update.sh --require-signature      refuse a package without a signature that
-#                                        verifies
+#                                        verifies, whatever else is passed (the default
+#                                        unless --allow-unsigned)
 #   ./update.sh --release-key PATH       public key to verify against; repeatable,
 #                                        the first that verifies wins (default:
 #                                        RELEASE_KEY.pub at the deployment root and
@@ -52,8 +59,10 @@
 #   ./update.sh --require-newer          refuse a package whose version is not
 #                                        greater than the installed one
 #   ./update.sh --allow-unsigned         apply a package without a verifying signature
-#                                        although a release key is present (refused
-#                                        otherwise)
+#                                        (refused otherwise). Only with --archive naming
+#                                        a file outside update/, which the containers
+#                                        can write: for a closed site without a release
+#                                        key, see docs/operations.md
 #   ./update.sh --allow-downgrade        apply a package older than the installed
 #                                        release (refused otherwise)
 #   ./update.sh --adopt-plugins          apply a package built with another plugin
@@ -372,6 +381,27 @@ RESTORE_LOCK_TIMEOUT="${UPDATE_RESTORE_LOCK_TIMEOUT:-60s}"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+# Files that hold a site's secrets, matched by name at any depth: an env file
+# other than the .env.example template, a private key, certificate or key
+# store, an SSH private key, and the credential files the evidence-host
+# overlay reads at the deployment root. A
+# package never carries one (the packager excludes the same names, and
+# scripts/tests/test_update_secrets.py keeps the lists equal), the content
+# screen refuses one, the overlay never writes one and the prune never removes
+# one: the target's own file of that name stays the target's.
+SECRET_FILE_NAMES=(.env '.env.*' '*.pem' '*.key' '*.p12' '*.pfx' id_rsa id_ecdsa id_ed25519 shipper-password anchor-signing-key smtp-password watchdog-url)
+SECRET_FILE_RE='(^|/)(\.env|\.env\.[^/]*|[^/]*\.pem|[^/]*\.key|[^/]*\.p12|[^/]*\.pfx|id_rsa|id_ecdsa|id_ed25519|shipper-password|anchor-signing-key|smtp-password|watchdog-url)/?$'
+
+is_secret_path() {
+    # $1 = a relative path. True when its last component is a secret's name.
+    local base="${1##*/}"
+    [ "$base" != .env.example ] || return 1
+    case "$base" in
+        .env|.env.*|*.pem|*.key|*.p12|*.pfx|id_rsa|id_ecdsa|id_ed25519|shipper-password|anchor-signing-key|smtp-password|watchdog-url) return 0 ;;
+    esac
+    return 1
+}
+
 confirm() {
     # $1 = prompt. Returns 0 to proceed. --yes bypasses the prompt.
     if [ "$ASSUME_YES" = true ]; then
@@ -517,13 +547,40 @@ require_sha256_tool() {
 
 PRIVATE=""
 
+ensure_backup_dir() {
+    # backups/ holds full database dumps and copies of .env, so it is the
+    # owner's alone whatever the umask was: 0700, and handed to the tree's
+    # owner when root made it, so the deployment account can still take and
+    # restore its own snapshots. A directory an earlier version left 0755 is
+    # tightened on the next run. The chmod may fail for a run that is neither
+    # its owner nor root, which then could not write a snapshot anyway.
+    if [ ! -d "$BACKUP_DIR" ]; then
+        mkdir -p "$BACKUP_DIR"
+        if [ "$(id -u)" = 0 ]; then
+            local owner
+            owner="$(stat -c %u:%g . 2>/dev/null || true)"
+            [ -z "$owner" ] || chown "$owner" "$BACKUP_DIR"
+        fi
+    fi
+    chmod 0700 "$BACKUP_DIR" 2>/dev/null || warn "Could not make $BACKUP_DIR private (chmod 0700); its snapshots hold a database dump and .env."
+}
+
+protect_env_file() {
+    # .env holds every secret the deployment has. It is the owner's alone:
+    # compose reads it on the host as the invoking account, and no container
+    # mounts it. Tightened on every mutating run, and after a restore that
+    # may have recreated the file from an older snapshot.
+    [ -f .env ] || return 0
+    chmod 0600 .env 2>/dev/null || warn "Could not make .env private (chmod 0600); it is readable by $(stat -c %A .env 2>/dev/null || echo others)."
+}
+
 private_dir() {
     # Created on first use, root's (or the runner's) alone, removed at exit.
     # It sets PRIVATE and prints nothing, and is never called in a command
     # substitution: a subshell would make a directory of its own on every call
     # and leave the exit trap none to remove, a copy of the package each run.
     if [ -z "$PRIVATE" ]; then
-        mkdir -p "$BACKUP_DIR"
+        ensure_backup_dir
         PRIVATE="$(mktemp -d "$BACKUP_DIR/.update-private.XXXXXX")"
         chmod 0700 "$PRIVATE"
     fi
@@ -535,7 +592,7 @@ take_run_lock() {
     # the web tier's reach. Held until exit. Without flock (not a deployment
     # host) the runs are the operator's to keep apart.
     command -v flock >/dev/null 2>&1 || return 0
-    mkdir -p "$BACKUP_DIR"
+    ensure_backup_dir
     exec 8>"$BACKUP_DIR/.update.lock"
     flock -n 8 || refuse locked "Another update.sh is running against $ROOT. Wait for it to finish."
     # A run that was killed leaves its private directory behind, and versions
@@ -753,7 +810,7 @@ inspect_archive_listing() {
     # Reads the member list and refuses anything an overlay must not receive.
     # Sets ARCHIVE_TOP (the single wrapper directory) and ARCHIVE_PREFIX ("./"
     # when the archive was packed with a leading ./).
-    local names verbose tops top count inner
+    local names verbose tops top count inner secrets
     # Here-strings, never `printf … | grep -q`: under pipefail a grep that exits
     # on its first match kills a producer still writing with SIGPIPE, and a
     # listing longer than one stdio buffer then reads as "no match" — which
@@ -792,6 +849,13 @@ inspect_archive_listing() {
     fi
     if grep -qE '(^|/)\.git(/|$)' <<< "$names"; then
         refuse contents "Refusing the archive: it carries a .git directory."
+    fi
+    # A site's secrets at any depth: a project's or plugin's own .env, a
+    # private key. The packager leaves them out; one in a package came from
+    # the builder's working tree and would replace the target's own file.
+    secrets="$(grep -E "$SECRET_FILE_RE" <<< "$inner" | grep -vE '(^|/)\.env\.example/?$' || true)"
+    if [ -n "$secrets" ]; then
+        refuse contents "Refusing the archive: it carries files that hold a site's secrets ($(head -5 <<< "$secrets" | paste -sd, -)). An env file or a private key belongs to the deployment it was made for and never ships in a package; rebuild it with the current packager."
     fi
     verbose="$(tar -tzvf "$ARCHIVE" 2>/dev/null)" || refuse contents "Cannot list the archive: $ARCHIVE"
     if grep -qE '^[lh]' <<< "$verbose"; then
@@ -896,7 +960,7 @@ archive_member() {
 
 check_archive() {
     local manifest="$ARCHIVE.manifest.json" sig="$ARCHIVE.manifest.sig"
-    local rc msg want have size want_size field pkg_project pkg_plugins my_project my_plugins keys present key
+    local rc msg want have size want_size field pkg_project pkg_plugins my_project my_plugins keys present key no_key_hint
     info "Checking archive: $ARCHIVE"
     # The keys to try, in order. Without --release-key: the key at the
     # deployment root and, when a release announced a successor, the successor
@@ -912,11 +976,19 @@ check_archive() {
     for key in "${keys[@]}"; do
         [ -f "$key" ] && present="$present${present:+, }$key"
     done
-    # A deployment that holds a release key has said which packages it
-    # trusts: one that does not verify against it is refused unless the
-    # operator says otherwise, by flag, on this run.
-    if [ -n "$present" ] && [ "$ALLOW_UNSIGNED" = false ]; then
+    # A package is applied only when its signature verifies against a
+    # release key, unless the operator says otherwise, by flag, on this run;
+    # the flag is honoured only for a file outside update/
+    # (refuse_unsigned_from_spool). A deployment without a key therefore
+    # needs one, or the flag, for every package. --require-signature, which
+    # the host agent passes, holds whatever else is passed.
+    if [ "$ALLOW_UNSIGNED" = false ]; then
         REQUIRE_SIGNATURE=true
+    fi
+    if [ -n "$present" ]; then
+        no_key_hint=""
+    else
+        no_key_hint=" Install the release key of whoever builds your packages as $ROOT/RELEASE_KEY.pub (see docs/operations.md), or, for a package you built yourself, name it outside update/ with --archive FILE --allow-unsigned."
     fi
 
     if [ -f "$manifest" ]; then
@@ -925,7 +997,7 @@ check_archive() {
             if [ -z "$present" ]; then
                 SIGNATURE_STATE=unverifiable
                 msg="The package is signed, but there is no release key to verify it against (looked for ${keys[*]}; pass --release-key PATH)."
-                [ "$REQUIRE_SIGNATURE" = false ] || refuse signature "$msg"
+                [ "$REQUIRE_SIGNATURE" = false ] || refuse signature "$msg$no_key_hint"
                 warn "$msg"
             else
                 verify_against_keys "$manifest" "$sig" "${keys[@]}" && rc=0 || rc=$?
@@ -946,7 +1018,7 @@ check_archive() {
                 esac
             fi
         else
-            [ "$REQUIRE_SIGNATURE" = false ] || refuse signature "The package is not signed (no $sig), and a release key is present (or --require-signature is set). Pass --allow-unsigned to apply it anyway."
+            [ "$REQUIRE_SIGNATURE" = false ] || refuse signature "The package is not signed (no $sig), and update.sh applies only signed packages.${no_key_hint:- To apply it anyway, name it outside update/ with --archive FILE --allow-unsigned.}"
             warn "The package is not signed; its manifest is checked for consistency only."
         fi
 
@@ -996,7 +1068,7 @@ check_archive() {
         fi
     else
         [ "$ADOPT_PLUGINS" = false ] || refuse manifest "--adopt-plugins takes the plugin list from the package's manifest, and there is none beside the archive ($manifest)."
-        [ "$REQUIRE_SIGNATURE" = false ] || refuse signature "No manifest beside the archive ($manifest), and a release key is present (or --require-signature is set). A signed package ships as three files: the tarball, .manifest.json and .manifest.sig."
+        [ "$REQUIRE_SIGNATURE" = false ] || refuse signature "No manifest beside the archive ($manifest), and update.sh applies only signed packages. A signed package ships as three files: the tarball, .manifest.json and .manifest.sig.${no_key_hint:- To apply it anyway, name it outside update/ with --archive FILE --allow-unsigned.}"
         warn "No manifest beside the archive ($manifest); the package cannot be verified. Its contents are still checked."
     fi
 
@@ -1050,6 +1122,7 @@ check_archive() {
 
 is_protected() {
     # $1 = path relative to the deployment root.
+    is_secret_path "$1" && return 0
     case "$1" in
         .env|.env.*|RELEASE_KEY.pub|backups/*|update/*|static/*|frontend/vendor/*|frontend/node_modules/*|.git/*|linked/*|local/*|testdata/*|recordings/converters/*/*)
             return 0 ;;
@@ -1394,7 +1467,7 @@ stop_app_services() {
     # ran.
     if service_running borg || [ -f "$BORG_MARKER" ]; then
         BORG_WAS_RUNNING=true
-        mkdir -p "$BACKUP_DIR"
+        ensure_backup_dir
         : > "$BORG_MARKER"
     fi
     emit "step=stop"
@@ -1785,10 +1858,15 @@ snapshot_code() {
     # step; frontend/vendor is not, which is why the vendoring step re-vendors
     # it whenever the tree does not match its own lock. The data trees are not
     # code, and the linked recordings can be the size of an archive.
-    local data=() tree
+    local data=() tree old_umask
     while IFS= read -r tree; do
         data+=(--exclude="./$tree")
     done < <(data_trees)
+    ensure_backup_dir
+    # A snapshot is the owner's alone, like backups/ around it: the code
+    # archive carries any project's own .env, the dump every row.
+    old_umask="$(umask)"
+    umask 077
     mkdir -p "$1"
     info "Snapshotting current code to $1"
     if tar -czf "$1/code.tar.gz" \
@@ -1802,6 +1880,7 @@ snapshot_code() {
             --exclude="./frontend/vendor" \
             --exclude="__pycache__" \
             -C . . 2>/dev/null; then
+        umask "$old_umask"
         ok "Code snapshotted ($(du -h "$1/code.tar.gz" | cut -f1))"
         hand_to_tree_owner "$1"
     else
@@ -1831,7 +1910,12 @@ snapshot_database() {
     # Local snapshot = database + .env: small, fast, and the part an update can
     # destroy. Recording / media file volumes are out of scope here — they are
     # untouched by migrations; enable borg for full data-volume backups.
+    local old_umask
     ensure_db_up
+    ensure_backup_dir
+    old_umask="$(umask)"
+    umask 077
+    mkdir -p "$1"
     info "Backing up the database to $1"
     # The submission spool's rows are dumped as schema only: a row joins a
     # contributor's ledger to content the pooled member repeats, and a snapshot
@@ -1862,6 +1946,7 @@ snapshot_database() {
         warn "Could not read the applied migrations; a rollback to this snapshot will restore the database too."
     fi
     printf '%s\n' "$2" > "$1/MANIFEST"
+    umask "$old_umask"
     hand_to_tree_owner "$1"
     ok ".env + manifest saved"
     emit "snapshot=$1"
@@ -1933,6 +2018,7 @@ fi
 if [ "$SNAPSHOT_ONLY" = true ]; then
     [[ "$SNAPSHOT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] \
         || die "--snapshot: a label is letters, digits, '-' and '_' (got '$SNAPSHOT')."
+    protect_env_file
     stamp="$(date -u +%Y%m%d-%H%M%S)"
     snap="$BACKUP_DIR/$SNAPSHOT-$stamp"
     [ ! -e "$snap" ] || die "Snapshot $snap already exists."
@@ -1979,6 +2065,7 @@ if [ "$ROLLBACK" = true ] && [ "$CONFIG_ONLY" = true ]; then
     write_maintenance_flag rolling_back "The platform's configuration is being restored."
     emit "step=restore-env"
     cp "$latest/.env" ./.env
+    protect_env_file
     ok ".env restored"
     emit "restored=$(installed_version)"
     # From here a failure leaves the containers in an unknown state, which is
@@ -2081,6 +2168,7 @@ if [ "$ROLLBACK" = true ]; then
         fi
         emit "step=restore-env"
         cp "$latest/.env" ./.env
+        protect_env_file
         ok ".env restored"
     fi
 
@@ -2244,6 +2332,86 @@ would then fail on its first write. Fix the ownership and re-run:
     fi
 fi
 
+# ── Which archive, and from where ──────────────────────────────────────────────
+# update/ is bind-mounted read-write into the web and celery containers, so a
+# file found there may have been put there by a compromised web tier rather
+# than by the operator. A file there is only ever applied when its signature
+# verifies against a release key, it is the only candidate, and, at a
+# terminal, the operator has seen what it is and said yes. Unsigned packages
+# are applied only from a path the operator names outside update/.
+
+# How far ahead of this host's clock a picked file's modification time may be:
+# a copy that keeps the source's time from a host whose clock runs ahead.
+SPOOL_MTIME_SKEW=300
+
+pick_archive_from_spool() {
+    # Sets ARCHIVE to the single update/epicurrents*.tar.gz, or refuses.
+    local candidates=() mtime now
+    shopt -s nullglob
+    candidates=("$UPDATE_DIR"/epicurrents*.tar.gz)
+    shopt -u nullglob
+    if [ "${#candidates[@]}" -eq 0 ]; then
+        die "No archive in $UPDATE_DIR/ (looked for epicurrents*.tar.gz). Drop the distribution there or pass --archive FILE."
+    fi
+    if [ "${#candidates[@]}" -gt 1 ]; then
+        die "$(printf '%s\n' \
+            "$UPDATE_DIR/ holds ${#candidates[@]} archives, and update.sh does not choose among them:" \
+            "$(printf '    %s\n' "${candidates[@]}")" \
+            "Name the one to apply with --archive FILE, and remove the others. update/ is writable by the" \
+            "web and celery containers: an archive there that you did not put there is a sign of compromise.")"
+    fi
+    ARCHIVE="${candidates[0]}"
+    ARCHIVE_PICKED=true
+    # GNU stat, then BSD stat; a host with neither skips this check, which is
+    # a tripwire beside the signature rather than the guard itself.
+    mtime="$(stat -c %Y "$ARCHIVE" 2>/dev/null || stat -f %m "$ARCHIVE" 2>/dev/null || echo 0)"
+    now="$(date +%s)"
+    if [ "$mtime" -gt $((now + SPOOL_MTIME_SKEW)) ]; then
+        die "$ARCHIVE has a modification time $((mtime - now)) seconds in the future. A file dated ahead was not copied there in the ordinary way; check where it came from, then name it with --archive FILE."
+    fi
+}
+
+in_spool() {
+    # $1 = a path. True when the directory holding it is update/ or lies
+    # beneath it, links followed: what the containers can write.
+    local spool dir
+    spool="$(cd "$UPDATE_DIR" 2>/dev/null && pwd -P)" || return 1
+    dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || return 1
+    case "$dir/" in
+        "$spool/"*) return 0 ;;
+    esac
+    return 1
+}
+
+refuse_unsigned_from_spool() {
+    # --allow-unsigned waives the signature for a file the operator names
+    # from a place the containers cannot write, never for one in update/:
+    # there the waiver would apply whatever a compromised web tier left.
+    [ "$ALLOW_UNSIGNED" = true ] || return 0
+    if [ "$ARCHIVE_PICKED" = true ] || in_spool "$ARCHIVE"; then
+        refuse signature "--allow-unsigned does not apply to an archive in $UPDATE_DIR/, which the web and celery containers can write. Move the package to a directory only you can write and name it there: ./update.sh --archive /path/to/$(basename "$ARCHIVE") --allow-unsigned"
+    fi
+}
+
+confirm_picked_archive() {
+    # An archive picked from update/ is shown before it is applied, so the
+    # operator sees which file this is and not only that one verified. Asked
+    # at a terminal only: a caller that drives this script without one has
+    # the signature check, which an archive from update/ cannot skip.
+    [ "$ARCHIVE_PICKED" = true ] || return 0
+    [ "$ASSUME_YES" = false ] || return 0
+    [ -t 0 ] || return 0
+    local sha="${PKG_SHA256:-}"
+    [ -n "$sha" ] || sha="$(sha256_of "$ARCHIVE" 2>/dev/null || echo unknown)"
+    printf '\n    The archive found in %s/:\n' "$UPDATE_DIR"
+    printf '      file       %s\n' "$ARCHIVE_SOURCE"
+    printf '      size       %s bytes\n' "$(wc -c < "$ARCHIVE" | tr -d ' ')"
+    printf '      sha256     %s\n' "$sha"
+    printf '      version    %s (installed: %s)\n' "${PKG_VERSION:-unknown}" "${INSTALLED_VERSION:-unknown}"
+    printf '      signature  %s%s\n\n' "$SIGNATURE_STATE" "${VERIFIED_KEY:+ ($VERIFIED_KEY)}"
+    confirm "Apply this archive?" || die "Not applied. Name a package explicitly with --archive FILE, or pass --yes to apply the one in $UPDATE_DIR/ without asking."
+}
+
 # ── Preflight: the archive, verified before anything is touched ───────────────
 # Everything a package is refused for happens here, before the flag goes up and
 # before the snapshot: a refused package leaves no trace. The extraction itself
@@ -2256,19 +2424,20 @@ fi
 # the extraction.
 
 take_run_lock
+protect_env_file
 refuse_foreign_flag
 if [ -f "$UNFINISHED_MARKER" ]; then
     refuse unfinished "An earlier update did not finish; its pre-update snapshot is $(cat "$UNFINISHED_MARKER" 2>/dev/null || echo unknown). Roll it back first (./update.sh --rollback --snapshot <that name>), or remove $UNFINISHED_MARKER once the deployment is known to be in order."
 fi
 
 ARCHIVE_SOURCE=""
+ARCHIVE_PICKED=false
 if [ "$MODE" = archive ]; then
     if [ -z "$ARCHIVE" ]; then
-        # shellcheck disable=SC2012  # newest-by-mtime over a controlled glob.
-        ARCHIVE="$(ls -1t "$UPDATE_DIR"/epicurrents*.tar.gz 2>/dev/null | head -1 || true)"
-        [ -n "$ARCHIVE" ] || die "No archive in $UPDATE_DIR/ (looked for epicurrents*.tar.gz). Drop the distribution there or pass --archive FILE."
+        pick_archive_from_spool
     fi
     { [ -f "$ARCHIVE" ] && [ ! -L "$ARCHIVE" ]; } || die "Archive not found, or not a plain file: $ARCHIVE"
+    refuse_unsigned_from_spool
     command -v rsync >/dev/null 2>&1 || die "rsync is required for archive mode (apt-get install rsync)."
     ARCHIVE_SOURCE="$ARCHIVE"
     private_dir
@@ -2284,6 +2453,7 @@ if [ "$MODE" = archive ]; then
     ARCHIVE="$staged_pkg/package.tar.gz"
     emit "step=check"
     check_archive
+    confirm_picked_archive
     # Room for the extraction, which lives beside the snapshots, and for the
     # overlay's copy of it in the tree: the unpacked size twice, plus a margin.
     need=$((ARCHIVE_UNPACKED_BYTES * 2 + 268435456))
@@ -2403,16 +2573,24 @@ if [ "$MODE" = archive ]; then
         cp "$src/FILELIST" "$snap/$INCOMING_FILELIST"
         hand_to_tree_owner "$snap/$INCOMING_FILELIST"
     fi
-    info "Updating files (preserving .env, data, backups, update)"
+    info "Updating files (preserving .env and every secret file, data, backups, update)"
     # Handed to the tree's owner on the way in when this runs as root: tar
     # records the builder's uid, and a tree owned by it is one the containers
     # cannot write.
+    # The secrets' names are excluded at any depth, the .env.example template
+    # excepted: the content screen has refused a package carrying one, and a
+    # deployment's own file of that name is never the package's to replace.
+    SECRET_EXCLUDES=(--include='.env.example')
+    for name in "${SECRET_FILE_NAMES[@]}"; do
+        SECRET_EXCLUDES+=(--exclude="$name")
+    done
     rsync -a ${OWNER_ARGS[@]+"${OWNER_ARGS[@]}"} \
         --exclude='/.env' \
         --exclude='/backups/' \
         --exclude='/update/' \
         --exclude='/static/' \
         --exclude='/.epicurrents-files' \
+        "${SECRET_EXCLUDES[@]}" \
         "$src"/ "$ROOT"/
     ok "Files updated"
     prune_orphans "$src/FILELIST"

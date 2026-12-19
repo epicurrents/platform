@@ -462,7 +462,7 @@ class TestWithConverter:
 
     def test_the_manifest_names_the_shipped_converters(self, tmp_path, converter_checkout):
         dest = tmp_path / "fx"
-        result = _run(dest, "--with-converter", converter_checkout, "--tarball")
+        result = _run(dest, "--with-converter", converter_checkout, "--tarball", "--unsigned")
         assert result.returncode == 0, result.stderr
         manifest = json.loads((tmp_path / "fx.tar.gz.manifest.json").read_text())
         assert manifest["converters"] == [converter_checkout]
@@ -478,13 +478,13 @@ class TestWithConverter:
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-q", "-m", "a converter"], check=True)
         commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-        result = _run(tmp_path / "clean", "--with-converter", converter_checkout, "--tarball")
+        result = _run(tmp_path / "clean", "--with-converter", converter_checkout, "--tarball", "--unsigned")
         assert result.returncode == 0, result.stderr
         manifest = json.loads((tmp_path / "clean.tar.gz.manifest.json").read_text())
         assert manifest["converter_sources"] == {converter_checkout: commit}
         # An edit nobody committed ships too, so the commit alone would misname what was packaged.
         (checkout / "src" / "zzconv" / "__init__.py").write_text('"""Edited."""\n')
-        result = _run(tmp_path / "edited", "--with-converter", converter_checkout, "--tarball")
+        result = _run(tmp_path / "edited", "--with-converter", converter_checkout, "--tarball", "--unsigned")
         assert result.returncode == 0, result.stderr
         manifest = json.loads((tmp_path / "edited.tar.gz.manifest.json").read_text())
         assert manifest["converter_sources"] == {converter_checkout: f"{commit}+modified"}
@@ -617,7 +617,7 @@ class TestDistPackage:
         # out of its own tree — with the failure surfacing much later, as a write
         # error from a container.
         dest = tmp_path / "dist"
-        assert _run(dest, "--dist", "--tarball").returncode == 0
+        assert _run(dest, "--dist", "--tarball", "--unsigned").returncode == 0
         archive = tmp_path / "dist.tar.gz"
         assert archive.is_file()
         with tarfile.open(archive) as tf:
@@ -628,7 +628,7 @@ class TestDistPackage:
         # macOS stores extended attributes as ._* members that GNU tar materialises
         # as real files on the target, which update.sh then cannot recognise.
         dest = tmp_path / "dist"
-        assert _run(dest, "--dist", "--tarball").returncode == 0
+        assert _run(dest, "--dist", "--tarball", "--unsigned").returncode == 0
         with tarfile.open(tmp_path / "dist.tar.gz") as tf:
             assert not [n for n in tf.getnames() if Path(n).name.startswith("._")]
 

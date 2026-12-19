@@ -91,11 +91,18 @@
 #                        with scripts/lib/release_sign.py keygen) and ship the
 #                        public key as RELEASE_KEY.pub at the package root. The
 #                        signature lands in <dest>.tar.gz.manifest.sig; update.sh
-#                        verifies it before extracting anything, and a remote
-#                        update accepts nothing else. Requires --tarball. Refused
+#                        verifies it before extracting anything and applies an
+#                        unsigned package only on an explicit opt-out. Required
+#                        with --tarball unless --unsigned is given. Refused
 #                        when the platform version is not greater than the newest
 #                        release tag, because a remotely applied package must be
 #                        newer than what it replaces.
+#   --unsigned           Build the --tarball without a signature, on purpose: a
+#                        development build, or a version not yet released. A
+#                        deployment applies it only with
+#                        ./update.sh --archive FILE --allow-unsigned, from a
+#                        directory outside its update/, and the Maintenance tab
+#                        refuses it.
 #   --successor-key PATH Announce the next release key: the public key at PATH
 #                        (the .pub file keygen writes) goes into the signed
 #                        manifest and ships as RELEASE_KEY.next.pub, so a
@@ -263,6 +270,7 @@ DIST=false
 TARBALL=false
 SIGN_KEY=""
 SIGN_KEY_ID=""
+UNSIGNED=false
 SUCCESSOR_KEY=""
 NETWORK_NAME=""
 PROXY_DOMAIN_ARG=""
@@ -281,6 +289,7 @@ while [ $# -gt 0 ]; do
         --demo) DEMO=true ;;
         --dist) DIST=true ;;
         --tarball) TARBALL=true ;;
+        --unsigned) UNSIGNED=true ;;
         --sign-key)
             shift
             [ $# -gt 0 ] || die "--sign-key requires a key file path."
@@ -350,6 +359,19 @@ if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
     PYTHON="$REPO_ROOT/.venv/bin/python"
 else
     PYTHON="$(command -v python3 || true)"
+fi
+# A tarball is signed unless the builder says otherwise: update.sh refuses an
+# unsigned package by default, so an unsigned one built by accident would only
+# move the failure to the deployment.
+if [ "$UNSIGNED" = true ]; then
+    [ "$TARBALL" = true ] || die "--unsigned applies to --tarball only."
+    [ -z "$SIGN_KEY" ] || die "--unsigned and --sign-key contradict each other; pick one."
+elif [ "$TARBALL" = true ] && [ -z "$SIGN_KEY" ]; then
+    die "$(printf '%s\n' \
+        "--tarball signs the package: pass --sign-key PATH (make a key with" \
+        "  python3 scripts/lib/release_sign.py keygen release.key" \
+        "and give each deployment release.key.pub as RELEASE_KEY.pub), or pass --unsigned" \
+        "for a build a deployment applies only by naming it with --allow-unsigned.")"
 fi
 if [ "$TARBALL" = true ]; then
     [ -f "$RELEASE_SIGN" ] || die "scripts/lib/release_sign.py is missing; the packager cannot write a manifest without it."
@@ -593,7 +615,33 @@ COMMON_EXCLUDES=(
     --exclude '.ruff_cache'
     --exclude '.DS_Store'
     --exclude '*.sqlite3'
+    --exclude '.coverage'
+    --exclude '.coverage.*'
 )
+# A site's secrets, at any depth, in every copy: a project or plugin is its own
+# repository and may keep a .env or a key in its working tree, ignored by its
+# .gitignore, and the copy works from the tree, not from git. Applied to a
+# package these would replace the target deployment's own files. The template
+# is the one env file that ships. update.sh refuses a package carrying any of
+# these names and keeps the deployment's own; scripts/tests/test_update_secrets.py
+# keeps the two lists equal, and .dockerignore keeps the same names out of an image.
+SECRET_EXCLUDES=(
+    --include '.env.example'
+    --exclude '.env'
+    --exclude '.env.*'
+    --exclude '*.pem'
+    --exclude '*.key'
+    --exclude '*.p12'
+    --exclude '*.pfx'
+    --exclude 'id_rsa'
+    --exclude 'id_ecdsa'
+    --exclude 'id_ed25519'
+    --exclude 'shipper-password'
+    --exclude 'anchor-signing-key'
+    --exclude 'smtp-password'
+    --exclude 'watchdog-url'
+)
+COMMON_EXCLUDES+=("${SECRET_EXCLUDES[@]}")
 # Heavy subtrees that never belong in an add-on (project or plugin) copy: JS
 # dependency trees, and the ohif-viewer submodule — a large DICOM viewer checkout
 # that is gated behind its own build and unrelated to backend migrations. It
@@ -1344,7 +1392,9 @@ echo "==> Building the platform image (first run can take several minutes)…"
 
 if [ "$NEED_INIT" = true ]; then
     echo "==> Generating configuration and secrets (.env)…"
-    cp .env.example .env
+    # The owner's alone: it is about to receive every secret the stack has.
+    (umask 077 && cp .env.example .env)
+    chmod 600 .env
     "${COMPOSE[@]}" run --rm --no-deps --entrypoint python \
         --user "$(id -u):$(id -g)" web manage.py init_env
     unset REDIS_PASSWORD
@@ -1356,17 +1406,17 @@ fi
 # order (common < plugins < project) holds however these two lines land.
 if [ -n "$ACTIVE_PROJECT" ]; then
     echo "==> Activating project: $ACTIVE_PROJECT"
-    grep -v '^EPICURRENTS_PROJECT=' .env > .env.tmp && mv .env.tmp .env
+    (umask 077 && grep -v '^EPICURRENTS_PROJECT=' .env > .env.tmp) && mv .env.tmp .env
     echo "EPICURRENTS_PROJECT=$ACTIVE_PROJECT" >> .env
 fi
 if [ -n "$ACTIVE_PLUGINS" ]; then
     echo "==> Activating plugins: $ACTIVE_PLUGINS"
-    grep -v '^EPICURRENTS_PLUGINS=' .env > .env.tmp && mv .env.tmp .env
+    (umask 077 && grep -v '^EPICURRENTS_PLUGINS=' .env > .env.tmp) && mv .env.tmp .env
     echo "EPICURRENTS_PLUGINS=$ACTIVE_PLUGINS" >> .env
 fi
 if [ "$RECORD_DEPLOY_IDS" = true ]; then
     echo "==> Recording the deployment account: uid ${DEPLOY_UID}, gid ${DEPLOY_GID}"
-    grep -v -E '^EPICURRENTS_(UID|GID)=' .env > .env.tmp && mv .env.tmp .env
+    (umask 077 && grep -v -E '^EPICURRENTS_(UID|GID)=' .env > .env.tmp) && mv .env.tmp .env
     printf 'EPICURRENTS_UID=%s\nEPICURRENTS_GID=%s\n' "$DEPLOY_UID" "$DEPLOY_GID" >> .env
 fi
 
@@ -1379,7 +1429,7 @@ if [ "$MODE" = production ]; then
     # get it wrong. Anything already customised is left alone.
     if [ "$(read_env FRONTEND_URL)" = "http://localhost:5173" ]; then
         echo "==> Pointing FRONTEND_URL at https://${PROXY_DOMAIN}"
-        grep -v '^FRONTEND_URL=' .env > .env.tmp && mv .env.tmp .env
+        (umask 077 && grep -v '^FRONTEND_URL=' .env > .env.tmp) && mv .env.tmp .env
         echo "FRONTEND_URL=https://${PROXY_DOMAIN}" >> .env
     fi
 
@@ -1394,7 +1444,7 @@ if [ "$MODE" = production ]; then
         *",${PROXY_DOMAIN},"*) ;;
         *)
             echo "==> Adding ${PROXY_DOMAIN} to ALLOWED_HOSTS"
-            grep -v '^ALLOWED_HOSTS=' .env > .env.tmp && mv .env.tmp .env
+            (umask 077 && grep -v '^ALLOWED_HOSTS=' .env > .env.tmp) && mv .env.tmp .env
             echo "ALLOWED_HOSTS=${CURRENT_HOSTS:+${CURRENT_HOSTS},}${PROXY_DOMAIN}" >> .env
             ;;
     esac
@@ -2233,7 +2283,8 @@ $COMPOSE build web
 # init_env fills the empty/placeholder secrets (SECRET_KEY, REDIS_PASSWORD,
 # ADMIN_PASSWORD, BORG_PASSPHRASE, VAPID + federation keypairs) in place.
 echo "==> Generating .env with secrets"
-cp .env.example .env
+(umask 077 && cp .env.example .env)
+chmod 600 .env
 $COMPOSE run --rm --no-deps --entrypoint python \
     --user "$(id -u):$(id -g)" web manage.py init_env
 
@@ -2245,12 +2296,12 @@ unset REDIS_PASSWORD
 # sed differ, so avoid sed -i).
 if [ -n "$ACTIVE_PROJECT" ]; then
     echo "==> Activating project: $ACTIVE_PROJECT"
-    grep -v '^EPICURRENTS_PROJECT=' .env > .env.tmp && mv .env.tmp .env
+    (umask 077 && grep -v '^EPICURRENTS_PROJECT=' .env > .env.tmp) && mv .env.tmp .env
     echo "EPICURRENTS_PROJECT=$ACTIVE_PROJECT" >> .env
 fi
 if [ -n "$ACTIVE_PLUGINS" ]; then
     echo "==> Activating plugins: $ACTIVE_PLUGINS"
-    grep -v '^EPICURRENTS_PLUGINS=' .env > .env.tmp && mv .env.tmp .env
+    (umask 077 && grep -v '^EPICURRENTS_PLUGINS=' .env > .env.tmp) && mv .env.tmp .env
     echo "EPICURRENTS_PLUGINS=$ACTIVE_PLUGINS" >> .env
 fi
 
@@ -2467,8 +2518,9 @@ if [ "$TARBALL" = true ]; then
         ok "${MANIFEST%.json}.sig"
     else
         echo
-        echo "    WARNING: the package is NOT signed. update.sh applies it with a warning;" >&2
-        echo "    a remote update refuses it. Re-run with --sign-key PATH to sign it." >&2
+        echo "    WARNING: the package is NOT signed (--unsigned). update.sh refuses it unless" >&2
+        echo "    named outside update/ with --archive FILE --allow-unsigned; a remote update" >&2
+        echo "    refuses it. Re-run with --sign-key PATH to sign it." >&2
         echo
     fi
 fi
@@ -2479,11 +2531,18 @@ if [ "$DEMO" = true ] || [ "$DIST" = true ]; then
     echo "  cd $DEST && ./start.sh"
     echo
     if [ "$TARBALL" = true ]; then
-        echo "  Ship $(basename "$ARCHIVE") with its .manifest.json${SIGN_KEY:+ and .manifest.sig} to the"
-        echo "  deployment's update/ directory, then run ./update.sh there."
+        if [ -n "$SIGN_KEY" ]; then
+            echo "  Ship $(basename "$ARCHIVE") with its .manifest.json and .manifest.sig to the"
+            echo "  deployment's update/ directory, then run ./update.sh there."
+        else
+            echo "  Copy $(basename "$ARCHIVE") with its .manifest.json to a directory on the"
+            echo "  deployment host that only the operator can write (not update/), then run"
+            echo "  ./update.sh --archive <that path> --allow-unsigned there."
+        fi
     else
-        echo "  To ship it as an archive that update.sh can apply, re-run with --tarball,"
-        echo "  or pack it by hand with the ownership flags this platform needs:"
+        echo "  To ship it as an archive that update.sh can apply, re-run with --tarball"
+        echo "  and --sign-key, or pack it by hand with the ownership flags this platform"
+        echo "  needs (update.sh then applies it only with --archive FILE --allow-unsigned):"
         echo "    COPYFILE_DISABLE=1 tar -czf $(basename "$DEST").tar.gz $(tar_ownership_flags) $(tar_metadata_flags) \\"
         echo "        -C $(dirname "$DEST") $(basename "$DEST")"
         echo
