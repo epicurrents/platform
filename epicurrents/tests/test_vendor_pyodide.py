@@ -117,6 +117,14 @@ class FakeIndex:
         raise CommandError(f"Fetching {url} failed: no such file in the fake index")
 
 
+@pytest.fixture(autouse=True)
+def pin_file(tmp_path_factory, monkeypatch):
+    """Point the command at a throwaway pin, never the committed one."""
+    path = tmp_path_factory.mktemp("pin") / "pyodide-pin.json"
+    monkeypatch.setattr(vendor_pyodide, "PIN_FILE", path)
+    return path
+
+
 @pytest.fixture
 def index(monkeypatch):
     fake = FakeIndex()
@@ -129,17 +137,15 @@ def vendor(tmp_path, index):
     """Run the command against the fake index, returning the output directory."""
 
     def run(*, packages=("numpy",), seeds=("numpy",), **options):
+        """First call writes the pin (what a maintainer's ``--update-pin`` does), every call after verifies."""
         monkey = pytest.MonkeyPatch()
         monkey.setattr(vendor_pyodide, "DEFAULT_DISTRIBUTION_PACKAGES", tuple(seeds))
+        common = {"index_url": INDEX, "pyodide_version": "1.2.3", "output_dir": str(tmp_path)}
         try:
-            call_command(
-                "vendor_pyodide",
-                index_url=INDEX,
-                pyodide_version="1.2.3",
-                output_dir=str(tmp_path),
-                package=list(packages),
-                **options,
-            )
+            pinned = vendor_pyodide.PIN_FILE.exists() and "1.2.3" in json.loads(vendor_pyodide.PIN_FILE.read_text())
+            if not pinned or options.pop("update_pin", False):
+                call_command("vendor_pyodide", update_pin=True, package=list(packages), **common)
+            call_command("vendor_pyodide", **common, **options)
         finally:
             monkey.undo()
         return tmp_path
@@ -241,7 +247,8 @@ class TestVerification:
         with pytest.raises(CommandError, match="missing runtime file"):
             call_command("vendor_pyodide", check=True, output_dir=str(out), pyodide_version="1.2.3")
 
-    def test_an_unvendored_tree_is_reported(self, tmp_path):
+    def test_an_unvendored_tree_is_reported(self, tmp_path, pin_file):
+        pin_file.write_text(json.dumps({"1.2.3": {"core": {}, "lock_sha256": "", "pypi": {}, "wheels": {}}}))
         with pytest.raises(CommandError, match="not vendored"):
             call_command("vendor_pyodide", check=True, output_dir=str(tmp_path), pyodide_version="1.2.3")
 
@@ -279,7 +286,7 @@ class TestConfiguredVersion:
         monkey.setattr(vendor_pyodide, "DEFAULT_DISTRIBUTION_PACKAGES", ("numpy",))
         monkey.setattr(vendor_pyodide, "UPSTREAM_INDEX_TEMPLATE", INDEX)
         try:
-            call_command("vendor_pyodide", package=[])
+            call_command("vendor_pyodide", package=[], update_pin=True)
         finally:
             monkey.undo()
         assert (tmp_path / "pyodide" / "9.9.9" / "pyodide-lock.json").is_file()
@@ -308,11 +315,138 @@ class TestConfiguredVersion:
         with pytest.raises(CommandError, match="pass --pyodide-version"):
             call_command("vendor_pyodide", check=True)
 
-    def test_a_frontend_naming_another_version_warns(self, settings, index, vendor, tmp_path, capsys):
-        settings.BASE_DIR = tmp_path
-        site = tmp_path / "frontend"
-        site.mkdir()
+    def test_a_frontend_naming_another_version_warns(self, settings, index, vendor, tmp_path_factory, capsys):
+        settings.BASE_DIR = tmp_path_factory.mktemp("base")
+        site = settings.BASE_DIR / "frontend"
+        site.mkdir(parents=True)
         (site / "index.html").write_text("pyodideAssetPath: '/vendor/pyodide/0.0.1/',")
         index.add_distribution_package("numpy")
         vendor(packages=[])
         assert "names Pyodide 0.0.1, not 1.2.3" in capsys.readouterr().out
+
+
+class TestPin:
+    """What the committed digests refuse, which the lock inside the tree cannot."""
+
+    def _check(self, out):
+        call_command("vendor_pyodide", check=True, output_dir=str(out), pyodide_version="1.2.3")
+
+    def test_without_a_pin_nothing_is_vendored(self, index, tmp_path):
+        index.add_distribution_package("numpy")
+        with pytest.raises(CommandError, match="No pin for Pyodide 1.2.3"):
+            call_command("vendor_pyodide", index_url=INDEX, pyodide_version="1.2.3", output_dir=str(tmp_path))
+        assert not any(tmp_path.iterdir())
+
+    def test_check_without_a_pin_fails(self, index, vendor, pin_file):
+        index.add_distribution_package("numpy")
+        out = vendor(packages=[])
+        pin_file.unlink()
+        with pytest.raises(CommandError, match="No pin for Pyodide 1.2.3"):
+            self._check(out)
+
+    def test_package_needs_update_pin(self, index, vendor, tmp_path):
+        index.add_distribution_package("numpy")
+        vendor(packages=[])
+        with pytest.raises(CommandError, match="needs --update-pin"):
+            call_command(
+                "vendor_pyodide", index_url=INDEX, pyodide_version="1.2.3", output_dir=str(tmp_path), package=["mne"]
+            )
+
+    def test_a_poisoned_runtime_file_is_refused_at_download(self, index, vendor, tmp_path):
+        # The runtime core is the file TLS alone used to vouch for.
+        index.add_distribution_package("numpy")
+        vendor(packages=[])
+        (tmp_path / "pyodide.asm.wasm").unlink()
+        index.files[INDEX + "pyodide.asm.wasm"] = b"attacker"
+        with pytest.raises(CommandError, match="Checksum mismatch for pyodide.asm.wasm"):
+            vendor(packages=[])
+        assert not (tmp_path / "pyodide.asm.wasm").exists()
+
+    def test_a_poisoned_runtime_file_on_disk_is_replaced_not_trusted(self, index, vendor, tmp_path):
+        index.add_distribution_package("numpy")
+        vendor(packages=[])
+        (tmp_path / "pyodide.mjs").write_bytes(b"attacker")
+        vendor(packages=[])
+        assert (tmp_path / "pyodide.mjs").read_bytes() == b"runtime"
+
+    def test_check_catches_a_swapped_runtime_file_whose_lock_still_matches(self, index, vendor):
+        index.add_distribution_package("numpy")
+        out = vendor(packages=[])
+        (out / "pyodide.mjs").write_bytes(b"attacker")
+        with pytest.raises(CommandError, match="runtime file pyodide.mjs does not match the pin"):
+            self._check(out)
+
+    def test_check_catches_a_rewritten_lock_with_a_swapped_wheel(self, index, vendor):
+        # A consistent wheel + lock pair passes a lock-only check forever.
+        index.add_distribution_package("numpy")
+        out = vendor(packages=[])
+        lock = _lock(out)
+        wheel = out / lock["packages"]["numpy"]["file_name"]
+        wheel.write_bytes(b"attacker")
+        lock["packages"]["numpy"]["sha256"] = _sha(b"attacker")
+        (out / "pyodide-lock.json").write_text(json.dumps(lock, indent=1, sort_keys=True) + "\n")
+        with pytest.raises(CommandError, match="pyodide-lock.json does not match the pin"):
+            self._check(out)
+
+    def test_check_catches_a_planted_file(self, index, vendor):
+        index.add_distribution_package("numpy")
+        out = vendor(packages=[])
+        (out / "evil.mjs").write_text("alert(1)")
+        with pytest.raises(CommandError, match="unexpected file evil.mjs"):
+            self._check(out)
+
+    def test_a_wheel_swapped_upstream_is_refused_before_download(self, index, vendor, tmp_path):
+        index.add_distribution_package("numpy")
+        vendor(packages=[])
+        index.packages["numpy"]["sha256"] = _sha(b"attacker")
+        index.files[INDEX + index.packages["numpy"]["file_name"]] = b"attacker"
+        with pytest.raises(CommandError, match="differs from the pin; nothing was downloaded"):
+            vendor(packages=[], force=True)
+
+    def test_a_new_transitive_dependency_is_refused(self, index, vendor):
+        index.add_distribution_package("numpy")
+        index.add_pypi_package("mne", requires=["numpy"])
+        vendor(packages=["mne"])
+        index.add_pypi_package("mne", requires=["numpy", "newcomer"])
+        index.add_pypi_package("newcomer")
+        with pytest.raises(CommandError, match="newcomer.*is not in the pin"):
+            vendor(packages=["mne"])
+
+    def test_a_newer_pypi_release_is_ignored(self, index, vendor):
+        index.add_distribution_package("numpy")
+        index.add_pypi_package("mne", version="1.0")
+        vendor(packages=["mne"])
+        newer = FakeIndex()
+        newer.add_pypi_package("mne", version="9.9")
+        key = "https://pypi.org/pypi/mne/json"
+        index.pypi[key]["releases"] |= newer.pypi[key]["releases"]
+        index.files |= newer.files
+        out = vendor(packages=["mne"])
+        assert _lock(out)["packages"]["mne"]["version"] == "1.0"
+
+    def test_changed_package_metadata_is_refused(self, index, vendor):
+        # imports and depends come from upstream's lock and are served to the viewer.
+        index.add_distribution_package("numpy")
+        vendor(packages=[])
+        index.packages["numpy"]["imports"] = ["numpy", "extra"]
+        with pytest.raises(CommandError, match="The lock this run produces hashes to"):
+            vendor(packages=[])
+
+    def test_update_pin_rewrites_the_entry_and_keeps_other_versions(self, index, vendor, pin_file):
+        index.add_distribution_package("numpy")
+        pin_file.write_text(json.dumps({"0.0.1": {"marker": True}}))
+        vendor(packages=[])
+        pins = json.loads(pin_file.read_text())
+        assert pins["0.0.1"] == {"marker": True}
+        assert set(pins["1.2.3"]) == {"core", "lock_sha256", "pypi", "wheels"}
+
+    def test_the_committed_pin_is_well_formed_for_the_configured_version(self, settings):
+        # The shipped pin must cover the version the settings name, with a digest per
+        # runtime file and per wheel its lock lists.
+        pins = json.loads(vendor_pyodide.__dict__["Path"](__file__).parents[1].joinpath("pyodide-pin.json").read_text())
+        version = vendor_pyodide.Command()._configured_version()
+        pin = pins[version]
+        assert set(pin["core"]) == set(vendor_pyodide.CORE_FILES)
+        for digest in (*pin["core"].values(), *pin["wheels"].values(), pin["lock_sha256"]):
+            assert len(digest) == 64 and int(digest, 16) >= 0
+        assert set(pin["pypi"]) <= {"mne", "pooch"} and "mne" in pin["pypi"]
