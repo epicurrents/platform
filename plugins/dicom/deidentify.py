@@ -70,8 +70,9 @@ from pydicom.multival import MultiValue
 from pydicom.tag import Tag
 from pydicom.uid import UID
 
-#: Bumped with every change to what the pass writes. Stamped on each instance it rewrites.
-DICOM_DEIDENTIFICATION_VERSION = 1
+#: Bumped with every change to what the pass writes. Stamped on each instance it rewrites. Version 2 stamps Patient
+#: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method.
+DICOM_DEIDENTIFICATION_VERSION = 2
 
 #: The dicom-anonymizer database module holding the Annex E table, named by the standard's edition.
 ANNEX_E_TABLE = "dicomfields_2026c"
@@ -323,16 +324,22 @@ def _fallback(element, key: bytes) -> None:
         element.value = _DATE_DUMMIES[vr]
 
 
-def _mark(ds: Dataset, retain_patient_characteristics: bool, identity_removed: bool) -> None:
+def _mark(ds: Dataset, retain_patient_characteristics: bool) -> None:
     """Write the attributes that say what was done to the dataset (PS3.15 E.1.1, PS3.3 C.7.1.1).
 
-    Patient Identity Removed is ``YES`` with *identity_removed* and ``NO`` without it; a value the source carried
-    is overwritten either way. The method, its codes and the temporal marking describe the header pass, which ran
-    in both cases.
+    Patient Identity Removed is ``NO`` on every file, overwriting a value the source carried: the pass is a
+    best-effort failsafe over the header attributes, which keeps unlisted short and long strings and reads no pixel,
+    so the platform does not state that a file's identity was removed (the owner's ruling on finding 5d-01). The
+    method, its codes and the temporal marking describe what the header pass did.
     """
-    ds.PatientIdentityRemoved = "YES" if identity_removed else "NO"
+    ds.PatientIdentityRemoved = "NO"
     ds.LongitudinalTemporalInformationModified = "REMOVED"
-    method = [f"Epicurrents DICOM pass {DICOM_DEIDENTIFICATION_VERSION}", "PS3.15 Annex E 2026c", "Descriptions kept"]
+    method = [
+        f"Epicurrents DICOM pass {DICOM_DEIDENTIFICATION_VERSION}",
+        "Header attributes processed, best effort",
+        "PS3.15 Annex E 2026c",
+        "Descriptions kept",
+    ]
     codes = [_BASIC_PROFILE]
     if retain_patient_characteristics:
         method.append("Patient characteristics kept")
@@ -360,13 +367,14 @@ def deidentify_dataset(
 
     *key* is ``DICOM_UID_KEY``, which must not be empty, and *author_id* the primary key of the user the file is
     stored for: UIDs are replaced under that author's key. *identity_removed* is the caller's statement that the
-    pixels need nobody's check, and decides the Patient Identity Removed stamp alone; it has no default, so a call
-    site cannot stamp ``YES`` by leaving it out. The caller decides it from the dataset as uploaded, before this
-    pass changes anything it reads.
+    pixels need nobody's check. Up to version 1 it decided the Patient Identity Removed stamp; the stamp is now
+    ``NO`` on every file, and the argument is kept, without a default, so the callers written against version 1
+    keep saying it and the caller's own record of it (``DicomInstance.pixel_review``) stays the place it lives.
     """
+    del identity_removed
     uid_key = author_uid_key(key, author_id)
     _walk(ds, uid_key, retain_patient_characteristics)
-    _mark(ds, retain_patient_characteristics, identity_removed)
+    _mark(ds, retain_patient_characteristics)
     source_meta = getattr(ds, "file_meta", None)
     meta = FileMetaDataset()
     meta.MediaStorageSOPClassUID = ds.SOPClassUID

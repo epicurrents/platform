@@ -870,8 +870,8 @@ class TestDownloadMiddleware:
         assert resp.status_code == 403
         assert resp.json()["code"] == "middleware_unsupported"
 
-    def test_non_edf_file_served_raw_even_with_flag(self, client, user, make_user, tmp_path):
-        """apply_middleware=True on a .bin file falls back to raw serving."""
+    def test_non_edf_file_is_refused_under_the_flag(self, client, user, make_user, tmp_path):
+        """apply_middleware=True on a .bin file is refused: no pass reads it, so raw bytes are all there is (2b-05)."""
         reader = make_user()
         raw_content = b"\x00\x01\x02\x03" * 64
         file_path = tmp_path / "data.bin"
@@ -901,8 +901,9 @@ class TestDownloadMiddleware:
         hash_part = recording.stored_name.split(".")[0]
         client.force_login(reader)
         resp = client.get(DOWNLOAD_URL.format(hash=hash_part))
-        assert resp.status_code == 200
-        assert b"".join(resp.streaming_content) == raw_content
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "recording_not_deidentifiable"
+        assert raw_content not in resp.content
 
     def test_upload_share_token_apply_middleware_creates_right(self, auth_client, tmp_path):
         """share_token_apply_middleware=true stores apply_middleware=True on the token right."""
@@ -2495,11 +2496,12 @@ class TestRecordingsAuditTrail:
         """EDF slice endpoint — needs a real EDF file on disk + RecordingMeta."""
         from activity.models import Activity
         from recordings.models import RecordingMeta
+        from recordings.tests.test_edf_processor import _make_edf_header
 
         c, user = auth_client
-        # Minimal EDF: 256-byte main header + 256-byte signal header * 1 signal
-        # + 1 record of int16 data (2 bytes * 1 sample = 2 bytes).
-        header = b" " * (256 + 256)
+        # Minimal EDF: one signal of one sample, one record of int16 data. The slice route reads its geometry from
+        # this header.
+        header = _make_edf_header(n_records=1, signals=[{"label": "EEG Fp1", "sample_count": 1}])
         data = b"\x00\x00" * 1
         edf_path = tmp_path / "slice.edf"
         edf_path.write_bytes(header + data)

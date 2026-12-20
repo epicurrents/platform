@@ -85,7 +85,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import secrets
 import shutil
 from collections import Counter
@@ -621,7 +620,7 @@ class Command(BaseCommand):
     ):
         from django.conf import settings
 
-        from recordings.metadata import stored_hash_of
+        from recordings.metadata import settle_file_times, stored_hash_of
         from recordings.models import stored_original_name
         from recordings.processors.edf import process_edf_file
 
@@ -695,8 +694,6 @@ class Command(BaseCommand):
         permanent_path = storage_root / stored_name
 
         shutil.copy2(str(source_for_edf), str(permanent_path))
-        # Normalise file timestamps to epoch 0 for privacy (same as web upload).
-        os.utime(str(permanent_path), (0, 0))
 
         # Clean up conversion temp dir after the copy.
         if source_for_edf != abs_path:
@@ -718,7 +715,9 @@ class Command(BaseCommand):
         except Exception:
             permanent_path.unlink(missing_ok=True)
             raise
-        # The digest of the file as served, taken after process_edf_file's in-place rewrites.
+        # The digest of the file as served, taken after process_edf_file's in-place rewrites, which also set the
+        # file's times: they go back to the epoch first.
+        settle_file_times(permanent_path)
         stored_hash = stored_hash_of(permanent_path)
 
         return self._persist_recording(

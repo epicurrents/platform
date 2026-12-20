@@ -135,6 +135,7 @@ class World:
             ("src", channel.source_label),
             ("src_tt", channel.source_transducer_type),
             ("src_pf", channel.source_prefiltering),
+            ("src_pu", channel.source_physical_unit),
             ("evname", self.event.name),
             ("lbname", self.label.name),
             ("anname", self.annotation.name),
@@ -187,6 +188,7 @@ def build_world(make_user, make_superuser, tmp_path, state: str) -> World:
         source_label="source-label-text",
         source_transducer_type="source-transducer-text",
         source_prefiltering="source-prefilter-text",
+        source_physical_unit="srcunit",
     )
     _grant(rec, author, target=author, write=True, share=True, mw=False)
 

@@ -23,9 +23,16 @@ change of those constants leaks PHI:
   carries the de-identified header).
 * On every federated download served with ``apply_middleware=True``
   (because ``federation.middleware.DeidentifyEDFHeader`` delegates to
-  this function — and that middleware *fails open* on parse error, so
-  this function producing the right bytes is the last line of defense
-  in that path).
+  this function, and for a linked recording it is the only pass).
+
+The annotation-text side is load-bearing the same way. ``is_annotation_label``
+is the one test of an annotation signal for the parser, the ingest strip and
+the wire pass; ``record_layout_error`` and ``_refuse_unnamed_annotation_signals``
+refuse the shapes no pass can clear; ``annotation_text_remains`` reads the
+written bytes for ``annotation_text_preserved``. A narrower predicate, a
+dropped refusal or a flag taken from the request rather than the bytes leaves
+annotation text in stored files that the record calls stripped (S-H2). Their
+contract tests are in ``recordings/tests/test_annotation_text_fail_closed.py``.
 
 See AGENTS.md → *Load-bearing files* before modifying.  The contract
 tests in ``recordings/tests/test_edf_processor.py::TestRewriteEdfHeader``
@@ -118,9 +125,13 @@ _TAL_FIELD_SEP = 0x14  # separates onset / duration / labels within a TAL
 _TAL_DUR_SEP = 0x15  # separates onset from duration
 _TAL_END = 0x00  # terminates a TAL (null byte)
 
-# Label used by EDF+ and BDF+ annotation channels.
-_ANNO_LABEL_EDF = "edf annotations"
-_ANNO_LABEL_BDF = "bdf annotations"
+# The label an annotation signal is written under, by base format. Every header the platform writes, stored or
+# served, names an annotation signal this way, whatever the source called it.
+ANNOTATION_LABELS = {"edf": "EDF Annotations", "bdf": "BDF Annotations"}
+
+# The start of a TAL: a signed onset, an optional duration, and the separator that ends the onset field. A signal
+# whose record opens with one carries annotation lists, whatever its label says.
+_TAL_START = re.compile(rb"[+-][0-9]{1,16}(?:\.[0-9]{0,16})?(?:\x15[0-9]{0,16}(?:\.[0-9]{0,16})?)?\x14")
 
 # Symbols with ASCII substitutions that preserve meaning in narrow fields.
 # Applied before NFKD decomposition so multi-char replacements are controlled.
@@ -198,6 +209,7 @@ class EdfSignalInfo:
     source_label: str = ""
     source_transducer_type: str = ""
     source_prefiltering: str = ""
+    source_physical_unit: str = ""
     # Zero-based position of this channel in the uploaded file, captured by
     # reorder_edf_channels before any permutation; -1 until that pass runs.
     # Persisted author-private (the original template order is itself part of
@@ -325,7 +337,15 @@ def wall_clock_to_data_position(onset: float, gaps: GapMap) -> float:
 # axis once: a second channel resolving to it is ``MISC_<n>``. It reads nothing from an ``_orig`` suffix, so a
 # label ending in one is unresolved and a registered name may fill the label field. With no ``acc`` name
 # registered it writes every other file as 9 wrote it.
-DEIDENTIFICATION_VERSION = 10
+# Version 11 fails closed on annotation text: one predicate (``is_annotation_label``) decides an annotation signal for
+# the parser, the strip and the wire pass, so a signal labelled ``BDF Annotations`` in an EDF file, ``EDF  Annotations``
+# or ``Annotations`` is stripped and stored under the format's own label; the strip runs whatever the reserved field
+# says; a file whose length disagrees with its header, and one with a signal carrying TALs under another label, is
+# refused; and ``annotation_text_preserved`` is read back from the written bytes. It also stores the physical unit as
+# its canonical token (the original goes to the author-private ``source_physical_unit``) and caps a numbered ECG or EMG
+# lead at two digits, a longer number falling to ``MISC_<n>``. From this version the digest covers the ingest entry
+# point and the strip as well as the header and channel-block passes.
+DEIDENTIFICATION_VERSION = 11
 
 # Label the de-identification pass writes for a channel that resolved to no
 # canonical name, numbered ``MISC_1``, ``MISC_2``… in stored order.
@@ -341,9 +361,9 @@ class EdfProcessingResult:
     signal_infos: list[EdfSignalInfo]
     annotations: list[AnnotationEntry]
     gaps: GapMap
-    # Whether the file on disk keeps its annotation text: the resolved strip
-    # decision, carried on the result so the persistence step stamps what the
-    # pass actually did rather than what its caller meant to ask for.
+    # Whether the file on disk keeps annotation text, read back from the written
+    # bytes (annotation_text_remains), so the persistence step stamps what the
+    # file holds rather than what its caller asked for.
     annotation_text_preserved: bool = False
 
 
@@ -354,6 +374,47 @@ class EdfProcessingResult:
 
 class EdfParseError(Exception):
     """Raised for unrecoverable header parse failures."""
+
+
+def is_annotation_label(label: str) -> bool:
+    """Whether a signal labelled *label* is an annotation signal.
+
+    The one test the parser, the ingest strip and the wire pass share. The specification names the signal
+    ``EDF Annotations`` (``BDF Annotations`` in BDF+), but a conversion that keeps labels writes the other format's,
+    and exporters write extra spaces or a bare ``Annotations``; a test on the exact label read each of those as a
+    signal and kept its text in the stored and served bytes. A label holding ``annot`` once case and whitespace are
+    folded is one: no physiological channel is named so, and reading a signal as annotations costs its samples,
+    never its text.
+    """
+    return "annot" in "".join(label.split()).lower()
+
+
+def looks_like_tal(chunk: bytes | memoryview) -> bool:
+    """Whether one signal's bytes in one data record open with a TAL and close one.
+
+    A signal that does carries annotation lists, whatever its label says. A recorded signal opening with a signed
+    decimal, a TAL separator and later a TAL terminator is not something an amplifier writes.
+    """
+    return _TAL_START.match(bytes(chunk[:80])) is not None and b"\x14\x00" in bytes(chunk)
+
+
+def record_layout_error(header: EdfHeader, file_size: int) -> str | None:
+    """Why a file of *file_size* bytes disagrees with its parsed *header*, or ``None`` when it agrees.
+
+    The file must be the header and exactly ``data_record_count`` records of ``record_byte_size`` bytes, with
+    nothing after them: every pass cuts the file by that geometry, so a record past the count, a count of ``-1``
+    (unknown, left by an interrupted recording) or bytes after the last record are bytes no pass reads and every
+    raw reader receives. *header* is parsed with its signal block, which sets ``record_byte_size``. The closed
+    direct route and the submission gate refuse the same shapes.
+    """
+    if header.data_record_count < 0:
+        return "the header gives no data record count"
+    if header.record_byte_size <= 0:
+        return "the header describes no signal bytes"
+    expected = header.header_record_bytes + header.data_record_count * header.record_byte_size
+    if file_size != expected:
+        return f"the file holds {file_size} bytes where its header describes {expected}"
+    return None
 
 
 def _ascii_clean(text: str, max_bytes: int | None = None) -> str:
@@ -625,7 +686,6 @@ def parse_signal_infos(data: bytes, header: EdfHeader, *, channel_map: ChannelMa
 
     base_format = header.data_format.rstrip("+")
     bytes_per_sample = 3 if base_format == "bdf" else 2
-    anno_label = f"{base_format} annotations"
     record_byte_size = 0
     result: list[EdfSignalInfo] = []
 
@@ -648,8 +708,10 @@ def parse_signal_infos(data: bytes, header: EdfHeader, *, channel_map: ChannelMa
         except (ValueError, TypeError):
             sample_count = 0
 
-        label = labels[i]
-        is_anno = label.lower() == anno_label
+        is_anno = is_annotation_label(labels[i])
+        # An annotation signal is read under the format's own label, whatever the file called it, so every header
+        # written from these infos names it the way a reader looks for it.
+        label = ANNOTATION_LABELS[base_format] if is_anno else labels[i]
 
         sampling_rate = (
             sample_count / header.data_record_duration if (not is_anno and header.data_record_duration) else 0.0
@@ -831,9 +893,8 @@ def parse_annotations(
 
     base_format = header.data_format.rstrip("+")
     bytes_per_sample = 3 if base_format == "bdf" else 2
-    anno_label = f"{base_format} annotations"
 
-    anno_indices = [i for i, s in enumerate(signal_infos) if s.label.lower() == anno_label]
+    anno_indices = [i for i, s in enumerate(signal_infos) if s.is_annotation_channel or is_annotation_label(s.label)]
     if not anno_indices:
         return [], {}
 
@@ -1326,6 +1387,88 @@ def _strip_annotation_text_inplace(
                 fh.write(_encode_tal_record(onset, [], chan_bytes[i], strip_text=True))
 
 
+# A cleared annotation signal in one record: nothing, or a timekeeping TAL, then null padding.
+_TIMEKEEPING_ONLY = re.compile(rb"(?:[+-][0-9]{1,16}(?:\.[0-9]{0,16})?\x14\x14)?")
+
+
+def _channel_layout(header: EdfHeader, signal_infos: Sequence[EdfSignalInfo]) -> tuple[list[int], list[int], int]:
+    """Each signal's byte width and offset within one data record, and the record's size."""
+    bytes_per_sample = 3 if header.data_format.rstrip("+") == "bdf" else 2
+    widths = [s.sample_count * bytes_per_sample for s in signal_infos]
+    offsets = list(accumulate(widths, initial=0))
+    return widths, offsets[:-1], offsets[-1]
+
+
+def unnamed_annotation_signals(data, header: EdfHeader, signal_infos: Sequence[EdfSignalInfo]) -> list[int]:
+    """The indices of the signals that carry annotation lists under a label :func:`is_annotation_label` misses.
+
+    *data* is the whole file, bytes or a memory map of it, and must hold every record the header declares. Every
+    record is checked, cheaply: only a signal whose bytes in a record open with a sign are read further.
+    """
+    import numpy as np
+
+    widths, offsets, record_size = _channel_layout(header, signal_infos)
+    n_records = header.data_record_count
+    if n_records <= 0 or record_size <= 0:
+        return []
+    records = np.frombuffer(
+        data, dtype=np.uint8, count=n_records * record_size, offset=header.header_record_bytes
+    ).reshape(n_records, record_size)
+    view = memoryview(data)
+    found = []
+    for index, info in enumerate(signal_infos):
+        if info.is_annotation_channel or widths[index] == 0:
+            continue
+        first = records[:, offsets[index]]
+        for record in np.flatnonzero((first == ord("+")) | (first == ord("-"))):
+            start = header.header_record_bytes + int(record) * record_size + offsets[index]
+            if looks_like_tal(view[start : start + widths[index]]):
+                found.append(index)
+                break
+    return found
+
+
+def _refuse_unnamed_annotation_signals(data: bytes, header: EdfHeader, signal_infos: list[EdfSignalInfo]) -> None:
+    """Refuse a file with a signal that carries annotation lists under a label :func:`is_annotation_label` misses.
+
+    Such a signal would be stored and served as samples, its text in every reader's bytes. Refused rather than
+    taken for annotations, since the label is the only thing that says what a signal is, and a wrong guess
+    either way is silent.
+    """
+    found = unnamed_annotation_signals(data, header, signal_infos)
+    if found:
+        label = ANNOTATION_LABELS[header.data_format.rstrip("+")]
+        raise EdfParseError(
+            f"Signal {found[0] + 1} carries annotation lists under a signal label. "
+            f"Label it {label!r} and upload the file again."
+        )
+
+
+def annotation_text_remains(path: Path, header: EdfHeader, signal_infos: Sequence[EdfSignalInfo]) -> bool:
+    """Whether an annotation signal of the file at *path* holds anything but timekeeping in any data record.
+
+    Read from the bytes, seeking to each record's annotation signals: a cleared signal holds a timekeeping TAL or
+    nothing, then null padding. What :func:`process_edf_file` reports as ``annotation_text_preserved`` and what the
+    sweep command checks stored files with, so the record names what the file holds rather than what the pass was
+    asked to do. *header* describes the file as written.
+    """
+    widths, offsets, record_size = _channel_layout(header, signal_infos)
+    annotation = [
+        i for i, s in enumerate(signal_infos) if (s.is_annotation_channel or is_annotation_label(s.label)) and widths[i]
+    ]
+    if not annotation or header.data_record_count <= 0:
+        return False
+    with path.open("rb") as handle:
+        for record in range(header.data_record_count):
+            base = header.header_record_bytes + record * record_size
+            for i in annotation:
+                handle.seek(base + offsets[i])
+                chunk = handle.read(widths[i]).rstrip(b"\x00")
+                if not _TIMEKEEPING_ONLY.fullmatch(chunk):
+                    return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Header rewriting (de-identification + ASCII normalisation)
 # ---------------------------------------------------------------------------
@@ -1457,6 +1600,11 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, modality: str,
     - ``prefiltering`` → :func:`format_prefiltering` over the parsed filter
       values. Vendor formatting the parser did not recognise is dropped with it
       (fail-closed; the author-private capture keeps it recoverable).
+    - ``physical_unit`` → its canonical token
+      (:func:`~recordings.processors.units.canonical_unit`), ``a.u.`` for a
+      dimension the vocabulary does not hold, blank kept blank, and blank on an
+      annotation signal as the specification asks. Eight free-text bytes are a
+      vendor spelling at best and an identifier at worst.
 
     Reference stripping can make distinct source channels collide on one
     canonical name (``Fp1-A1`` + ``Fp1-A2`` → ``Fp1``, a mixed-reference export).
@@ -1495,13 +1643,17 @@ def deidentify_signal_infos(signal_infos: list[EdfSignalInfo], *, modality: str,
     """
     from recordings.processors.channel_labels import ACC_TYPE, canonicalise_label_keep_reference, derivation_label
     from recordings.processors.channel_patterns import PATTERN_TYPES, pattern_name
+    from recordings.processors.units import canonical_unit
 
     for info in signal_infos:
         info.source_label = info.label
         info.source_transducer_type = info.transducer_type
         info.source_prefiltering = info.prefiltering
+        info.source_physical_unit = info.physical_unit
         info.transducer_type = ""
         info.prefiltering = format_prefiltering(info.highpass, info.lowpass, info.notch)
+        blank = info.is_annotation_channel or not info.physical_unit.strip()
+        info.physical_unit = "" if blank else canonical_unit(info.physical_unit)
 
     # A declared pattern modality decides before the vocabulary does.
     contacts: list[bool] = []
@@ -1951,9 +2103,9 @@ def process_edf_file(
        (see :func:`normalise_edf_records`).  When normalisation rewrites the
        file, the clean de-identified header is included in the same write.
     5. If the file was *not* restructured, rewrite the header in-place to
-       apply de-identification.  When *strip_annotation_text* is ``True`` and
-       the file is EDF+/BDF+, overwrite the annotation channels to contain
-       only timekeeping TALs (text content removed).
+       apply de-identification.  When *strip_annotation_text* is ``True``,
+       overwrite the annotation channels to contain only timekeeping TALs
+       (text content removed).
     6. Reorder the channels into the canonical homologous-pair order
        (see :func:`reorder_edf_channels`), capturing each channel's original
        position in ``source_index``.
@@ -1964,12 +2116,23 @@ def process_edf_file(
 
     *modality* is the recording's declared modality, passed to :func:`deidentify_signal_infos`.
 
-    Raises :class:`EdfParseError` on unrecoverable parse failures.
+    The pass fails closed on what it cannot clear. A file whose length disagrees with its header
+    (:func:`record_layout_error`) and a file with a signal carrying annotation lists under a label
+    :func:`is_annotation_label` does not read as one are refused before anything is written. An annotation signal is
+    stripped whatever the header's reserved field says, since the stored header is marked EDF+ for it either way.
+    ``annotation_text_preserved`` is read back from the written file (:func:`annotation_text_remains`), and a strip
+    that leaves text is a failure.
+
+    Raises :class:`EdfParseError` on unrecoverable parse failures and on every refusal above.
     """
     data = path.read_bytes()
 
     header = parse_edf_header(data)
     signal_infos = parse_signal_infos(data, header, channel_map=channel_map)
+    problem = record_layout_error(header, len(data))
+    if problem is not None:
+        raise EdfParseError(f"The file's length disagrees with its header: {problem}.")
+    _refuse_unnamed_annotation_signals(data, header, signal_infos)
     annotations, gaps = parse_annotations(data, header, signal_infos)
 
     # Channel-block de-identification, after annotation parsing (which reads the
@@ -1982,7 +2145,7 @@ def process_edf_file(
     restructured = normalise_edf_records(path, data, header, signal_infos, annotations, gaps, strip_annotation_text)
     if not restructured:
         rewrite_edf_header(path, header, signal_infos)
-        if strip_annotation_text and header.is_plus:
+        if strip_annotation_text:
             _strip_annotation_text_inplace(path, header, signal_infos, gaps)
 
     # Canonical channel order, as the final pass so it operates on the settled
@@ -1990,10 +2153,14 @@ def process_edf_file(
     # signal_infos into the on-disk order.
     reorder_edf_channels(path, header, signal_infos)
 
+    preserved = annotation_text_remains(path, header, signal_infos)
+    if strip_annotation_text and preserved:
+        raise EdfParseError("Annotation text remained in the file after the strip.")
+
     return EdfProcessingResult(
         header=header,
         signal_infos=signal_infos,
         annotations=annotations,
         gaps=gaps,
-        annotation_text_preserved=not strip_annotation_text,
+        annotation_text_preserved=preserved,
     )

@@ -89,6 +89,7 @@ SIGNAL_KEYS = {
     "source_label",
     "source_transducer_type",
     "source_prefiltering",
+    "source_physical_unit",
     "source_index",
 }
 

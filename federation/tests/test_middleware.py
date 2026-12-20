@@ -609,8 +609,9 @@ def test_downsample_skips_annotation_channel():
     new_hdr = parse_edf_header(new_header)
     new_infos = parse_signal_infos(new_header, new_hdr)
 
-    by_label = {si.label.strip(): si.sample_count for si in new_infos}
-    assert by_label["EEG Fp1"] == 4  # downsampled
+    # Case folded: the parser reads an annotation signal under the format's own label, "EDF Annotations".
+    by_label = {si.label.strip().lower(): si.sample_count for si in new_infos}
+    assert by_label["eeg fp1"] == 4  # downsampled
     assert by_label["edf annotations"] == 40  # unchanged
 
 

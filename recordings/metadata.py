@@ -16,6 +16,7 @@ bytes cut at the wrong offsets.
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -78,6 +79,17 @@ def stored_hash_of(file_path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def settle_file_times(file_path) -> None:
+    """Set the file at *file_path*'s access and modification times to the epoch.
+
+    A stored file's times would say when it was ingested, which on a clinical deployment is close to the
+    examination date, and the proxy offload serves the modification time as ``Last-Modified`` and inside the
+    ``Etag``. Every ingest path calls this after its last write to the file, since each write sets the time again;
+    ``check_stored_recordings --reset-file-times`` resets files stored before.
+    """
+    os.utime(str(file_path), (0, 0))
 
 
 def _header_length(header, file_size: int, file_path: Path) -> int:
@@ -269,7 +281,13 @@ def refresh_signal_metadata(recording, *, dry_run: bool = False) -> MetadataRefr
             source_fields = {
                 row.index: (
                     row.label,
-                    (row.source_label, row.source_transducer_type, row.source_prefiltering, row.source_index),
+                    (
+                        row.source_label,
+                        row.source_transducer_type,
+                        row.source_prefiltering,
+                        row.source_physical_unit,
+                        row.source_index,
+                    ),
                 )
                 for row in SignalInfo.objects.filter(meta=meta)
             }
@@ -311,15 +329,15 @@ def _write_stored_hash(recording, digest: str, *, rebaseline_digest: bool) -> No
     )
 
 
-def _carried_source_fields(source_fields, idx, new_label) -> tuple[str, str, str, int | None]:
+def _carried_source_fields(source_fields, idx, new_label) -> tuple[str, str, str, str, int | None]:
     """Return the prior row's ``source_*`` values for *idx*, or the empty defaults.
 
     Carried over only when the prior row's label equals *new_label* — index alone is
     not channel identity across a rewrite that inserts or reorders channels.
     """
-    prior_label, values = source_fields.get(idx, (None, ("", "", "", None)))
+    prior_label, values = source_fields.get(idx, (None, ("", "", "", "", None)))
     if prior_label != new_label:
-        return ("", "", "", None)
+        return ("", "", "", "", None)
     return values
 
 
@@ -327,7 +345,7 @@ def _create_signal_rows(meta, signal_infos, source_fields=None) -> None:
     """Write one ``SignalInfo`` row per parsed channel, in header order.
 
     *source_fields* maps a prior row's channel index to its ``(label, (source_label,
-    source_transducer_type, source_prefiltering))`` pair; the triple is carried over
+    source_transducer_type, source_prefiltering, source_physical_unit, source_index))`` pair; the values are carried over
     when the label still matches, and channels with no matching prior row (the file
     gained or shifted channels) get empty strings.
     """
@@ -341,8 +359,8 @@ def _create_signal_rows(meta, signal_infos, source_fields=None) -> None:
         source_fields = {}
     rows = []
     for idx, signal in enumerate(signal_infos):
-        source_label, source_transducer_type, source_prefiltering, source_index = _carried_source_fields(
-            source_fields, idx, signal.label
+        source_label, source_transducer_type, source_prefiltering, source_physical_unit, source_index = (
+            _carried_source_fields(source_fields, idx, signal.label)
         )
         rows.append(
             SignalInfo(
@@ -351,6 +369,7 @@ def _create_signal_rows(meta, signal_infos, source_fields=None) -> None:
                 source_label=source_label,
                 source_transducer_type=source_transducer_type,
                 source_prefiltering=source_prefiltering,
+                source_physical_unit=source_physical_unit,
                 source_index=source_index,
                 label=signal.label,
                 signal_type=signal.signal_type,

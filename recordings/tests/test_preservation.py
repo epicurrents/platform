@@ -312,9 +312,9 @@ class TestWriteOriginal:
 # ────────────────────────────────────────────────────────────────────────────
 
 
-def _make_pending_for_task(user, staging_dir, *, extension=".bin"):
+def _make_pending_for_task(user, staging_dir, *, extension=".bin", content: bytes | None = None):
     """Create a PENDING Recording with a real staged file (matches test_tasks pattern)."""
-    content = b"fake binary recording content"
+    content = b"fake binary recording content" if content is None else content
     stored = f"AABBCCDD11223344AABBCCDD11223344{extension}"
     staged_file = staging_dir / stored
     staged_file.write_bytes(content)
@@ -385,7 +385,11 @@ class TestProcessRecordingPreservation:
         originals = tmp_path / "originals"
         for d in (staging, uploads, originals):
             d.mkdir()
-        recording = _make_pending_for_task(user, staging)  # .bin → success path
+        from recordings.tests.test_edf_processor import _make_edfplus_file
+
+        recording = _make_pending_for_task(
+            user, staging, extension=".edf", content=_make_edfplus_file(with_annotation_channel=False)
+        )
 
         self._run_task(recording, staging, uploads, originals, mode=MODE_FAILED)
 

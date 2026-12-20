@@ -17,9 +17,11 @@ from recordings.models import RecordingMeta, SignalInfo
 from recordings.processors.channel_labels import CHANNEL_ORDER_VERSION
 from recordings.processors.edf import (
     compute_channel_order,
+    deidentify_signal_infos,
     parse_edf_header,
     parse_signal_infos,
     process_edf_file,
+    rewrite_edf_header,
 )
 from recordings.tests.test_channel_deidentification import DETAIL_URL, _parse_fixture
 from recordings.tests.test_edf_processor import _make_edf_header
@@ -182,15 +184,38 @@ class TestReorderOnDisk:
         # EXPECTED_ORDER positions map back to the JUMBLED_SIGNALS positions.
         assert [si.source_index for si in result.signal_infos] == [5, 3, 1, 4, 0, 2]
 
+    def test_unknown_record_count_is_refused_by_the_pass(self, tmp_path):
+        """A -1 record count is a length the header does not state, which the pass refuses."""
+        from recordings.processors.edf import EdfParseError
+
+        signals = JUMBLED_SIGNALS
+        header = _make_edf_header(reserved="EDF+C", n_records=-1, signals=signals)
+        path = tmp_path / "stream.edf"
+        path.write_bytes(header + _patterned_record(signals) * 3)
+
+        with pytest.raises(EdfParseError, match="no data record count"):
+            process_edf_file(path, modality="")
+
     def test_unknown_record_count_is_resolved_from_file_size(self, tmp_path):
-        """EDF's -1 record count must not skip the permutation while the header claims order."""
+        """EDF's -1 record count must not skip the permutation while the header claims order.
+
+        The pass refuses such a file before it reaches the reorder; the reorder still resolves the count for any
+        other caller.
+        """
+        from recordings.processors.edf import reorder_edf_channels
+
         signals = JUMBLED_SIGNALS
         header = _make_edf_header(reserved="EDF+C", n_records=-1, signals=signals)
         record = _patterned_record(signals)
         path = tmp_path / "stream.edf"
         path.write_bytes(header + record * 3)
 
-        result = process_edf_file(path, modality="")
+        data = path.read_bytes()
+        parsed = parse_edf_header(data)
+        parsed_infos = parse_signal_infos(data, parsed)
+        deidentify_signal_infos(parsed_infos, modality="")
+        rewrite_edf_header(path, parsed, parsed_infos)
+        reorder_edf_channels(path, parsed, parsed_infos)
         reordered = path.read_bytes()
         hdr = parse_edf_header(reordered)
         infos = parse_signal_infos(reordered, hdr)
@@ -199,7 +224,7 @@ class TestReorderOnDisk:
         # The permutation actually ran: the Fp1 pattern bytes moved to the front.
         first_channel = reordered[hdr.header_record_bytes : hdr.header_record_bytes + infos[0].sample_count * 2]
         assert first_channel == bytes([0x10 + 5]) * (8 * 2)
-        assert result.header.data_record_count == 3
+        assert parsed.data_record_count == 3
 
     def test_unknown_record_count_with_ragged_tail_fails(self, tmp_path):
         from recordings.processors.edf import EdfParseError

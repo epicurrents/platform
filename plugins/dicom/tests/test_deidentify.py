@@ -47,6 +47,7 @@ CT_IMAGE = "1.2.840.10008.5.1.4.1.1.2"
 # version: studies stamped with it were written by the old code.
 PINNED_SOURCE_DIGESTS = {
     1: "fe21262ce79d5551bc538324e6d137d9fb3dc3cf8247c90cd32463fba853f736",
+    2: "af610b7a99611760844a4881c476793243fb39fc9f2a63eb76912e3a1d2f326c",
 }
 
 
@@ -512,10 +513,12 @@ class TestUids:
 
 
 class TestMarking:
-    def test_identity_removed_and_method_recorded(self):
+    def test_the_stamp_is_no_and_the_method_says_best_effort(self):
+        """The pass is a best-effort failsafe over the header (ruling on 5d-01), so it states no identity removed."""
         ds = _clean()
-        assert ds.PatientIdentityRemoved == "YES"
+        assert ds.PatientIdentityRemoved == "NO"
         assert f"Epicurrents DICOM pass {DICOM_DEIDENTIFICATION_VERSION}" in ds.DeidentificationMethod
+        assert "Header attributes processed, best effort" in ds.DeidentificationMethod
         assert [i.CodeValue for i in ds.DeidentificationMethodCodeSequence] == ["113100"]
 
     def test_a_file_stored_on_the_uploaders_word_is_stamped_no(self):
@@ -525,13 +528,11 @@ class TestMarking:
     def test_the_method_is_recorded_whatever_the_stamp(self):
         """PS3.3 C.7.1.1: the method attributes are required with YES and may be present otherwise."""
         stamped, unstamped = _clean(), _clean(identity_removed=False, retain_patient_characteristics=True)
-        assert list(unstamped.DeidentificationMethod)[:3] == list(stamped.DeidentificationMethod)
+        assert list(unstamped.DeidentificationMethod)[:4] == list(stamped.DeidentificationMethod)
         assert [i.CodeValue for i in unstamped.DeidentificationMethodCodeSequence] == ["113100", "113108"]
 
-    def test_the_header_is_cleaned_the_same_whatever_the_stamp(self):
-        stamped, unstamped = _clean(), _clean(identity_removed=False)
-        unstamped.PatientIdentityRemoved = "YES"
-        assert stamped == unstamped
+    def test_the_header_is_cleaned_the_same_whatever_the_pixel_statement(self):
+        assert _clean() == _clean(identity_removed=False)
 
     @pytest.mark.parametrize("identity_removed", [True, False])
     def test_dates_are_marked_removed(self, identity_removed):
@@ -545,7 +546,7 @@ class TestMarking:
         ds.LongitudinalTemporalInformationModified = "UNMODIFIED"
         ds.DeidentificationMethod = "Site tool 3"
         ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=identity_removed)
-        assert ds.PatientIdentityRemoved == ("YES" if identity_removed else "NO")
+        assert ds.PatientIdentityRemoved == "NO"
         assert ds.LongitudinalTemporalInformationModified == "REMOVED"
         assert "Site tool 3" not in ds.DeidentificationMethod
 
@@ -629,4 +630,4 @@ class TestVersionDiscipline:
 def test_io_round_trip_needs_no_file(tmp_path):
     buf = io.BytesIO()
     _clean().save_as(buf, enforce_file_format=True)
-    assert dcmread(io.BytesIO(buf.getvalue())).PatientIdentityRemoved == "YES"
+    assert dcmread(io.BytesIO(buf.getvalue())).PatientIdentityRemoved == "NO"

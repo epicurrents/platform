@@ -65,7 +65,9 @@ from recordings.tests.test_edf_processor import _make_edfplus_file
 # sealed per recording as a map is. Version 9 moves the within-group order keys out to
 # ``channel_labels.channel_order_rank``, outside the pass with the rest of the channel order. Version 10
 # lets a name be registered as an accelerometer axis, in ``channel_labels``, already inside the pass, and
-# reads nothing from an ``_orig`` suffix, so a registered name may fill the label field.
+# reads nothing from an ``_orig`` suffix, so a registered name may fill the label field. Version 11 fails closed on
+# annotation text, canonicalises the unit and caps ECG and EMG lead numbers; its scope adds the entry point, the strip
+# and the annotation-signal predicate, so a change to what reaches the stored bytes moves the version too.
 PINNED_SOURCE_DIGESTS = {
     1: "0a9d581ddfab1a3f05ffd1f7b024feff1ae13a4a38302c6173b2f3707d67b4a0",
     2: "742540826cb2490ebfb2dbcd4677ccc1223a14c0eb44270b770e013736d5b79c",
@@ -77,6 +79,7 @@ PINNED_SOURCE_DIGESTS = {
     8: "39ecc141b1ca7cb098b527ec37b1ed5e075a372673e1aa9d4df8c5a289c8b5cb",
     9: "8f8b73b9cc4778b343808f276c223f4f88f5ec03c5323ecf9554fff53e7fe25a",
     10: "67999a2588c2b85e6c481cf2aedb4c4a516d529b1fb42ebd512dbd9dc6dfb157",
+    11: "8644708e1a6c612b4352afe7c23f411054e2a44eca4f06aaf5dd91eaeffc86d9",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 
@@ -95,6 +98,26 @@ _PASS_SCOPE_EDF = (
     "compute_channel_order",
     "MISC_LABEL_PREFIX",
     "_MISC_LABEL",
+    # From version 11: the entry point, the annotation-signal predicate, the layout refusal, the strip and the
+    # read-back that decides annotation_text_preserved.
+    "process_edf_file",
+    "parse_signal_infos",
+    "ANNOTATION_LABELS",
+    "is_annotation_label",
+    "_TAL_START",
+    "looks_like_tal",
+    "record_layout_error",
+    "_channel_layout",
+    "unnamed_annotation_signals",
+    "_refuse_unnamed_annotation_signals",
+    "_TIMEKEEPING_ONLY",
+    "annotation_text_remains",
+    "normalise_edf_records",
+    "_strip_annotation_text_inplace",
+    "_encode_tal_record",
+    "_encode_timekeeping_tal",
+    "rewrite_edf_header",
+    "reorder_edf_channels",
 )
 #: Definitions in ``processors/channel_labels.py`` outside the pass: the layout assessment and the
 #: channel order, which ``CHANNEL_ORDER_VERSION`` versions. Everything else in the module is inside,
@@ -471,9 +494,11 @@ class TestAuditRecord:
         assert DEIDENTIFICATION_RECORD_KEY not in _final_row(recording).extra_payload
         assert stored_deidentification_record(recording) is None
 
-    def test_a_format_stored_without_a_pass_records_nothing(self, user, tmp_path):
+    def test_a_format_no_pass_reads_is_failed_and_records_nothing(self, user, tmp_path):
+        """A file neither EDF nor converted (its converter gone since the upload) is not stored as READY (2a-08)."""
         recording = _ingest(user, tmp_path, content=b"opaque bytes", ext=".bin")
-        assert recording.status == Recording.Status.READY
+        assert recording.status == Recording.Status.FAILED
+        assert "No converter" in recording.processing_error
         assert DEIDENTIFICATION_RECORD_KEY not in _final_row(recording).extra_payload
 
 
@@ -543,7 +568,9 @@ class TestReportCommand:
         assert row["behind"] is True
 
     def test_a_format_stored_without_a_pass_is_not_behind(self, user, tmp_path):
-        _ingest(user, tmp_path, content=b"opaque bytes", ext=".bin")
+        # Ingest no longer stores such a file as READY; one stored by an older version still is.
+        recording = _ingest(user, tmp_path, content=b"opaque bytes", ext=".bin")
+        Recording.objects.filter(pk=recording.pk).update(status=Recording.Status.READY)
         report = json.loads(_run_report("--format", "json"))
         [row] = report["recordings"]
         assert row["deidentification_version"] is None
