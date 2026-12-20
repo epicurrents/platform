@@ -386,14 +386,14 @@ class TestVerifyAnchors:
         export = self._export(tmp_path, key, [bundle])
 
         with pytest.raises(CommandError, match="1 mismatch"):
-            call_command("verify_anchors", str(export), "--public-key", _b64(_raw_public(key)))
+            call_command("verify_anchors", str(export), f"--public-key={_b64(_raw_public(key))}")
 
     def test_the_command_passes_a_clean_export(self, keyed_settings, tmp_path, capsys):
         key = Ed25519PrivateKey.generate()
         _row("recordings.recording", 1)
         export = self._export(tmp_path, key, [anchoring.build_bundle({}, interval_seconds=300)])
 
-        call_command("verify_anchors", str(export), "--public-key", _b64(_raw_public(key)))
+        call_command("verify_anchors", str(export), f"--public-key={_b64(_raw_public(key))}")
 
         assert "1 anchored head" in capsys.readouterr().out
 
