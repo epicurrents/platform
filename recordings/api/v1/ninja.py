@@ -100,6 +100,7 @@ from epicurrents.permissions import (
     get_federated_visible_ids,
     get_read_access_result,
 )
+from epicurrents.share_tokens import CLIENT_TOKEN_REFUSED, new_share_token
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from federation.audit import log_federation_access
 from federation.auth import try_federation_auth
@@ -229,6 +230,8 @@ class RecordingUploadOut(Schema):
     status: str
     # Free-text warnings for ``display_name`` (see ``epicurrents.text_hygiene``).
     warnings: list[NameWarningOut] = []
+    # The generated share token when the upload asked for a share link; the uploader is the author.
+    share_token: str | None = None
 
 
 class UploadViolationOut(Schema):
@@ -1586,6 +1589,7 @@ def upload_recording(
     hypnogram: UploadedFile | None = File(None),
     user_access: str | None = None,
     group_access: str | None = None,
+    share_link: bool = False,
     share_token: str | None = None,
     share_token_expires_at: str | None = None,
     share_token_apply_middleware: bool = True,
@@ -1613,6 +1617,11 @@ def upload_recording(
     DOI or URL of the published dataset the data was taken from, refused with
     400 when it is neither. ``hypnogram`` is a file of scored stages for a
     study declared ``psg``, which joins it as coded events and is not kept.
+
+    ``share_link`` creates a share-token row with a token generated here and returned in ``share_token``; a
+    client-chosen ``share_token`` is refused (``epicurrents.share_tokens``). ``share_token_expires_at`` and
+    ``share_token_apply_middleware`` set that row's expiry and terms. Unknown user or group ids are refused without
+    naming them.
 
     With ``RECORDINGS_DIRECT_UPLOAD`` off the endpoint takes only a file the viewer prepared, and answers anything
     else with 422 and every violation before it is staged, a file whose header fails before a byte of it is written.
@@ -1670,15 +1679,13 @@ def upload_recording(
     if channel_map and channel_map not in channel_map_paths():
         raise HttpError(400, "channel_map names no map on this deployment.")
 
-    normalized_share_token = (share_token or "").strip() or None
+    if share_token is not None:
+        raise HttpError(400, CLIENT_TOKEN_REFUSED)
     token_expiration = _parse_optional_expiration(share_token_expires_at)
-    if token_expiration and not normalized_share_token:
-        raise HttpError(400, "share_token_expires_at requires share_token.")
-    if normalized_share_token and AccessRight.objects.filter(public_share_token=normalized_share_token).exists():
-        # The token column is globally unique; without this check the collision
-        # surfaces as an IntegrityError 500 after the file has been streamed.
-        # Same answer as the library grant surface.
-        raise HttpError(409, "This share token is already in use.")
+    if token_expiration and not share_link:
+        raise HttpError(400, "share_token_expires_at requires share_link.")
+    # Generated, so unique by construction: nothing asks the table whether a value is in use (2a-10).
+    normalized_share_token = new_share_token() if share_link else None
 
     staging_root = Path(settings.RECORDINGS_STAGING_PATH)
     if not staging_root.is_absolute():
@@ -1735,7 +1742,8 @@ def upload_recording(
         missing_user_ids = sorted(set(user_ids) - existing_user_ids)
         if missing_user_ids:
             staging_path.unlink(missing_ok=True)
-            raise HttpError(400, f"Unknown user ids in user_access: {missing_user_ids}")
+            # Not named: the answer would list which ids exist (2a-11).
+            raise HttpError(400, "user_access names an unknown access target.")
 
     group_ids = [target_id for target_id, _ in group_assignments]
     if group_ids:
@@ -1743,7 +1751,7 @@ def upload_recording(
         missing_group_ids = sorted(set(group_ids) - existing_group_ids)
         if missing_group_ids:
             staging_path.unlink(missing_ok=True)
-            raise HttpError(400, f"Unknown group ids in group_access: {missing_group_ids}")
+            raise HttpError(400, "group_access names an unknown access target.")
         from user.dedicated_groups import dedicated_groups
 
         dedicated_ids = sorted(dedicated_groups(group_ids))
@@ -1877,6 +1885,7 @@ def upload_recording(
         "file_size": recording.file_size,
         "status": recording.status,
         "warnings": name_warnings(display_name=normalized_display_name, public_source=normalized_public_source),
+        "share_token": normalized_share_token,
     }
 
 
@@ -3829,12 +3838,13 @@ def _require_access_manager(request, hash: str):
 def list_recording_access(request, hash: str):
     """List the access rights granted on a recording.
 
-    Includes share-token rows, whose token value is part of the response — the
-    callers who reach this point are the ones who could mint or read that token
-    anyway, and a share link the owner cannot see is a share link they cannot
-    audit.
+    Includes share-token rows. A token's value is served only to a caller who
+    could have conferred the row (``epicurrents.share_tokens``): the author and
+    superusers see every link, a delegated sharer only those within their own
+    terms, so one who reads de-identified is not handed a raw link (2b-02).
     """
     user, recording = _require_access_manager(request, hash)
+    caller_rights = conferrable_rights(user, recording)
     recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
     rights = list(
         AccessRight.objects.filter(content_type=recording_ct, object_id=str(recording.pk))
@@ -3850,7 +3860,10 @@ def list_recording_access(request, hash: str):
         target=recording,
         metadata={"returned_count": len(rights)},
     )
-    return [access_right_out(right, assessment_visible=assessment_visible(right, user, recording)) for right in rights]
+    return [
+        access_right_out(right, rights=caller_rights, assessment_visible=assessment_visible(right, user, recording))
+        for right in rights
+    ]
 
 
 @api.patch("/{hash}/access/{right_id}/", response=AccessRightOut)
@@ -3882,7 +3895,7 @@ def assess_recording_access(request, hash: str, right_id: int, payload: Assessme
             target=right,
             metadata={"assessed": bool(right.assessment_reference)},
         )
-    return access_right_out(right, assessment_visible=True)
+    return access_right_out(right, rights=conferrable_rights(user, recording), assessment_visible=True)
 
 
 @api.delete("/{hash}/access/{right_id}/", response=dict)

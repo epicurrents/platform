@@ -9,12 +9,14 @@ enumerate share tokens unbounded.
 The deployment population is the binding constraint. Instances serve NAT'd
 shared-egress groups (a classroom annotating from one access point, a hospital
 behind a corporate proxy) that all present as a single client IP, so a naive
-per-IP throttle would lock out a whole room for one user's behaviour. The
-scope key is therefore resolved per *identity* in priority order — authenticated
-user, then share token, then session — and only falls back to the client IP for
-callers that present none of those. The IP tier carries its own much higher
-ceiling (``API_THROTTLE_IP_RATE``) so a blind anonymous flood is still bounded
-without realistically reaching a shared-egress group's legitimate traffic.
+per-IP throttle would lock out a whole room for one user's behaviour. A signed-in
+caller is therefore counted per account alone. A caller without an account is
+counted against the client IP always, under its own much higher ceiling
+(``API_THROTTLE_IP_RATE``), and in addition against the share token it presents
+and the session it holds, under the per-scope rates. The IP count is what binds an
+enumeration: the token and the session cookie are values the caller picks, and a
+fresh one per request was a fresh budget (0a-02). A session counts only when it
+exists on the server, for the same reason.
 
 Counting reuses the cache ``add`` + ``incr`` idiom from
 ``federation.limits`` — atomic across workers when backed by Redis, fine on
@@ -33,7 +35,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import re
 import time
 
 from django.conf import settings
@@ -43,11 +44,9 @@ from epicurrents.security_log import get_client_ip, log_security_event
 
 logger = logging.getLogger(__name__)
 
-# Recognised API mount shape. Intentionally mirrors the audit middleware's
-# matcher but is defined independently: the two filters answer different
-# questions (audit coverage vs. throttle scope) and must be free to diverge
-# without one silently dragging the other along.
-_THROTTLE_PATH_RE = re.compile(r"^/(?:[^/]+/)?api/v\d+(?:/|$)")
+# The API mount shape is the audit middleware's ``_API_PATH_RE``, read at call time because that module imports this
+# one. A second, narrower matcher left every plugin mount (``/plugin/<name>/api/vN/``) unthrottled (0a-03); one
+# matcher means a mount the audit trail covers is throttled too.
 
 # Cache-key prefix — namespaced so an operator inspecting Redis can grep it.
 _PREFIX = "throttle:"
@@ -76,25 +75,36 @@ def _scope_for_path(path: str) -> str:
     return "default"
 
 
-def _identity(request) -> tuple[str, str]:
-    """Resolve the NAT-safe ``(kind, key)`` the request is throttled against.
+def _identities(request) -> list[tuple[str, str]]:
+    """Resolve the ``(kind, key)`` buckets the request is counted against.
 
-    Priority: authenticated user → ``share_token`` query param → session key →
-    client IP. The share token is hashed so the raw token never lands in the
-    cache keyspace.
+    A signed-in user is one bucket, their account. Anyone else is counted against the client IP, then against the
+    share token they present, then against their session where the server holds one. The token and the session key are
+    hashed so neither credential lands in the cache keyspace raw.
     """
     user = getattr(request, "user", None)
     if user is not None and getattr(user, "is_authenticated", False):
-        return "user", str(user.pk)
+        return [("user", str(user.pk))]
+    buckets = [("ip", get_client_ip(request) or "unknown")]
     token = request.GET.get("share_token")
     if token:
-        return "token", hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
-    session_key = getattr(getattr(request, "session", None), "session_key", None)
+        buckets.append(("token", hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]))
+    session_key = _existing_session_key(request)
     if session_key:
-        # Hashed for the same reason as the share token: the session key is
-        # a bearer credential and must not land in the cache keyspace raw.
-        return "session", hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:32]
-    return "ip", get_client_ip(request) or "unknown"
+        buckets.append(("session", hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:32]))
+    return buckets
+
+
+def _existing_session_key(request) -> str | None:
+    """The request's session key when the server holds that session, else ``None``: a made-up cookie is no identity."""
+    session = getattr(request, "session", None)
+    session_key = getattr(session, "session_key", None)
+    if not session_key:
+        return None
+    exists = getattr(session, "exists", None)
+    if exists is None or not exists(session_key):
+        return None
+    return session_key
 
 
 def _limit_for(kind: str, scope: str) -> int:
@@ -110,6 +120,34 @@ def _limit_for(kind: str, scope: str) -> int:
     return int(rates.get(scope, rates.get("default", 0)))
 
 
+def _count(scope: str, kind: str, ident: str, path: str) -> int | None:
+    """Count one request against one bucket; the ``Retry-After`` seconds when that bucket is over its limit."""
+    limit = _limit_for(kind, scope)
+    if limit <= 0:
+        return None
+    key = f"{_PREFIX}{scope}:{kind}:{ident}:{_minute_bucket()}"
+    # Seed atomically then increment, mirroring federation.limits — the
+    # minute-bucket TTL auto-expires stale counters if a worker crashes.
+    cache.add(key, 0, timeout=_WINDOW + 5)
+    try:
+        count = cache.incr(key)
+    except ValueError:
+        # Race: the key expired between add and incr. Re-seed at 1.
+        cache.add(key, 1, timeout=_WINDOW + 5)
+        count = 1
+    if count > limit:
+        log_security_event(
+            "throttle.rate_limited",
+            scope=scope,
+            identity_kind=kind,
+            limit=limit,
+            count=count,
+            path=path,
+        )
+        return _seconds_until_next_minute()
+    return None
+
+
 def check_request_throttle(request) -> int | None:
     """Return a ``Retry-After`` second count if the request is over its limit.
 
@@ -119,35 +157,17 @@ def check_request_throttle(request) -> int | None:
     """
     if not getattr(settings, "API_THROTTLE_ENABLED", False):
         return None
+    from epicurrents.middleware import _API_PATH_RE
+
     path = request.path
-    if not _THROTTLE_PATH_RE.match(path):
+    if not _API_PATH_RE.match(path):
         return None
     try:
         scope = _scope_for_path(path)
-        kind, ident = _identity(request)
-        limit = _limit_for(kind, scope)
-        if limit <= 0:
-            return None
-        key = f"{_PREFIX}{scope}:{kind}:{ident}:{_minute_bucket()}"
-        # Seed atomically then increment, mirroring federation.limits — the
-        # minute-bucket TTL auto-expires stale counters if a worker crashes.
-        cache.add(key, 0, timeout=_WINDOW + 5)
-        try:
-            count = cache.incr(key)
-        except ValueError:
-            # Race: the key expired between add and incr. Re-seed at 1.
-            cache.add(key, 1, timeout=_WINDOW + 5)
-            count = 1
-        if count > limit:
-            log_security_event(
-                "throttle.rate_limited",
-                scope=scope,
-                identity_kind=kind,
-                limit=limit,
-                count=count,
-                path=path,
-            )
-            return _seconds_until_next_minute()
+        for kind, ident in _identities(request):
+            retry = _count(scope, kind, ident, path)
+            if retry is not None:
+                return retry
     except Exception:
         logger.exception("API throttle check failed; allowing the request.")
         return None

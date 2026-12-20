@@ -358,13 +358,13 @@ A 403 with "CSRF verification failed" on a logged-in user's write almost always 
 
 A global request-rate throttle ([epicurrents/throttle.py](../epicurrents/throttle.py)) caps how fast a single identity can hit the REST API, complementing the auth-specific throttles (login per-username, password-reset per-email, federation per-peer). It bounds upload/annotation/library flooding and share-token enumeration.
 
-The key design point is that it never keys naively on client IP. Deployments serve NAT'd shared-egress groups — a classroom annotating from one access point, a hospital behind a corporate proxy — that all present as a single address, so a per-IP throttle would lock out a whole room for one user. The throttle resolves an identity in priority order: authenticated user → `share_token` → session → client IP, and only the last-resort IP tier (for callers with none of the others) shares a ceiling across a NAT.
+The key design point is that it never keys naively on client IP. Deployments serve NAT'd shared-egress groups — a classroom annotating from one access point, a hospital behind a corporate proxy — that all present as a single address, so a per-IP throttle would lock out a whole room for one user. A signed-in caller is counted per account alone. A caller without an account is counted against the client IP always, and in addition against the `share_token` they present and against their session when the server holds it; the IP tier is the one that shares a ceiling across a NAT, and the one that binds an enumeration, since a token or a cookie is whatever the caller sends. Plugin API mounts (`/plugin/<name>/api/vN/`) are throttled like any other.
 
 It is **on by default in production**, off in development, gated by `API_THROTTLE_ENABLED`. Limits:
 
 - `API_THROTTLE_RATES` — per-minute ceilings for identified callers, keyed by scope. Defaults: `default` 300/min, `upload` 30/min. Override the individual values with `API_THROTTLE_RATE_DEFAULT` / `API_THROTTLE_RATE_UPLOAD`.
 - `API_THROTTLE_SCOPE_MAP` — ordered `(path-prefix, scope)` pairs mapping paths to a scope; first match wins, everything else is `default`.
-- `API_THROTTLE_IP_RATE` — the single high ceiling (default 1000/min) for unidentified IP-keyed callers. Set to `0` to defer IP-level limiting entirely to the reverse proxy.
+- `API_THROTTLE_IP_RATE` — the single high ceiling (default 1000/min) per client IP for every caller without an account, share-token readers included. Set to `0` to defer IP-level limiting entirely to the reverse proxy.
 
 A throttled request gets HTTP 429 with a `Retry-After` header and emits a `throttle.rate_limited` security-log event (the event carries the identity *kind*, not the identity itself). The throttle fails open: a cache outage lets requests through rather than 500-ing the API.
 

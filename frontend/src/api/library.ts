@@ -11,6 +11,10 @@ import type { ViewerSettingsOverrides } from '#lib/viewerConfig'
  * Both use the same response schema from the backend.
  */
 export interface Collection {
+    /**
+     * Sequential key. The server sends null for a dataset read through a share token without an account, whose
+     * views address it by `object_hash` alone; typed as a number because every view that uses it is signed in.
+     */
     id: number
     name: string
     description: string
@@ -119,10 +123,13 @@ export interface DatasetFolder {
 
 export interface AccessRight {
     id: number
+    /** What the row grants to. Switch on this, not on which field is set: a token's value can be withheld. */
+    kind: 'user' | 'group' | 'token' | 'peer'
     access_target_id: number | null
     access_target_username: string | null
     access_target_group_id: number | null
     access_target_group_name: string | null
+    /** A `token` row's value, served only to a caller who could have granted the row; null otherwise. */
     public_share_token: string | null
     can_read: boolean
     can_write: boolean
@@ -139,7 +146,8 @@ export interface AccessRight {
 export interface GrantAccessPayload {
     access_target_id?: number | null
     access_target_group_id?: number | null
-    public_share_token?: string | null
+    /** Ask for a share link; the server generates its token and returns it on the new row. */
+    share_link?: boolean
     can_read?: boolean
     can_write?: boolean
     can_share?: boolean

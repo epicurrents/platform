@@ -802,10 +802,12 @@ API_THROTTLE_SCOPE_MAP = (
     # tab to poll a job every few seconds. Package uploads are uploads.
     ("/api/v1/maintenance/jobs", "maintenance"),
     ("/api/v1/maintenance/packages", "upload"),
+    # Plugin mounts are throttled like any API mount; a plugin's upload is an upload. Inert while the plugin is off.
+    ("/plugin/dicom/api/v1/dicom/upload", "upload"),
 )
-# Single high ceiling for unidentified callers (no user, token, or session),
-# keyed on client IP — the only tier where shared egress is unavoidable, so it
-# is set well above any legitimate per-group rate. Set to 0 to defer IP-level
+# Single high ceiling for every caller without an account, keyed on client IP,
+# counted beside any token or session bucket — the only tier where shared egress
+# is unavoidable, so it is set well above any legitimate per-group rate. Set to 0 to defer IP-level
 # limiting entirely to the reverse proxy.
 API_THROTTLE_IP_RATE = config("API_THROTTLE_IP_RATE", default=1000, cast=int)
 

@@ -12,7 +12,10 @@ check decides that, and each app runs its own before calling in here. The
 assessment pair is the one part of the row with a second gate: it is the
 sharer's record, served to the row's giver, the object's author and superusers,
 and ``None`` to everyone else, so ``access_right_out`` takes that decision as a
-required argument rather than guessing.
+required argument rather than guessing. The share token's value is the other:
+it is a credential, served only to a caller who could have conferred the row
+(``epicurrents.share_tokens.token_value_visible``), so ``access_right_out`` takes
+the caller's ``ConferrableRights`` as a required argument too.
 """
 
 from datetime import date, datetime
@@ -21,6 +24,7 @@ from ninja import Schema
 from ninja.errors import HttpError
 
 from epicurrents.assessment import normalise_assessment
+from epicurrents.share_tokens import right_kind, token_value_visible
 
 
 class AccessRightOut(Schema):
@@ -31,9 +35,14 @@ class AccessRightOut(Schema):
     can list rights cannot tell the two apart. ``can_assess`` says whether the
     caller may record one on this row: the same answer as seeing it, so it tells
     the caller nothing about the row's contents.
+
+    ``kind`` names the target (``user``, ``group``, ``token`` or ``peer``).
+    ``public_share_token`` is the token's value on a ``token`` row the caller
+    could have conferred, and ``None`` otherwise.
     """
 
     id: int
+    kind: str
     access_target_id: int | None
     access_target_username: str | None = None
     access_target_group_id: int | None
@@ -74,20 +83,23 @@ def apply_assessment(right, payload: AssessmentIn) -> None:
     )
 
 
-def access_right_out(right, *, assessment_visible: bool) -> AccessRightOut:
+def access_right_out(right, *, rights, assessment_visible: bool) -> AccessRightOut:
     """Serialize an AccessRight ORM row, resolving display names from related objects.
 
     Caller must ensure *right* was fetched with ``select_related("access_target",
-    "access_target_group")`` so no extra queries are issued here, and must decide
-    *assessment_visible* with ``epicurrents.assessment.assessment_visible``.
+    "access_target_group")`` so no extra queries are issued here, must decide
+    *assessment_visible* with ``epicurrents.assessment.assessment_visible``, and
+    must pass *rights*, the caller's ``ConferrableRights`` on the object, which
+    decides whether the token's value is served.
     """
     return AccessRightOut(
         id=right.id,
+        kind=right_kind(right),
         access_target_id=right.access_target_id,
         access_target_username=(right.access_target.username if right.access_target_id is not None else None),
         access_target_group_id=right.access_target_group_id,
         access_target_group_name=(right.access_target_group.name if right.access_target_group_id is not None else None),
-        public_share_token=right.public_share_token,
+        public_share_token=right.public_share_token if token_value_visible(rights, right) else None,
         can_read=right.can_read,
         can_write=right.can_write,
         can_share=right.can_share,

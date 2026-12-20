@@ -443,7 +443,7 @@ onMounted(async () => {
                 return
             }
             bundles.value = await Promise.all(sessionDatasets.map(async d => {
-                const bundle = await loadDatasetBundle(d.id, d.share_token)
+                const bundle = await loadDatasetBundle(d.object_hash, d.share_token)
                 // The session may ask for its datasets' members up front without the datasets being flagged.
                 return { ...bundle, preload: bundle.preload || d.preload === true }
             }))

@@ -545,9 +545,9 @@ Mounted at `/recordings/api/v1/`. Full request/response detail in [api/v1/ninja.
 
 ### Access management
 
-Grants on a recording are created at upload (`user_assignments` / `group_assignments` / `share_token` on the upload payload) and by `import_recordings`. These two endpoints are how they are inspected and withdrawn.
+Grants on a recording are created at upload (`user_access` / `group_access` / `share_link` on the upload payload) and by `import_recordings`. These two endpoints are how they are inspected and withdrawn.
 
-Access to *manage* access follows the collection and dataset rule: `can_modify_object` — author or superuser — or the holder of a `can_share` grant, directly or through a group. Staff is deliberately **not** a route in. Who may see a recording is the author's decision; an account administrator with no grant of their own has no business reading the guest list. The listing includes share-token rows with their token values, since every caller who reaches this point could mint or read one anyway, and a share link the owner cannot see is one they cannot audit.
+Access to *manage* access follows the collection and dataset rule: `can_modify_object` — author or superuser — or the holder of a `can_share` grant, directly or through a group. Staff is deliberately **not** a route in. Who may see a recording is the author's decision; an account administrator with no grant of their own has no business reading the guest list. Every row carries its `kind` (`user`, `group`, `token` or `peer`). A share-token row's value is served only to a caller who could have conferred the row: the author and superusers see every link, a delegated sharer only those within their own read, terms and expiry, as [epicurrents/share_tokens.py](../epicurrents/share_tokens.py) decides with the delegation cap. A sharer who reads de-identified sees that a raw link exists, not the link, which would read past their own terms (2b-02).
 
 A FAILED recording answers 404 here to everyone but its author and superusers, per the [FAILED-hidden rule](#failed-hidden-rule) — otherwise the access list would confirm that a failed upload exists.
 
@@ -566,9 +566,9 @@ The upload endpoint accepts these multipart fields beyond `file`:
 | Field | Notes |
 |---|---|
 | `user_access` | Semicolon-separated `user_id:perms` grants. `perms` is any subset of `r`, `w`, `s` (read, write, share), plus `raw` to serve the raw file; without `raw` the grant is de-identified, as on every other grant surface, and an empty `perms` is de-identified read. `w` carries `r` (write implies read); `raw` with `m` and an unknown right are a 400. A repeated id, or the uploader's own id, is a 400 — the uploader's full-rights row is created unconditionally, and `AccessRight` enforces one row per target. |
-| `group_access` | Same shape as `user_access` but against group IDs. |
-| `share_token` | Public read share token. Always created with `can_write=False`, `can_share=False`. A token already in use anywhere returns 409 (the column is globally unique). |
-| `share_token_expires_at` | ISO-8601 timestamp. Requires `share_token`. |
+| `group_access` | Same shape as `user_access` but against group IDs. An unknown user or group id is a 400 that does not name it. |
+| `share_link` | Default `False`. Creates a share-token read row whose token the server generates and returns in the response's `share_token`. Always `can_write=False`, `can_share=False`. A client-chosen `share_token` is a 400: a typed token was guessable, and refusing a duplicate told any caller which values existed. |
+| `share_token_expires_at` | ISO-8601 timestamp. Requires `share_link`. |
 | `share_token_apply_middleware` | Default `True`. Whether the token grant pipes the file through the serve pipeline. |
 | `preserve_annotations` | Default `False`. When `True`, the stored EDF keeps embedded annotation text. |
 | `display_name` | Optional grantee-visible label. When omitted, the field is left null and responses fall back to the `stored_name` hash prefix. The original filename is never used as the display name unless the author explicitly passes it here (or via a later PATCH). |

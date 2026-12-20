@@ -42,7 +42,7 @@ export interface ProjectPublicPage {
 }
 
 /**
- * One dataset behind a session token, as `resolveSessionDatasets` returns it.
+ * One dataset behind a session token, as `resolveSessionDatasets` returns it, addressed by its `object_hash`.
  * `shareToken` is per dataset rather than per session, so each is loaded under
  * its own grant. `preload` loads the dataset's members up front for this
  * session, as the dataset's own `preload_members` flag does for every reader;
@@ -50,7 +50,8 @@ export interface ProjectPublicPage {
  * on a dataset the session only reads.
  */
 export interface SessionDatasetRef {
-    id: number
+    /** The dataset's public hash. A request carrying a share token addresses its dataset by this alone. */
+    object_hash: string
     name: string
     preload?: boolean
     share_token: string

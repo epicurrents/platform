@@ -29,7 +29,6 @@ class Defect:
 _REC = "/recordings/api/v1/<hash>"
 _MEDIA_LIST = "/media/api/v1/"
 _MEDIA_DETAIL = "/media/api/v1/<content_hash>"
-_DS_ACCESS = "/api/v1/library/datasets/<dataset_id>/access/"
 
 # Readers of M who are not its author or a superuser.
 _M_READERS = ("rd", "raw", "grp", "dsr", "wr", "shr")
@@ -60,14 +59,6 @@ def _attached_to_hidden_recording() -> list[Defect]:
         )
         out.append(Defect("2c-11", "PR 5", state, "PATCH", _MEDIA_DETAIL, ("wr", "wo"), "200 rhash,mhash", "200 mhash"))
     return out
-
-
-def _tokens_to_writers() -> list[Defect]:
-    """S-H4 (2d-02): the dataset access list serves every share token to write grantees, who may not share."""
-    return [
-        Defect("2d-02", "PR 4", state, "GET", _DS_ACCESS, ("wr", "wo"), "200 tok_d", "200")
-        for state in ("ready", "failed", "trashed", "gated", "media_trashed", "lapsed")
-    ]
 
 
 _COLL_ITEMS = "/api/v1/library/collections/<collection_id>/items/"
@@ -112,6 +103,5 @@ def _hidden_recording_in_library() -> list[Defect]:
 KNOWN_DEFECTS: tuple[Defect, ...] = (
     *_hidden_recording_writes(),
     *_attached_to_hidden_recording(),
-    *_tokens_to_writers(),
     *_hidden_recording_in_library(),
 )

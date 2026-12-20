@@ -1128,7 +1128,7 @@ def list_study_access_rights(request, content_hash: str):
     """List the access rights on a study other than its author's own. Requires the right to manage access."""
     user = _require_auth(request)
     study = _get_study_or_404(content_hash, user)
-    ensure_can_manage_access(user, study, object_label="study", action="manage access for")
+    caller_rights = ensure_can_manage_access(user, study, object_label="study", action="manage access for")
     rights = list(
         AccessRight.objects.filter(content_type=_study_ct(), object_id=str(study.pk))
         .exclude(access_target_id=study.author_id)
@@ -1139,7 +1139,9 @@ def list_study_access_rights(request, content_hash: str):
     held = held_grant_ids(rights)
     rights = [right for right in rights if right.pk not in held]
     log_activity(verb="dicom.study.access.list", target=study, metadata={"returned_count": len(rights)})
-    return [access_right_out(r, assessment_visible=assessment_visible(r, user, study)) for r in rights]
+    return [
+        access_right_out(r, rights=caller_rights, assessment_visible=assessment_visible(r, user, study)) for r in rights
+    ]
 
 
 @api.post("/dicom/studies/{content_hash}/access/", response={201: AccessRightOut})
@@ -1173,7 +1175,8 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
         expires_at=payload.expires_at,
     )
     if not get_user_model().objects.filter(pk=payload.access_target_id).exists():
-        raise HttpError(400, f"User {payload.access_target_id} not found")
+        # The same answer for every unknown id, which it does not name.
+        raise HttpError(400, "Unknown access target")
 
     conflict = "This user already has an access right on the study. Revoke it first."
     try:
@@ -1199,7 +1202,7 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
         # pre-check, and the per-target uniqueness constraint rejects the loser.
         raise HttpError(409, conflict) from exc
     right = AccessRight.objects.select_related("access_target", "access_target_group").get(pk=right.pk)
-    return 201, access_right_out(right, assessment_visible=True)
+    return 201, access_right_out(right, rights=rights, assessment_visible=True)
 
 
 @api.delete("/dicom/studies/{content_hash}/access/{right_id}/")

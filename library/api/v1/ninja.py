@@ -73,11 +73,18 @@ from activity.audit import log_activity
 from epicurrents.api.schemas import AccessRightOut, AssessmentIn, access_right_out, apply_assessment, assessment_values
 from epicurrents.assessment import assessment_visible, ensure_can_assess
 from epicurrents.auth import enforce_session_csrf
-from epicurrents.granting import ensure_can_confer, ensure_can_manage_access, ensure_can_revoke, share_refusal
+from epicurrents.granting import (
+    conferrable_rights,
+    ensure_can_confer,
+    ensure_can_manage_access,
+    ensure_can_revoke,
+    share_refusal,
+)
 from epicurrents.listings import iter_readable, narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.permissions import can_modify_object
 from epicurrents.security_log import log_security_event
+from epicurrents.share_tokens import CLIENT_TOKEN_REFUSED, new_share_token
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from library import pools
 from library.item_access import narrow_to_read_candidates, readable_item_refs, user_can_read_item
@@ -154,7 +161,8 @@ class CollectionPatchIn(Schema):
 class CollectionOut(Schema):
     """Collection response."""
 
-    id: int
+    # Null for a dataset read through a share token without an account: the key would let a token find its dataset.
+    id: int | None
     name: str
     description: str
     parent_id: int | None
@@ -423,6 +431,9 @@ class GrantAccessIn(Schema):
 
     access_target_id: int | None = None
     access_target_group_id: int | None = None
+    # A share link: the server generates the token and returns it on the new row.
+    share_link: bool = False
+    # Refused when sent: tokens are never chosen by a client (epicurrents.share_tokens).
     public_share_token: str | None = None
     can_read: bool = True
     can_write: bool = False
@@ -1653,13 +1664,14 @@ def _dataset_ct():
     return ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
 
 
-def _get_active_dataset(dataset_id: int | str) -> Dataset:
+def _get_active_dataset(dataset_id: int | str, *, share_token: str | None = None) -> Dataset:
     """Return active (non-deleted) dataset or raise 404.
 
     Accepts the 32-character ``object_hash`` (the public identifier the frontend addresses
-    datasets by) or the integer PK, which stays accepted for internal callers — the same dual
+    datasets by) or the integer PK, which stays accepted for signed-in callers — the same dual
     resolution ``_resolve_recording_object_id`` gives recordings. Every malformed identifier
-    collapses into the same 404 as a missing dataset.
+    collapses into the same 404 as a missing dataset. A request carrying *share_token* resolves
+    the hash only: with the key, a token alone found its dataset by counting (2d-03).
     """
     qs = Dataset.objects.filter(deleted_at__isnull=True)
     identifier = str(dataset_id).strip()
@@ -1668,7 +1680,7 @@ def _get_active_dataset(dataset_id: int | str) -> Dataset:
     # is never 32 digits long in practice.
     if len(identifier) == 32 and identifier.isalnum():
         dataset = qs.filter(object_hash=identifier.upper()).first()
-    elif identifier.isdigit():
+    elif identifier.isdigit() and not (share_token or "").strip():
         dataset = qs.filter(pk=int(identifier)).first()
     else:
         raise HttpError(404, "Dataset not found")
@@ -2065,15 +2077,15 @@ def _to_month(moment: datetime | None) -> datetime | None:
 
 def _dataset_out(dataset: Dataset, *, account: bool = True) -> dict:
     """Serialise *dataset*. A caller without an account, reading through a share token alone, is not told who
-    wrote the dataset and gets its two times to the month: a token may be on the public listing, where its reader
-    is anyone.
+    wrote the dataset or its key, and gets its two times to the month: a token may be on the public listing, where
+    its reader is anyone.
     """
     try:
         meta = dataset.meta
     except DatasetMeta.DoesNotExist:
         meta = None
     return {
-        "id": dataset.pk,
+        "id": dataset.pk if account else None,
         "name": dataset.name,
         "description": dataset.description,
         "parent_id": None,
@@ -2103,7 +2115,7 @@ def get_dataset(request, dataset_id: str, share_token: str | None = None):
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2614,7 +2626,7 @@ def list_dataset_items(
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2773,7 +2785,7 @@ def browse_dataset(
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2859,7 +2871,7 @@ def get_dataset_subject_schema(request, dataset_id: str, share_token: str | None
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -3339,7 +3351,7 @@ def list_dataset_folders(request, dataset_id: str, share_token: str | None = Non
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -3747,7 +3759,7 @@ def list_dataset_snapshots(request, dataset_id: str, share_token: str | None = N
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -3802,12 +3814,18 @@ def get_dataset_snapshot(request, snapshot_hash: str, share_token: str | None = 
 
 @api.get("/datasets/{dataset_id}/access/", response=list[AccessRightOut])
 def list_dataset_access_rights(request, dataset_id: str):
-    """List access rights for the dataset. Requires write access."""
+    """List access rights for the dataset. Requires write access or the right to share.
+
+    A sharer lists the rows they may revoke, as on a recording; a write grantee lists them as a curator. A share
+    token's value is served only to a caller who could have conferred its row (``epicurrents.share_tokens``): a write
+    grantee who may not share sees that a link exists and what it grants, not the link (2d-02).
+    """
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
     dataset = _get_active_dataset(dataset_id)
-    if not can_write_object(user=user, obj=dataset):
+    caller_rights = conferrable_rights(user, dataset)
+    if not (caller_rights.unrestricted or caller_rights.can_share or can_write_object(user=user, obj=dataset)):
         raise HttpError(403, "You do not have permission to manage this dataset")
 
     rights = list(
@@ -3821,15 +3839,20 @@ def list_dataset_access_rights(request, dataset_id: str):
         target=dataset,
         metadata={"returned_count": len(rights)},
     )
-    return [access_right_out(r, assessment_visible=assessment_visible(r, user, dataset)) for r in rights]
+    return [
+        access_right_out(r, rights=caller_rights, assessment_visible=assessment_visible(r, user, dataset))
+        for r in rights
+    ]
 
 
 @api.post("/datasets/{dataset_id}/access/", response={201: AccessRightOut})
 def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
     """Grant an access right on the dataset.
 
-    Exactly one of ``access_target_id``, ``access_target_group_id``, or
-    ``public_share_token`` must be provided. Requires the author, a
+    Exactly one of ``access_target_id``, ``access_target_group_id`` or
+    ``share_link: true`` must be provided; a share link's token is generated
+    here and a client-chosen ``public_share_token`` is refused. An unknown
+    target is refused without naming it. Requires the author, a
     superuser, or an active ``can_share`` grant — and a delegated grant may
     confer only rights the grantor holds (see ``epicurrents.granting``).
 
@@ -3842,15 +3865,17 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
     dataset_ct = _dataset_ct()
     rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="share")
 
+    if payload.public_share_token is not None:
+        raise HttpError(400, CLIENT_TOKEN_REFUSED)
     targets = [
-        payload.access_target_id,
-        payload.access_target_group_id,
-        payload.public_share_token,
+        payload.access_target_id is not None,
+        payload.access_target_group_id is not None,
+        payload.share_link,
     ]
-    if sum(t is not None for t in targets) != 1:
+    if sum(targets) != 1:
         raise HttpError(
             400,
-            "Provide exactly one of: access_target_id, access_target_group_id, public_share_token",
+            "Provide exactly one of: access_target_id, access_target_group_id, share_link",
         )
     if not (payload.can_read or payload.can_write or payload.can_share):
         raise HttpError(400, "At least one permission flag must be true")
@@ -3867,7 +3892,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         can_share=payload.can_share,
         apply_middleware=payload.apply_middleware,
         expires_at=payload.expires_at,
-        share_token=payload.public_share_token is not None,
+        share_token=payload.share_link,
     )
 
     UserModel = get_user_model()
@@ -3886,34 +3911,28 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
     }
 
     if payload.access_target_id is not None:
+        # The answer does not name the id: it is the same for every unknown target (2d-07).
         if not UserModel.objects.filter(pk=payload.access_target_id).exists():
-            raise HttpError(400, f"User {payload.access_target_id} not found")
+            raise HttpError(400, "Unknown access target")
         kwargs["access_target_id"] = payload.access_target_id
 
     elif payload.access_target_group_id is not None:
         if not Group.objects.filter(pk=payload.access_target_group_id).exists():
-            raise HttpError(400, f"Group {payload.access_target_group_id} not found")
+            raise HttpError(400, "Unknown access target")
         if dedicated_group(payload.access_target_group_id) is not None:
-            raise HttpError(400, f"Group {payload.access_target_group_id} exists for one purpose and grants nothing")
+            raise HttpError(400, "This group exists for one purpose and grants nothing")
         kwargs["access_target_group_id"] = payload.access_target_group_id
 
     else:
-        token = (payload.public_share_token or "").strip()
-        if not token:
-            raise HttpError(400, "public_share_token must not be empty")
         if dataset.release_gated:
             # The gate refuses every member to a share-token request, so the row would convey nothing and would
             # still be a forwardable link to a pool. Refused rather than written inert.
             raise HttpError(409, "A release-gated dataset cannot be shared by link")
-        kwargs["public_share_token"] = token
+        # Unique by construction, so nothing is asked of the table: a lookup answered whether a value was in use.
+        kwargs["public_share_token"] = new_share_token()
 
     try:
         with transaction.atomic():
-            if (
-                "public_share_token" in kwargs
-                and AccessRight.objects.filter(public_share_token=kwargs["public_share_token"]).exists()
-            ):
-                raise HttpError(409, "This share token is already in use")
             target_lookup = {
                 key: kwargs[key] for key in ("access_target_id", "access_target_group_id") if key in kwargs
             }
@@ -3929,7 +3948,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         # loser, which is the same conflict the pre-check reports.
         raise HttpError(409, "This target already has an access right on the dataset. Revoke it first.") from exc
     right = AccessRight.objects.select_related("access_target", "access_target_group").get(pk=right.pk)
-    return 201, access_right_out(right, assessment_visible=True)
+    return 201, access_right_out(right, rights=rights, assessment_visible=True)
 
 
 @api.patch("/datasets/{dataset_id}/access/{right_id}/", response=AccessRightOut)
@@ -3943,7 +3962,7 @@ def assess_dataset_access(request, dataset_id: str, right_id: int, payload: Asse
     """
     user = _require_auth(request)
     dataset = _get_active_dataset(dataset_id)
-    ensure_can_manage_access(user, dataset, object_label="dataset", action="manage access for")
+    caller_rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="manage access for")
 
     right = (
         AccessRight.objects.filter(pk=right_id, content_type=_dataset_ct(), object_id=str(dataset.pk))
@@ -3962,7 +3981,7 @@ def assess_dataset_access(request, dataset_id: str, right_id: int, payload: Asse
             target=right,
             metadata={"assessed": bool(right.assessment_reference)},
         )
-    return access_right_out(right, assessment_visible=True)
+    return access_right_out(right, rights=caller_rights, assessment_visible=True)
 
 
 @api.delete("/datasets/{dataset_id}/access/{right_id}/")
