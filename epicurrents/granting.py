@@ -25,14 +25,21 @@ membership is held to the same rule at read time rather than at the add:
 which of them the adder may still share and on what terms, and the dataset
 resolvers in ``library/permissions.py`` convey a member only while it holds.
 
+A grant outlives nothing it rests on: a row given by a delegate stands only
+while the delegate may still share the object, decided at read time
+(``epicurrents.permissions.settle_rows``), so :func:`conferrable_rights` and
+:func:`standing_delegations` count the rows that stand, on what they convey
+now, and a delegate whose right lapsed confers nothing.
+
 The module also holds two registries a workflow fills: share guards, which
 refuse any further sharing of an object the workflow holds, and held grants,
 rows the workflow issued and revokes itself, kept off the platform's grant
 surfaces. See ``register_share_guard`` and ``register_held_grants``.
 
 Contract tests: ``library/tests/test_grant_capping.py``, for peers
-``federation/tests/test_grant_capping.py``, and for the standing delegations
-``library/tests/test_membership_sharing.py``.
+``federation/tests/test_grant_capping.py``, for the standing delegations
+``library/tests/test_membership_sharing.py``, and for delegated rows lapsing
+with their giver ``epicurrents/tests/test_delegated_grant_lapse.py``.
 """
 
 from __future__ import annotations
@@ -46,7 +53,7 @@ from django.utils import timezone
 from ninja.errors import HttpError
 
 from epicurrents.models import AccessRight
-from epicurrents.permissions import can_modify_object
+from epicurrents.permissions import ROW_FIELDS, _authors_of, can_modify_object, settle_rows
 from epicurrents.security_log import get_client_ip, log_security_event
 
 
@@ -102,7 +109,8 @@ def conferrable_rights(user: Any, obj: Any, *, excluding: int | None = None) -> 
     """Resolve the rights *user* may confer on *obj*; *excluding* names a row to resolve as if it were gone.
 
     Authors and superusers are unrestricted. Everyone else is resolved from their *active* direct rows (user- or
-    group-targeted, unexpired); expired rows confer nothing. Whether they may confer raw access is decided as the
+    group-targeted, unexpired) that stand, on what each conveys now (``epicurrents.permissions.settle_rows``); expired
+    rows, and rows whose giver may no longer share the object, confer nothing. Whether they may confer raw access is decided as the
     direct resolver decides what they are served (``get_read_access_result``, step 3): their own user row wins
     outright, and among group rows a de-identifying one wins. A sharer whose own row is de-identified reads
     de-identified, and confers de-identified, whatever a group of theirs holds.
@@ -121,20 +129,29 @@ def conferrable_rights(user: Any, obj: Any, *, excluding: int | None = None) -> 
     rows = AccessRight.objects.for_object(obj).for_target(user).active()
     if excluding is not None:
         rows = rows.exclude(pk=excluding)
+    rows = list(rows.values(*ROW_FIELDS, "expires_at"))
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    # Only the rows that stand count, on what they convey now: a row from a delegate who may no longer share the
+    # object gives nothing to confer onward (epicurrents.permissions.settle_rows).
+    effects = settle_rows(content_type, rows, authors=_authors_of(obj))
     for row in rows:
-        if row.can_share:
-            share.add(row.expires_at)
-        if row.can_write:
-            write.add(row.expires_at)
-        if not row.can_read:
+        effect = effects.get(row["pk"])
+        if effect is None:
             continue
-        read.add(row.expires_at)
-        if row.access_target_id is not None:
-            own_read = (row.apply_middleware, row.expires_at)
-        elif row.apply_middleware:
+        expires_at = row["expires_at"]
+        if effect.can_share:
+            share.add(expires_at)
+        if effect.can_write:
+            write.add(expires_at)
+        if not effect.can_read:
+            continue
+        read.add(expires_at)
+        if row["access_target_id"] is not None:
+            own_read = (effect.apply_middleware, expires_at)
+        elif effect.apply_middleware:
             group_deidentified = True
         else:
-            group_raw.add(row.expires_at)
+            group_raw.add(expires_at)
 
     raw_until: datetime | None = None
     if own_read is not None:
@@ -339,18 +356,23 @@ def _revoke_fields(request: Any, user: Any, obj: Any) -> dict:
 def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tuple[str, int], bool]:
     """The objects each grantor may share onward now, with whether only de-identified, keyed by (object id, grantor id).
 
-    A pair is present when the grantor may share the object: they are its author or a superuser, or they hold an
-    active ``can_share`` row on it and an active ``can_read`` row, targeting them or one of their groups. The value is
-    the ``apply_middleware`` the grantor reads the object on, which caps what they pass on: ``False`` for an author or
-    a superuser, otherwise the terms of the row the direct resolver picks for them (their own user row, then the
-    de-identifying group row). Rows only: a grantor's read through a dataset or another extension carries no
-    ``can_share`` and conveys nothing onward. Expired rows count for nothing, so the answer is the one for now.
+    A pair is present when the grantor may share the object: they are its author or a superuser, or they hold a
+    standing ``can_share`` row on it and a standing ``can_read`` row, targeting them or one of their groups. A row
+    stands while its own giver may share the object (``epicurrents.permissions.settle_rows``), so a delegate whose
+    right came from another delegate loses it with theirs. The value is the ``apply_middleware`` the grantor reads the
+    object on, which caps what they pass on: ``False`` for an author or a superuser, otherwise the capped terms of the
+    row the direct resolver picks for them (their own user row, then the de-identifying group row). Rows only: a
+    grantor's read through a dataset or another extension carries no ``can_share`` and conveys nothing onward. Expired
+    rows count for nothing, so the answer is the one for now.
 
-    Four queries whatever the size: the superusers among the grantors, the authors of the objects, the grantors'
-    groups and the rows. *object_ids* are of *content_type*; an id the model cannot take is left out.
+    A fixed number of queries whatever the size: the superusers among the grantors, the authors of the objects, the
+    grantors' groups and the rows, plus the standing computation's three where a row comes from a delegate.
+    *object_ids* are of *content_type*; an id the model cannot take is left out.
     """
     from django.contrib.auth import get_user_model
     from django.db.models import Q
+
+    from epicurrents.permissions import object_authors
 
     keys = {str(object_id) for object_id in object_ids}
     grantors = {int(grantor_id) for grantor_id in grantor_ids if grantor_id is not None}
@@ -359,17 +381,7 @@ def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tup
 
     user_model = get_user_model()
     superusers = set(user_model._base_manager.filter(pk__in=grantors, is_superuser=True).values_list("pk", flat=True))
-
-    authors: dict[str, int] = {}
-    model = content_type.model_class()
-    if model is not None and any(field.attname == "author_id" for field in model._meta.concrete_fields):
-        valid = keys
-        if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
-            valid = {key for key in keys if key.isdigit()}
-        if valid:
-            for pk, author_id in model._base_manager.filter(pk__in=valid).values_list("pk", "author_id"):
-                if author_id is not None:
-                    authors[str(pk)] = author_id
+    authors = object_authors(content_type, keys)
 
     members_of: dict[int, set[int]] = {}
     for user_id, group_id in user_model.groups.through.objects.filter(user_id__in=grantors).values_list(
@@ -380,31 +392,35 @@ def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tup
     target_filter = Q(access_target_id__in=grantors)
     if members_of:
         target_filter |= Q(access_target_group_id__in=list(members_of))
-    rows = (
+    rows = list(
         AccessRight.objects.active()
         .filter(content_type=content_type, object_id__in=keys)
         .filter(target_filter)
-        .values_list(
-            "object_id", "access_target_id", "access_target_group_id", "can_read", "can_share", "apply_middleware"
-        )
+        .values(*ROW_FIELDS)
     )
-    # Per (object, grantor): whether a share row reaches them, their own read row's terms, and their group read rows'.
+    effects = settle_rows(content_type, rows, authors=authors)
+    # Per (object, grantor): whether a standing share row reaches them, their own read row's terms, and their group
+    # read rows'.
     shares: set[tuple[str, int]] = set()
     own_read: dict[tuple[str, int], bool] = {}
     group_read: dict[tuple[str, int], bool] = {}
-    for object_id, target_id, group_id, can_read, can_share, apply_middleware in rows:
+    for row in rows:
+        effect = effects.get(row["pk"])
+        if effect is None:
+            continue
+        target_id, group_id = row["access_target_id"], row["access_target_group_id"]
         reached = {target_id} if target_id in grantors else members_of.get(group_id, set())
         for grantor in reached:
-            pair = (str(object_id), grantor)
-            if can_share:
+            pair = (str(row["object_id"]), grantor)
+            if effect.can_share:
                 shares.add(pair)
-            if not can_read:
+            if not effect.can_read:
                 continue
             if target_id is not None:
-                own_read[pair] = apply_middleware
+                own_read[pair] = effect.apply_middleware
             else:
                 # Among group rows the de-identifying one wins, as in the direct resolver.
-                group_read[pair] = group_read.get(pair, False) or apply_middleware
+                group_read[pair] = group_read.get(pair, False) or effect.apply_middleware
 
     found: dict[tuple[str, int], bool] = {}
     for key in keys:

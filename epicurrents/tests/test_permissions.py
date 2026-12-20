@@ -1166,6 +1166,13 @@ class TestGetDirectReadTerms:
         for recording in recordings:
             _make_access_right(recording, user, target=reader, can_read=True)
         ContentType.objects.get_for_model(recordings[0], for_concrete_model=False)
-        # The reader's groups, then the rows.
-        with django_assert_num_queries(2):
+        # The reader's groups, the rows, then the recordings' authors, which decide that every row stands: given by
+        # the author. A caller holding the objects passes their authors and saves the third.
+        with django_assert_num_queries(3):
             assert len(self._batch(reader, recordings)) == 5
+        authors = {str(recording.pk): recording.author_id for recording in recordings}
+        ct = ContentType.objects.get_for_model(recordings[0], for_concrete_model=False)
+        from epicurrents.permissions import get_direct_read_terms
+
+        with django_assert_num_queries(2):
+            assert len(get_direct_read_terms(reader, ct, [r.pk for r in recordings], authors=authors)) == 5

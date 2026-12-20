@@ -140,12 +140,17 @@ def is_dataset_manager(user: Any, dataset: Dataset) -> bool:
     group_ids = list(user.groups.values_list("id", flat=True))
     if group_ids:
         target_filter |= Q(access_target_group_id__in=group_ids)
-    return (
+    from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+    rows = list(
         AccessRight.objects.active()
         .filter(content_type=dataset_ct, object_id=str(dataset.pk), can_write=True)
         .filter(target_filter)
-        .exists()
+        .values(*ROW_FIELDS)
     )
+    # A write row from a delegate on the dataset holds only while the delegate may still share and write it.
+    effects = settle_rows(dataset_ct, rows, authors={str(dataset.pk): dataset.author_id})
+    return any(effect.can_write for effect in effects.values())
 
 
 def managed_dataset_ids(user: Any, datasets) -> set[int]:
@@ -166,13 +171,17 @@ def managed_dataset_ids(user: Any, datasets) -> set[int]:
     from epicurrents.models import AccessRight
 
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
-    held = (
+    from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+    rows = list(
         AccessRight.objects.active()
         .filter(content_type=dataset_ct, object_id__in=list(by_key), can_write=True)
         .filter(Q(access_target_id=user.pk) | Q(access_target_group_id__in=user.groups.values("id")))
-        .values_list("object_id", flat=True)
+        .values(*ROW_FIELDS)
     )
-    return managed | {by_key[object_id] for object_id in held}
+    authors = {str(dataset.pk): dataset.author_id for dataset in datasets}
+    effects = settle_rows(dataset_ct, rows, authors=authors)
+    return managed | {by_key[row["object_id"]] for row in rows if row["pk"] in effects and effects[row["pk"]].can_write}
 
 
 #: The date served in place of a pooled recording's upload time when no release has ever published it.

@@ -62,6 +62,7 @@ def superuser_conveyed_memberships() -> list[dict]:
         .filter(conditions["superuser"])
         .exclude(conditions["author"])
         .exclude(conditions["rows"])
+        .exclude(conditions["delegated_rows"])
     )
     return _report_rows(memberships, "superuser_only")
 

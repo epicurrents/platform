@@ -3,7 +3,7 @@
 from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import F, Q
+from django.db.models import Q
 from django.utils import timezone
 
 
@@ -115,19 +115,39 @@ class Command(BaseCommand):
             target_filter |= Q(public_share_token=token.strip())
 
         if target_filter:
-            # Same ordering as the resolver, so the row named here is the row
-            # the resolver actually returns: direct user row first, then the
-            # de-identifying row among group / token rows.
-            right = (
-                base_qs.filter(target_filter)
-                .order_by(F("access_target_id").asc(nulls_last=True), "-apply_middleware")
-                .first()
-            )
+            # The resolver's own pick, so the row named here is the row it returns: among the rows that stand, the
+            # direct user row first, then the de-identifying row among group / token rows, on their capped terms.
+            from epicurrents.permissions import ROW_FIELDS, _authors_of, settle_rows
+
+            matched = list(base_qs.filter(target_filter).values(*ROW_FIELDS))
+            effects = settle_rows(content_type, matched, authors=_authors_of(obj))
+            for row in matched:
+                if row["pk"] not in effects:
+                    self.stdout.write(
+                        f"step 4: row pk={row['pk']} does not stand: its giver (account {row['access_giver_id']}) may "
+                        "no longer share the object, so it conveys nothing"
+                    )
+            standing = [row for row in matched if row["pk"] in effects]
+            right = None
+            if standing:
+                best = min(
+                    standing,
+                    key=lambda row: (
+                        row["access_target_id"] is None,
+                        row["access_target_id"] or 0,
+                        not effects[row["pk"]].apply_middleware,
+                    ),
+                )
+                right = AccessRight.objects.get(pk=best["pk"])
             if right is not None:
+                served = effects[right.pk].apply_middleware
+                capped = (
+                    " (held de-identified: its giver reads the object so)" if served != right.apply_middleware else ""
+                )
                 self.stdout.write(
                     self.style.SUCCESS(
                         f"GRANTED at step 4: direct AccessRight row pk={right.pk} "
-                        f"(target={self._describe_target(right)}, apply_middleware={right.apply_middleware}); "
+                        f"(target={self._describe_target(right)}, apply_middleware={served}){capped}; "
                         "extensions are not consulted"
                     )
                 )

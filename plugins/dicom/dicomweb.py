@@ -79,15 +79,20 @@ _BULK_VRS = frozenset({"OB", "OD", "OF", "OL", "OV", "OW", "UN"})
 
 
 def _held_study_keys(user, keys=None):
-    """The ids, as text, of the studies *user* holds an active direct read row on, their own or a group's.
+    """The ids, as text, of the studies *user* holds an active, standing direct read row on, their own or a group's.
 
     *keys* narrows the answer to those ids. A study with such a row is decided by it, since the resolver asks no
     extension about an object a direct row matches, so a study both held and granted is read by its row.
     """
+    from epicurrents.permissions import ROW_FIELDS, settle_rows
+
     held = AccessRight.objects.active().for_target(user).filter(content_type=_study_content_type(), can_read=True)
     if keys is not None:
         held = held.filter(object_id__in=keys)
-    return set(held.values_list("object_id", flat=True))
+    rows = list(held.values(*ROW_FIELDS))
+    # A row that no longer stands decides nothing: the resolver passes over it to the extensions.
+    effects = settle_rows(_study_content_type(), rows)
+    return {str(row["object_id"]) for row in rows if row["pk"] in effects}
 
 
 def _study_content_type():
