@@ -10,6 +10,12 @@ Run once after the upgrade that introduced ``DatasetItem.added_by`` (migration `
 existing membership with the dataset's author: the memberships listed then are the ones a dataset conveyed before the
 upgrade and no longer does. It lists the memberships that convey to nobody whenever it is run.
 
+It also lists, separately, the memberships that convey only because their adder is a superuser who did not write the
+member and holds no rows on it. The upgrade credited every existing member to its dataset's author, so where a
+superuser authored a dataset those are the members whose real adder is unknown and may not have been able to share
+them, and they are the ones that lapse if the adder stops being a superuser. JSON rows carry ``reason``, ``lapsed`` or
+``superuser_only``.
+
 Each line names the dataset by hash, the member by its type and its public hash where the model has one (its primary
 key otherwise; a recording's and a media file's is its stored name's stem) and the adder by account id. No one is named. Reads only; the run is recorded as an ``Activity`` row
 with the counts.
@@ -30,42 +36,62 @@ from django.core.management.base import BaseCommand
 from activity.models import Activity
 from activity.system_activity import with_system_activity
 from library.models import Dataset, DatasetItem
-from library.permissions import lapsed_member_ids
 
 
 def lapsed_memberships() -> list[dict]:
     """Every membership of a live dataset that conveys read to nobody, as a row of the report."""
-    rows = []
-    pairs = (
-        DatasetItem.objects.filter(dataset__deleted_at__isnull=True)
-        .values_list("dataset_id", "content_type_id")
-        .distinct()
-        .order_by("dataset_id", "content_type_id")
+    from library.permissions import conveying_memberships
+
+    memberships = DatasetItem.objects.filter(dataset__deleted_at__isnull=True)
+    return _report_rows(memberships.exclude(pk__in=conveying_memberships(memberships).values("pk")), "lapsed")
+
+
+def superuser_conveyed_memberships() -> list[dict]:
+    """Every membership of a live dataset that conveys only because its adder is a superuser, as a row of the report.
+
+    The adder is not the member's author and holds no ``can_share`` and ``can_read`` rows on it: their superuser
+    status alone shares it. The upgrade credited every existing member to its dataset's author, so a dataset a
+    superuser authored conveys whatever anyone put in it before, including a member its real adder could only read.
+    These are the memberships to check by hand, and the ones that lapse when the adder stops being a superuser.
+    """
+    from library.permissions import delegation_conditions
+
+    conditions = delegation_conditions()
+    memberships = (
+        DatasetItem.objects.filter(dataset__deleted_at__isnull=True, added_by__isnull=False)
+        .filter(conditions["superuser"])
+        .exclude(conditions["author"])
+        .exclude(conditions["rows"])
     )
-    datasets = {dataset.pk: dataset for dataset in Dataset.objects.filter(deleted_at__isnull=True)}
-    for dataset_id, content_type_id in pairs:
-        dataset = datasets.get(dataset_id)
-        if dataset is None:
+    return _report_rows(memberships, "superuser_only")
+
+
+def _report_rows(memberships, reason: str) -> list[dict]:
+    """*memberships* as rows of the report, ordered by dataset, member type and member."""
+    datasets = {dataset.pk: dataset.object_hash for dataset in Dataset.objects.filter(deleted_at__isnull=True)}
+    found = list(memberships.values_list("dataset_id", "content_type_id", "object_id", "added_by_id"))
+    ids_of: dict[int, set[str]] = {}
+    for _dataset_id, content_type_id, object_id, _adder in found:
+        ids_of.setdefault(content_type_id, set()).add(str(object_id))
+    public = {
+        content_type_id: _public_ids(ContentType.objects.get_for_id(content_type_id), object_ids)
+        for content_type_id, object_ids in ids_of.items()
+    }
+    rows = []
+    for dataset_id, content_type_id, object_id, adder in found:
+        if dataset_id not in datasets:
             continue
         member_ct = ContentType.objects.get_for_id(content_type_id)
-        lapsed = lapsed_member_ids(dataset, member_ct)
-        if not lapsed:
-            continue
-        public_ids = _public_ids(member_ct, lapsed)
-        adders = dict(
-            DatasetItem.objects.filter(
-                dataset=dataset, content_type=member_ct, object_id__in=sorted(lapsed)
-            ).values_list("object_id", "added_by_id")
+        rows.append(
+            {
+                "dataset": datasets[dataset_id],
+                "member_type": f"{member_ct.app_label}.{member_ct.model}",
+                "member": public[content_type_id].get(str(object_id), str(object_id)),
+                "added_by": adder,
+                "reason": reason,
+            }
         )
-        for object_id in sorted(lapsed):
-            rows.append(
-                {
-                    "dataset": dataset.object_hash,
-                    "member_type": f"{member_ct.app_label}.{member_ct.model}",
-                    "member": public_ids.get(object_id, object_id),
-                    "added_by": adders.get(object_id),
-                }
-            )
+    rows.sort(key=lambda row: (row["dataset"], row["member_type"], row["member"]))
     return rows
 
 
@@ -101,21 +127,38 @@ class Command(BaseCommand):
             interface=Activity.Interface.COMMAND,
             metadata={"format": options["format"]},
         ) as activity:
-            rows = lapsed_memberships()
+            lapsed = lapsed_memberships()
+            superuser_only = superuser_conveyed_memberships()
             if activity is not None:
                 activity.metadata.update(
-                    {"membership_count": len(rows), "dataset_count": len({row["dataset"] for row in rows})}
+                    {
+                        "membership_count": len(lapsed),
+                        "dataset_count": len({row["dataset"] for row in lapsed}),
+                        "superuser_only_count": len(superuser_only),
+                    }
                 )
                 activity.save(update_fields=["metadata"])
         if options["format"] == "json":
-            self.stdout.write(json.dumps(rows, indent=2))
+            self.stdout.write(json.dumps(lapsed + superuser_only, indent=2))
             return
-        if not rows:
+        if lapsed:
+            self._table(lapsed)
+            datasets = len({row["dataset"] for row in lapsed})
+            self.stdout.write(f"{len(lapsed)} memberships in {datasets} datasets convey read to nobody.")
+        else:
             self.stdout.write("Every dataset membership conveys read.")
-            return
+        if superuser_only:
+            self.stdout.write("")
+            self._table(superuser_only)
+            datasets = len({row["dataset"] for row in superuser_only})
+            self.stdout.write(
+                f"{len(superuser_only)} memberships in {datasets} datasets convey only because their adder is a "
+                "superuser who did not write the member. Check each one: the upgrade took the dataset's author as "
+                "its adder, and whoever really added it may not have been able to share it."
+            )
+
+    def _table(self, rows: list[dict]) -> None:
         self.stdout.write(f"{'dataset':<34} {'member type':<24} {'member':<34} added by")
         for row in rows:
             adder = "-" if row["added_by"] is None else str(row["added_by"])
             self.stdout.write(f"{row['dataset']:<34} {row['member_type']:<24} {row['member']:<34} {adder}")
-        datasets = len({row["dataset"] for row in rows})
-        self.stdout.write(f"{len(rows)} memberships in {datasets} datasets convey read to nobody.")
