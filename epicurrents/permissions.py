@@ -389,7 +389,10 @@ def get_federated_visible_terms(peer, remote_user_id: str, content_type) -> dict
     if peer is None:
         return terms
     for extension in _FEDERATED_READ_EXTENSIONS:
-        for object_id, object_terms in extension.visible_terms(peer, remote_user_id, content_type).items():
+        for object_id, answer in extension.visible_terms(peer, remote_user_id, content_type).items():
+            object_terms = _extension_terms(answer)
+            if not object_terms.granted:
+                continue
             key = str(object_id)
             existing = terms.get(key)
             if existing is None or (object_terms.apply_middleware and not existing.apply_middleware):
@@ -838,8 +841,9 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
     # listing advertise a de-identified object this path then serves raw.
     granted = None
     for extension in _FEDERATED_READ_EXTENSIONS:
-        terms = extension.check(peer, remote_user_id, obj)
-        if terms is None or not terms.granted:
+        # One reading of an extension's answer for every resolver: a bare True is de-identified read.
+        terms = _extension_terms(extension.check(peer, remote_user_id, obj))
+        if not terms.granted:
             continue
         if granted is None or (terms.apply_middleware and not granted.apply_middleware):
             granted = terms

@@ -426,6 +426,27 @@ class TestFederatedReadExtensions:
             undo_clean()
             undo_raw()
 
+    def test_a_bare_true_reads_as_de_identified_here_too(self, user):
+        """One reading of an extension's answer for every resolver: a bare True is never raw."""
+        from model_bakery import baker
+
+        from epicurrents.permissions import get_federated_visible_terms
+
+        peer = self._make_peer(user)
+        recording = baker.make("recordings.Recording", author=user)
+        ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+        undo = self._register(
+            check=lambda p, r, o: True, visible_terms=lambda p, r, c: {str(recording.pk): True, "999999": False}
+        )
+        try:
+            terms = get_federated_read_access_result(peer, "u1", recording)
+            assert (terms.granted, terms.apply_middleware) == (True, True)
+            visible = get_federated_visible_terms(peer, "u1", ct)
+            assert set(visible) == {str(recording.pk)}
+            assert visible[str(recording.pk)].apply_middleware is True
+        finally:
+            undo()
+
     def test_extension_grants_when_no_direct_row_exists(self, user):
         from model_bakery import baker
 

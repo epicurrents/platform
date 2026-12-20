@@ -31,6 +31,7 @@ ANNOTATIONS_URL = "/annotations/api/v1/annotations/"
 EVENTS_URL = "/annotations/api/v1/events/"
 INTERRUPTIONS_URL = "/annotations/api/v1/interruptions/"
 LABELS_URL = "/annotations/api/v1/labels/"
+CODES_URL = "/annotations/api/v1/codes/"
 DETAIL_SLICE_URL = "/recordings/api/v1/{hash}/slice"
 RECORDING_BUNDLES_URL = "/recordings/api/v1/{hash}/annotations"
 
@@ -389,6 +390,27 @@ class TestAttachmentsAreReadOnTheParentsTerms:
         assert resp.status_code == 200
         assert "John Doe" not in resp.content.decode()
 
+    def test_a_raw_dataset_grant_on_the_file_outranks_the_parents_de_identified_terms(self, client, attached):
+        """The documented order: the first extension to grant decides, and ``library`` is asked before ``media``."""
+        from library.models import Dataset, DatasetItem
+
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=True)
+        dataset = Dataset.objects.create(author=attached["owner"], name="raw-set")
+        DatasetItem.objects.create(
+            dataset=dataset, content_type=_ct(attached["media"]), object_id=str(attached["media"].pk)
+        )
+        AccessRight.objects.create(
+            content_type=_ct(dataset),
+            object_id=str(dataset.pk),
+            access_giver=attached["owner"],
+            access_target=attached["grantee"],
+            can_read=True,
+            apply_middleware=False,
+        )
+        client.force_login(attached["grantee"])
+        assert "John Doe" in _list(client, EVENTS_URL, attached["media"]).content.decode()
+        assert "John Doe" not in _list(client, EVENTS_URL, attached["recording"]).content.decode()
+
     def test_the_parents_author_keeps_the_text(self, client, attached):
         _grant(attached["recording"], attached["owner"], attached["owner"], apply_middleware=False)
         client.force_login(attached["owner"])
@@ -437,6 +459,42 @@ class TestATrashedAttachmentIsNoTarget:
         self._trash(attached["media"])
         attached["media"].refresh_from_db()
         assert get_read_access_result(attached["grantee"], attached["media"]).granted is False
+
+    def test_no_grant_reaches_a_trashed_file(self, attached, make_superuser):
+        """The visibility gate: a direct row on the file, a parent grant and the batch form all stop at the trash."""
+        from epicurrents.permissions import get_read_access_result, get_read_access_results
+
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=False)
+        AccessRight.objects.create(
+            content_type=_ct(attached["media"]),
+            object_id=str(attached["media"].pk),
+            access_giver=attached["owner"],
+            access_target=attached["grantee"],
+            can_read=True,
+            apply_middleware=False,
+        )
+        self._trash(attached["media"])
+        attached["media"].refresh_from_db()
+        assert get_read_access_result(attached["grantee"], attached["media"]).granted is False
+        assert get_read_access_results(attached["grantee"], [attached["media"]]) == {}
+        assert get_read_access_result(make_superuser(), attached["media"]).granted is True
+
+    def test_by_hash_routes_and_mine_leave_annotations_on_a_trashed_file_alone(self, client, attached):
+        """Owner's ruling: an annotation on a trashed target is out of reach until the target is restored."""
+        import json
+
+        mine = Event.objects.get(target_content_type=_ct(attached["media"]), target_object_id=str(attached["media"].pk))
+        self._trash(attached["media"])
+        client.force_login(attached["owner"])
+        url = f"{EVENTS_URL}{mine.object_hash}"
+        assert client.patch(url, json.dumps({"name": "x"}), content_type="application/json").status_code == 404
+        assert client.delete(url).status_code == 404
+        listed = client.get(f"{EVENTS_URL}mine").json()["items"]
+        assert [row["object_hash"] for row in listed] == [
+            Event.objects.get(target_content_type=_ct(attached["recording"])).object_hash
+        ]
+        code = {"content_type_id": _ct(mine).pk, "object_id": str(mine.pk), "standard": "x", "value": "v"}
+        assert client.post(CODES_URL, json.dumps(code), content_type="application/json").status_code == 404
 
 
 class TestEverySerialiserCallDecides:

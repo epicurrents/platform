@@ -86,8 +86,8 @@ def _hidden_recording_in_library() -> list[Defect]:
     out of every listing. The library listings drop a FAILED member for its author and superusers too, and the item
     move then indexes the empty result (``_enrich_collection_items([item], user)[0]``), a 500. Adding a FAILED
     recording to a dataset answers a write grantee 422, which confirms that it exists. A superuser's tag listing keeps
-    a trashed member. A grantee's own annotation on a hidden recording names the recording in ``/mine``, where the
-    export drops it.
+    a trashed member. A grantee's own annotation on a FAILED recording names the recording in ``/mine``, where the
+    export drops it (on a trashed one ``/mine`` leaves it out).
     """
     out = [
         Defect("rm-01", "PR 5", "failed", "POST", _DS_ITEMS, ("wr", "wo"), "422", "404"),
@@ -104,7 +104,7 @@ def _hidden_recording_in_library() -> list[Defect]:
     ]
     out += [
         Defect("rm-05", "PR 5", state, "GET", "/annotations/api/v1/events/mine", ("wr",), "200 rhash,g_evname", "200")
-        for state in ("failed", "trashed")
+        for state in ("failed",)
     ]
     return out
 

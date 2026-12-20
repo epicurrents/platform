@@ -29,6 +29,16 @@ A trashed file conveys nothing through its parent.
 from epicurrents.permissions import ReadAccessTerms
 
 
+def media_hidden_from_reader(user, obj, share_token: str | None = None) -> bool:
+    """Read-visibility gate: a trashed media file resolves as readable for nobody but superusers.
+
+    Registered in ``MediaConfig.ready()``, so a direct row, a dataset grant and the attachment extension all stop at
+    the trash, as they do for a trashed recording, rather than each media route having to remember it. A field of the
+    row, so it needs no batch form.
+    """
+    return obj.deleted_at is not None
+
+
 def can_read_via_attachment(user, obj, share_token: str | None = None):
     """Return a ReadAccessTerms granting read on a MediaFile via its attachment.
 

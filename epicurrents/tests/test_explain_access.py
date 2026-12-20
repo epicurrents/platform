@@ -99,6 +99,23 @@ class TestExplainAccess:
         assert "GRANTED at step 5" in output
         assert "can_read_via_dataset" in output
 
+    def test_a_bare_true_extension_is_reported_de_identified(self, recording, user, make_user):
+        """The walk reads an extension's answer as the resolver does."""
+        from epicurrents import permissions
+
+        def bare(user, obj, share_token=None):
+            return True
+
+        reader = make_user()
+        previous = list(permissions._READ_PERMISSION_EXTENSIONS)
+        permissions._READ_PERMISSION_EXTENSIONS.insert(0, bare)
+        try:
+            output = _run("recordings.recording", str(recording.pk), reader.get_username())
+        finally:
+            permissions._READ_PERMISSION_EXTENSIONS[:] = previous
+        assert "GRANTED at step 5" in output
+        assert "apply_middleware=True" in output
+
     def test_share_token_matches_direct_row(self, recording, user):
         ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
         AccessRight.objects.create(

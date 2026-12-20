@@ -14,6 +14,14 @@ grant what the extension grants each one.
 from epicurrents.permissions import ReadAccessTerms
 
 
+def study_hidden_from_reader(user, obj, share_token: str | None = None) -> bool:
+    """Read-visibility gate: a trashed study resolves as readable for nobody but superusers.
+
+    Registered in ``DicomConfig.ready()``. A field of the row, so it needs no batch form.
+    """
+    return obj.deleted_at is not None
+
+
 def can_read_via_attachment(user, obj, share_token: str | None = None):
     """Return a ReadAccessTerms granting read on a DicomStudy via its attachment.
 

@@ -91,6 +91,7 @@ from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
 from epicurrents.permissions import (
+    ReadAccessTerms,
     can_modify_object,
     can_read_object,
     ensure_can_write_object,
@@ -2457,12 +2458,12 @@ def recording_detail_slice(
 
     # Annotation text follows the same de-identification decision as the bytes: under
     # a sanitising grant a caller gets each event's timing without its text, unless
-    # they wrote the row themselves. An author or superuser resolves to no terms,
-    # which withholds nothing; a peer owns no local row, so it sees no text at all.
+    # they wrote the row themselves. An author or superuser reads on stated raw terms,
+    # which withhold nothing; a peer owns no local row, so it sees no text at all.
     if fed is not None:
         text_caller, text_terms = None, fed_terms
     elif getattr(user, "is_superuser", False) or recording.author_id == user.pk:
-        text_caller, text_terms = user, None
+        text_caller, text_terms = user, ReadAccessTerms(granted=True, apply_middleware=False)
     else:
         text_caller, text_terms = user, get_read_access_result(user=user, obj=recording)
 
@@ -2609,9 +2610,9 @@ def list_recording_annotations(
 
     # Resolved as terms rather than a boolean, for the same reason the slice endpoint
     # does it: these bundles hold the text a de-identifying grant strips out of the
-    # bytes. An author or superuser resolves to no terms and reads everything.
+    # bytes. An author or superuser reads on stated raw terms, so everything.
     if getattr(user, "is_superuser", False) or recording.author_id == user.pk:
-        text_caller, text_terms = user, None
+        text_caller, text_terms = user, ReadAccessTerms(granted=True, apply_middleware=False)
     else:
         text_terms = get_read_access_result(user=user, obj=recording)
         if not text_terms.granted:

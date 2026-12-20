@@ -56,6 +56,12 @@ class DicomConfig(PluginConfig):
             can_read_via_attachment, candidate_ids=attachment_read_candidate_ids, batch=read_via_attachment_batch
         )
 
+        # A trashed study is readable by no grant of any kind, as a trashed recording or media file is.
+        from epicurrents.permissions import register_read_visibility_gate
+        from plugins.dicom.permissions import study_hidden_from_reader
+
+        register_read_visibility_gate("dicom.dicomstudy", study_hidden_from_reader)
+
         # A study stored without the header pass holds the patient details a de-identifying grant exists to
         # withhold, and no pipeline applies to DICOM bytes, so any grant carrying apply_middleware conveys nothing
         # of it, however the grant is reached: a dataset, an attachment or a direct row.

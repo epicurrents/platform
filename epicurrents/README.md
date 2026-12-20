@@ -83,7 +83,7 @@ Every grant states its terms: `ReadAccessTerms(granted=True)` without `apply_mid
 `get_read_access_result` checks in this order; the first match wins:
 
 1. Superuser → granted raw (`apply_middleware=False`). Gates are not consulted, so a superuser reaches trashed and FAILED recordings here; the routes hide those themselves.
-2. Read-visibility gates → `granted=False` when any gate hides the object from this caller.
+2. Read-visibility gates → `granted=False` when any gate hides the object from this caller. A trashed recording, media file or DICOM study is hidden from every grant this way.
 3. Direct `AccessRight` query matching user, group, or supplied share token. Returns the matching row's `apply_middleware`.
 4. Registered extensions in registration order (see below), on the terms each returns. A bare `True` grants de-identified read. The first extension to grant decides, so with `library` installed before `media` a raw dataset grant on a media file wins over the de-identified terms of its parent; the federated resolver instead lets a de-identifying grant win a tie.
 5. Terms refusals, below, applied to what step 3 or 4 granted.
@@ -115,7 +115,7 @@ Extensions are only consulted when no direct `AccessRight` row matches. Each cal
 
 - `False` / `None` → no opinion, fall through to the next extension.
 - `ReadAccessTerms(granted=True, apply_middleware=...)` → grant on the stated terms. This is the form to return: dataset membership carries `apply_middleware` from the dataset's `AccessRight`, and the media and DICOM attachment extensions carry the terms the caller reads the parent on.
-- `True` → grant de-identified (`apply_middleware=True`). An extension conveys raw read only by returning terms that say so, because a project rule that grants with a bare `True` would otherwise be the most permissive grant on the platform (review finding 5e-07).
+- `True` → grant de-identified (`apply_middleware=True`). An extension conveys raw read only by returning terms that say so, because a project rule that grants with a bare `True` would otherwise be the most permissive grant on the platform (review finding 5e-07). The batch resolver, the federated resolver and its listing, and `explain_access` read an answer through the same function, `_extension_terms`, so none of them can read it differently.
 
 An extension is asked about objects of every model, so one that grants a single model tests `isinstance` first.
 
