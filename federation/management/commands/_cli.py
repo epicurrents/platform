@@ -40,18 +40,13 @@ def resolve_recording(ref: str):
     Raises:
         CommandError: no recording matches either form.
     """
+    from recordings.lookup import find_recording
     from recordings.models import Recording
 
     candidate = (ref or "").strip()
-    normalized = candidate.upper()
-    if len(normalized) == 32 and normalized.isalnum():
-        recording = (
-            Recording.objects.filter(stored_name__startswith=f"{normalized}.", deleted_at__isnull=True)
-            .order_by("-created_at")
-            .first()
-        )
-        if recording is not None:
-            return recording
+    recording = find_recording(candidate)
+    if recording is not None:
+        return recording
 
     recording = Recording.objects.filter(content_hash=candidate, deleted_at__isnull=True).first()
     if recording is not None:

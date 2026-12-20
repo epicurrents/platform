@@ -4,7 +4,7 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 
 from annotations.models import Annotation, Code, Event, Interruption, Label
-from conftest import patch_json, post_json
+from conftest import patch_json, post_json, recording_hash
 from epicurrents.models import AccessRight
 
 HEALTH_URL = "/annotations/api/v1/health"
@@ -47,7 +47,7 @@ def _base_payload(recording, **kwargs):
     ct = _recording_ct(recording)
     defaults = {
         "target_content_type_id": ct.pk,
-        "target_object_id": str(recording.pk),
+        "target_object_id": recording_hash(recording),
         "object_hash": "A" * 32,
     }
     defaults.update(kwargs)
@@ -56,7 +56,7 @@ def _base_payload(recording, **kwargs):
 
 def _list_url(base_url, recording):
     ct = _recording_ct(recording)
-    return f"{base_url}?target_content_type_id={ct.pk}&target_object_id={recording.pk}"
+    return f"{base_url}?target_content_type_id={ct.pk}&target_object_id={recording_hash(recording)}"
 
 
 # ── Health ───────────────────────────────────────────────────────────────────
@@ -629,7 +629,7 @@ class TestAnnotationsAuditTrail:
         ct = _recording_ct(recording)
         return {
             "target_content_type_id": ct.pk,
-            "target_object_id": str(recording.pk),
+            "target_object_id": recording_hash(recording),
             "object_hash": object_hash,
             **extra,
         }
@@ -641,7 +641,7 @@ class TestAnnotationsAuditTrail:
 
         c, user, recording = self._setup(auth_client)
         ct = _recording_ct(recording)
-        resp = c.get(f"{ANNOTATIONS_URL}?target_content_type_id={ct.pk}&target_object_id={recording.pk}")
+        resp = c.get(f"{ANNOTATIONS_URL}?target_content_type_id={ct.pk}&target_object_id={recording_hash(recording)}")
         assert resp.status_code == 200
         activity = Activity.objects.filter(verb="annotations.annotation.list").latest("created_at")
         assert activity.target_content_type_id == ct.pk
@@ -712,7 +712,7 @@ class TestAnnotationsAuditTrail:
 
         c, user, recording = self._setup(auth_client)
         ct = _recording_ct(recording)
-        resp = c.get(f"{EVENTS_URL}?target_content_type_id={ct.pk}&target_object_id={recording.pk}")
+        resp = c.get(f"{EVENTS_URL}?target_content_type_id={ct.pk}&target_object_id={recording_hash(recording)}")
         assert resp.status_code == 200
         activity = Activity.objects.filter(verb="annotations.event.list").latest("created_at")
         assert activity.target_object_id == str(recording.pk)
@@ -783,7 +783,7 @@ class TestAnnotationsAuditTrail:
 
         c, user, recording = self._setup(auth_client)
         ct = _recording_ct(recording)
-        resp = c.get(f"{INTERRUPTIONS_URL}?target_content_type_id={ct.pk}&target_object_id={recording.pk}")
+        resp = c.get(f"{INTERRUPTIONS_URL}?target_content_type_id={ct.pk}&target_object_id={recording_hash(recording)}")
         assert resp.status_code == 200
         activity = Activity.objects.filter(verb="annotations.interruption.list").latest("created_at")
         assert activity.target_object_id == str(recording.pk)
@@ -854,7 +854,7 @@ class TestAnnotationsAuditTrail:
 
         c, user, recording = self._setup(auth_client)
         ct = _recording_ct(recording)
-        resp = c.get(f"{LABELS_URL}?target_content_type_id={ct.pk}&target_object_id={recording.pk}")
+        resp = c.get(f"{LABELS_URL}?target_content_type_id={ct.pk}&target_object_id={recording_hash(recording)}")
         assert resp.status_code == 200
         activity = Activity.objects.filter(verb="annotations.label.list").latest("created_at")
         assert activity.target_object_id == str(recording.pk)

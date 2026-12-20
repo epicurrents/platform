@@ -12,6 +12,7 @@ from django.utils import timezone
 from model_bakery import baker
 
 from annotations.models import Annotation, Event, Interruption, Label
+from conftest import recording_hash
 from epicurrents.models import AccessRight
 
 BASE = "/annotations/api/v1"
@@ -41,7 +42,7 @@ def _make(kind, author, recording, count):
 
 def _target_url(kind, recording):
     content_type = ContentType.objects.get_for_model(recording, for_concrete_model=False)
-    return f"{BASE}/{kind}/?target_content_type_id={content_type.pk}&target_object_id={recording.pk}"
+    return f"{BASE}/{kind}/?target_content_type_id={content_type.pk}&target_object_id={recording_hash(recording)}"
 
 
 def _walk(client, url, limit):

@@ -64,6 +64,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from ninja import NinjaAPI, Query, Schema
@@ -562,22 +563,12 @@ def _resolve_parent(parent_id: int | None, user) -> Collection | None:
 
 
 def _resolve_media_object_id(object_id: str) -> str:
-    """Resolve a media-file content hash or integer PK string to an integer PK string.
+    """The primary key string of the live media file whose ``content_hash`` is *object_id*: 400 for a malformed
+    value, 404 for one that names no live media file.
 
-    The media API exposes ``content_hash`` (not integer PKs) so callers
-    adding media to collections or datasets pass the hash. Integer PK
-    strings are also accepted for parity with the recording resolver
-    and to keep internal callers (admin, management commands) simple.
-    Raises HttpError(400/404) for invalid or missing values.
+    The hash only, as for a recording: a media file's sequential key was an existence oracle (6a-01).
     """
     from media.models import MediaFile
-
-    # Integer-PK shortcut: verify the row exists, and answer the key as the database spells it, so one object has
-    # one identifier in every row that names it.
-    if object_id.isascii() and object_id.isdigit():
-        if not MediaFile.objects.filter(pk=object_id, deleted_at__isnull=True).exists():
-            raise HttpError(404, "Media file not found")
-        return str(int(object_id))
 
     # Treat as a content_hash (case-insensitive hex).
     normalized = object_id.strip().upper()
@@ -592,37 +583,28 @@ def _resolve_media_object_id(object_id: str) -> str:
 
 
 def _resolve_recording_object_id(object_id: str) -> str:
-    """Resolve a recording hash or integer PK string to an integer PK string.
+    """The primary key string of the live recording whose hash is *object_id*: 400 for a value that is not a hash, 404
+    for one that names no live recording.
 
-    The recordings list API exposes hashes (not integer PKs) so callers
-    adding recordings to collections or datasets pass the hash.  Integer PK
-    strings are also accepted for backwards-compatibility and internal use.
-    Raises HttpError(400/404) for invalid or missing values.
+    A recording is named by its hash only (``recordings.lookup.find_recording``). Its primary key was accepted too, and
+    keys are sequential, so walking them told any signed-in user how many recordings exist, their order and which
+    failed (6a-01). Whether the caller may see the recording is decided by ``_check_item_readable``.
     """
-    from recordings.models import Recording
+    from recordings.lookup import find_recording, normalise_recording_hash
 
-    # If the value is an integer, validate the recording exists, and answer the key as the database spells it, so
-    # one recording has one identifier in every row that names it.
-    if object_id.isascii() and object_id.isdigit():
-        if not Recording.objects.filter(pk=object_id, deleted_at__isnull=True).exists():
-            raise HttpError(404, "Recording not found")
-        return str(int(object_id))
-
-    # Treat as 32-character hex hash.
-    normalized = object_id.strip().upper()
-    if len(normalized) != 32 or not normalized.isalnum():
+    if normalise_recording_hash(object_id) is None:
         raise HttpError(400, "Invalid recording identifier (expected 32-char hash)")
-
-    rec = Recording.objects.filter(stored_name__startswith=f"{normalized}.", deleted_at__isnull=True).only("id").first()
-    if rec is None:
+    recording = find_recording(object_id)
+    if recording is None:
         raise HttpError(404, "Recording not found")
-    return str(rec.pk)
+    return str(recording.pk)
 
 
 def _resolve_item_object_id(ct: ContentType, object_id: str) -> str:
     """The primary key string an item payload's *object_id* names: a recording's, a media file's or a registered
-    type's hash resolved (``library.item_types``), any other type's taken as given. A recording and a media file are
-    also accepted by primary key; a registered type is named by its hash alone."""
+    type's hash resolved (``library.item_types``), any other type's taken as given. The three hashed types are named by
+    their hash alone; a type without a hash is named by key, and ``_check_item_readable`` answers its missing and
+    unreadable rows with the same 404."""
     from library.item_types import item_type_for, resolve_hash
 
     if ct.app_label == "recordings" and ct.model == "recording":
@@ -732,16 +714,16 @@ def _enrich_collection_items(items: list, user) -> list[dict]:
     carry PHI, so it never reaches a non-author surface — the same gate as
     ``_can_see_original_name`` in the recordings API.
 
-    Soft-deleted recordings and FAILED uploads are silently dropped from the
-    enriched result — they are not surfaced through collection or dataset
-    listings to anyone (the author retains visibility via the dedicated
-    recordings list). Soft-deleted media files are dropped on the same
-    grounds.
+    Soft-deleted recordings are dropped from the enriched result, and so is a
+    FAILED one for everyone but its author and superusers, as on every
+    recordings route (``recordings.lookup.failed_hidden_from``). Soft-deleted
+    media files are dropped on the same grounds.
     """
     from media.api.v1.ninja import _is_supported
     from media.api.v1.ninja import _resolve_display_name as _media_display_name
     from media.models import MediaFile
     from recordings.api.v1.ninja import _can_see_original_name, _resolve_display_name
+    from recordings.lookup import failed_hidden_from
     from recordings.models import Recording
 
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
@@ -752,11 +734,11 @@ def _enrich_collection_items(items: list, user) -> list[dict]:
 
     recording_map: dict[str, tuple[str, str]] = {}
     if recording_pks:
-        for rec in (
-            Recording.objects.filter(pk__in=recording_pks, deleted_at__isnull=True)
-            .exclude(status=Recording.Status.FAILED)
-            .only("id", "display_name", "original_name", "author_id", "stored_name")
+        for rec in Recording.objects.filter(pk__in=recording_pks, deleted_at__isnull=True).only(
+            "id", "display_name", "original_name", "author_id", "stored_name", "status"
         ):
+            if failed_hidden_from(rec, user):
+                continue
             # Author and superusers keep seeing the original filename until a
             # grantee-safe label is set; grantees (and any labeled recording)
             # get the resolved display name, so the filename's potential PHI
@@ -833,7 +815,7 @@ def _enrich_collection_items(items: list, user) -> list[dict]:
         if item.content_type_id == recording_ct.id:
             entry = recording_map.get(item.object_id)
             if entry is None:
-                # Recording is soft-deleted, FAILED, or missing — drop from response.
+                # Recording is soft-deleted, missing, or FAILED and not the caller's — drop from response.
                 continue
             base["object_name"], base["object_hash"] = entry
             base["object_type"] = "recording"
@@ -856,10 +838,23 @@ def _enrich_collection_items(items: list, user) -> list[dict]:
     return result
 
 
-def _listable_items(qs):
-    """Narrow a ``CollectionItem`` or ``DatasetItem`` queryset to the rows ``_enrich_collection_items`` serves.
+def _listed_row(item, user, missing: str) -> dict:
+    """*item* as the listing would serve it to *user*, or 404 with *missing* when the listing leaves it out.
 
-    Leaves out the items whose recording is trashed, FAILED or gone, whose media file is trashed or gone, and whose
+    A move answered the enrichment's first row, and the enrichment drops a member that is trashed or hidden from the
+    caller, so moving such an item raised ``IndexError`` (rm-03). Asked before the write as well as after it, so an
+    item the caller cannot see is not moved.
+    """
+    rows = _enrich_collection_items([item], user)
+    if not rows:
+        raise HttpError(404, missing)
+    return rows[0]
+
+
+def _listable_items(qs, user):
+    """Narrow a ``CollectionItem`` or ``DatasetItem`` queryset to the rows ``_enrich_collection_items`` serves *user*.
+
+    Leaves out the items whose recording is trashed or gone, or FAILED and neither the caller's nor a superuser's, whose media file is trashed or gone, and whose
     registered member type (``library.item_types``) does not count the member live, which the enrichment would drop. Applied before a page is sliced, so a page comes back short only at the end of the
     listing: a client reading pages until a short one reads every row, and its next offset is the rows it holds.
     """
@@ -869,12 +864,12 @@ def _listable_items(qs):
     from media.models import MediaFile
     from recordings.models import Recording
 
-    live_recordings = (
-        Recording.objects.filter(deleted_at__isnull=True)
-        .exclude(status=Recording.Status.FAILED)
-        .annotate(key=Cast("pk", CharField()))
-        .values("key")
-    )
+    live_recordings = Recording.objects.filter(deleted_at__isnull=True)
+    if not getattr(user, "is_superuser", False):
+        live_recordings = live_recordings.exclude(
+            Q(status=Recording.Status.FAILED) & ~Q(author_id=getattr(user, "pk", None))
+        )
+    live_recordings = live_recordings.annotate(key=Cast("pk", CharField())).values("key")
     live_media = MediaFile.objects.filter(deleted_at__isnull=True).annotate(key=Cast("pk", CharField())).values("key")
     from library.item_types import registered_item_types
 
@@ -1155,7 +1150,7 @@ def list_items(
     if not (getattr(user, "is_superuser", False) or collection.author_id == user.pk):
         ensure_can_read_collection(user=user, collection=collection)
 
-    qs = _listable_items(CollectionItem.objects.filter(collection=collection, deleted_at__isnull=True))
+    qs = _listable_items(CollectionItem.objects.filter(collection=collection, deleted_at__isnull=True), user)
     if content_type_id is not None:
         qs = qs.filter(content_type_id=content_type_id)
 
@@ -1274,8 +1269,9 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
     if item is None:
         raise HttpError(404, "Item not found in this collection")
 
+    _listed_row(item, user, "Item not found in this collection")
     if payload.target_collection_id == source.id:
-        return _enrich_collection_items([item], user)[0]
+        return _listed_row(item, user, "Item not found in this collection")
 
     target = _get_active_collection(payload.target_collection_id)
     ensure_can_write_collection(user=user, collection=target)
@@ -1292,7 +1288,7 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
             },
         )
 
-    return _enrich_collection_items([item], user)[0]
+    return _listed_row(item, user, "Item not found in this collection")
 
 
 @api.post(
@@ -1597,12 +1593,16 @@ def _check_item_writable(user, ct: ContentType, object_id: str):
 
 
 def _check_item_readable(user, ct: ContentType, object_id: str):
-    """Raise 403/404/422 if the caller cannot read the referenced object.
+    """Raise 404 unless the caller can read the referenced object, and 422 for a FAILED recording of the caller's own.
 
-    Only model types with a known permission pattern are accepted; unknown
-    types are rejected with 400 to prevent accidental enumeration.
+    A missing object, one the caller cannot read and a recording hidden from the caller
+    (``recordings.lookup.recording_hidden_from``) answer the same 404, so an add answers nothing about an object the
+    caller could not already see: a 403 beside a 404, and a 422 for any FAILED recording, told a stranger which keys
+    and hashes were live and which uploads had failed (6a-01). A FAILED recording its author or a superuser adds is
+    refused with 422, since the member would serve nothing.
     """
     from epicurrents.permissions import can_read_object
+    from recordings.lookup import recording_hidden_from
     from recordings.models import Recording
 
     model_class = ct.model_class()
@@ -1610,29 +1610,25 @@ def _check_item_readable(user, ct: ContentType, object_id: str):
         raise HttpError(400, f"Cannot resolve model for content type {ct.pk}")
 
     # Fetch the object — apply soft-delete filter where supported
-    qs = model_class.objects.filter(pk=object_id)
-    if hasattr(model_class, "deleted_at"):
-        qs = qs.filter(deleted_at__isnull=True)
-    obj = qs.first()
-
+    try:
+        qs = model_class.objects.filter(pk=object_id)
+        if hasattr(model_class, "deleted_at"):
+            qs = qs.filter(deleted_at__isnull=True)
+        obj = qs.first()
+    except (ValueError, TypeError, ValidationError):
+        obj = None
+    not_found = HttpError(404, f"{ct.model.capitalize()} not found")
     if obj is None:
-        raise HttpError(404, f"{ct.model.capitalize()} {object_id} not found")
-
-    # FAILED recordings are filtered out of every collection / dataset
-    # listing surface, so adding one would create an item that the caller
-    # cannot subsequently see.  Reject with 422 — author and superuser are
-    # included in the rejection because the surface itself is unusable.
-    if isinstance(obj, Recording) and obj.status == Recording.Status.FAILED:
-        raise HttpError(
-            422,
-            "Cannot add a recording that failed to process to a collection or dataset.",
-        )
+        raise not_found
+    if isinstance(obj, Recording) and recording_hidden_from(obj, user):
+        raise not_found
 
     author_id = getattr(obj, "author_id", None)
-    if getattr(user, "is_superuser", False) or author_id == user.pk:
-        return
-    if not can_read_object(user=user, obj=obj):
-        raise HttpError(403, f"You do not have permission to view this {ct.model}")
+    if not (getattr(user, "is_superuser", False) or author_id == user.pk) and not can_read_object(user=user, obj=obj):
+        raise not_found
+
+    if isinstance(obj, Recording) and obj.status == Recording.Status.FAILED:
+        raise HttpError(422, "Cannot add a recording that failed to process to a collection or dataset.")
 
 
 def _check_item_shareable(user, ct: ContentType, object_id: str):
@@ -2221,13 +2217,18 @@ def delete_dataset(request, dataset_id: str):
     Sets ``deleted_at`` to now. Items are not deleted; they remain in the
     dataset but lose their inherited access (since the dataset is inactive).
     Restore via ``POST /api/v1/activity/rollback/{change_id}``.
+
+    A release-gated dataset is trashed by its author or a superuser only: trashing it ends the gate for every
+    unreleased member, which the PATCH reserves for the author, and starts the purge of its release record (2d-06).
     """
-    from epicurrents.permissions import can_write_object
+    from epicurrents.permissions import can_modify_object, can_write_object
 
     user = _require_auth(request)
     dataset = _get_active_dataset(dataset_id)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to delete this dataset")
+    if dataset.release_gated and not can_modify_object(user=user, obj=dataset):
+        raise HttpError(403, "Only the dataset's author or a superuser may delete a release-gated dataset")
 
     with transaction.atomic():
         # The row lock a submission takes: none can commit between the check and the trash.
@@ -2452,12 +2453,13 @@ def _reviewable_recordings(user):
 
 def _recording_member(dataset: Dataset, recording_hash: str, user) -> tuple[DatasetItem, str]:
     """The dataset's membership of the recording *recording_hash* names, and the normalised hash; 404 otherwise."""
+    from recordings.lookup import find_recording
     from recordings.models import Recording
 
     normalized = (recording_hash or "").strip().upper()
     if len(normalized) != 32 or not normalized.isalnum():
         raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
-    recording = _reviewable_recordings(user).filter(stored_name__startswith=f"{normalized}.").only("id").first()
+    recording = find_recording(normalized, queryset=_reviewable_recordings(user).only("id", "created_at"))
     item = None
     if recording is not None:
         item = DatasetItem.objects.filter(
@@ -2636,7 +2638,7 @@ def list_dataset_items(
     from library.item_types import without_unservable_members
 
     qs, manager = _visible_members(dataset, user, share_token)
-    qs = without_unservable_members(_listable_items(qs), dataset, user, share_token)
+    qs = without_unservable_members(_listable_items(qs, user), dataset, user, share_token)
     # Folder by folder, the members a manager arranged first and the rest by name, ties by the member's hash, gated
     # or not: added_at is an arrival order, which a gated dataset's release month hides and no other listing has a
     # reason to show, and a position is written by a manager's order action alone. The order is total, so offset
@@ -2800,7 +2802,7 @@ def browse_dataset(
     member_ids = matching_ids(facts, filters)
     count = len(member_ids)
     facets = facet_counts(facts, filters, schema, tag_rows=tag_rows)
-    rows = browse_rows(member_ids, sort=sort_key, descending=descending, dataset=dataset, schema=schema)
+    rows = browse_rows(member_ids, sort=sort_key, descending=descending, dataset=dataset, schema=schema, user=user)
     recordings = list(rows[offset : offset + limit])
     log_activity(
         verb="library.dataset.recording.list",
@@ -3234,9 +3236,10 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
 def remove_dataset_item(request, dataset_id: str, item_id: int):
     """Remove an item from the dataset.
 
-    Requires write access to the dataset.
+    Requires write access to the dataset. An unreleased member of a release-gated dataset is removed by the author or
+    a superuser only, since removing it ends the gate for that member (2d-06).
     """
-    from epicurrents.permissions import can_write_object
+    from epicurrents.permissions import can_modify_object, can_write_object
 
     user = _require_auth(request)
     dataset = _get_active_dataset(dataset_id)
@@ -3247,6 +3250,8 @@ def remove_dataset_item(request, dataset_id: str, item_id: int):
     if item is None:
         raise HttpError(404, "Item not found in this dataset")
     _pool_rule(pools.ensure_membership_editable, dataset)
+    if dataset.release_gated and item.release_id is None and not can_modify_object(user=user, obj=dataset):
+        raise HttpError(403, "Only the dataset's author or a superuser may remove an unreleased member")
 
     with transaction.atomic():
         log_activity(verb="library.dataset.item.remove", target=item)
@@ -3507,6 +3512,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
     if item is None:
         raise HttpError(404, "Item not found in this dataset")
 
+    _listed_row(item, user, "Item not found in this dataset")
     folder = _get_dataset_folder(dataset, payload.folder_id) if payload.folder_id is not None else None
     target_folder_id = folder.pk if folder is not None else None
     changed = item.folder_id != target_folder_id
@@ -3517,7 +3523,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
             item.save(update_fields=["folder", "position"])
     # Annotated either way, so a repeated request does not leave a row with the default verb and no target.
     log_activity(verb="library.dataset.item.move", target=item, metadata={"changed": changed})
-    row = _enrich_collection_items([item], user)[0]
+    row = _listed_row(item, user, "Item not found in this dataset")
     # The caller manages the dataset, so the item id stays, a pooled recording's excepted as on the listing.
     _null_sequential_ids([row], user, all_rows=False)
     return row
@@ -3584,7 +3590,7 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
         # The members the caller's own listing shows; a trashed or failed recording keeps its place and is stepped
         # over, so a move passes the neighbour the caller sees.
         members, _manager = _visible_members(dataset, user, None)
-        listed = without_unservable_members(_listable_items(members), dataset, user, None).filter(
+        listed = without_unservable_members(_listable_items(members, user), dataset, user, None).filter(
             folder_id=item.folder_id
         )
         shown = set(listed.values_list("pk", flat=True))
@@ -4257,37 +4263,10 @@ def list_tagged_items(
     if content_type_id is not None:
         qs = qs.filter(content_type_id=content_type_id)
 
-    # FAILED recordings are hidden from every tag-item surface — matching the
-    # rule applied to recording listings and collection / dataset items.  Done
-    # at the queryset level with a Django subquery so the DB joins on FAILED
-    # status rather than loading every FAILED recording PK platform-wide into
-    # Python on each request.  Cast to text since ``TaggedItem.object_id`` is
-    # a CharField and PostgreSQL won't compare varchar against integer
-    # implicitly.
-    from django.db.models import CharField
-    from django.db.models.functions import Cast
-
-    from recordings.models import Recording
-
-    recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
-    failed_object_ids = (
-        Recording.objects.filter(status=Recording.Status.FAILED)
-        .annotate(pk_text=Cast("pk", CharField()))
-        .values("pk_text")
-    )
-    qs = qs.exclude(
-        content_type_id=recording_ct.id,
-        object_id__in=failed_object_ids,
-    )
-    # A registered type's rows that are not live are left out as well. The per-item read check below is skipped for
-    # a superuser, so without this a trashed member's hash is still listed to one.
-    from django.db.models import Q
-
-    from library.item_types import registered_item_types
-
-    for item_type in registered_item_types():
-        live = item_type.live(item_type.model.objects.all()).annotate(key=Cast("pk", CharField())).values("key")
-        qs = qs.exclude(Q(content_type=item_type.content_type) & ~Q(object_id__in=live))
+    # The rows a collection or dataset listing would leave out are left out here too, in the query: a trashed or gone
+    # member, and a FAILED recording that is neither the caller's nor a superuser's. The per-item read check below is
+    # skipped for a superuser, so without this a trashed member's hash was listed to one (rm-04).
+    qs = _listable_items(qs, user)
 
     # By the tagged object's name, ties by its hash, as a dataset's members are listed: tagged_at is an order of
     # tagging no reader needs. Superusers see everything without per-item checks.

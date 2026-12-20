@@ -18,6 +18,7 @@ from model_bakery import baker
 from annotations import core_vocabularies
 from annotations.core_vocabularies import find_acquisition_term
 from annotations.models import Annotation, Code, Event
+from conftest import recording_hash
 from epicurrents.models import AccessRight
 from recordings.checks import check_event_translation_tables
 from recordings.event_translation import (
@@ -557,7 +558,9 @@ class TestServing:
     def _listing(self, client, scene):
         recording = scene["recording"]
         ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
-        response = client.get(f"{EVENTS_URL}?target_content_type_id={ct.pk}&target_object_id={recording.pk}")
+        response = client.get(
+            f"{EVENTS_URL}?target_content_type_id={ct.pk}&target_object_id={recording_hash(recording)}"
+        )
         assert response.status_code == 200, response.content
         return sorted(response.json()["items"], key=lambda row: row["timestamp"])
 

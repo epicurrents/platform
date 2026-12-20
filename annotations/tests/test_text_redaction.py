@@ -25,7 +25,9 @@ from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
 from annotations.models import Annotation, Code, Event, Interruption, Label
+from conftest import media_hash, recording_hash
 from epicurrents.models import AccessRight
+from recordings.models import Recording
 
 ANNOTATIONS_URL = "/annotations/api/v1/annotations/"
 EVENTS_URL = "/annotations/api/v1/events/"
@@ -73,9 +75,10 @@ def _grant(recording, giver, target, *, apply_middleware):
     )
 
 
-def _list(client, url, recording):
-    ct = _ct(recording)
-    return client.get(f"{url}?target_content_type_id={ct.pk}&target_object_id={recording.pk}")
+def _list(client, url, target):
+    ct = _ct(target)
+    public_id = recording_hash(target) if isinstance(target, Recording) else media_hash(target)
+    return client.get(f"{url}?target_content_type_id={ct.pk}&target_object_id={public_id}")
 
 
 def _row(payload, object_hash):

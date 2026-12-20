@@ -8,6 +8,7 @@ from django.test import Client
 from django.utils import timezone
 from model_bakery import baker
 
+from conftest import recording_hash
 from epicurrents.models import AccessRight
 from library.models import Dataset, DatasetItem, Tag, TaggedItem
 from library.tag_scope import visible_tag_ids
@@ -187,7 +188,7 @@ class TestUnreachableTagsAreNotFound:
         resp = _post(
             _client_for(world["carol"]),
             f"{TAGS}{world['alice_root'].pk}/items/",
-            {"content_type_id": _recording_ct().pk, "object_id": str(own.pk)},
+            {"content_type_id": _recording_ct().pk, "object_id": recording_hash(own)},
         )
         assert resp.status_code == 404
         assert not TaggedItem.objects.filter(tag=world["alice_root"]).exists()
@@ -211,7 +212,7 @@ class TestUnreachableTagsAreNotFound:
         resp = _post(
             _client_for(world["carol"]),
             f"{TAGS}{world['curated'].pk}/items/",
-            {"content_type_id": _recording_ct().pk, "object_id": str(own.pk)},
+            {"content_type_id": _recording_ct().pk, "object_id": recording_hash(own)},
         )
         assert resp.status_code == 201
 

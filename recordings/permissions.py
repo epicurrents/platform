@@ -5,10 +5,10 @@ This module is the centralised enforcement of the FAILED-hidden rule (AGENTS.md 
 ``RecordingsConfig.ready()`` via ``epicurrents.permissions.register_read_visibility_gate``,
 the gate denies read resolution before any ``AccessRight`` row or extension grant is
 consulted, so a surface that never heard of the rule — the generic annotations API, an
-extension grant, a future endpoint — is safe by default. The endpoint-level
-``_failed_hidden_for_caller`` checks in ``recordings/api/v1/ninja.py`` remain in place:
-they decide the response shape (404 rather than 403) on the recording surfaces and stand
-as defence-in-depth beneath this gate.
+extension grant, a future endpoint — is safe by default. The endpoint-level predicate,
+``recording_hidden_from`` in ``recordings/lookup.py``, decides the response shape (404
+rather than 403) on every surface that names a recording, and stands as defence-in-depth
+beneath this gate.
 """
 
 from typing import Any

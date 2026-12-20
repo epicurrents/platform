@@ -115,6 +115,12 @@ from recordings.hypnogram import (
     read_hypnogram,
 )
 from recordings.linked import linked_file_change
+from recordings.lookup import (
+    find_recording,
+    normalise_recording_hash,
+    recording_hidden_from,
+    resolve_recording,
+)
 from recordings.modalities import (
     PSG,
     ModalityError,
@@ -583,24 +589,6 @@ def _annotation_text_preserved(recording) -> bool:
 _SERVABLE_STATUSES = frozenset({Recording.Status.AVAILABLE, Recording.Status.READY, Recording.Status.FAILED})
 
 
-def _hidden_for_caller(recording, user, fed, share_token: str | None = None) -> bool:
-    """Return True when *recording* must answer 404 to this caller: FAILED-hidden, or a gated member it may not see.
-
-    The second rule is the release gate in ``library.release``: an unreleased member of a
-    release-gated dataset is hidden from everyone but the dataset's managers and the recording's
-    author, and any member is hidden from a request carrying a share token. Both rules also run
-    inside the permission resolver; this helper gives the recording surfaces their 404 shape,
-    since the resolver's denial reads as 403 and a 403 confirms the recording exists.
-    """
-    if _failed_hidden_for_caller(recording, user, fed):
-        return True
-    if user is not None and getattr(user, "is_superuser", False):
-        return False
-    from library.release import member_hidden_from_reader
-
-    return member_hidden_from_reader(user, recording, share_token)
-
-
 def _with_listing_order(queryset):
     """Order a recording listing newest first, with released gated-dataset members dated by their release month.
 
@@ -655,30 +643,6 @@ def _ensure_pinned_content(recording, expect_stored_hash: str | None, *, digest_
         raise HttpError(400, "expect_stored_hash must be a 64-character hexadecimal SHA-256 digest")
     if (recording.stored_hash or "").lower() != pinned:
         raise HttpError(412, "Recording content differs from the pinned stored_hash")
-
-
-def _failed_hidden_for_caller(recording, user, fed) -> bool:
-    """Return True when *recording* is FAILED and the caller is not author/superuser.
-
-    A FAILED upload is visible only to its author and to superusers — everyone
-    else (local grantees, federated peers, share-token holders) sees it as if
-    it did not exist.  Callers that hit this should respond 404 rather than
-    surfacing the failure to grantees.
-
-    The read-visibility gate in ``recordings/permissions.py`` enforces the same
-    rule inside the permission resolver itself; this helper is what gives the
-    recording surfaces their 404 response shape (the resolver's denial reads as
-    403) and stands as defence-in-depth beneath the gate.
-    """
-    if recording.status != Recording.Status.FAILED:
-        return False
-    if fed is not None:
-        return True
-    if user is None or not getattr(user, "is_authenticated", False):
-        return True
-    if getattr(user, "is_superuser", False):
-        return False
-    return recording.author_id != user.pk
 
 
 def _require_auth_or_federated(request):
@@ -1900,16 +1864,9 @@ def recording_status(request, hash: str):
     """
 
     user, fed = _require_auth_or_federated(request)
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
+    if normalise_recording_hash(hash) is None:
         raise HttpError(400, "Invalid recording hash.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .only("id", "status", "author_id")
-        .order_by("-created_at")
-        .first()
-    )
+    recording = find_recording(hash, queryset=Recording.objects.only("id", "status", "author_id"))
     if recording is None:
         raise HttpError(404, "Recording not found")
     # Annotated before any refusal, so a 403 or 404 from the gate or the permission check
@@ -1918,7 +1875,7 @@ def recording_status(request, hash: str):
 
     if fed is not None:
         fed_peer, remote_user_id = fed
-        if _hidden_for_caller(recording, user, fed):
+        if recording_hidden_from(recording, user, fed):
             log_federation_access(
                 peer=fed_peer,
                 remote_user_id=remote_user_id,
@@ -1944,7 +1901,7 @@ def recording_status(request, hash: str):
             target=recording,
             status_code=200,
         )
-    elif _hidden_for_caller(recording, user, None):
+    elif recording_hidden_from(recording, user, None):
         raise HttpError(404, "Recording not found")
     elif not (
         getattr(user, "is_superuser", False)
@@ -1953,7 +1910,7 @@ def recording_status(request, hash: str):
     ):
         raise HttpError(403, "You do not have permission to view this recording")
 
-    if _hidden_for_caller(recording, user, fed):
+    if recording_hidden_from(recording, user, fed):
         raise HttpError(404, "Recording not found")
 
     log_activity(
@@ -2326,7 +2283,7 @@ def list_attachments(request, recordings: str, share_token: str | None = None):
         (h, found[h])
         for h in dict.fromkeys(hashes)
         if h in found
-        and not _hidden_for_caller(found[h], user, None, share_token)
+        and not recording_hidden_from(found[h], user, None, share_token)
         and can_read_object(user=user, obj=found[h], share_token=share_token)
     ]
     items = attachments_of(readable, user, share_token=share_token)
@@ -2374,15 +2331,9 @@ def recording_detail_slice(
     Negative offset semantics and record alignment match ``GET /{hash}/slice``.
     """
     user, fed = _require_auth_or_federated(request)
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
+    if normalise_recording_hash(hash) is None:
         raise HttpError(400, "Invalid recording hash.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
+    recording = find_recording(hash)
     if recording is None:
         raise HttpError(404, "Recording not found")
     # Annotated before any refusal, so a 403 or 404 from the gate or the permission check
@@ -2391,7 +2342,7 @@ def recording_detail_slice(
 
     if fed is not None:
         fed_peer, remote_user_id = fed
-        if _hidden_for_caller(recording, user, fed):
+        if recording_hidden_from(recording, user, fed):
             log_federation_access(
                 peer=fed_peer,
                 remote_user_id=remote_user_id,
@@ -2417,7 +2368,7 @@ def recording_detail_slice(
             target=recording,
             status_code=200,
         )
-    elif _hidden_for_caller(recording, user, None):
+    elif recording_hidden_from(recording, user, None):
         raise HttpError(404, "Recording not found")
     elif not (
         getattr(user, "is_superuser", False)
@@ -2426,7 +2377,7 @@ def recording_detail_slice(
     ):
         raise HttpError(403, "You do not have permission to view this recording")
 
-    if _hidden_for_caller(recording, user, fed):
+    if recording_hidden_from(recording, user, fed):
         raise HttpError(404, "Recording not found")
 
     ext = (recording.file_extension or "").lower()
@@ -2605,22 +2556,16 @@ def list_recording_annotations(
     """
 
     user = _require_auth(request)
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
+    if normalise_recording_hash(hash) is None:
         raise HttpError(400, "Invalid recording hash.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
+    recording = find_recording(hash)
     if recording is None:
         raise HttpError(404, "Recording not found")
     # Annotated before any refusal, so a 403 or 404 from the gate or the permission check
     # lands on the same verb and target as a served read: the dataset access report counts both.
     log_activity(verb="recordings.annotations.list", target=recording)
 
-    if _hidden_for_caller(recording, user, None):
+    if recording_hidden_from(recording, user, None):
         raise HttpError(404, "Recording not found")
 
     # Resolved as terms rather than a boolean, for the same reason the slice endpoint
@@ -2736,19 +2681,13 @@ def bulk_set_mains(request, payload: BulkSetMainsIn):
     skipped = 0
     with transaction.atomic():
         for raw in payload.hashes:
-            normalized = (raw or "").strip().upper()
-            if len(normalized) != 32 or not normalized.isalnum():
-                skipped += 1
-                continue
-            recording = (
-                Recording.objects.filter(stored_name__startswith=f"{normalized}.", deleted_at__isnull=True)
-                .order_by("-created_at")
-                .first()
-                or Recording.objects.filter(stored_name=normalized, deleted_at__isnull=True)
-                .order_by("-created_at")
-                .first()
-            )
-            if recording is None or not can_write_object(user=user, obj=recording):
+            recording = find_recording(raw)
+            # A hidden recording counts as skipped, as a missing one does (2b-03).
+            if (
+                recording is None
+                or recording_hidden_from(recording, user)
+                or not can_write_object(user=user, obj=recording)
+            ):
                 skipped += 1
                 continue
             recording.power_line_frequency = hz
@@ -2783,15 +2722,9 @@ def recording_detail(request, hash: str, share_token: str | None = None):
         if fed is None and not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
 
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
+    if normalise_recording_hash(hash) is None:
         raise HttpError(400, "Invalid recording hash.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
+    recording = find_recording(hash)
     if recording is None:
         raise HttpError(404, "Recording not found")
     # Annotated before any refusal, so a 403 or 404 from the gate or the permission check
@@ -2800,7 +2733,7 @@ def recording_detail(request, hash: str, share_token: str | None = None):
 
     if fed is not None:
         fed_peer, remote_user_id = fed
-        if _hidden_for_caller(recording, user, fed):
+        if recording_hidden_from(recording, user, fed):
             log_federation_access(
                 peer=fed_peer,
                 remote_user_id=remote_user_id,
@@ -2826,7 +2759,7 @@ def recording_detail(request, hash: str, share_token: str | None = None):
             target=recording,
             status_code=200,
         )
-    elif _hidden_for_caller(recording, user, None, share_token=share_token):
+    elif recording_hidden_from(recording, user, None, share_token=share_token):
         raise HttpError(404, "Recording not found")
     elif not (
         (user and getattr(user, "is_superuser", False))
@@ -2835,7 +2768,7 @@ def recording_detail(request, hash: str, share_token: str | None = None):
     ):
         raise HttpError(403, "You do not have permission to view this recording")
 
-    if _hidden_for_caller(recording, user, fed, share_token=share_token):
+    if recording_hidden_from(recording, user, fed, share_token=share_token):
         raise HttpError(404, "Recording not found")
 
     prefetch_related_objects([recording], "events", "interruptions", "labels")
@@ -2897,21 +2830,9 @@ def download_recording(
         if fed is None and not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
 
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
+    if normalise_recording_hash(hash) is None:
         raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
-    if recording is None:
-        recording = (
-            Recording.objects.filter(stored_name=normalized_hash, deleted_at__isnull=True)
-            .order_by("-created_at")
-            .first()
-        )
+    recording = find_recording(hash)
     if recording is None:
         raise HttpError(404, "Recording not found")
     # Annotated before any refusal, so a 403 or 404 from the gate or the permission check
@@ -2924,7 +2845,7 @@ def download_recording(
     apply_middleware = False
     if fed is not None:
         fed_peer, remote_user_id = fed
-        if _hidden_for_caller(recording, user, fed, share_token=share_token):
+        if recording_hidden_from(recording, user, fed, share_token=share_token):
             log_federation_access(
                 peer=fed_peer,
                 remote_user_id=remote_user_id,
@@ -2970,7 +2891,7 @@ def download_recording(
             status_code=200,
         )
         apply_middleware = result.apply_middleware
-    elif _hidden_for_caller(recording, user, None, share_token=share_token):
+    elif recording_hidden_from(recording, user, None, share_token=share_token):
         raise HttpError(404, "Recording not found")
     elif (
         user
@@ -2984,7 +2905,7 @@ def download_recording(
             raise HttpError(403, "You do not have permission to view this recording")
         apply_middleware = result.apply_middleware
 
-    if _hidden_for_caller(recording, user, fed, share_token=share_token):
+    if recording_hidden_from(recording, user, fed, share_token=share_token):
         raise HttpError(404, "Recording not found")
 
     if recording.status not in _SERVABLE_STATUSES:
@@ -3083,21 +3004,9 @@ def slice_recording(
     Only EDF and BDF files are supported.  Other formats return **422**.
     """
     user, fed = _require_auth_or_federated(request)
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
+    if normalise_recording_hash(hash) is None:
         raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
-    if recording is None:
-        recording = (
-            Recording.objects.filter(stored_name=normalized_hash, deleted_at__isnull=True)
-            .order_by("-created_at")
-            .first()
-        )
+    recording = find_recording(hash)
     if recording is None:
         raise HttpError(404, "Recording not found")
     # Annotated before any refusal, so a 403 or 404 from the gate or the permission check
@@ -3107,7 +3016,7 @@ def slice_recording(
     apply_middleware = False
     if fed is not None:
         fed_peer, remote_user_id = fed
-        if _hidden_for_caller(recording, user, fed):
+        if recording_hidden_from(recording, user, fed):
             log_federation_access(
                 peer=fed_peer,
                 remote_user_id=remote_user_id,
@@ -3152,7 +3061,7 @@ def slice_recording(
             status_code=200,
         )
         apply_middleware = result.apply_middleware
-    elif _hidden_for_caller(recording, user, None):
+    elif recording_hidden_from(recording, user, None):
         raise HttpError(404, "Recording not found")
     elif getattr(user, "is_superuser", False) or recording.author_id == user.pk:
         pass  # author and superusers always receive raw data
@@ -3162,7 +3071,7 @@ def slice_recording(
             raise HttpError(403, "You do not have permission to view this recording")
         apply_middleware = result.apply_middleware
 
-    if _hidden_for_caller(recording, user, fed):
+    if recording_hidden_from(recording, user, fed):
         raise HttpError(404, "Recording not found")
 
     if recording.status not in _SERVABLE_STATUSES:
@@ -3319,9 +3228,7 @@ def _require_reader(request, hash: str, share_token: str | None):
         raise HttpError(401, "Authentication credentials were not provided")
     if authenticated:
         enforce_session_csrf(request)
-    recording = _resolve_recording_by_hash(hash)
-    if _hidden_for_caller(recording, user, None, share_token=share_token):
-        raise HttpError(404, "Recording not found")
+    recording = resolve_recording(hash, user, share_token=share_token)
     author_view = authenticated and (getattr(user, "is_superuser", False) or recording.author_id == user.pk)
     apply_middleware = False
     if not author_view:
@@ -3418,9 +3325,7 @@ def update_recording_jobs(request, hash: str, payload: RecordingJobsPatchIn):
     default version is built; with every stage disabled it settles straight to ``available`` or ``ready``.
     """
     user = _require_auth(request)
-    recording = _resolve_recording_by_hash(hash)
-    if _hidden_for_caller(recording, user, None):
-        raise HttpError(404, "Recording not found")
+    recording = resolve_recording(hash, user)
     ensure_can_write_object(user=user, obj=recording)
     if recording.ingested_at is None or recording.status == Recording.Status.FAILED:
         raise HttpError(409, "The recording has no stages to change before its ingest has finished.")
@@ -3646,23 +3551,9 @@ def delete_recording(request, hash: str):
     """
 
     user = _require_auth(request)
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
-        raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
-    if recording is None:
-        recording = (
-            Recording.objects.filter(stored_name=normalized_hash, deleted_at__isnull=True)
-            .order_by("-created_at")
-            .first()
-        )
-    if recording is None:
-        raise HttpError(404, "Recording not found")
+    # Hidden before the write check: can_write_object asks no gate, and a 403 or a 200 would confirm a recording
+    # the caller may not see (2a-03, 6a-02).
+    recording = resolve_recording(hash, user)
 
     ensure_can_write_object(user=user, obj=recording)
 
@@ -3691,23 +3582,9 @@ def update_recording(request, hash: str, payload: RecordingPatchIn):
     ``can_write=True``).
     """
     user = _require_auth(request)
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
-        raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
-    if recording is None:
-        recording = (
-            Recording.objects.filter(stored_name=normalized_hash, deleted_at__isnull=True)
-            .order_by("-created_at")
-            .first()
-        )
-    if recording is None:
-        raise HttpError(404, "Recording not found")
+    # Hidden before the write check: can_write_object asks no gate, and a 403 or a 200 would confirm a recording
+    # the caller may not see (2a-03, 6a-02).
+    recording = resolve_recording(hash, user)
 
     ensure_can_write_object(user=user, obj=recording)
 
@@ -3765,34 +3642,6 @@ def update_recording(request, hash: str, payload: RecordingPatchIn):
     return {**_build_recording_out(recording, user=user), "warnings": label_warnings}
 
 
-def _resolve_recording_by_hash(hash: str):
-    """Resolve an active recording from a 32-character content hash, or raise.
-
-    The same lookup is inlined at eight older call sites in this module. It is
-    not extracted from them here: several sit on the byte-serving paths covered
-    by the serve-pipeline contract test, and a mechanical sweep across those is
-    worth its own commit rather than riding along with a new endpoint.
-    """
-    normalized_hash = (hash or "").strip().upper()
-    if len(normalized_hash) != 32 or not normalized_hash.isalnum():
-        raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
-
-    recording = (
-        Recording.objects.filter(stored_name__startswith=f"{normalized_hash}.", deleted_at__isnull=True)
-        .order_by("-created_at")
-        .first()
-    )
-    if recording is None:
-        recording = (
-            Recording.objects.filter(stored_name=normalized_hash, deleted_at__isnull=True)
-            .order_by("-created_at")
-            .first()
-        )
-    if recording is None:
-        raise HttpError(404, "Recording not found")
-    return recording
-
-
 def _require_access_manager(request, hash: str):
     """Resolve a recording the caller may manage access on, or raise.
 
@@ -3807,9 +3656,7 @@ def _require_access_manager(request, hash: str):
     failed upload exists.
     """
     user = _require_auth(request)
-    recording = _resolve_recording_by_hash(hash)
-    if _hidden_for_caller(recording, user, None):
-        raise HttpError(404, "Recording not found")
+    recording = resolve_recording(hash, user)
 
     if can_modify_object(user=user, obj=recording):
         return user, recording

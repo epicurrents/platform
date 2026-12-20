@@ -13,6 +13,7 @@ from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
 from activity.models import Activity, ObjectChangeLog
+from conftest import recording_hash
 from library.models import Dataset, DatasetMeta, Tag, TaggedItem
 from library.tests.test_browse_facets import _client, _member, _recording
 from library.tests.test_release import _grant
@@ -100,7 +101,7 @@ class TestTagByHash:
         assert _tag_by_hash(client, tag, recording).status_code == 201
         response = client.post(
             f"{TAGS}/{tag.pk}/items/",
-            {"content_type_id": _recording_ct().pk, "object_id": str(recording.pk)},
+            {"content_type_id": _recording_ct().pk, "object_id": recording_hash(recording)},
             content_type="application/json",
         )
         assert response.status_code == 409
@@ -182,9 +183,13 @@ class TestNoExistenceAnswer:
         client = _client(user)
         missing = self._responses(client, tag, "E" * 32)
         assert missing == [(404, {"detail": "Object not found"})] * 2
+        # A primary key is no identifier on these routes: one that names an unreadable recording is refused as a key
+        # that names nothing is, before any object is looked at.
+        missing_key = self._responses(client, tag, "99999999")
+        assert [status for status, _body in missing_key] == [400, 400]
         for recording in unreadable:
             assert self._responses(client, tag, _hash(recording)) == missing
-            assert self._responses(client, tag, str(recording.pk)) == missing
+            assert self._responses(client, tag, str(recording.pk)) == missing_key
         assert not TaggedItem.objects.exists()
 
 

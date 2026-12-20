@@ -14,7 +14,7 @@ from model_bakery import baker
 
 from annotations.models import Code, Event, Interruption, Label
 from annotations.vocabularies import register_vocabulary, unregister_vocabulary
-from conftest import patch_json, post_json
+from conftest import patch_json, post_json, recording_hash
 
 EVENTS_URL = "/annotations/api/v1/events/"
 INTERRUPTIONS_URL = "/annotations/api/v1/interruptions/"
@@ -47,7 +47,12 @@ def recording(db, user):
 
 def _target(recording, **kwargs):
     ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
-    return {"target_content_type_id": ct.pk, "target_object_id": str(recording.pk), "object_hash": "C" * 32, **kwargs}
+    return {
+        "target_content_type_id": ct.pk,
+        "target_object_id": recording_hash(recording),
+        "object_hash": "C" * 32,
+        **kwargs,
+    }
 
 
 def _codes(row):
@@ -221,11 +226,11 @@ class TestTargetByHash:
         assert post_json(c, EVENTS_URL, payload).status_code == 404
 
     def test_a_dataset_resolves_by_its_object_hash(self, user):
-        from annotations.api.v1.ninja import _target_lookup
+        from annotations.api.v1.ninja import _find_target
         from library.models import Dataset
 
         dataset = Dataset.objects.create(author=user, name="D")
-        assert Dataset.objects.filter(**_target_lookup(Dataset, dataset.object_hash.lower())).get() == dataset
+        assert _find_target(Dataset, dataset.object_hash.lower()) == dataset
 
 
 @pytest.mark.django_db

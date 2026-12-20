@@ -7,6 +7,7 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
+from conftest import recording_hash
 from epicurrents.models import AccessRight
 from library.models import (
     Collection,
@@ -313,7 +314,7 @@ class TestItemMembership:
             _url(col.pk, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 201
@@ -327,7 +328,7 @@ class TestItemMembership:
         col = baker.make(Collection, author=user)
         rec = self._make_recording(user)
         ct = self._recording_ct()
-        payload = {"content_type_id": ct.pk, "object_id": str(rec.pk)}
+        payload = {"content_type_id": ct.pk, "object_id": recording_hash(rec)}
         post_json(c, _url(col.pk, "items/"), payload)
         resp = post_json(c, _url(col.pk, "items/"), payload)
         assert resp.status_code == 409
@@ -339,7 +340,7 @@ class TestItemMembership:
         col_b = baker.make(Collection, author=user)
         rec = self._make_recording(user)
         ct = self._recording_ct()
-        payload = {"content_type_id": ct.pk, "object_id": str(rec.pk)}
+        payload = {"content_type_id": ct.pk, "object_id": recording_hash(rec)}
         first_resp = post_json(c, _url(col_a.pk, "items/"), payload)
         assert first_resp.status_code == 201
         resp = post_json(c, _url(col_b.pk, "items/"), payload)
@@ -375,7 +376,7 @@ class TestItemMembership:
             _url(col.pk, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 403
@@ -391,24 +392,29 @@ class TestItemMembership:
             _url(col.pk, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
-        assert resp.status_code == 403
+        # An unreadable recording answers as a missing one (6a-01).
+        assert resp.status_code == 404
+        assert resp.json() == {"detail": "Recording not found"}
 
     def test_add_item_nonexistent_object_returns_404(self, auth_client):
         c, user = auth_client
         col = baker.make(Collection, author=user)
         ct = self._recording_ct()
-        resp = post_json(
-            c,
-            _url(col.pk, "items/"),
-            {
-                "content_type_id": ct.pk,
-                "object_id": "99999",
-            },
-        )
+        resp = post_json(c, _url(col.pk, "items/"), {"content_type_id": ct.pk, "object_id": "0" * 32})
         assert resp.status_code == 404
+        assert resp.json() == {"detail": "Recording not found"}
+
+    def test_a_recordings_primary_key_is_no_identifier(self, auth_client):
+        c, user = auth_client
+        col = baker.make(Collection, author=user)
+        rec = self._make_recording(user)
+        ct = self._recording_ct()
+        resp = post_json(c, _url(col.pk, "items/"), {"content_type_id": ct.pk, "object_id": str(rec.pk)})
+        assert resp.status_code == 400
+        assert not CollectionItem.objects.exists()
 
     def test_list_items(self, auth_client):
         c, user = auth_client
@@ -631,14 +637,8 @@ class TestItemMembership:
         assert resp.status_code == 200
         assert any(item["object_hash"] == _hash(rec) for item in resp.json())
 
-    def test_list_items_hides_failed_recordings(self, auth_client):
-        """FAILED recordings are dropped from the collection listing for every viewer.
-
-        Matches the soft-delete pattern already enforced in
-        ``_enrich_collection_items``: items pointing at a recording the
-        platform cannot serve are silently omitted.  The author retains
-        visibility of the failure via the main recordings list.
-        """
+    def test_list_items_shows_the_authors_failed_recording(self, auth_client):
+        """A FAILED recording is listed to its author, who sees it on every recordings route (rm-02)."""
         from recordings.models import Recording
 
         c, user = auth_client
@@ -654,7 +654,7 @@ class TestItemMembership:
         assert resp.status_code == 200
         obj_ids = _listed_recording_pks(resp.json())
         assert str(ready_rec.pk) in obj_ids
-        assert str(failed_rec.pk) not in obj_ids
+        assert str(failed_rec.pk) in obj_ids
 
     # ─── MediaFile in collection listings ─────────────────────────────────
 
@@ -783,7 +783,7 @@ class TestCollectionTrashLifecycle:
         return ContentType.objects.get_for_model(Recording, for_concrete_model=False)
 
     def _add(self, c, col_pk, rec, ct):
-        return post_json(c, _url(col_pk, "items/"), {"content_type_id": ct.pk, "object_id": str(rec.pk)})
+        return post_json(c, _url(col_pk, "items/"), {"content_type_id": ct.pk, "object_id": recording_hash(rec)})
 
     def test_delete_cascades_to_subtree_and_memberships(self, auth_client):
         c, user = auth_client
@@ -1095,7 +1095,7 @@ class TestAddItemRejectsFailedRecording:
         resp = post_json(
             c,
             _url(col.pk, "items/"),
-            {"content_type_id": ct.pk, "object_id": str(failed.pk)},
+            {"content_type_id": ct.pk, "object_id": recording_hash(failed)},
         )
         assert resp.status_code == 422
 
@@ -1110,7 +1110,7 @@ class TestAddItemRejectsFailedRecording:
         resp = post_json(
             c,
             f"/api/v1/library/datasets/{ds.pk}/items/",
-            {"content_type_id": ct.pk, "object_id": str(failed.pk)},
+            {"content_type_id": ct.pk, "object_id": recording_hash(failed)},
         )
         assert resp.status_code == 422
 
@@ -1199,7 +1199,7 @@ class TestCreateDataset:
             DS_BASE,
             {
                 "name": "DS",
-                "recording_hashes": [str(rec1.pk), str(rec2.pk)],
+                "recording_hashes": [recording_hash(rec1), recording_hash(rec2)],
             },
         )
         assert resp.status_code == 201
@@ -1217,7 +1217,7 @@ class TestCreateDataset:
             DS_BASE,
             {
                 "name": "ShouldNotExist",
-                "recording_hashes": [str(rec.pk), "99999999"],
+                "recording_hashes": [recording_hash(rec), "0" * 32],
             },
         )
         assert resp.status_code == 404
@@ -1233,10 +1233,10 @@ class TestCreateDataset:
             DS_BASE,
             {
                 "name": "ShouldNotExist",
-                "recording_hashes": [str(rec.pk)],
+                "recording_hashes": [recording_hash(rec)],
             },
         )
-        assert resp.status_code == 403
+        assert resp.status_code == 404
         assert not Dataset.objects.filter(name="ShouldNotExist").exists()
 
     def test_duplicate_hash_in_list_is_idempotent(self, auth_client):
@@ -1248,7 +1248,7 @@ class TestCreateDataset:
             DS_BASE,
             {
                 "name": "DS",
-                "recording_hashes": [str(rec.pk), str(rec.pk)],
+                "recording_hashes": [recording_hash(rec), recording_hash(rec)],
             },
         )
         assert resp.status_code == 201
@@ -1413,7 +1413,7 @@ class TestDatasetItemMembership:
             _ds_url(ds.pk, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 201
@@ -1438,7 +1438,7 @@ class TestDatasetItemMembership:
         ds = baker.make(Dataset, author=user)
         rec = _make_recording(user)
         ct = _recording_ct()
-        payload = {"content_type_id": ct.pk, "object_id": str(rec.pk)}
+        payload = {"content_type_id": ct.pk, "object_id": recording_hash(rec)}
         post_json(c, _ds_url(ds.pk, "items/"), payload)
         assert post_json(c, _ds_url(ds.pk, "items/"), payload).status_code == 409
 
@@ -1471,7 +1471,7 @@ class TestDatasetItemMembership:
             _ds_url(ds.pk, "items/"),
             {
                 "content_type_id": _recording_ct().pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 403
@@ -1486,10 +1486,10 @@ class TestDatasetItemMembership:
             _ds_url(ds.pk, "items/"),
             {
                 "content_type_id": _recording_ct().pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
-        assert resp.status_code == 403
+        assert resp.status_code == 404
 
     def test_list_items(self, auth_client):
         c, user = auth_client
@@ -1959,7 +1959,7 @@ class TestTagItem:
             _tag_url(tag.pk, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 401
@@ -1974,7 +1974,7 @@ class TestTagItem:
             _tag_url(tag.pk, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 201
@@ -1988,7 +1988,7 @@ class TestTagItem:
         rec = _make_recording(user)
         tag = baker.make(Tag, author=user)
         ct = ContentType.objects.get_for_model(rec, for_concrete_model=False)
-        payload = {"content_type_id": ct.pk, "object_id": str(rec.pk)}
+        payload = {"content_type_id": ct.pk, "object_id": recording_hash(rec)}
         post_json(c, _tag_url(tag.pk, "items/"), payload)
         assert post_json(c, _tag_url(tag.pk, "items/"), payload).status_code == 409
 
@@ -2003,7 +2003,7 @@ class TestTagItem:
             _tag_url(tag.pk, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 404
@@ -2017,7 +2017,7 @@ class TestTagItem:
         AccessRight.objects.create(
             content_type=ct, object_id=str(rec.pk), access_giver=owner, access_target=user, can_read=True
         )
-        resp = post_json(c, _tag_url(tag.pk, "items/"), {"content_type_id": ct.pk, "object_id": str(rec.pk)})
+        resp = post_json(c, _tag_url(tag.pk, "items/"), {"content_type_id": ct.pk, "object_id": recording_hash(rec)})
         assert resp.status_code == 403
 
     def test_missing_tag_returns_404(self, auth_client, make_user):
@@ -2029,7 +2029,7 @@ class TestTagItem:
             _tag_url(99999, "items/"),
             {
                 "content_type_id": ct.pk,
-                "object_id": str(rec.pk),
+                "object_id": recording_hash(rec),
             },
         )
         assert resp.status_code == 404
@@ -2192,13 +2192,8 @@ class TestListTaggedItems:
         assert str(readable_rec.pk) in obj_ids
         assert str(private_rec.pk) not in obj_ids
 
-    def test_hides_failed_recordings(self, auth_client):
-        """FAILED recordings are dropped from tag-item listings for every viewer.
-
-        Mirrors the rule applied to collection / dataset items: a tag's item
-        list never surfaces a FAILED recording, since downstream endpoints
-        would 404 on it anyway.
-        """
+    def test_hides_failed_recordings_from_all_but_their_author(self, auth_client, make_user):
+        """A FAILED recording is dropped from a tag's listing for everyone but its author and superusers (rm-02)."""
         from recordings.models import Recording
 
         c, user = auth_client
@@ -2212,7 +2207,17 @@ class TestListTaggedItems:
 
         resp = c.get(_tag_url(tag.pk, "items/"))
         assert resp.status_code == 200
-        obj_ids = _listed_recording_pks(resp.json())
+        assert str(failed_rec.pk) in _listed_recording_pks(resp.json())
+
+        reader = make_user()
+        for recording in (ready_rec, failed_rec):
+            AccessRight.objects.create(
+                content_type=ct, object_id=str(recording.pk), access_giver=user, access_target=reader, can_read=True
+            )
+        tag.curated = True
+        tag.save(update_fields=["curated"])
+        c.force_login(reader)
+        obj_ids = _listed_recording_pks(c.get(_tag_url(tag.pk, "items/")).json())
         assert str(ready_rec.pk) in obj_ids
         assert str(failed_rec.pk) not in obj_ids
 
@@ -2431,7 +2436,7 @@ class TestLibraryAuditTrail:
         resp = post_json(
             c,
             _url(col.pk, "items/"),
-            {"content_type_id": ct.pk, "object_id": str(rec.pk)},
+            {"content_type_id": ct.pk, "object_id": recording_hash(rec)},
         )
         assert resp.status_code == 201
 
@@ -2559,7 +2564,7 @@ class TestLibraryAuditTrail:
         resp = post_json(
             c,
             f"{DS_BASE}{ds.pk}/items/",
-            {"content_type_id": ct.pk, "object_id": str(rec.pk)},
+            {"content_type_id": ct.pk, "object_id": recording_hash(rec)},
         )
         assert resp.status_code == 201
 
@@ -2724,7 +2729,7 @@ class TestLibraryAuditTrail:
         resp = post_json(
             c,
             f"{TAGS_BASE}{tag.pk}/items/",
-            {"content_type_id": ct.pk, "object_id": str(rec.pk)},
+            {"content_type_id": ct.pk, "object_id": recording_hash(rec)},
         )
         assert resp.status_code == 201
 
@@ -2796,11 +2801,13 @@ class TestShareGuardsAndGatedLinks:
             can_write=True,
             can_share=True,
         )
-        refused = post_json(c, f"{DS_BASE}{dataset.pk}/items/", {"content_type_id": ct.pk, "object_id": str(held.pk)})
+        refused = post_json(
+            c, f"{DS_BASE}{dataset.pk}/items/", {"content_type_id": ct.pk, "object_id": recording_hash(held)}
+        )
         assert refused.status_code == 409 and "Held" in refused.json()["detail"]
         assert (
             post_json(
-                c, f"{DS_BASE}{dataset.pk}/items/", {"content_type_id": ct.pk, "object_id": str(free.pk)}
+                c, f"{DS_BASE}{dataset.pk}/items/", {"content_type_id": ct.pk, "object_id": recording_hash(free)}
             ).status_code
             == 201
         )

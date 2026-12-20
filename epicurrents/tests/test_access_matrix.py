@@ -22,6 +22,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.test import Client
 from django.utils import timezone
 
+from conftest import recording_hash
 from epicurrents.models import AccessRight
 from library.models import Dataset, DatasetItem
 from recordings.models import Recording
@@ -127,7 +128,7 @@ def _get(matrix_data, caller, route):
     }
     if route == "generic_annotations":
         ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
-        params = {"target_content_type_id": ct.pk, "target_object_id": str(recording.pk)}
+        params = {"target_content_type_id": ct.pk, "target_object_id": recording_hash(recording)}
         if caller == "token":
             params["share_token"] = TOKEN
         return client.get("/annotations/api/v1/annotations/", params)

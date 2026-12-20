@@ -9,7 +9,7 @@ from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
 from annotations.models import Event, Label
-from conftest import patch_json, post_json
+from conftest import patch_json, post_json, recording_hash
 
 EVENTS_URL = "/annotations/api/v1/events/"
 LABELS_URL = "/annotations/api/v1/labels/"
@@ -22,7 +22,12 @@ def recording(db, user):
 
 def _target(recording, **kwargs):
     ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
-    return {"target_content_type_id": ct.pk, "target_object_id": str(recording.pk), "object_hash": "C" * 32, **kwargs}
+    return {
+        "target_content_type_id": ct.pk,
+        "target_object_id": recording_hash(recording),
+        "object_hash": "C" * 32,
+        **kwargs,
+    }
 
 
 @pytest.mark.django_db

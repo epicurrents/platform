@@ -36,6 +36,7 @@ from django.db.models import (
     FloatField,
     IntegerField,
     OuterRef,
+    Q,
     Subquery,
     Value,
     When,
@@ -88,10 +89,20 @@ def _choice_index(field: dict):
     )
 
 
-def browse_rows(member_ids, *, sort: str, descending: bool, dataset=None, schema=()):
+def shown_recordings(queryset, user):
+    """The recordings of *queryset* the browser shows *user*: live ones, and a FAILED one only to its author or a
+    superuser, as in the dataset's item listing and on every recordings route (``recordings.lookup``)."""
+    queryset = queryset.filter(deleted_at__isnull=True)
+    if user is not None and getattr(user, "is_superuser", False):
+        return queryset
+    return queryset.exclude(Q(status=Recording.Status.FAILED) & ~Q(author_id=getattr(user, "pk", None)))
+
+
+def browse_rows(member_ids, *, sort: str, descending: bool, dataset=None, schema=(), user=None):
     """The recordings among *member_ids*, annotated with the browser's columns and ordered by *sort*.
 
-    Trashed and FAILED recordings are left out for every caller, as in the dataset's item listing.
+    Trashed recordings are left out, and FAILED ones for everyone but their author and superusers
+    (:func:`shown_recordings`); without *user* every FAILED one is.
     Columns a recording does not have yet, before its ingest has written the metadata, are null and
     sort last in either direction. A ``subject.<key>`` sort needs the *dataset* and its shown *schema*, and
     ``order`` the *dataset*, whose manual order it is (``library.release.dataset_member_ordering``); without a
@@ -106,27 +117,23 @@ def browse_rows(member_ids, *, sort: str, descending: bool, dataset=None, schema
         meta__object_id=Cast(OuterRef("pk"), CharField()),
         is_annotation_channel=False,
     )
-    qs = (
-        Recording.objects.filter(pk__in=list(member_ids), deleted_at__isnull=True)
-        .exclude(status=Recording.Status.FAILED)
-        .annotate(
-            duration=Subquery(meta.values("duration")[:1], output_field=FloatField()),
-            channel_layout=Subquery(meta.values("channel_layout")[:1], output_field=CharField()),
-            deidentification_version=Subquery(meta.values("deidentification_version")[:1], output_field=IntegerField()),
-            channel_count=Subquery(
-                channels.order_by().values("meta").annotate(n=Count("pk")).values("n")[:1], output_field=IntegerField()
-            ),
-            sampling_rate_max=Subquery(
-                channels.order_by("-sampling_rate").values("sampling_rate")[:1], output_field=FloatField()
-            ),
-            sampling_rate_min=Subquery(
-                channels.order_by("sampling_rate").values("sampling_rate")[:1], output_field=FloatField()
-            ),
-            sort_name=Lower(Coalesce(NullIf(F("display_name"), Value("")), F("stored_name"))),
-            sort_month=Coalesce(
-                release_month_subquery(Recording), TruncMonth("created_at", tzinfo=UTC), output_field=DateTimeField()
-            ),
-        )
+    qs = shown_recordings(Recording.objects.filter(pk__in=list(member_ids)), user).annotate(
+        duration=Subquery(meta.values("duration")[:1], output_field=FloatField()),
+        channel_layout=Subquery(meta.values("channel_layout")[:1], output_field=CharField()),
+        deidentification_version=Subquery(meta.values("deidentification_version")[:1], output_field=IntegerField()),
+        channel_count=Subquery(
+            channels.order_by().values("meta").annotate(n=Count("pk")).values("n")[:1], output_field=IntegerField()
+        ),
+        sampling_rate_max=Subquery(
+            channels.order_by("-sampling_rate").values("sampling_rate")[:1], output_field=FloatField()
+        ),
+        sampling_rate_min=Subquery(
+            channels.order_by("sampling_rate").values("sampling_rate")[:1], output_field=FloatField()
+        ),
+        sort_name=Lower(Coalesce(NullIf(F("display_name"), Value("")), F("stored_name"))),
+        sort_month=Coalesce(
+            release_month_subquery(Recording), TruncMonth("created_at", tzinfo=UTC), output_field=DateTimeField()
+        ),
     )
     if sort == "order":
         if dataset is None:
@@ -273,8 +280,8 @@ class MemberFacts:
 def readable_ids(rows, *, dataset, user, share_token: str | None = None) -> set[int]:
     """The recordings among *rows*, ``(pk, author_id)`` pairs, that the caller can read.
 
-    *rows* are live, not FAILED, and among the members the release gate lets the caller see, so no read-visibility
-    gate is left to hide one. A superuser reads them all, and so does a caller the dataset's own grant conveys read
+    *rows* are live, FAILED only where the caller authored them or is a superuser (:func:`shown_recordings`), and
+    among the members the release gate lets the caller see, so no read-visibility gate is left to hide one. A superuser reads them all, and so does a caller the dataset's own grant conveys read
     to (:func:`library.permissions.dataset_conveys_read`), short of its lapsed members. Anyone else, an author browsing
     a dataset they hold no grant on, reads the recordings they authored and those
     :func:`epicurrents.listings.readable_keys` grants, decided a chunk at a time, and so is a member whose membership
@@ -317,9 +324,9 @@ def member_facts(
 
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
     rows = list(
-        Recording.objects.filter(pk__in=list(member_ids), deleted_at__isnull=True)
-        .exclude(status=Recording.Status.FAILED)
-        .values_list("pk", "author_id", "modality")
+        shown_recordings(Recording.objects.filter(pk__in=list(member_ids)), user).values_list(
+            "pk", "author_id", "modality"
+        )
     )
     if decided:
         readable = {pk for pk, _, _ in rows}

@@ -58,7 +58,7 @@ A batch call answering "the tags on these objects", scoped by the reader's reach
 
 ### 5. Codes in the drawer
 
-`GET /annotations/api/v1/recordings/{hash}/codes/` returns the distinct `(standard, value)` pairs across the recording's events, interruptions and labels, with a count each, grouped by vocabulary. It never returns `meta`, so it is outside the withholding rule by construction rather than by a check. It resolves access with `get_read_access_result` and applies `_hidden_for_caller` and the release gate like every recording surface. The drawer lists the deployment's registered vocabularies and marks the ones present on the recording; HED-SCORE strings are shown as the canonical short form the hedscore plugin stores. An index for filtering the table by code waits until that filter is asked for.
+`GET /annotations/api/v1/recordings/{hash}/codes/` returns the distinct `(standard, value)` pairs across the recording's events, interruptions and labels, with a count each, grouped by vocabulary. It never returns `meta`, so it is outside the withholding rule by construction rather than by a check. It resolves access with `get_read_access_result` and applies `recording_hidden_from` and the release gate like every recording surface. The drawer lists the deployment's registered vocabularies and marks the ones present on the recording; HED-SCORE strings are shown as the canonical short form the hedscore plugin stores. An index for filtering the table by code waits until that filter is asked for.
 
 ### 6. Frontend
 

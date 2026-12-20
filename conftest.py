@@ -220,3 +220,27 @@ def delete_json(client, url, data=None):
     if data is not None:
         return client.delete(url, json.dumps(data), content_type="application/json")
     return client.delete(url)
+
+
+def recording_hash(recording) -> str:
+    """The public hash a route names *recording* by, giving it a stored name of the form ingest writes if it lacks one.
+
+    Public routes find a recording by hash only (``recordings.lookup``); a ``baker``-made recording's random
+    ``stored_name`` is not a hash, so this gives it one first.
+    """
+    import secrets
+
+    if "." not in (recording.stored_name or ""):
+        recording.stored_name = f"{secrets.token_hex(16).upper()}.edf"
+        recording.save(update_fields=["stored_name"])
+    return recording.stored_name.split(".")[0]
+
+
+def media_hash(media) -> str:
+    """The public ``content_hash`` a route names *media* by, giving it one if it lacks one."""
+    import secrets
+
+    if not media.content_hash:
+        media.content_hash = secrets.token_hex(16).upper()
+        media.save(update_fields=["content_hash"])
+    return media.content_hash
