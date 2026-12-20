@@ -76,16 +76,17 @@ else:
 
 `ReadAccessTerms.__bool__` returns `granted`, so `if result:` works the same as `if result.granted:`.
 
-Extension-granted reads always carry `apply_middleware=False` (extensions have no backing `AccessRight` row). Direct-match reads return whatever `apply_middleware` is on the matching row.
+Every grant states its terms: `ReadAccessTerms(granted=True)` without `apply_middleware` raises `TypeError`, because terms that reached a caller unstated are how an attachment's read came out raw (review finding 0a-01). A denial may leave the flag out and carries `True`. Direct-match reads return whatever `apply_middleware` is on the matching row; an extension returns the terms of the row it inherits from.
 
 ### Resolution order
 
 `get_read_access_result` checks in this order; the first match wins:
 
-1. Superuser → `granted=True`, default metadata.
-2. Read-visibility gates → `granted=False` when any gate hides the object from this caller.
+1. Superuser → granted raw (`apply_middleware=False`). Gates are not consulted, so a superuser reaches trashed and FAILED recordings here; the routes hide those themselves.
+2. Read-visibility gates → `granted=False` when any gate hides the object from this caller. A trashed recording, media file or DICOM study is hidden from every grant this way.
 3. Direct `AccessRight` query matching user, group, or supplied share token. Returns the matching row's `apply_middleware`.
-4. Registered extensions in registration order (see below). Always yield `apply_middleware=False`.
+4. Registered extensions in registration order (see below), on the terms each returns. A bare `True` grants de-identified read. The first extension to grant decides, so with `library` installed before `media` a raw dataset grant on a media file wins over the de-identified terms of its parent; the federated resolver instead lets a de-identifying grant win a tie.
+5. Terms refusals, below, applied to what step 3 or 4 granted.
 
 Within step 3, a caller can match through several targets at once — their own user row plus group rows, or a group row plus a presented share token. Per-target uniqueness caps each target at one row, and the query orders the survivors so the winner is defined rather than creation-order accident, in two tiers. The caller's direct user row wins outright, whatever its `apply_middleware` — the same [explicit-grants-win rule](#gotchas) that lets a direct row beat a more-sanitizing extension grant. Among the remaining group and token rows, the de-identifying row (`apply_middleware=True`) wins, so within that tier an ambiguous overlap never serves raw bytes a stricter grant would have sanitized.
 
@@ -113,8 +114,10 @@ register_read_permission_extension(can_read_via_my_rule, candidate_ids=my_rule_c
 Extensions are only consulted when no direct `AccessRight` row matches. Each callable receives `(user, obj, share_token)` and may return:
 
 - `False` / `None` → no opinion, fall through to the next extension.
-- `True` → grant, with default metadata (`apply_middleware=False`).
-- `ReadAccessTerms(granted=True, apply_middleware=...)` → grant with custom metadata. Use this when the extension's source object has its own middleware setting (e.g. dataset membership carries `apply_middleware` from the dataset's `AccessRight`).
+- `ReadAccessTerms(granted=True, apply_middleware=...)` → grant on the stated terms. This is the form to return: dataset membership carries `apply_middleware` from the dataset's `AccessRight`, and the media and DICOM attachment extensions carry the terms the caller reads the parent on.
+- `True` → grant de-identified (`apply_middleware=True`). An extension conveys raw read only by returning terms that say so, because a project rule that grants with a bare `True` would otherwise be the most permissive grant on the platform (review finding 5e-07). The batch resolver, the federated resolver and its listing, and `explain_access` read an answer through the same function, `_extension_terms`, so none of them can read it differently.
+
+An extension is asked about objects of every model, so one that grants a single model tests `isinstance` first.
 
 `candidate_ids=` is the extension's answer for a listing: `candidate_ids(user, content_type)` returns the ids of that model it could grant the user (a superset is fine) or `None` when it cannot say. It answers with a set, or with a one-column queryset of the ids as text when they can number in the thousands, as dataset membership's do: `read_candidate_filter` puts a queryset into the listing's own query as a subquery, so no id list is read out and sent back. `get_read_candidate_ids` merges the answers with the user's direct rows into a set, and a listing narrows its rows by them before each row is decided. An extension answering `None` for a model puts every listing of that model back on a check of each row, which for the recording listing is several queries per recording in the deployment. One registered without `candidate_ids` does that to every listing, whichever model it grants, and `manage.py check` names it (`epicurrents.W040`). An extension that grants only its own model answers `set()` for any other, as the attachment extensions do; for their own model they answer with `attached_read_candidate_ids` in [attachments.py](attachments.py), which narrows by each parent type's candidates and keeps every row on a parent type it cannot narrow, another attachment for one.
 

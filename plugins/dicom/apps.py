@@ -19,7 +19,7 @@ class DicomConfig(PluginConfig):
     default_auto_field = "django.db.models.BigAutoField"
     name = "plugins.dicom"
     label = "dicom"
-    requires_platform = ">=0.3,<0.4"
+    requires_platform = ">=0.4,<0.5"
 
     # DICOM composes with any active project; it depends only on core apps that
     # are always loaded (recordings' access model, activity's audit trail), so
@@ -55,6 +55,12 @@ class DicomConfig(PluginConfig):
         register_read_permission_extension(
             can_read_via_attachment, candidate_ids=attachment_read_candidate_ids, batch=read_via_attachment_batch
         )
+
+        # A trashed study is readable by no grant of any kind, as a trashed recording or media file is.
+        from epicurrents.permissions import register_read_visibility_gate
+        from plugins.dicom.permissions import study_hidden_from_reader
+
+        register_read_visibility_gate("dicom.dicomstudy", study_hidden_from_reader)
 
         # A study stored without the header pass holds the patient details a de-identifying grant exists to
         # withhold, and no pipeline applies to DICOM bytes, so any grant carrying apply_middleware conveys nothing

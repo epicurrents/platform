@@ -459,6 +459,36 @@ class TestTargetHiding:
         client.force_login(staff)
         assert _json_body(client.get(f"{EXPORT_URL}?types=events"))["events"] == []
 
+    def test_trashed_media_file_is_hidden_from_its_author_and_superusers(self, client, superuser_client, make_user):
+        """rm-06: a trashed attachment is out of the export, as a trashed recording is."""
+        from django.contrib.contenttypes.models import ContentType
+        from django.utils import timezone
+
+        from media.models import MediaFile
+
+        rater = make_user()
+        media = baker.make(MediaFile, author=rater, file_extension=".pdf", deleted_at=timezone.now())
+        live = baker.make(MediaFile, author=rater, file_extension=".pdf")
+        media_ct = ContentType.objects.get_for_model(MediaFile)
+        for target in (media, live):
+            # The upload's own row: an author reads their media through it.
+            _grant_read(rater, target, rater)
+            baker.make(
+                Event,
+                author=rater,
+                target_content_type=media_ct,
+                target_object_id=str(target.pk),
+                object_hash=baker.random_gen.gen_string(32).upper()[:32],
+                name="on-trashed" if target is media else "on-live",
+                timestamp=1.0,
+            )
+
+        client.force_login(rater)
+        su_client, _ = superuser_client
+        for caller in (client, su_client):
+            names = [row["name"] for row in _json_body(caller.get(f"{EXPORT_URL}?types=events"))["events"]]
+            assert names == ["on-live"]
+
     def test_original_name_never_appears(self, client, make_user):
         staff = _staff(make_user)
         rater = make_user()

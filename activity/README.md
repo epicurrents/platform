@@ -256,7 +256,7 @@ The user must satisfy the same permission rules as the API. Errors raise `Comman
 
 ### `anchor_keygen` and `verify_anchors`
 
-The key that signs [chain-head anchors](#chain-head-anchoring), and the audit against them. `anchor_keygen` prints the private key alone on stdout and the public key on stderr, so a redirect writes the secret and nothing else; `verify_anchors FILE --public-key KEY` checks every head in the receiver's export against the chain and exits non-zero on a mismatch or a bad signature. Both commands are spelled out in [examples/evidence-host/README.md](../examples/evidence-host/README.md#audit-chain-anchors).
+The key that signs [chain-head anchors](#chain-head-anchoring), and the audit against them. `anchor_keygen` prints the private key alone on stdout and the public key on stderr, so a redirect writes the secret and nothing else; `verify_anchors FILE --public-key=KEY` (with `=`, since a base64url key can begin with `-`) checks every head in the receiver's export against the chain and exits non-zero on a mismatch or a bad signature. Both commands are spelled out in [examples/evidence-host/README.md](../examples/evidence-host/README.md#audit-chain-anchors).
 
 ## Known limitations
 

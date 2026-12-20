@@ -135,14 +135,18 @@ class TestReadAccessTerms:
     """Unit tests for the ReadAccessTerms dataclass and get_read_access_result."""
 
     def test_bool_true_when_granted(self):
-        assert bool(ReadAccessTerms(granted=True)) is True
+        assert bool(ReadAccessTerms(granted=True, apply_middleware=False)) is True
 
     def test_bool_false_when_not_granted(self):
         assert bool(ReadAccessTerms(granted=False)) is False
 
-    def test_defaults(self):
-        result = ReadAccessTerms(granted=True)
-        assert result.apply_middleware is False
+    def test_a_grant_must_state_its_terms(self):
+        # A grant with no stated terms is how an attachment's read came out raw (review finding 0a-01).
+        with pytest.raises(TypeError):
+            ReadAccessTerms(granted=True)
+
+    def test_a_denial_carries_the_withholding_terms(self):
+        assert ReadAccessTerms(granted=False).apply_middleware is True
 
     def test_superuser_always_granted_without_middleware(self, superuser):
         from model_bakery import baker
@@ -235,8 +239,8 @@ class TestReadAccessTerms:
         result = get_read_access_result(reader, recording)
         assert result.granted is False
 
-    def test_extension_grant_has_no_middleware(self, user, make_user):
-        """Extensions always yield apply_middleware=False (no AccessRight row)."""
+    def test_a_bare_true_from_an_extension_grants_de_identified_read(self, user, make_user):
+        """A plain True states no terms, so it grants on the withholding ones (review finding 5e-07)."""
         from epicurrents.permissions import register_read_permission_extension
 
         reader = make_user()
@@ -251,7 +255,7 @@ class TestReadAccessTerms:
         try:
             result = get_read_access_result(reader, recording)
             assert result.granted is True
-            assert result.apply_middleware is False
+            assert result.apply_middleware is True
         finally:
             from epicurrents import permissions as _perm_mod
 
@@ -422,6 +426,27 @@ class TestFederatedReadExtensions:
             undo_clean()
             undo_raw()
 
+    def test_a_bare_true_reads_as_de_identified_here_too(self, user):
+        """One reading of an extension's answer for every resolver: a bare True is never raw."""
+        from model_bakery import baker
+
+        from epicurrents.permissions import get_federated_visible_terms
+
+        peer = self._make_peer(user)
+        recording = baker.make("recordings.Recording", author=user)
+        ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+        undo = self._register(
+            check=lambda p, r, o: True, visible_terms=lambda p, r, c: {str(recording.pk): True, "999999": False}
+        )
+        try:
+            terms = get_federated_read_access_result(peer, "u1", recording)
+            assert (terms.granted, terms.apply_middleware) == (True, True)
+            visible = get_federated_visible_terms(peer, "u1", ct)
+            assert set(visible) == {str(recording.pk)}
+            assert visible[str(recording.pk)].apply_middleware is True
+        finally:
+            undo()
+
     def test_extension_grants_when_no_direct_row_exists(self, user):
         from model_bakery import baker
 
@@ -429,7 +454,7 @@ class TestFederatedReadExtensions:
 
         peer = self._make_peer(user)
         recording = baker.make("recordings.Recording", author=user)
-        undo = self._register(check=lambda p, r, o: ReadAccessTerms(granted=True))
+        undo = self._register(check=lambda p, r, o: ReadAccessTerms(granted=True, apply_middleware=True))
         try:
             assert get_federated_read_access_result(peer, "u1", recording).granted is True
         finally:
@@ -495,7 +520,7 @@ class TestFederatedReadExtensions:
 
         peer = self._make_peer(user)
         recording = baker.make("recordings.Recording", author=user, status="failed")
-        undo = self._register(check=lambda p, r, o: ReadAccessTerms(granted=True))
+        undo = self._register(check=lambda p, r, o: ReadAccessTerms(granted=True, apply_middleware=True))
         try:
             assert get_federated_read_access_result(peer, "u1", recording).granted is False
         finally:
@@ -508,7 +533,10 @@ class TestFederatedReadExtensions:
         from epicurrents.permissions import ReadAccessTerms
 
         undo = self._register(
-            visible_terms=lambda p, r, ct: {7: ReadAccessTerms(granted=True), "8": ReadAccessTerms(granted=True)}
+            visible_terms=lambda p, r, ct: {
+                7: ReadAccessTerms(granted=True, apply_middleware=True),
+                "8": ReadAccessTerms(granted=True, apply_middleware=True),
+            }
         )
         try:
             assert {"7", "8"} <= get_federated_visible_ids(peer, "u1", None)
@@ -518,7 +546,9 @@ class TestFederatedReadExtensions:
     def test_visible_ids_is_empty_without_a_peer(self, user):
         from epicurrents.permissions import ReadAccessTerms, get_federated_visible_ids
 
-        undo = self._register(visible_terms=lambda p, r, ct: {"9": ReadAccessTerms(granted=True)})
+        undo = self._register(
+            visible_terms=lambda p, r, ct: {"9": ReadAccessTerms(granted=True, apply_middleware=True)}
+        )
         try:
             assert get_federated_visible_ids(None, "u1", None) == set()
         finally:
@@ -1025,7 +1055,10 @@ class TestTermsRefusal:
             assert _refused_under_terms(make_user(), proxy, de_identifying).granted is False
             # The author's exemption and raw terms hold for the proxy as they do for the model.
             assert _refused_under_terms(user, proxy, de_identifying).granted is True
-            assert _refused_under_terms(make_user(), proxy, ReadAccessTerms(granted=True)).granted is True
+            assert (
+                _refused_under_terms(make_user(), proxy, ReadAccessTerms(granted=True, apply_middleware=False)).granted
+                is True
+            )
         finally:
             # Left registered, the proxy would be seen by every later test that walks the app's models.
             apps.all_models["library"].pop("termsrefusalproxy", None)

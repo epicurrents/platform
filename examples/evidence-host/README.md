@@ -220,7 +220,7 @@ A publish that fails is logged on the application host as `audit.anchor_publish_
 ```bash
 curl -su reader:<password> http://127.0.0.1:3100/anchors/export > anchors.jsonl
 docker compose run --rm -T -v "$PWD/anchors.jsonl:/tmp/anchors.jsonl:ro" web \
-    python manage.py verify_anchors /tmp/anchors.jsonl --public-key <ANCHOR_PUBLIC_KEY>
+    python manage.py verify_anchors /tmp/anchors.jsonl --public-key=<ANCHOR_PUBLIC_KEY>
 ```
 
 Every distinct anchored head is checked against the chain as it stands, and the command exits non-zero on a mismatch or on a bundle whose signature does not verify. Run it on the live deployment to settle an alert, and on a database restored from the Borg repository on another machine to rule out a host that is lying about its own chain.

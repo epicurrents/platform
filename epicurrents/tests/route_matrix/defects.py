@@ -30,67 +30,9 @@ _REC = "/recordings/api/v1/<hash>"
 _MEDIA_LIST = "/media/api/v1/"
 _MEDIA_DETAIL = "/media/api/v1/<content_hash>"
 _DS_ACCESS = "/api/v1/library/datasets/<dataset_id>/access/"
-_ON_MEDIA = "/annotations/api/v1/{kind}/ [target M]"
 
 # Readers of M who are not its author or a superuser.
 _M_READERS = ("rd", "raw", "grp", "dsr", "wr", "shr")
-
-
-def _attachment_text() -> list[Defect]:
-    """S-H1 (0a-01, 2c-01): a de-identified reader of R reads the text of annotations on M, which hangs off R.
-
-    ``rcr`` holds a de-identifying row on R only and reaches M through the attachment extension, which drops the
-    parent's terms. ``rd`` and the others hold a de-identifying row on M as well and see no text, so the two paths
-    disagree. In ``media_trashed`` the cells are 2c-04's instead.
-    """
-    out = []
-    for state in ("ready", "ds_trashed"):
-        for kind, needle in (("events", "m_evname"), ("labels", "m_lbname"), ("annotations", "m_antext")):
-            out.append(
-                Defect(
-                    finding="0a-01",
-                    fixed_by="PR 1",
-                    state=state,
-                    method="GET",
-                    route=_ON_MEDIA.format(kind=kind),
-                    callers=("rcr",),
-                    today=f"200 mhash,{needle}",
-                    correct="200 mhash",
-                )
-            )
-    return out
-
-
-def _trashed_media_target() -> list[Defect]:
-    """2c-04: a trashed media file is 404 on the media API but stays an annotation target for every reader.
-
-    A trashed recording answers 404 on the annotation listings and creates to everyone, its author and superusers
-    included; a trashed attachment takes the same answer. The by-hash routes are not covered: there a trashed target
-    changes nothing today, for recordings and attachments alike.
-    """
-    out = []
-    for kind in ("annotations", "events", "labels", "interruptions"):
-        route = _ON_MEDIA.format(kind=kind)
-        listed = {"events": "m_evname", "labels": "m_lbname", "annotations": "m_antext"}.get(kind)
-        get_body = "200" if kind == "interruptions" else "200 mhash"
-        raw_get = f"200 mhash,{listed}" if listed else get_body
-        out.append(
-            Defect("2c-04", "PR 1", "media_trashed", "GET", route, ("rd", "grp", "dsr", "wr", "shr"), get_body, "404")
-        )
-        out.append(Defect("2c-04", "PR 1", "media_trashed", "GET", route, ("raw", "rcr", "auth", "su"), raw_get, "404"))
-        out.append(
-            Defect(
-                "2c-04",
-                "PR 1",
-                "media_trashed",
-                "POST",
-                route,
-                (*_M_READERS, "rcr", "auth", "su"),
-                "200 +db,mhash",
-                "404",
-            )
-        )
-    return out
 
 
 def _hidden_recording_writes() -> list[Defect]:
@@ -144,8 +86,8 @@ def _hidden_recording_in_library() -> list[Defect]:
     out of every listing. The library listings drop a FAILED member for its author and superusers too, and the item
     move then indexes the empty result (``_enrich_collection_items([item], user)[0]``), a 500. Adding a FAILED
     recording to a dataset answers a write grantee 422, which confirms that it exists. A superuser's tag listing keeps
-    a trashed member. A grantee's own annotation on a hidden recording names the recording in ``/mine``, where the
-    export drops it.
+    a trashed member. A grantee's own annotation on a FAILED recording names the recording in ``/mine``, where the
+    export drops it (on a trashed one ``/mine`` leaves it out).
     """
     out = [
         Defect("rm-01", "PR 5", "failed", "POST", _DS_ITEMS, ("wr", "wo"), "422", "404"),
@@ -162,36 +104,14 @@ def _hidden_recording_in_library() -> list[Defect]:
     ]
     out += [
         Defect("rm-05", "PR 5", state, "GET", "/annotations/api/v1/events/mine", ("wr",), "200 rhash,g_evname", "200")
-        for state in ("failed", "trashed")
+        for state in ("failed",)
     ]
     return out
 
 
-def _trashed_attachment_in_export() -> list[Defect]:
-    """rm-06: the annotation export keeps rows on a trashed media file, where it drops them on a trashed recording."""
-    route = "/annotations/api/v1/export"
-    every = "mhash,evname,lbname,m_evname,m_lbname"
-    return [
-        Defect("rm-06", "PR 1", "media_trashed", "GET", route, ("auth",), f"200 {every}", "200 evname,lbname"),
-        Defect(
-            "rm-06",
-            "PR 1",
-            "media_trashed",
-            "GET",
-            route,
-            ("su",),
-            f"200 {every},g_evname",
-            "200 evname,lbname,g_evname",
-        ),
-    ]
-
-
 KNOWN_DEFECTS: tuple[Defect, ...] = (
-    *_attachment_text(),
-    *_trashed_media_target(),
     *_hidden_recording_writes(),
     *_attached_to_hidden_recording(),
     *_tokens_to_writers(),
     *_hidden_recording_in_library(),
-    *_trashed_attachment_in_export(),
 )

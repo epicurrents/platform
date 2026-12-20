@@ -133,6 +133,10 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
     and loses the rest, and a raw reader of the dataset loses a member their own direct row de-identifies. The
     caller's own members are exempt, as they are from the terms refusal.
 
+    A caller without read on the dataset, such as a write-only manager in the order action, holds denied terms, which
+    carry ``apply_middleware``: they lose every withheld member they have no raw direct row on, as a de-identifying
+    reader does.
+
     Superusers lose nothing, and neither does the dataset's author, whose own row on the dataset carries
     ``apply_middleware`` at its default: they are listed every member, one they would be refused on opening included,
     because a member that is not listed cannot be removed.
@@ -146,7 +150,7 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
     superuser = signed_in and getattr(user, "is_superuser", False)
     token_value = (share_token or "").strip()
     if superuser:
-        terms = ReadAccessTerms(granted=True)
+        terms = ReadAccessTerms(granted=True, apply_middleware=False)
     else:
         terms = get_read_access_result(user, dataset, share_token=share_token)
     # What the session reaches with the token set aside, for the types that serve none.

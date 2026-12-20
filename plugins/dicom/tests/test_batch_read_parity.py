@@ -24,7 +24,17 @@ from recordings.models import Recording
 
 pytestmark = pytest.mark.django_db
 
-GRANTED = ReadAccessTerms(granted=True)
+RAW = ReadAccessTerms(granted=True, apply_middleware=False)
+DEIDENTIFIED = ReadAccessTerms(granted=True, apply_middleware=True)
+# The terms each caller reads the parents on, which a study inherits.
+PARENT_TERMS = {
+    "author": RAW,
+    "raw_reader": RAW,
+    "deidentified_reader": DEIDENTIFIED,
+    "group_reader": DEIDENTIFIED,
+    "dataset_reader": DEIDENTIFIED,
+    "nobody": DEIDENTIFIED,
+}
 CALLERS = ["author", "raw_reader", "deidentified_reader", "group_reader", "dataset_reader", "outsider", "superuser"]
 CALLERS += ["anonymous", "nobody"]
 TOKEN = "parity-study-parent-token"
@@ -116,13 +126,14 @@ class TestParityOverTheCast:
     def test_the_batch_form_against_the_extension_alone(self, world, caller, token):
         user = world["callers"][caller]
         studies = list(world["studies"].values())
-        expected = {str(s.pk): GRANTED for s in studies if can_read_via_attachment(user, s, share_token=token)}
+        answers = {str(s.pk): can_read_via_attachment(user, s, share_token=token) for s in studies}
+        expected = {key: terms for key, terms in answers.items() if terms.granted}
         assert read_via_attachment_batch(permissions._read_caller(user, token), studies) == expected
 
     def _read_by(self, world, caller, token=None):
         names = {str(study.pk): name for name, study in world["studies"].items()}
         found = assert_batch_read_parity(world["callers"][caller], world["studies"].values(), share_token=token)
-        assert all(terms == GRANTED for terms in found.values())
+        assert all(terms == PARENT_TERMS[caller] for terms in found.values())
         return {names[key] for key in found}
 
     def test_a_raw_reader_of_the_parent_reads_a_study_stored_as_uploaded(self, world):
@@ -149,7 +160,7 @@ class TestParityOverTheCast:
         """The rule is the extension's own, for the day the gate's registration regresses, in both forms."""
         monkeypatch.setattr(permissions, "_READ_VISIBILITY_GATES", {})
         failed = world["studies"]["failed_parent"]
-        assert assert_batch_read_parity(world["callers"]["author"], [failed]) == {str(failed.pk): GRANTED}
+        assert assert_batch_read_parity(world["callers"]["author"], [failed]) == {str(failed.pk): RAW}
         for caller in ("raw_reader", "deidentified_reader", "group_reader", "dataset_reader"):
             assert assert_batch_read_parity(world["callers"][caller], [failed]) == {}
 

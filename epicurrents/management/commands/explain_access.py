@@ -34,7 +34,7 @@ class Command(BaseCommand):
         from epicurrents.permissions import (
             _READ_PERMISSION_EXTENSIONS,
             _READ_VISIBILITY_GATES,
-            ReadAccessTerms,
+            _extension_terms,
             get_read_access_result,
         )
 
@@ -145,11 +145,12 @@ class Command(BaseCommand):
 
         # 5. Registered extensions, in registration order.
         for checker in _READ_PERMISSION_EXTENSIONS:
-            result = checker(user=user, obj=obj, share_token=token)
-            granted = result.granted if isinstance(result, ReadAccessTerms) else bool(result)
+            # Read the answer as the resolver does: a bare True is de-identified read.
+            result = _extension_terms(checker(user=user, obj=obj, share_token=token))
+            granted = result.granted
             name = f"{checker.__module__}.{checker.__name__}"
             if granted:
-                middleware = result.apply_middleware if isinstance(result, ReadAccessTerms) else False
+                middleware = result.apply_middleware
                 self.stdout.write(
                     self.style.SUCCESS(f"GRANTED at step 5: extension {name} (apply_middleware={middleware})")
                 )

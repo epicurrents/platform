@@ -14,6 +14,14 @@ grant what the extension grants each one.
 from epicurrents.permissions import ReadAccessTerms
 
 
+def study_hidden_from_reader(user, obj, share_token: str | None = None) -> bool:
+    """Read-visibility gate: a trashed study resolves as readable for nobody but superusers.
+
+    Registered in ``DicomConfig.ready()``. A field of the row, so it needs no batch form.
+    """
+    return obj.deleted_at is not None
+
+
 def can_read_via_attachment(user, obj, share_token: str | None = None):
     """Return a ReadAccessTerms granting read on a DicomStudy via its attachment.
 
@@ -21,10 +29,10 @@ def can_read_via_attachment(user, obj, share_token: str | None = None):
     registry. Applies only to active (non-trashed) ``DicomStudy`` instances
     attached to a parent the caller can read; everything else yields
     ``granted=False`` so other extensions and the default deny still apply.
-    Returns default metadata (``apply_middleware=False``) because DICOM bytes
-    never pass through the EDF sanitization pipeline — the parent's
-    header-de-identification flag has no meaning for them. It still decides
-    one thing: a caller who reads the parent under ``apply_middleware`` gets
+    Grants on the parent's terms. DICOM bytes never pass through the EDF
+    sanitization pipeline, but the flag still decides two things: annotation
+    text on the study is withheld from a caller who reads the parent under
+    ``apply_middleware`` (``annotations/redaction.py``), and such a caller gets
     nothing from a study stored as uploaded (``deidentification_version`` null,
     which is how ``DICOM_DEIDENTIFY_ON_INGEST`` off stores it), since that study
     would hand them in full the patient details the parent's grant withholds.
@@ -57,11 +65,11 @@ def can_read_via_attachment(user, obj, share_token: str | None = None):
         return ReadAccessTerms(granted=False)
     if terms.apply_middleware and obj.deidentification_version is None:
         return ReadAccessTerms(granted=False)
-    return ReadAccessTerms(granted=True)
+    return ReadAccessTerms(granted=True, apply_middleware=terms.apply_middleware)
 
 
 def read_via_attachment_batch(caller, objects) -> dict[str, ReadAccessTerms]:
-    """The batch form of :func:`can_read_via_attachment`: default terms per id of the studies *caller* reads so.
+    """The batch form of :func:`can_read_via_attachment`: the parent's terms per id of the studies *caller* reads so.
 
     Registered beside the extension for ``get_read_access_results``, and held to it by
     ``plugins/dicom/tests/test_batch_read_parity.py``. The parents of the batch are loaded and decided together
@@ -86,7 +94,7 @@ def read_via_attachment_batch(caller, objects) -> dict[str, ReadAccessTerms]:
             continue
         if terms.apply_middleware and by_key[key].deidentification_version is None:
             continue
-        found[key] = ReadAccessTerms(granted=True)
+        found[key] = ReadAccessTerms(granted=True, apply_middleware=terms.apply_middleware)
     return found
 
 

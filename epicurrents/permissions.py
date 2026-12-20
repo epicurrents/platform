@@ -115,7 +115,7 @@ _READ_GATE_BATCH_FORMS: dict = {}
 _TERMS_REFUSALS: dict = {}
 
 
-@dataclass
+@dataclass(frozen=True)
 class ReadAccessTerms:
     """Result of a read-permission check, carrying access-right metadata.
 
@@ -127,12 +127,26 @@ class ReadAccessTerms:
 
     Extension-granted access carries the terms of the row the grant came from:
     Dataset membership resolves the ``AccessRight`` on the dataset and returns
-    its ``apply_middleware``, so a sharer's choice to de-identify survives being
-    inherited. An extension with no backing row leaves the default.
+    its ``apply_middleware``, and an attachment returns the terms its parent is
+    read on, so a sharer's choice to de-identify survives being inherited.
+
+    A grant states ``apply_middleware``: ``ReadAccessTerms(granted=True)`` raises
+    ``TypeError``. Terms that reach a caller without a stated flag are how an
+    attachment's grant used to come out raw, so there is no default to fall back
+    on. A denial may leave it out and then carries ``True``, the reading that
+    withholds, should anything consult it.
     """
 
     granted: bool
-    apply_middleware: bool = False
+    apply_middleware: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.apply_middleware is None:
+            if self.granted:
+                raise TypeError(
+                    "ReadAccessTerms granting read must state apply_middleware: True to de-identify, False for raw."
+                )
+            object.__setattr__(self, "apply_middleware", True)
 
     def __bool__(self) -> bool:
         return self.granted
@@ -225,6 +239,19 @@ def register_terms_refusal(model_label: str, refuses) -> None:
         rules.append(refuses)
 
 
+def _extension_terms(answer: Any) -> ReadAccessTerms:
+    """The terms an extension's answer grants: its own ``ReadAccessTerms``, or de-identified read for a plain truthy one.
+
+    The one reading of an extension's answer for the per-object resolver and its batch form, so the two cannot treat a
+    bare ``True`` differently.
+    """
+    if isinstance(answer, ReadAccessTerms):
+        return answer
+    if answer:
+        return ReadAccessTerms(granted=True, apply_middleware=True)
+    return ReadAccessTerms(granted=False)
+
+
 def _refused_under_terms(user: Any, obj: Any, terms: ReadAccessTerms) -> ReadAccessTerms:
     """Return *terms*, or a denial when a registered terms refusal applies to them."""
     if not (terms.granted and terms.apply_middleware):
@@ -250,11 +277,16 @@ def _refused_under_terms(user: Any, obj: Any, terms: ReadAccessTerms) -> ReadAcc
 def register_read_permission_extension(checker, *, candidate_ids=None, batch=None) -> None:
     """Register an extra callable for can_read_object fallback checks.
 
-    Signature: ``checker(user, obj, share_token=None) -> bool``
+    Signature: ``checker(user, obj, share_token=None) -> ReadAccessTerms | bool``
 
     Checkers are called in registration order after the standard
     AccessRight lookup fails.  Idempotent — registering the same
-    callable twice has no effect.
+    callable twice has no effect. A checker is asked about objects of every
+    model, so one that grants a single model tests for it first.
+
+    A checker answers with :class:`ReadAccessTerms` stating the terms it grants
+    on, ``apply_middleware`` included. A plain ``True`` grants de-identified
+    read, never raw: an extension conveys raw only by saying so.
 
     ``candidate_ids(user, content_type) -> set[str] | QuerySet | None`` is the listing's batch answer: the ids of
     *content_type* the checker could grant this user, a superset being fine, or ``None`` when it cannot say. A
@@ -357,7 +389,10 @@ def get_federated_visible_terms(peer, remote_user_id: str, content_type) -> dict
     if peer is None:
         return terms
     for extension in _FEDERATED_READ_EXTENSIONS:
-        for object_id, object_terms in extension.visible_terms(peer, remote_user_id, content_type).items():
+        for object_id, answer in extension.visible_terms(peer, remote_user_id, content_type).items():
+            object_terms = _extension_terms(answer)
+            if not object_terms.granted:
+                continue
             key = str(object_id)
             existing = terms.get(key)
             if existing is None or (object_terms.apply_middleware and not existing.apply_middleware):
@@ -449,7 +484,7 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
     callers can act on it (e.g. ``apply_middleware``) without a second query.
 
     Checks in order:
-    1. Superuser → granted, default metadata.
+    1. Superuser → granted raw.
     2. Read-visibility gates for the object's model — a gate that hides the
        object ends resolution with a denial before any grant is consulted.
     3. Direct ``AccessRight`` query (user, group, or share-token target).
@@ -457,8 +492,8 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
     4. Registered extension checkers (e.g. Dataset membership).
        Extensions are only consulted when no direct ``AccessRight`` matched.
        One that returns ``ReadAccessTerms`` carries the terms of the row it
-       inherited from, ``apply_middleware`` included; a plain ``True`` reads
-       as default metadata.
+       inherited from, ``apply_middleware`` included; a plain ``True`` grants
+       de-identified read.
     5. Terms refusals registered for the object's model
        (:func:`register_terms_refusal`), applied to the grant 3 or 4 found:
        an object that cannot honour ``apply_middleware`` is denied to a caller
@@ -466,7 +501,7 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
     """
 
     if user and getattr(user, "is_superuser", False):
-        return ReadAccessTerms(granted=True)
+        return ReadAccessTerms(granted=True, apply_middleware=False)
 
     if _hidden_by_visibility_gate(user=user, obj=obj, share_token=share_token):
         return ReadAccessTerms(granted=False)
@@ -529,17 +564,15 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
                 )
 
     # Extension fallback — only reached when no direct AccessRight matched.
-    # Extensions may return either a plain bool or a ReadAccessTerms.  A bool True
-    # is treated as ReadAccessTerms(granted=True) with default metadata
-    # (apply_middleware=False).  Returning a ReadAccessTerms lets the extension
-    # propagate access-right metadata such as apply_middleware to the caller.
+    # Extensions may return either a plain bool or a ReadAccessTerms. A bool True
+    # carries no terms, so it grants on the withholding ones: an extension that
+    # means raw says so in the terms it returns. Either way the terms refusals
+    # apply to what it grants.
     for checker in _READ_PERMISSION_EXTENSIONS:
         result = checker(user=user, obj=obj, share_token=share_token)
-        if isinstance(result, ReadAccessTerms):
-            if result.granted:
-                return _refused_under_terms(user, obj, result)
-        elif result:
-            return ReadAccessTerms(granted=True)
+        terms = _extension_terms(result)
+        if terms.granted:
+            return _refused_under_terms(user, obj, terms)
 
     return ReadAccessTerms(granted=False)
 
@@ -634,7 +667,7 @@ def get_read_access_results(user: Any, objects, share_token: str | None = None) 
     pending = {str(obj.pk): obj for obj in objects}
 
     if user and getattr(user, "is_superuser", False):
-        return {key: ReadAccessTerms(granted=True) for key in pending}
+        return {key: ReadAccessTerms(granted=True, apply_middleware=False) for key in pending}
 
     caller = _read_caller(user, share_token)
     pending = _not_hidden(caller, pending)
@@ -646,8 +679,7 @@ def get_read_access_results(user: Any, objects, share_token: str | None = None) 
     def decide(key: str, answer: Any) -> None:
         """Take an object a row or an extension grants out of *pending*, keeping it unless its terms are refused."""
         obj = pending.pop(key)
-        terms = answer if isinstance(answer, ReadAccessTerms) else ReadAccessTerms(granted=True)
-        terms = _refused_under_terms(user, obj, terms)
+        terms = _refused_under_terms(user, obj, _extension_terms(answer))
         if terms.granted:
             results[key] = terms
 
@@ -666,7 +698,7 @@ def get_read_access_results(user: Any, objects, share_token: str | None = None) 
         else:
             answers = {key: checker(user=user, obj=obj, share_token=share_token) for key, obj in list(pending.items())}
         for key, answer in answers.items():
-            if key in pending and (answer.granted if isinstance(answer, ReadAccessTerms) else answer):
+            if key in pending and _extension_terms(answer).granted:
                 decide(key, answer)
 
     return results
@@ -809,8 +841,9 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
     # listing advertise a de-identified object this path then serves raw.
     granted = None
     for extension in _FEDERATED_READ_EXTENSIONS:
-        terms = extension.check(peer, remote_user_id, obj)
-        if terms is None or not terms.granted:
+        # One reading of an extension's answer for every resolver: a bare True is de-identified read.
+        terms = _extension_terms(extension.check(peer, remote_user_id, obj))
+        if not terms.granted:
             continue
         if granted is None or (terms.apply_middleware and not granted.apply_middleware):
             granted = terms

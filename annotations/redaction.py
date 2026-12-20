@@ -90,7 +90,10 @@ def withheld_row_ids(rows: Iterable[Any], *, caller: Any, terms: Any) -> set:
     the common case: a caller reading their own or a raw-granted object sees
     everything.
     """
-    if not getattr(terms, "apply_middleware", False):
+    if terms is None:
+        # A missing answer must not read as raw: every caller passes the terms it resolved, raw ones stated.
+        raise TypeError("withheld_row_ids needs the caller's read terms; state raw ones as apply_middleware=False")
+    if not terms.apply_middleware:
         return set()
     return withheld_under_deidentification(rows, caller=caller)
 

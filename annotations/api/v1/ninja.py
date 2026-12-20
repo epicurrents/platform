@@ -103,7 +103,35 @@ def _resolve_by_hash(model, object_hash: str, user, *, prefetch=()):
     qs = model.objects.filter(object_hash=object_hash)
     if prefetch:
         qs = qs.prefetch_related(*prefetch)
-    return qs.filter(author=user).first() or qs.first()
+    row = qs.filter(author=user).first() or qs.first()
+    # An annotation on a target in the trash is out of reach until the target is restored, as on the listings.
+    if row is not None and _target_trashed(row):
+        return None
+    return row
+
+
+def _target_trashed(row) -> bool:
+    """Whether *row*'s target is in the trash (a recording, media file or study with ``deleted_at`` set)."""
+    return getattr(row.target_object, "deleted_at", None) is not None
+
+
+def _exclude_trashed_targets(queryset):
+    """*queryset* without the rows whose target is in the trash, decided in the query so a page keeps its size.
+
+    A model takes part when it has a ``deleted_at`` field; its trashed rows are read through the base manager, which
+    sees every row whatever a default manager hides.
+    """
+    for content_type_id in queryset.order_by().values_list("target_content_type", flat=True).distinct():
+        model = ContentType.objects.get_for_id(content_type_id).model_class()
+        if model is None or "deleted_at" not in {field.name for field in model._meta.get_fields()}:
+            continue
+        trashed = (
+            model._base_manager.filter(deleted_at__isnull=False)
+            .annotate(target_key=Cast("pk", CharField()))
+            .values("target_key")
+        )
+        queryset = queryset.exclude(target_content_type_id=content_type_id, target_object_id__in=trashed)
+    return queryset
 
 
 #: The length of an opaque hash identifier: a recording's ``stored_name`` prefix, or an ``object_hash``.
@@ -132,7 +160,8 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     Callers store and filter by ``str(target.pk)``, never by *object_id*, so a row is keyed the same way whichever
     form named its target. A recording *user* may not see — trashed, FAILED and not theirs, or a release-gated
     member hidden from them — answers 404 like one that does not exist, as on the recordings API: the permission
-    check would answer 403, which confirms the recording exists to whoever holds its hash.
+    check would answer 403, which confirms the recording exists to whoever holds its hash. Any other soft-deleted
+    target, a trashed media file or study, answers 404 to everyone as well, as its own API does.
     """
     content_type = ContentType.objects.filter(id=content_type_id).first()
     if content_type is None:
@@ -146,7 +175,7 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
         target = model_class.objects.filter(**_target_lookup(model_class, object_id)).first()
     except (ValueError, TypeError):
         target = None
-    if target is None or _recording_hidden(target, user):
+    if target is None or getattr(target, "deleted_at", None) is not None or _recording_hidden(target, user):
         raise HttpError(404, "Target object not found")
 
     return content_type, target
@@ -230,7 +259,7 @@ def _resolve_codeable_parent_or_400(content_type_id: int, object_id: str):
         raise HttpError(400, "Codes can only be attached to Event, Interruption, or Label")
 
     parent = model_class.objects.filter(pk=object_id).first()
-    if parent is None:
+    if parent is None or _target_trashed(parent):
         raise HttpError(404, "Parent annotation not found")
 
     return parent
@@ -688,7 +717,7 @@ def list_my_annotations(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        Annotation.objects.filter(author=user).prefetch_related("target_object"),
+        _exclude_trashed_targets(Annotation.objects.filter(author=user)).prefetch_related("target_object"),
         user,
         limit,
         cursor,
@@ -816,7 +845,7 @@ def list_my_events(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        Event.objects.filter(author=user).prefetch_related("codes", "target_object"),
+        _exclude_trashed_targets(Event.objects.filter(author=user)).prefetch_related("codes", "target_object"),
         user,
         limit,
         cursor,
@@ -953,7 +982,7 @@ def list_my_interruptions(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        Interruption.objects.filter(author=user).prefetch_related("codes", "target_object"),
+        _exclude_trashed_targets(Interruption.objects.filter(author=user)).prefetch_related("codes", "target_object"),
         user,
         limit,
         cursor,
@@ -1086,7 +1115,7 @@ def list_my_labels(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        Label.objects.filter(author=user).prefetch_related("codes", "target_object"),
+        _exclude_trashed_targets(Label.objects.filter(author=user)).prefetch_related("codes", "target_object"),
         user,
         limit,
         cursor,

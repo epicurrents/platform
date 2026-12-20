@@ -29,8 +29,8 @@ Two rules from AGENTS.md are enforced on the way out, both concerning the *targe
 annotation:
 
 - FAILED-hidden recordings, and members of a release-gated dataset the caller may not see, are dropped, reusing ``_hidden_for_caller`` from the recordings
-  API rather than restating the rule. Soft-deleted recordings are dropped for the same reason — a
-  trashed recording should not come back through an export.
+  API rather than restating the rule. Soft-deleted targets (a trashed recording or media file) are dropped for the same reason: a
+  trashed target should not come back through an export.
 - ``Recording.original_name`` never appears. Targets are identified by ``content_hash`` and
   labelled with the grantee-visible display name.
 
@@ -699,8 +699,8 @@ def _resolve_targets(rows, *, caller, all_annotators):
     Returns ``(targets, objects)``: the ``{key: TargetInfo}`` naming map and the matching
     ``{key: instance}`` map handed to export extensions. A missing key means "drop these rows".
     Targets disappear for three reasons: the object is gone (a hard-deleted or never-existing
-    generic FK target), it is a recording the FAILED-hidden or soft-delete rule keeps from this
-    caller, or — for a caller outside the cross-annotator tier — read access to it has since been
+    generic FK target), it is in the trash (a recording, a media file or any target with
+    ``deleted_at``), it is a recording the FAILED-hidden rule keeps from this caller, or — for a caller outside the cross-annotator tier — read access to it has since been
     revoked. Access is checked once per distinct target, not once per row.
     """
     from recordings.api.v1.ninja import _hidden_for_caller, _resolve_display_name
@@ -722,9 +722,10 @@ def _resolve_targets(rows, *, caller, all_annotators):
         type_name = f"{content_type.app_label}.{content_type.model}"
         for obj in _fetch_by_ids(model_class, object_ids):
             key = (ct_id, str(obj.pk))
+            # A trashed target of any type is out of the export, as it is no annotation target on the API.
+            if getattr(obj, "deleted_at", None) is not None:
+                continue
             if ct_id == recording_ct_id:
-                if obj.deleted_at is not None:
-                    continue
                 if _hidden_for_caller(obj, caller, None):
                     continue
                 resolved[key] = TargetInfo(type_name, obj.content_hash or "", _resolve_display_name(obj))
