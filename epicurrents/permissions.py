@@ -607,6 +607,9 @@ def _authors_of(obj: Any) -> dict[str, Any]:
     """The author map of one loaded object for :func:`settle_rows`: empty when its model has no author field."""
     if not any(field.attname == "author_id" for field in obj._meta.concrete_fields):
         return {}
+    if "author_id" in obj.get_deferred_fields():
+        # Loading it here would cost a query per object; settle_rows reads the missing authors in one.
+        return {}
     author_id = getattr(obj, "author_id", None)
     return {str(obj.pk): author_id} if author_id is not None else {}
 
@@ -626,14 +629,21 @@ def settle_rows(content_type: Any, rows, authors: dict[str, Any] | None = None) 
     resolver found for one caller. A row given by the object's author or a superuser conveys its own flags with no
     further query. The others are decided by :func:`standing_row_effects` over every active row of their objects, so a
     caller whose rows all come from the author pays nothing for the rule. *authors* maps object id to author id where
-    the caller has the objects loaded; without it the authors are read in one query when a row needs them.
+    the caller has the objects loaded; the authors of objects it leaves out are read in one query when a row needs
+    them.
     """
     rows = list(rows)
     if not rows:
         return {}
-    if authors is None:
-        needing = {str(row["object_id"]) for row in rows if not row["access_giver__is_superuser"]}
-        authors = object_authors(content_type, needing) if needing else {}
+    # Read the authors the map does not hold: a partial map would take an author's own grants for a delegate's.
+    authors = dict(authors or {})
+    needing = {
+        str(row["object_id"])
+        for row in rows
+        if not row["access_giver__is_superuser"] and str(row["object_id"]) not in authors
+    }
+    if needing:
+        authors.update(object_authors(content_type, needing))
     effects: dict[int, RowEffect] = {}
     delegated: set[str] = set()
     for row in rows:

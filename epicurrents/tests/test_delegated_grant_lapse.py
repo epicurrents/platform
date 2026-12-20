@@ -3,8 +3,8 @@
 A grant given by an account that may share an object only through rows of its own stands only while those rows still
 let it share: revoking the delegate, or whoever delegated to them, ends what they gave at the next request, as a dataset
 membership already ends with its adder (finding S-C1). What a standing delegated grant conveys is capped by its giver
-now. The rows stay; they convey nothing until the giver may share again. Sampsa's ruling of 2026-12-20 is in
-``review/findings/decisions.md``.
+now. The rows stay; they convey nothing until the giver may share again. The owner ruled for read-time lapsing on
+2026-12-20.
 """
 
 from __future__ import annotations
@@ -401,3 +401,50 @@ class TestExplainAccess:
             "explain_access", "recordings.recording", str(chain["recording"].pk), chain["reader"].username, stdout=out
         )
         assert "apply_middleware=True) (held de-identified" in out.getvalue()
+
+
+class TestReports:
+    def test_a_token_listed_by_a_lapsed_delegate_leaves_the_public_listing(self, settings, make_user):
+        from library.public_listing import listed_datasets, listing_problems
+
+        settings.LIBRARY_PUBLIC_DATASET_LISTING = True
+        author, delegate = make_user(), make_user()
+        dataset = Dataset.objects.create(author=author, name="published")
+        recording = _recording(author, stored_name=f"{MEMBER}.edf", public_source="10.1234/x")
+        DatasetItem.objects.create(
+            dataset=dataset, content_type=_ct(recording), object_id=str(recording.pk), added_by=author
+        )
+        delegated = _grant(dataset, author, target=delegate, can_share=True)
+        token = _grant(dataset, delegate, token="p" * 43, apply_middleware=True)
+        Dataset.objects.filter(pk=dataset.pk).update(public_listing=token)
+        assert [d.pk for d in listed_datasets()] == [dataset.pk]
+        delegated.delete()
+        assert listed_datasets() == []
+        dataset.refresh_from_db()
+        assert {"code": "lapsed", "count": None} in listing_problems(dataset, token)
+
+    def test_a_superuser_adder_whose_rows_lapsed_is_reported_superuser_only(self, chain, make_superuser):
+        from library.management.commands.lapsed_dataset_members import superuser_conveyed_memberships
+
+        admin = make_superuser()
+        recording = chain["recording"]
+        _grant(recording, chain["delegate"], target=admin, can_share=True)
+        dataset = Dataset.objects.create(author=admin, name="admin's")
+        DatasetItem.objects.create(
+            dataset=dataset, content_type=_ct(recording), object_id=str(recording.pk), added_by=admin
+        )
+        assert superuser_conveyed_memberships() == []
+        chain["delegated"].delete()
+        assert [row["dataset"] for row in superuser_conveyed_memberships()] == [dataset.object_hash]
+
+
+class TestAuthorsMap:
+    def test_a_batch_of_objects_without_their_author_loaded_keeps_the_author_s_grants(
+        self, chain, django_assert_max_num_queries
+    ):
+        """Objects loaded without ``author_id`` are not taken for a delegate's: the missing authors are read once."""
+        from recordings.models import Recording
+
+        loaded = list(Recording.objects.filter(pk=chain["recording"].pk).only("pk", "status", "deleted_at"))
+        result = get_read_access_results(chain["delegate"], loaded)
+        assert _terms(result[str(chain["recording"].pk)]) == RAW

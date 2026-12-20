@@ -49,7 +49,7 @@ def lapsed_memberships() -> list[dict]:
 def superuser_conveyed_memberships() -> list[dict]:
     """Every membership of a live dataset that conveys only because its adder is a superuser, as a row of the report.
 
-    The adder is not the member's author and holds no ``can_share`` and ``can_read`` rows on it: their superuser
+    The adder is not the member's author and holds no standing ``can_share`` and ``can_read`` rows on it: their superuser
     status alone shares it. The upgrade credited every existing member to its dataset's author, so a dataset a
     superuser authored conveys whatever anyone put in it before, including a member its real adder could only read.
     These are the memberships to check by hand, and the ones that lapse when the adder stops being a superuser.
@@ -62,9 +62,36 @@ def superuser_conveyed_memberships() -> list[dict]:
         .filter(conditions["superuser"])
         .exclude(conditions["author"])
         .exclude(conditions["rows"])
-        .exclude(conditions["delegated_rows"])
     )
+    # Rows a delegate gave the adder count only where they stand; settled per member type, as the resolver does.
+    held = memberships.filter(conditions["delegated_rows"])
+    standing = _standing_without_superuser(held)
+    memberships = memberships.exclude(pk__in=standing) if standing else memberships
     return _report_rows(memberships, "superuser_only")
+
+
+def _standing_without_superuser(memberships) -> list[int]:
+    """The ids of *memberships* whose adder holds standing ``can_share`` and ``can_read`` rows on the member, so that
+    it would convey without the adder being a superuser."""
+    from django.db.models import Q
+
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+    found = list(memberships.values_list("pk", "content_type_id", "object_id", "added_by_id"))
+    standing: list[int] = []
+    for pk, content_type_id, object_id, adder in found:
+        member_ct = ContentType.objects.get_for_id(content_type_id)
+        rows = list(
+            AccessRight.objects.active()
+            .filter(content_type=member_ct, object_id=str(object_id))
+            .filter(Q(access_target_id=adder) | Q(access_target_group__user=adder))
+            .values(*ROW_FIELDS)
+        )
+        effects = settle_rows(member_ct, rows).values()
+        if any(effect.can_share for effect in effects) and any(effect.can_read for effect in effects):
+            standing.append(pk)
+    return standing
 
 
 def _report_rows(memberships, reason: str) -> list[dict]:
