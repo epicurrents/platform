@@ -1017,6 +1017,7 @@ class StripAnnotationTextMiddleware(EDFSignalMiddleware):
 
     def transform_record(self, record_bytes: bytes, signal_infos: list, bytes_per_sample: int) -> bytes:
         from recordings.processors.edf import (
+            _TAL_PAD,
             _encode_timekeeping_tal,
             _parse_tal_record,
             is_annotation_label,
@@ -1041,7 +1042,7 @@ class StripAnnotationTextMiddleware(EDFSignalMiddleware):
                         "StripAnnotationTextMiddleware: TAL parse error; zero-filling the annotation signal"
                     )
                 result[offset : offset + size] = cleared
-            elif (b"+" in channel_bytes[:9] or b"-" in channel_bytes[:9]) and looks_like_tal(channel_bytes):
+            elif any(sign in channel_bytes[: _TAL_PAD + 1] for sign in (b"+", b"-")) and looks_like_tal(channel_bytes):
                 result[offset : offset + size] = bytes(size)
             offset += size
         return bytes(result)
