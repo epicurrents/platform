@@ -1159,12 +1159,14 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
         raise HttpError(409, refusal)
     if not (payload.can_read or payload.can_write or payload.can_share):
         raise HttpError(400, "At least one permission flag must be true")
+    # Write implies read: a write grantee reads the study through the answers to its writes anyway.
+    can_read = payload.can_read or payload.can_write
     ensure_can_confer(
         request,
         user,
         study,
         rights,
-        can_read=payload.can_read,
+        can_read=can_read,
         can_write=payload.can_write,
         can_share=payload.can_share,
         apply_middleware=False,
@@ -1185,7 +1187,7 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
                 object_id=str(study.pk),
                 access_giver=user,
                 access_target_id=payload.access_target_id,
-                can_read=payload.can_read,
+                can_read=can_read,
                 can_write=payload.can_write,
                 can_share=payload.can_share,
                 apply_middleware=False,

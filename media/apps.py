@@ -15,7 +15,11 @@ class MediaConfig(AppConfig):
         Attached media inherits the read access of its parent object, so a
         grantee who can read a recording can also read media attached to it.
         """
-        from epicurrents.permissions import register_read_permission_extension, register_read_visibility_gate
+        from epicurrents.permissions import (
+            register_federated_media_model,
+            register_read_permission_extension,
+            register_read_visibility_gate,
+        )
         from media.permissions import (
             attachment_read_candidate_ids,
             can_read_via_attachment,
@@ -28,6 +32,8 @@ class MediaConfig(AppConfig):
         register_read_permission_extension(
             can_read_via_attachment, candidate_ids=attachment_read_candidate_ids, batch=read_via_attachment_batch
         )
+        # No pass applies to a media file, so a peer gets one only where a grant says include_media.
+        register_federated_media_model("media.mediafile")
 
         # Attached media is listed with every other attachment of a recording. The platform applies no pass to
         # media content: what a file shows is its submitter's to answer for.

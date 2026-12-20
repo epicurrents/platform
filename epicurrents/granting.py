@@ -9,9 +9,14 @@ bytes their own de-identified grant was scoped to withhold.
 
 Every endpoint that creates or deletes ``AccessRight`` rows on an existing
 object routes through the helpers here, so the rule has one construction site
-(the lesson of the serving-pipeline parity contract). Author-issued grants made
-at object creation (e.g. the recordings upload endpoint) are outside this
-module's scope: their grantor is the author, whose rights are unrestricted.
+(the lesson of the serving-pipeline parity contract). The federation service
+and its management command have no request, so they ask the request-free core,
+:func:`confer_refusal`, and map its answer themselves. The cap is the terms the
+grantor is served, as the read resolver picks them, not a fold over every row
+that reaches them, and a conferred expiry is bounded by every row the grant
+rests on. Author-issued grants made at object creation (e.g. the recordings
+upload endpoint) are outside this module's scope: their grantor is the author,
+whose rights are unrestricted.
 
 Adding an object to a dataset shares it too, with whoever the dataset is
 granted to, and the dataset's author is unrestricted on the dataset. So the
@@ -25,8 +30,9 @@ refuse any further sharing of an object the workflow holds, and held grants,
 rows the workflow issued and revokes itself, kept off the platform's grant
 surfaces. See ``register_share_guard`` and ``register_held_grants``.
 
-Contract tests: ``library/tests/test_grant_capping.py``, and for the
-standing delegations ``library/tests/test_membership_sharing.py``.
+Contract tests: ``library/tests/test_grant_capping.py``, for peers
+``federation/tests/test_grant_capping.py``, and for the standing delegations
+``library/tests/test_membership_sharing.py``.
 """
 
 from __future__ import annotations
@@ -48,14 +54,17 @@ from epicurrents.security_log import get_client_ip, log_security_event
 class ConferrableRights:
     """The ceiling of rights one user may confer on one object.
 
-    ``unrestricted`` marks the author / superuser case; every flag below it is
-    then irrelevant. ``can_read`` through ``raw_access``
-    record what the grantor's own active rows hold; ``raw_access`` marks whether
-    their read access includes the raw bytes (some active row with ``can_read=True`` and
-    ``apply_middleware=False``), which is what entitles them to confer
-    ``apply_middleware=False`` onward. ``share_until`` is the latest expiry
-    among the grantor's active ``can_share`` rows — ``None`` means unbounded —
-    and caps the expiry of any grant they create.
+    ``unrestricted`` marks the author / superuser case; every flag below it is then irrelevant. ``can_read``,
+    ``can_write`` and ``can_share`` say whether some active row targeting the grantor or one of their groups holds
+    the flag. ``raw_access`` is whether the grantor is served the object raw: the terms of the row the direct
+    resolver picks for them (their own user row, else the de-identifying group row), not whether some row somewhere
+    is raw. Only that entitles them to confer ``apply_middleware=False`` onward.
+
+    The ``*_until`` fields bound the expiry of what they confer, ``None`` meaning unbounded: ``share_until`` is the
+    latest expiry among their ``can_share`` rows and bounds every grant they make; ``read_until`` and
+    ``write_until`` the latest among their read and write rows, bounding a conferred read or write; ``raw_until``
+    the expiry of the rows their raw terms rest on, bounding a conferred raw grant. A grant outliving the rows it
+    was derived from would keep a right the grantor no longer has.
     """
 
     unrestricted: bool = False
@@ -64,48 +73,84 @@ class ConferrableRights:
     can_share: bool = False
     raw_access: bool = False
     share_until: datetime | None = None
+    read_until: datetime | None = None
+    write_until: datetime | None = None
+    raw_until: datetime | None = None
+
+
+class _Latest:
+    """The latest expiry among some rows, where a row with no expiry makes it unbounded."""
+
+    def __init__(self) -> None:
+        self.found = False
+        self.unbounded = False
+        self.latest: datetime | None = None
+
+    def add(self, expires_at: datetime | None) -> None:
+        self.found = True
+        if expires_at is None:
+            self.unbounded = True
+        elif self.latest is None or expires_at > self.latest:
+            self.latest = expires_at
+
+    @property
+    def until(self) -> datetime | None:
+        return None if self.unbounded else self.latest
 
 
 def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
     """Resolve the rights *user* may confer on *obj*.
 
-    Authors and superusers are unrestricted. Everyone else is folded over
-    their *active* direct rows (user- or group-targeted, unexpired) — expired
-    share rows confer nothing.
-    Extension-derived read access (dataset membership) never carries
-    ``can_share`` and therefore never reaches this fold, which is also why a
-    dataset membership conveys only what its adder may share
+    Authors and superusers are unrestricted. Everyone else is resolved from their *active* direct rows (user- or
+    group-targeted, unexpired); expired rows confer nothing. Whether they may confer raw access is decided as the
+    direct resolver decides what they are served (``get_read_access_result``, step 3): their own user row wins
+    outright, and among group rows a de-identifying one wins. A sharer whose own row is de-identified reads
+    de-identified, and confers de-identified, whatever a group of theirs holds.
+
+    Extension-derived read access (dataset membership) never carries ``can_share`` and therefore never reaches this
+    resolution, which is also why a dataset membership conveys only what its adder may share
     (:func:`standing_delegations`): the dataset's own rows say nothing of it.
     """
 
     if can_modify_object(user=user, obj=obj):
         return ConferrableRights(unrestricted=True, can_read=True, can_write=True, can_share=True, raw_access=True)
 
-    can_read = False
-    can_write = False
-    can_share = False
-    raw_access = False
-    share_until: datetime | None = None
-    share_unbounded = False
+    share, read, write = _Latest(), _Latest(), _Latest()
+    own_read: tuple[bool, datetime | None] | None = None
+    group_raw, group_deidentified = _Latest(), False
     for row in AccessRight.objects.for_object(obj).for_target(user).active():
-        can_read = can_read or row.can_read
-        can_write = can_write or row.can_write
-        if row.can_read and not row.apply_middleware:
-            raw_access = True
         if row.can_share:
-            can_share = True
-            if row.expires_at is None:
-                share_unbounded = True
-            elif share_until is None or row.expires_at > share_until:
-                share_until = row.expires_at
+            share.add(row.expires_at)
+        if row.can_write:
+            write.add(row.expires_at)
+        if not row.can_read:
+            continue
+        read.add(row.expires_at)
+        if row.access_target_id is not None:
+            own_read = (row.apply_middleware, row.expires_at)
+        elif row.apply_middleware:
+            group_deidentified = True
+        else:
+            group_raw.add(row.expires_at)
+
+    raw_until: datetime | None = None
+    if own_read is not None:
+        raw_access = not own_read[0]
+        raw_until = own_read[1]
+    else:
+        raw_access = group_raw.found and not group_deidentified
+        raw_until = group_raw.until
 
     return ConferrableRights(
         unrestricted=False,
-        can_read=can_read,
-        can_write=can_write,
-        can_share=can_share,
+        can_read=read.found,
+        can_write=write.found,
+        can_share=share.found,
         raw_access=raw_access,
-        share_until=None if share_unbounded else share_until,
+        share_until=share.until,
+        read_until=read.until,
+        write_until=write.until,
+        raw_until=raw_until if raw_access else None,
     )
 
 
@@ -122,6 +167,52 @@ def ensure_can_manage_access(user: Any, obj: Any, *, object_label: str, action: 
     if not (rights.unrestricted or rights.can_share):
         raise HttpError(403, f"You do not have permission to {action} this {object_label}")
     return rights
+
+
+def confer_refusal(
+    rights: ConferrableRights,
+    *,
+    can_read: bool,
+    can_write: bool,
+    apply_middleware: bool,
+    expires_at: datetime | None,
+) -> str | None:
+    """The flag a grant would amplify the grantor's rights by, or ``None`` when it does not.
+
+    The request-free core of :func:`ensure_can_confer`, for callers with no request to log against or no
+    ``HttpError`` to raise: the federation service and its management command. Each caller maps a refusal to its own
+    error and logs it. The answer is the first of ``can_read``, ``can_write``, ``apply_middleware`` (raw asked of a
+    grantor served de-identified) and ``expires_at`` (a grant that would outlive a row it depends on, no expiry
+    included) that fails.
+    """
+
+    if rights.unrestricted:
+        return None
+
+    # Clients are not obliged to send timezone-aware expiries; a naive one is
+    # interpreted in the server's current timezone rather than crashing the
+    # comparison against the grantor's (aware) expiries.
+    if expires_at is not None and timezone.is_naive(expires_at):
+        expires_at = timezone.make_aware(expires_at)
+
+    if can_read and not rights.can_read:
+        return "can_read"
+    if can_write and not rights.can_write:
+        return "can_write"
+    raw = not apply_middleware
+    if raw and not rights.raw_access:
+        return "apply_middleware"
+    bounds = [rights.share_until]
+    if can_read:
+        bounds.append(rights.read_until)
+    if can_write:
+        bounds.append(rights.write_until)
+    if raw:
+        bounds.append(rights.raw_until)
+    for bound in bounds:
+        if bound is not None and (expires_at is None or expires_at > bound):
+            return "expires_at"
+    return None
 
 
 def ensure_can_confer(
@@ -143,44 +234,35 @@ def ensure_can_confer(
     Share-token rows are refused ``can_write`` / ``can_share`` outright — for
     every grantor, authors included — per the platform invariant that token
     rows never carry them; refusal beats silent downgrade so a miswired client
-    finds out. Each amplification refusal is security-logged with identifiers
-    only, since a grant exceeding the grantor's rights is what a privilege
-    escalation attempt looks like.
+    finds out. The amplification rule itself is :func:`confer_refusal`. Each
+    refusal is security-logged with identifiers only, since a grant exceeding
+    the grantor's rights is what a privilege escalation attempt looks like.
     """
 
     if share_token and (can_write or can_share):
         raise HttpError(400, "Share-token grants cannot carry write or share permissions")
 
-    if rights.unrestricted:
+    refused = confer_refusal(
+        rights, can_read=can_read, can_write=can_write, apply_middleware=apply_middleware, expires_at=expires_at
+    )
+    if refused is None:
         return
 
-    # Clients are not obliged to send timezone-aware expiries; a naive one is
-    # interpreted in the server's current timezone rather than crashing the
-    # comparison against the grantor's (aware) share expiry.
-    if expires_at is not None and timezone.is_naive(expires_at):
-        expires_at = timezone.make_aware(expires_at)
+    log_amplification_refused(user, obj, refused, ip=get_client_ip(request))
+    raise HttpError(403, "You cannot confer rights beyond those you hold on this object")
 
-    if can_read and not rights.can_read:
-        refused = "can_read"
-    elif can_write and not rights.can_write:
-        refused = "can_write"
-    elif not apply_middleware and not rights.raw_access:
-        refused = "apply_middleware"
-    elif rights.share_until is not None and (expires_at is None or expires_at > rights.share_until):
-        refused = "expires_at"
-    else:
-        return
 
+def log_amplification_refused(user: Any, obj: Any, reason: str, *, ip: str | None = None) -> None:
+    """Security-log a grant refused by :func:`confer_refusal`, with identifiers only."""
     content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
     log_security_event(
         "permission.grant_amplification_refused",
-        actor_id=user.pk,
-        ip=get_client_ip(request),
+        actor_id=getattr(user, "pk", None),
+        ip=ip,
         object_type=f"{content_type.app_label}.{content_type.model}",
         object_id=str(obj.pk),
-        reason=refused,
+        reason=reason,
     )
-    raise HttpError(403, "You cannot confer rights beyond those you hold on this object")
 
 
 def ensure_can_revoke(
@@ -190,27 +272,44 @@ def ensure_can_revoke(
     right: AccessRight,
     rights: ConferrableRights,
 ) -> None:
-    """Refuse revocation of the author's own access-right row by a delegate.
+    """Refuse a delegate's revocation of the author's own row, or of a row that withholds from the delegate.
 
-    A share-holder revoking arbitrary rows is the intended management surface,
-    but the author's own row is load-bearing — several read paths resolve the
-    author's access through it — so deleting it is a lockout, not management.
-    Only the author or a superuser may remove it.
+    A share-holder revoking arbitrary rows is the intended management surface, but two rows are not theirs to
+    remove. The author's own row is load-bearing (several read paths resolve the author's access through it), so
+    deleting it is a lockout, not management. And a de-identifying read row that reaches the delegate (their own,
+    or one on a group of theirs) is what keeps them from a raw row elsewhere: removing it would widen their own
+    terms, which no grant of theirs could. Only the author or a superuser may remove either.
     """
 
     if rights.unrestricted:
         return
     author_id = getattr(obj, "author_id", None)
     if author_id is not None and right.access_target_id == author_id:
-        content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
-        log_security_event(
-            "permission.author_grant_revoke_refused",
-            actor_id=user.pk,
-            ip=get_client_ip(request),
-            object_type=f"{content_type.app_label}.{content_type.model}",
-            object_id=str(obj.pk),
-        )
+        log_security_event("permission.author_grant_revoke_refused", **_revoke_fields(request, user, obj))
         raise HttpError(403, "Only the author or a superuser may revoke the author's own access right")
+    if right.can_read and right.apply_middleware and _reaches(right, user):
+        log_security_event("permission.own_grant_revoke_refused", **_revoke_fields(request, user, obj))
+        raise HttpError(403, "Only the author or a superuser may revoke a de-identifying right you read by")
+
+
+def _reaches(right: AccessRight, user: Any) -> bool:
+    """Whether *right* targets *user* or one of their groups."""
+    if right.access_target_id is not None:
+        return right.access_target_id == user.pk
+    if right.access_target_group_id is not None:
+        return user.groups.filter(pk=right.access_target_group_id).exists()
+    return False
+
+
+def _revoke_fields(request: Any, user: Any, obj: Any) -> dict:
+    """The identifiers a refused revocation is security-logged with."""
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    return {
+        "actor_id": user.pk,
+        "ip": get_client_ip(request),
+        "object_type": f"{content_type.app_label}.{content_type.model}",
+        "object_id": str(obj.pk),
+    }
 
 
 # ---------------------------------------------------------------------------

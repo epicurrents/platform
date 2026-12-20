@@ -790,7 +790,7 @@ def _make_peer(user):
     )
 
 
-def _federated_grant(peer, media, giver, remote_user_id="user42"):
+def _federated_grant(peer, media, giver, remote_user_id="user42", include_media=True):
     ct = ContentType.objects.get_for_model(media, for_concrete_model=False)
     return AccessRight.objects.create(
         content_type=ct,
@@ -799,6 +799,7 @@ def _federated_grant(peer, media, giver, remote_user_id="user42"):
         federated_peer=peer,
         remote_user_id=remote_user_id,
         can_read=True,
+        include_media=include_media,
     )
 
 
@@ -859,6 +860,53 @@ def test_download_federated_access_granted(auth_client, tmp_path):
         dl = anon.get(_download_url(media.content_hash))
     assert dl.status_code == 200
     assert b"%PDF" in b"".join(dl.streaming_content)
+
+
+@pytest.mark.django_db
+def test_federated_row_without_include_media_conveys_nothing(auth_client, tmp_path):
+    c, user = auth_client
+    with override_settings(
+        MEDIA_ALLOWED_UPLOAD_EXTENSIONS=[".pdf"],
+        MEDIA_STAGING_PATH=str(tmp_path / "staging"),
+        MEDIA_UPLOAD_PATH=str(tmp_path / "uploads"),
+    ):
+        res = c.post(UPLOAD_URL, {"file": _make_pdf()}, format="multipart")
+    media = MediaFile.objects.get(content_hash=res.json()["content_hash"])
+    peer = _make_peer(user)
+    _federated_grant(peer, media, giver=user, include_media=False)
+
+    anon = Client()
+    with _as_peer(peer), override_settings(MEDIA_ALLOWED_UPLOAD_EXTENSIONS=[".pdf"]):
+        assert anon.get(_detail_url(media.content_hash)).status_code == 403
+        assert anon.get(_download_url(media.content_hash)).status_code == 403
+
+
+@pytest.mark.django_db
+def test_every_federated_range_read_is_logged(auth_client, tmp_path):
+    # Review finding 3a-05: a peer's ranged read from past byte 0 served the file but a byte and left no federation row.
+    from federation.models import FederationAuditLog
+
+    c, user = auth_client
+    with override_settings(
+        MEDIA_ALLOWED_UPLOAD_EXTENSIONS=[".pdf"],
+        MEDIA_STAGING_PATH=str(tmp_path / "staging"),
+        MEDIA_UPLOAD_PATH=str(tmp_path / "uploads"),
+    ):
+        res = c.post(UPLOAD_URL, {"file": _make_pdf()}, format="multipart")
+    media = MediaFile.objects.get(content_hash=res.json()["content_hash"])
+    peer = _make_peer(user)
+    _federated_grant(peer, media, giver=user)
+
+    anon = Client()
+    with _as_peer(peer), override_settings(MEDIA_ALLOWED_UPLOAD_EXTENSIONS=[".pdf"]):
+        dl = anon.get(_download_url(media.content_hash), HTTP_RANGE="bytes=1-")
+        assert dl.status_code == 206
+        b"".join(dl.streaming_content)
+        unsatisfiable = anon.get(_download_url(media.content_hash), HTTP_RANGE="bytes=999999-")
+        assert unsatisfiable.status_code == 416
+
+    rows = list(FederationAuditLog.objects.filter(action="media_download").values_list("status_code", flat=True))
+    assert rows == [206]
 
 
 # ── Federation inbound_check_object reaches MediaFile ────────────────────────

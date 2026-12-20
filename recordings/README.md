@@ -565,7 +565,7 @@ The upload endpoint accepts these multipart fields beyond `file`:
 
 | Field | Notes |
 |---|---|
-| `user_access` | Semicolon-separated `user_id:perms` grants. `perms` is any subset of `r`, `w`, `s` (read, write, share). A repeated id, or the uploader's own id, is a 400 — the uploader's full-rights row is created unconditionally, and `AccessRight` enforces one row per target. |
+| `user_access` | Semicolon-separated `user_id:perms` grants. `perms` is any subset of `r`, `w`, `s` (read, write, share), plus `raw` to serve the raw file; without `raw` the grant is de-identified, as on every other grant surface, and an empty `perms` is de-identified read. `w` carries `r` (write implies read); `raw` with `m` and an unknown right are a 400. A repeated id, or the uploader's own id, is a 400 — the uploader's full-rights row is created unconditionally, and `AccessRight` enforces one row per target. |
 | `group_access` | Same shape as `user_access` but against group IDs. |
 | `share_token` | Public read share token. Always created with `can_write=False`, `can_share=False`. A token already in use anywhere returns 409 (the column is globally unique). |
 | `share_token_expires_at` | ISO-8601 timestamp. Requires `share_token`. |

@@ -308,9 +308,14 @@ recordings API:
    The access check uses `get_federated_read_access_result` over
    `AccessRight` rows where `federated_peer` matches the peer and
    `remote_user_id` either matches the caller's `sub` or is blank
-   (wildcard for any authenticated user from that peer). A
-   `media_detail` / `media_download` audit row is emitted on every
-   federated branch via `log_federation_access`.
+   (wildcard for any authenticated user from that peer), counting only
+   rows with `include_media`: `MediaConfig.ready()` registers
+   `media.mediafile` with `register_federated_media_model`, so a file
+   reaches a peer, directly or through a dataset, only where the grant's
+   giver acknowledged that it goes unchanged. A `media_detail` /
+   `media_download` audit row is emitted on every federated branch via
+   `log_federation_access`, and for a download on every request that
+   serves bytes, mid-file ranges included.
 3. **`?share_token=<token>`** query param — anonymous; the
    `AccessRight` row carrying that public token grants read. The
    library extension (`can_read_via_dataset`) propagates parent grants

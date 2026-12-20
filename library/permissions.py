@@ -356,7 +356,8 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
     for the objects of *keys*, or every member when ``None``. The peer's active dataset grants (a wildcard,
     ``remote_user_id=""``, or one naming the remote user), the members of those live datasets, and the memberships
     among them that still convey (:func:`_conveyed_memberships`). Each pair of a conveying membership and a grant gives
-    the grant's ``apply_middleware``, held at ``True`` where the adder reads the member de-identified. Ranked as the
+    the grant's ``apply_middleware``, held at ``True`` where the adder reads the member de-identified. A media member
+    (``register_federated_media_model``) is reached only through a grant with ``include_media``. Ranked as the
     direct federated resolver ranks rows: the exact-user grant before the wildcard, then the de-identifying terms. A
     federated grant de-identifies by default, and the cap means a dataset carries no member to a peer on terms its
     adder could not have given.
@@ -365,17 +366,18 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
     from django.db.models import Q
 
     from epicurrents.models import AccessRight
-    from epicurrents.permissions import ReadAccessTerms
+    from epicurrents.permissions import ReadAccessTerms, is_federated_media
     from library.models import Dataset, DatasetItem
 
     if peer is None:
         return {}
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
-    grants = (
-        AccessRight.objects.active()
-        .filter(content_type=dataset_ct, can_read=True, federated_peer=peer)
-        .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
-        .values_list("object_id", "remote_user_id", "apply_middleware")
+    grants = AccessRight.objects.active().filter(content_type=dataset_ct, can_read=True, federated_peer=peer)
+    if is_federated_media(content_type):
+        # Media members travel with a dataset only where its grant says so.
+        grants = grants.filter(include_media=True)
+    grants = grants.filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id)).values_list(
+        "object_id", "remote_user_id", "apply_middleware"
     )
     grants_of: dict[int, list[tuple]] = {}
     for object_id, grant_user_id, apply_middleware in grants:

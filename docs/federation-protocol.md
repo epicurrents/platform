@@ -226,22 +226,24 @@ A federated grant is an `AccessRight` row with:
 
 - `federated_peer` — the peer;
 - `remote_user_id` — one remote user's identifier, or the empty string meaning **any user asserted by that peer**;
-- `can_read`, `can_write`, `can_share` — permission flags; only `can_read` is consulted by any federated endpoint;
+- `can_read` — the one permission a federated grant carries; `can_write` and `can_share` are refused when a grant is created, since no federated endpoint honours them;
 - `apply_middleware` — whether served signal bytes are sanitised; defaults to true for a federated grant;
+- `include_media` — the giver's acknowledgement that media files, which no pass sanitises, reach the peer as stored; without it a grant conveys no media file, directly or through a dataset;
 - `expires_at` — optional expiry.
 
 An object carries at most one grant per `(peer, remote_user_id)` pair. Grants can target a peer or a user asserted by a peer, never a group defined on the requesting instance, because a remote group would place the decision in the hands of that instance's administrators.
 
-Only an object's author, a holder of `can_share` on it, or a superuser may create a federated grant.
+Only an object's author, a holder of `can_share` on it, or a superuser may create a federated grant, and only for a trusted peer. A holder of `can_share` confers no more than they hold: unsanitised bytes only if they are themselves served the object unsanitised, and no expiry beyond the rows their rights rest on. A renewal is held to the same rule. The giver, the object's author and a superuser may renew or revoke a grant.
 
 ### Resolution
 
 For a peer `P`, an asserted user `U` and an object `O` (`get_federated_read_access_result`):
 
 1. **Visibility gates.** If a registered gate hides `O` from an unprivileged caller — a recording in the trash, or one whose processing failed — the result is *denied*, before any grant is read.
-2. **Direct grants.** Select unexpired grants on `O` for `P` with `can_read`, where `remote_user_id` is empty or equal to `U`. If both a wildcard and an exact grant match, the exact grant wins. A match returns *granted* with that grant's `apply_middleware`.
-3. **Extensions.** Only when no direct grant matched, consult registered federated extensions. The reference implementation registers one: membership of `O` in a dataset shared with `P` (and `U`). When several extensions grant access, the grant that sanitises wins.
-4. Otherwise *denied*.
+2. **Direct grants.** Select unexpired grants on `O` for `P` with `can_read`, where `remote_user_id` is empty or equal to `U`; for a media file, only those with `include_media`. If both a wildcard and an exact grant match, the exact grant wins. A match returns *granted* with that grant's `apply_middleware`.
+3. **Extensions.** Only when no direct grant matched, consult registered federated extensions. The reference implementation registers one: membership of `O` in a dataset shared with `P` (and `U`), where the member's adder may still share it, on terms no wider than the adder's, and for a media file only through a grant with `include_media`. When several extensions grant access, the grant that sanitises wins.
+4. **Terms refusals.** An object that cannot honour sanitisation (a DICOM study stored without its header pass) is *denied* under a sanitising grant found in 2 or 3.
+5. Otherwise *denied*.
 
 There is no author or superuser shortcut for federated callers, and no interpretation of `sub` beyond equality with `remote_user_id`.
 
@@ -264,7 +266,7 @@ Every federated endpoint is a `GET`. None modifies data on the owning instance; 
 | `/recordings/api/v1/{hash}/file` | File bytes; `Range` supported | yes, per grant | download rate, daily bytes | one per request |
 | `/recordings/api/v1/{hash}/file/slice` | Signal file bytes for a time window given in the query | yes, per grant | download rate, daily bytes | one per request |
 | `/media/api/v1/{hash}` | Media file metadata | — | none | one per request |
-| `/media/api/v1/{hash}/file` | Media file bytes; `Range` supported | **no** | none | refusals on every request; successful reads on the first request of a playback only |
+| `/media/api/v1/{hash}/file` | Media file bytes; `Range` supported | **no** | none | one per request that serves bytes, and every refusal |
 | `/api/v1/federation/inbound/objects/{ct_id}/{object_id}/` | Whether the object is readable: `{content_type_id, object_id, model, app_label}` | — | inbound rate | one per request |
 
 `{hash}` is the opaque 32-character identifier of a recording or media file. Author-private fields — a recording's original filename and processing error — are always null for a federated caller.
@@ -363,8 +365,8 @@ Departures from the goals above, and gaps the protocol does not yet close. Items
 4. **Trust verification is partial.** The API promotion path takes no fingerprint, and a key refresh replaces a trusted peer's key without re-verification or loss of trust.
 5. **`sub` is linkable.** The issuer sends its local integer user identifier to every peer, so peers can correlate one user across instances. A per-peer pseudonym is on the ROADMAP.
 6. **No end-user assertion.** Carrying an identity-provider-signed assertion about the user, which the owning instance validates itself, would remove the dependence on the peer's honesty for user identity and carry authentication strength with it.
-7. **One capability.** Read access covers listing, metadata, time slices, byte ranges and whole files identically, and `can_write` / `can_share` on a federated grant have no effect. The distinctions a governance decision needs — metadata only, sanitised signal, raw file, annotations, bulk retrieval — cannot be expressed.
-8. **Media is served without sanitisation or per-peer limits.** Keeping media out of federated grants unless explicitly acknowledged is on the ROADMAP.
+7. **One capability.** Read access covers listing, metadata, time slices, byte ranges and whole files identically, and a federated grant carries neither `can_write` nor `can_share`. The distinctions a governance decision needs — metadata only, sanitised signal, raw file, annotations, bulk retrieval — cannot be expressed.
+8. **Media is served without sanitisation or per-peer limits.** A grant conveys media only where its giver set `include_media`, so a peer receives a media file only by an explicit decision, but what it then receives is the file as stored, with no byte limit.
 9. **Audit rows lack the terms of disclosure.** Byte range, sanitisation applied and bytes transmitted are not recorded, so the log shows that a disclosure happened but not what it contained.
 10. **No revocation distribution and no version gating.** A compromised instance can be distrusted locally but not announced to others; peer version gating is on the ROADMAP.
 11. **Outbound URL checks are not repeated**, and DNS rebinding is open. Tracked in [federation/README.md](../federation/README.md).

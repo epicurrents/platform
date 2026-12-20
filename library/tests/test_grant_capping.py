@@ -276,3 +276,182 @@ class TestCleanSlateFindings:
         client.force_login(sharer)
         resp = client.get(f"/recordings/api/v1/{'C' * 32}/access/")
         assert resp.status_code == 403
+
+
+def _group_right(obj, group, **flags):
+    ct = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    defaults = {"can_read": True, "can_write": False, "can_share": False, "apply_middleware": True}
+    defaults.update(flags)
+    return AccessRight.objects.create(
+        content_type=ct, object_id=str(obj.pk), access_giver=obj.author, access_target_group=group, **defaults
+    )
+
+
+class TestCapFollowsTheServedTerms:
+    """Review finding 0a-05: the cap is what the grantor is served, not a fold over every row that reaches them."""
+
+    def test_own_deidentified_row_outranks_a_raw_group_row(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer, third = make_user(), make_user(), make_user()
+        dataset = _make_dataset(author)
+        group = Group.objects.create(name="raw readers")
+        sharer.groups.add(group)
+        _make_right(dataset, sharer, can_share=True, apply_middleware=True)
+        _group_right(dataset, group, apply_middleware=False)
+        client.force_login(sharer)
+        resp = _post_json(client, _grant_url(dataset), {"access_target_id": third.pk, "apply_middleware": False})
+        assert resp.status_code == 403
+        assert not AccessRight.objects.filter(access_target=third).exists()
+
+    def test_a_deidentifying_group_row_outranks_a_raw_one(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer, third = make_user(), make_user(), make_user()
+        dataset = _make_dataset(author)
+        raw, deidentified = Group.objects.create(name="raw"), Group.objects.create(name="de-identified")
+        sharer.groups.add(raw, deidentified)
+        _group_right(dataset, raw, apply_middleware=False, can_share=True)
+        _group_right(dataset, deidentified, apply_middleware=True)
+        client.force_login(sharer)
+        resp = _post_json(client, _grant_url(dataset), {"access_target_id": third.pk, "apply_middleware": False})
+        assert resp.status_code == 403
+
+    def test_a_raw_grant_cannot_outlive_the_raw_row(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer, third = make_user(), make_user(), make_user()
+        dataset = _make_dataset(author)
+        raw, sharers = Group.objects.create(name="raw for a day"), Group.objects.create(name="sharers")
+        sharer.groups.add(raw, sharers)
+        raw_until = timezone.now() + timedelta(days=1)
+        _group_right(dataset, raw, apply_middleware=False, expires_at=raw_until)
+        # Share authority without expiry, from a row that reads nothing: only the raw row bounds the grant.
+        _group_right(dataset, sharers, can_read=False, can_share=True)
+        client.force_login(sharer)
+        unbounded = _post_json(client, _grant_url(dataset), {"access_target_id": third.pk, "apply_middleware": False})
+        assert unbounded.status_code == 403
+        deidentified = _post_json(client, _grant_url(dataset), {"access_target_id": third.pk})
+        assert deidentified.status_code == 403  # the read row bounds a read grant as well
+        within = _post_json(
+            client,
+            _grant_url(dataset),
+            {"access_target_id": third.pk, "apply_middleware": False, "expires_at": raw_until.isoformat()},
+        )
+        assert within.status_code == 201
+
+    def test_a_write_grant_cannot_outlive_the_write_row(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer, third = make_user(), make_user(), make_user()
+        dataset = _make_dataset(author)
+        writers = Group.objects.create(name="writers for a day")
+        sharer.groups.add(writers)
+        write_until = timezone.now() + timedelta(days=1)
+        _make_right(dataset, sharer, can_share=True)
+        _group_right(dataset, writers, can_read=False, can_write=True, expires_at=write_until)
+        client.force_login(sharer)
+        later = (write_until + timedelta(days=1)).isoformat()
+        payload = {"access_target_id": third.pk, "can_write": True, "expires_at": later}
+        assert _post_json(client, _grant_url(dataset), payload).status_code == 403
+        payload["expires_at"] = write_until.isoformat()
+        assert _post_json(client, _grant_url(dataset), payload).status_code == 201
+
+    def test_conferrable_rights_reads_like_the_resolver(self, make_user):
+        from django.contrib.auth.models import Group
+
+        from epicurrents.granting import conferrable_rights
+        from epicurrents.permissions import get_read_access_result
+
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        group = Group.objects.create(name="raw")
+        sharer.groups.add(group)
+        _group_right(dataset, group, apply_middleware=False)
+        own = _make_right(dataset, sharer, can_share=True, apply_middleware=True)
+        assert conferrable_rights(sharer, dataset).raw_access is False
+        assert get_read_access_result(sharer, dataset).apply_middleware is True
+        own.delete()
+        _make_right(dataset, sharer, can_share=True, can_read=False)
+        assert conferrable_rights(sharer, dataset).raw_access is True
+        assert get_read_access_result(sharer, dataset).apply_middleware is False
+
+
+class TestDelegateCannotWidenOwnTerms:
+    """Review finding 0a-05: deleting the restricting row a delegate reads by would let them fall through to raw."""
+
+    def test_delegate_cannot_revoke_own_deidentifying_row(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        group = Group.objects.create(name="raw")
+        sharer.groups.add(group)
+        _group_right(dataset, group, apply_middleware=False)
+        own = _make_right(dataset, sharer, can_share=True, apply_middleware=True)
+        client.force_login(sharer)
+        resp = client.delete(_revoke_url(dataset, own.pk))
+        assert resp.status_code == 403
+        assert AccessRight.objects.filter(pk=own.pk).exists()
+
+    def test_delegate_cannot_revoke_a_deidentifying_group_row_of_theirs(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        group = Group.objects.create(name="de-identified")
+        sharer.groups.add(group)
+        row = _group_right(dataset, group, apply_middleware=True)
+        _make_right(dataset, sharer, can_read=False, can_share=True)
+        client.force_login(sharer)
+        assert client.delete(_revoke_url(dataset, row.pk)).status_code == 403
+
+    def test_delegate_cannot_revoke_own_deidentifying_row_on_a_recording(self, client, make_user):
+        from recordings.models import Recording
+
+        author, sharer = make_user(), make_user()
+        recording = baker.make(Recording, author=author, status=Recording.Status.READY, stored_name="D" * 32 + ".edf")
+        own = _make_right(recording, sharer, can_share=True, apply_middleware=True)
+        client.force_login(sharer)
+        assert client.delete(f"/recordings/api/v1/{'D' * 32}/access/{own.pk}/").status_code == 403
+        assert AccessRight.objects.filter(pk=own.pk).exists()
+
+    def test_delegate_may_revoke_own_raw_row(self, client, make_user):
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        own = _make_right(dataset, sharer, can_share=True, apply_middleware=False)
+        client.force_login(sharer)
+        assert client.delete(_revoke_url(dataset, own.pk)).status_code == 200
+
+    def test_author_may_revoke_the_delegates_row(self, client, make_user):
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        own = _make_right(dataset, sharer, can_share=True, apply_middleware=True)
+        client.force_login(author)
+        assert client.delete(_revoke_url(dataset, own.pk)).status_code == 200
+
+
+class TestWriteImpliesRead:
+    """Review finding 6a-03, ruled: write implies read, so a write grant is stored with read."""
+
+    def test_a_write_only_dataset_grant_is_stored_with_read(self, client, make_user):
+        author, third = make_user(), make_user()
+        dataset = _make_dataset(author)
+        client.force_login(author)
+        resp = _post_json(
+            client, _grant_url(dataset), {"access_target_id": third.pk, "can_read": False, "can_write": True}
+        )
+        assert resp.status_code == 201
+        assert resp.json()["can_read"] is True
+        row = AccessRight.objects.get(access_target=third)
+        assert (row.can_read, row.can_write) == (True, True)
+
+    def test_a_delegate_without_read_cannot_confer_write(self, client, make_user):
+        author, sharer, third = make_user(), make_user(), make_user()
+        dataset = _make_dataset(author)
+        _make_right(dataset, sharer, can_read=False, can_write=True, can_share=True)
+        client.force_login(sharer)
+        resp = _post_json(
+            client, _grant_url(dataset), {"access_target_id": third.pk, "can_read": False, "can_write": True}
+        )
+        assert resp.status_code == 403

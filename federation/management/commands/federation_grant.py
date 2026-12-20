@@ -14,7 +14,10 @@ from federation.services import FederationServiceError
 
 
 class Command(BaseCommand):
-    help = "Grant a peer (optionally a specific remote user) access to an object."
+    help = (
+        "Grant a peer (optionally a specific remote user) read access to an object, within the giver's own rights. "
+        "A federated grant carries read only."
+    )
 
     def add_arguments(self, parser):
         parser.add_argument("--peer", required=True, help="Peer id or URL to grant to.")
@@ -32,10 +35,13 @@ class Command(BaseCommand):
             "--remote-user", default="", help="Remote user id on the peer; empty (default) is any user from that peer."
         )
         parser.add_argument(
-            "--read", action=argparse.BooleanOptionalAction, default=True, help="Grant read (default on)."
+            "--include-media",
+            action="store_true",
+            help=(
+                "Acknowledge that media files reach the peer unchanged: required to grant a media file, and what "
+                "lets a dataset grant carry its media members."
+            ),
         )
-        parser.add_argument("--write", action="store_true", help="Grant write.")
-        parser.add_argument("--share", action="store_true", help="Grant re-share.")
         parser.add_argument(
             "--apply-middleware",
             action=argparse.BooleanOptionalAction,
@@ -72,10 +78,8 @@ class Command(BaseCommand):
                     content_type=content_type,
                     object_id=object_id,
                     remote_user_id=options["remote_user"],
-                    can_read=options["read"],
-                    can_write=options["write"],
-                    can_share=options["share"],
                     apply_middleware=options["apply_middleware"],
+                    include_media=options["include_media"],
                     expires_at=expires_at,
                     assessment_reference=options["assessment_reference"],
                     assessment_date=assessment_date,

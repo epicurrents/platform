@@ -3722,7 +3722,8 @@ export async function handleMock(
                     access_target_id: (body.access_target_id as number | null) ?? null,
                     access_target_group_id: (body.access_target_group_id as number | null) ?? null,
                     public_share_token: (body.public_share_token as string | null) ?? null,
-                    can_read: body.can_read !== false,
+                    // Write implies read, as on the server.
+                    can_read: body.can_read !== false || Boolean(body.can_write),
                     can_write: Boolean(body.can_write),
                     can_share: Boolean(body.can_share),
                     expires_at: (body.expires_at as string | null) ?? null,

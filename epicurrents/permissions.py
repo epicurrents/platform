@@ -108,6 +108,12 @@ _READ_VISIBILITY_GATES: dict = {}
 # each object.
 _READ_GATE_BATCH_FORMS: dict = {}
 
+# Models whose objects a federated grant serves only when the row says
+# include_media: content no pass de-identifies, so a peer gets it only where the
+# giver acknowledged that on the grant. Register from app.ready() via
+# register_federated_media_model().
+_FEDERATED_MEDIA_MODELS: set = set()
+
 # Registry of terms refusals, keyed by model label ("app.model"). Each rule
 # receives the object and returns True when it cannot be served under terms
 # carrying apply_middleware. Register from app.ready() via
@@ -230,13 +236,33 @@ def register_terms_refusal(model_label: str, refuses) -> None:
     The dicom plugin registers a study stored without its header pass.
     Consulted by :func:`get_read_access_result` once a grant has been found;
     the object's author is exempt, as ``apply_middleware`` has no effect for
-    the author, and superusers never reach it. Local resolution only: the
-    federated resolvers do not consult it, so a model that registers one must
-    not be served to peers. Idempotent.
+    the author, and superusers never reach it. The per-object federated
+    resolver consults it too, with no user, so a peer is refused such an
+    object under any de-identifying grant; the federated batch form does not,
+    so a model that registers one must still not be listed to peers.
+    Idempotent.
     """
     rules = _TERMS_REFUSALS.setdefault(model_label.lower(), [])
     if refuses not in rules:
         rules.append(refuses)
+
+
+def register_federated_media_model(model_label: str) -> None:
+    """Register a model whose objects reach a peer only through a federated grant with ``include_media`` set.
+
+    For content no pass de-identifies, served to a peer as stored whatever ``apply_middleware`` says. A direct
+    federated row on such an object conveys it only with the flag, and so does a federated grant on a dataset it is a
+    member of: sharing a dataset of recordings with a peer does not hand over the documents in it unless the giver
+    said so. The media app registers ``media.mediafile``. Idempotent.
+    """
+    _FEDERATED_MEDIA_MODELS.add(model_label.lower())
+
+
+def is_federated_media(content_type: Any) -> bool:
+    """Whether objects of *content_type* need ``include_media`` on a federated grant to reach a peer."""
+    if content_type is None:
+        return False
+    return f"{content_type.app_label}.{content_type.model}" in _FEDERATED_MEDIA_MODELS
 
 
 def _extension_terms(answer: Any) -> ReadAccessTerms:
@@ -416,8 +442,9 @@ def get_federated_access_terms(peer, remote_user_id: str, content_type, object_i
     de-identifying grant instead looks like the safe direction and still disagrees with what the
     per-object check serves, so a listing advertises a transformed size for bytes that ship raw.
 
-    Keys are strings; objects the peer does not reach are absent. Read-visibility gates are not
-    consulted — they take an object, and the caller has already resolved the objects it lists.
+    Keys are strings; objects the peer does not reach are absent. Read-visibility gates and terms refusals are not
+    consulted — they take an object, and the caller has already resolved the objects it lists. A direct row on a
+    media model counts only with ``include_media``, as in the per-object check.
     """
     permission_model = _resolve_read_permission_model()
     wanted = {str(object_id) for object_id in object_ids}
@@ -430,6 +457,7 @@ def get_federated_access_terms(peer, remote_user_id: str, content_type, object_i
             object_id__in=sorted(wanted),
             can_read=True,
             federated_peer=peer,
+            **_federated_media_filter(content_type),
         )
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
         .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
@@ -446,6 +474,11 @@ def get_federated_access_terms(peer, remote_user_id: str, content_type, object_i
         if object_id in wanted and object_id not in terms:
             terms[object_id] = object_terms
     return terms
+
+
+def _federated_media_filter(content_type: Any) -> dict:
+    """The extra row filter a federated grant on *content_type* has to meet: ``include_media`` for a media model."""
+    return {"include_media": True} if is_federated_media(content_type) else {}
 
 
 def _resolve_read_permission_model():
@@ -789,7 +822,10 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
 
     Unlike :func:`get_read_access_result`, there is no superuser or author
     fast-path: federated peers are always governed by explicit grants.
-    Read-visibility gates apply here too, consulted with ``user=None``.
+    Read-visibility gates apply here too, consulted with ``user=None``, and so
+    do terms refusals, applied to the grant found. A row on an object of a
+    model registered with :func:`register_federated_media_model` counts only
+    with ``include_media`` set.
     """
     permission_model = _resolve_read_permission_model()
     if permission_model is None or peer is None:
@@ -813,6 +849,7 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
             object_id=str(object_pk),
             can_read=True,
             federated_peer=peer,
+            **_federated_media_filter(content_type),
         )
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
         .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
@@ -826,7 +863,9 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
     )
 
     if right is not None:
-        return ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware)
+        # A peer has no local identity, so the terms refusals see no author: an object that cannot honour
+        # apply_middleware is refused to a peer whose grant carries it.
+        return _refused_under_terms(None, obj, ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware))
 
     # Extensions last, and only on a miss, mirroring the local resolver: a direct
     # row is the sharer's specific decision about this object and outranks anything
@@ -847,7 +886,7 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
             continue
         if granted is None or (terms.apply_middleware and not granted.apply_middleware):
             granted = terms
-    return granted if granted is not None else ReadAccessTerms(granted=False)
+    return _refused_under_terms(None, obj, granted) if granted is not None else ReadAccessTerms(granted=False)
 
 
 def can_read_object(user: Any, obj: Any, share_token: str | None = None) -> bool:

@@ -985,6 +985,58 @@ class TestDownloadMiddleware:
         assert reader_right.can_read is True
         assert reader_right.apply_middleware is True
 
+    def _upload_with_access(self, c, tmp_path, rights):
+        from urllib.parse import urlencode
+
+        staging = tmp_path / "staging"
+        staging.mkdir(exist_ok=True)
+        with (
+            override_settings(RECORDINGS_STAGING_PATH=str(staging), RECORDINGS_UPLOAD_PATH=str(tmp_path / "uploads")),
+            patch("recordings.tasks.process_recording.delay"),
+        ):
+            f = io.BytesIO(b"fake edf data")
+            f.name = "sample.edf"
+            return c.post(f"{UPLOAD_URL}?{urlencode({'user_access': rights})}", {"file": f}, format="multipart")
+
+    def _reader_row(self, resp, reader):
+        recording = Recording.objects.get(stored_name=resp.json()["stored_name"])
+        ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+        return AccessRight.objects.get(content_type=ct, object_id=str(recording.pk), access_target=reader)
+
+    @pytest.mark.parametrize("rights", ["r", "read", ""])
+    def test_upload_grant_defaults_to_deidentified(self, auth_client, make_user, tmp_path, rights):
+        # Review finding 2a-07: every grant surface de-identifies unless told otherwise; the upload's did not.
+        c, _user = auth_client
+        reader = make_user()
+        resp = self._upload_with_access(c, tmp_path, f"{reader.pk}:{rights}")
+        assert resp.status_code == 202, resp.content
+        row = self._reader_row(resp, reader)
+        assert (row.can_read, row.apply_middleware) == (True, True)
+
+    def test_upload_grant_raw_only_when_named(self, auth_client, make_user, tmp_path):
+        c, _user = auth_client
+        reader = make_user()
+        resp = self._upload_with_access(c, tmp_path, f"{reader.pk}:r,raw")
+        assert resp.status_code == 202, resp.content
+        assert self._reader_row(resp, reader).apply_middleware is False
+
+    @pytest.mark.parametrize("rights", ["r,raw,m", "r,x", "m"])
+    def test_upload_grant_refuses_contradictory_or_unknown_rights(self, auth_client, make_user, tmp_path, rights):
+        c, _user = auth_client
+        reader = make_user()
+        resp = self._upload_with_access(c, tmp_path, f"{reader.pk}:{rights}")
+        assert resp.status_code == 400
+        assert not AccessRight.objects.filter(access_target=reader).exists()
+
+    def test_upload_write_grant_carries_read(self, auth_client, make_user, tmp_path):
+        # Review finding 6a-03, ruled: write implies read.
+        c, _user = auth_client
+        reader = make_user()
+        resp = self._upload_with_access(c, tmp_path, f"{reader.pk}:w")
+        assert resp.status_code == 202, resp.content
+        row = self._reader_row(resp, reader)
+        assert (row.can_read, row.can_write, row.apply_middleware) == (True, True, True)
+
 
 SLICE_URL = "/recordings/api/v1/{hash}/file/slice"
 
