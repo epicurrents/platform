@@ -1,10 +1,19 @@
 """Finding a recording by its public hash, and deciding whether it is hidden from a caller.
 
+⚠️ LOAD-BEARING: the hiding rule for every route that names a recording, writes included. A lookup or predicate that
+lets a hidden recording through serves a FAILED upload or an unreleased gated member to someone who may not see it,
+with no test failing elsewhere. Contract test: recordings/tests/test_one_resolver.py. See
+docs/agent-rules/load-bearing-files.md before editing.
+
 Every route that names a recording goes through here. A recording is addressed by its 32-character hash, the stem of
 ``stored_name``, and never by primary key on a public route: a key is sequential, so answers to it gave away how many
 recordings exist, in what order, and which failed (6a-01, 2c-07). The lookup is :func:`find_recording`;
 :func:`recording_hidden_from` is the one hiding predicate; :func:`resolve_recording` puts the two together and answers
-a hidden recording with the same 404 as a missing one, so no answer confirms a hash the caller may not see.
+a hidden recording with the same 404 as a missing one. :func:`find_recordings` is the batch lookup.
+
+A hidden recording answers as a missing one. A visible recording the caller holds no grant on can still answer 403
+where a missing one answers 404 or 400 (a write route, or attaching media); hashes are random, so that confirms only a
+hash the caller already holds.
 
 A recording is hidden from a caller when it is FAILED and the caller is neither its author nor a superuser, or when it
 is an unreleased member of a release-gated dataset the caller does not manage (``library.release``). Both rules also
@@ -45,6 +54,36 @@ def find_recording(value: Any, *, queryset=None) -> Recording | None:
     if recording is None:
         recording = candidates.filter(stored_name=normalised).order_by("-created_at").first()
     return recording
+
+
+def find_recordings(values: Any, *, queryset=None) -> dict[str, Recording]:
+    """The live recordings whose hashes are among *values*, by hash; the batch form of :func:`find_recording`.
+
+    Values that are not hashes are dropped. Where two live recordings share a hash the newest answers, as it does for
+    one. One query, a prefix match per hash, so it uses the index on ``stored_name``.
+    """
+    from django.db.models import Q
+
+    wanted = {normalised for value in values if (normalised := normalise_recording_hash(value)) is not None}
+    if not wanted:
+        return {}
+    names = Q(stored_name__in=wanted)
+    for value in wanted:
+        names |= Q(stored_name__startswith=f"{value}.")
+    candidates = (Recording.objects.all() if queryset is None else queryset).filter(names, deleted_at__isnull=True)
+    found: dict[str, Recording] = {}
+    with_extension: set[str] = set()
+    for recording in candidates.order_by("created_at", "pk"):
+        stem = recording.stored_name.split(".", 1)[0]
+        if stem not in wanted:
+            continue
+        has_extension = "." in recording.stored_name
+        # find_recording prefers a match with an extension over an extension-less one, newest first within each.
+        if has_extension or stem not in with_extension:
+            found[stem] = recording
+        if has_extension:
+            with_extension.add(stem)
+    return found
 
 
 def failed_hidden_from(recording: Recording, user: Any, fed: Any = None) -> bool:

@@ -281,6 +281,7 @@ The registry, with the feature each file upholds and the contract test that back
 - [federation/middleware.py](federation/middleware.py): PHI sanitisation on the wire
 - [library/permissions.py](library/permissions.py): dataset grants and author-only collections
 - [media/permissions.py](media/permissions.py): attached-media access inheritance
+- [recordings/lookup.py](recordings/lookup.py): finding a recording by its hash and hiding it from callers who may not see it
 - [recordings/processors/edf.py](recordings/processors/edf.py): header and channel de-identification at ingest
 - [recordings/api/v1/ninja.py](recordings/api/v1/ninja.py) — `_build_recording_out`, the slice serialiser and `_visible_created_at`: the grantee-visible response shape
 - [recordings/api/v1/ninja.py](recordings/api/v1/ninja.py) — `_build_serve_pipeline`: one sanitisation pipeline for every serving path

@@ -20,7 +20,7 @@ from conftest import patch_json, post_json
 from epicurrents.models import AccessRight
 from library.models import Collection, CollectionItem, Dataset, DatasetItem
 from media.models import MediaFile
-from recordings.lookup import find_recording, recording_hidden_from, resolve_recording
+from recordings.lookup import find_recording, find_recordings, recording_hidden_from, resolve_recording
 from recordings.models import Recording
 
 pytestmark = pytest.mark.django_db
@@ -98,6 +98,46 @@ class TestTheLookup:
                 resolve_recording(value, grantee)
             answers.append((caught.value.status_code, str(caught.value)))
         assert answers[0] == answers[1] == (404, "Recording not found")
+
+
+class TestOneResolver:
+    """Re-review of PR 43: the batch lookups built their own prefix match, so the claim of one resolver could regress."""
+
+    def test_the_batch_lookup_answers_as_the_single_one(self, people):
+        author, _grantee, _stranger = people
+        older = _recording(author, READY_HASH)
+        newer = baker.make(
+            Recording, author=author, stored_name=f"{READY_HASH}.bdf", file_extension=".bdf", file_size=1
+        )
+        bare = baker.make(Recording, author=author, stored_name="B2" * 16, file_extension="", file_size=1)
+        found = find_recordings([READY_HASH.lower(), "B2" * 16, str(older.pk), "not a hash", "0" * 32])
+        assert found == {READY_HASH: find_recording(READY_HASH), "B2" * 16: bare}
+        assert found[READY_HASH] == newer
+
+    def test_no_module_outside_the_resolver_matches_recordings_by_stored_name_prefix(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[2]
+        allowed = {Path("recordings/lookup.py"), Path("recordings/models.py")}
+        offenders = []
+        for path in root.rglob("*.py"):
+            relative = path.relative_to(root)
+            parts = relative.parts
+            if "tests" in parts or "migrations" in parts or parts[0] in {"node_modules", "frontend", "docs", ".venv"}:
+                continue
+            if relative in allowed or relative.name == "conftest.py":
+                continue
+            if "stored_name__startswith" in path.read_text(encoding="utf-8", errors="ignore"):
+                offenders.append(str(relative))
+        assert offenders == []
+
+    def test_the_removed_helpers_answer_for_one_release(self, people, failed):
+        from recordings.api.v1 import ninja
+
+        author, grantee, _stranger = people
+        assert ninja._failed_hidden_for_caller(failed, grantee, None) is True
+        assert ninja._hidden_for_caller(failed, author, None) is False
+        assert ninja._resolve_recording_by_hash(FAILED_HASH.lower()) == failed
 
 
 class TestWritesOnAHiddenRecording:
@@ -205,6 +245,31 @@ class TestGatedDatasetsKeepTheirGate:
         assert (removed.status_code, trashed.status_code) == (403, 403)
         dataset.refresh_from_db()
         assert dataset.deleted_at is None and DatasetItem.objects.filter(pk=item.pk).exists()
+
+    def test_a_media_member_is_released_like_a_recording_and_can_then_be_removed(self, people, gated):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from library.models import DatasetRelease
+        from library.release import eligible_items
+
+        author, grantee, _stranger = people
+        dataset, _item = gated
+        media = baker.make(MediaFile, author=author, content_hash=MEDIA_HASH)
+        item = DatasetItem.objects.create(dataset=dataset, content_type=_ct(MediaFile), object_id=str(media.pk))
+        DatasetItem.objects.filter(pk=item.pk).update(added_at=item.added_at - timedelta(days=120))
+        client = _client(grantee)
+        url = f"/api/v1/library/datasets/{dataset.object_hash}/items/{item.pk}/"
+
+        today = timezone.localdate()
+        assert client.delete(url).status_code == 403
+        # A media member is dated by when it was added and released by the same run as a recording, so the refusal
+        # lasts only until the release that publishes it.
+        assert item.pk in {eligible.pk for eligible in eligible_items(dataset, as_of=today)}
+        release = DatasetRelease.objects.create(dataset=dataset, released_on=today, member_count=1)
+        DatasetItem.objects.filter(pk=item.pk).update(release=release)
+        assert client.delete(url).status_code == 200
 
     def test_the_author_can(self, people, gated):
         author, _grantee, _stranger = people

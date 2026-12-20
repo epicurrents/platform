@@ -56,6 +56,7 @@ from recordings.deidentification_record import (
     current_pass_versions,
     stored_deidentification_records,
 )
+from recordings.lookup import find_recording
 from recordings.models import Recording, RecordingMeta
 from recordings.processors.channel_labels import registered_channel_names
 from recordings.processors.channel_patterns import PATTERN_TYPES, registered_channel_patterns
@@ -149,9 +150,10 @@ class Command(BaseCommand):
         if wanted:
             if len(wanted) != 32 or not wanted.isalnum():
                 raise CommandError("--recording takes the 32-character hash from the recording's URL.")
-            recordings = recordings.filter(stored_name__startswith=f"{wanted}.")
-            if not recordings.exists():
+            found = find_recording(wanted, queryset=recordings)
+            if found is None:
                 raise CommandError(f"No ingested recording with hash {wanted}.")
+            recordings = recordings.filter(pk=found.pk)
 
         current = {
             **current_pass_versions(),

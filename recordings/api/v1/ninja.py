@@ -116,7 +116,9 @@ from recordings.hypnogram import (
 )
 from recordings.linked import linked_file_change
 from recordings.lookup import (
+    failed_hidden_from,
     find_recording,
+    find_recordings,
     normalise_recording_hash,
     recording_hidden_from,
     resolve_recording,
@@ -2270,15 +2272,7 @@ def list_attachments(request, recordings: str, share_token: str | None = None):
     if any(len(h) != 32 or not h.isalnum() for h in hashes):
         raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
 
-    # One prefix match per hash, the lookup every per-recording endpoint resolves a hash by, so the query can use the
-    # index on stored_name; a function of the column on the left of an IN cannot.
-    names = Q()
-    for value in set(hashes):
-        names |= Q(stored_name__startswith=f"{value}.")
-    found = {
-        r.stored_name.split(".", 1)[0]: r
-        for r in Recording.objects.filter(names, deleted_at__isnull=True).order_by("created_at")
-    }
+    found = find_recordings(hashes)
     readable = [
         (h, found[h])
         for h in dict.fromkeys(hashes)
@@ -4011,3 +4005,28 @@ def submit_file(
         },
     )
     return 422, {"accepted": False, "violations": rows}
+
+
+# Aliases for the helpers ``recordings.lookup`` replaced, kept for one minor release because project repositories
+# import them (the cross-cutting rules once named ``_hidden_for_caller``). Removed in 0.5; call ``recordings.lookup``.
+def _failed_hidden_for_caller(recording, user, fed) -> bool:
+    """Deprecated alias of :func:`recordings.lookup.failed_hidden_from`."""
+    return failed_hidden_from(recording, user, fed)
+
+
+def _hidden_for_caller(recording, user, fed, share_token: str | None = None) -> bool:
+    """Deprecated alias of :func:`recordings.lookup.recording_hidden_from`."""
+    return recording_hidden_from(recording, user, fed, share_token)
+
+
+def _resolve_recording_by_hash(hash: str):
+    """Deprecated: the live recording whose hash is *hash*, without the hiding rule; 400 for a non-hash, else 404.
+
+    Use :func:`recordings.lookup.resolve_recording`, which also hides what the caller may not see.
+    """
+    if normalise_recording_hash(hash) is None:
+        raise HttpError(400, "Invalid recording hash. Use 32 alphanumeric characters.")
+    recording = find_recording(hash)
+    if recording is None:
+        raise HttpError(404, "Recording not found")
+    return recording

@@ -4512,23 +4512,13 @@ def list_recording_tags(request, hash: list[str] = Query(..., description="Recor
     recording the caller could not already see. Readability is the per-item check the tag scope uses
     (``library.tag_scope.tags_on_objects``), which applies the FAILED-hidden rule and the release gate.
     """
-    from django.db.models import Q
-
+    from recordings.lookup import find_recordings
     from recordings.models import Recording
 
     user = _require_auth(request)
     if len(hash) > MAX_TAGGED_RECORDINGS:
         raise HttpError(400, f"At most {MAX_TAGGED_RECORDINGS} recordings per request")
-    hashes = {value.strip().upper() for value in hash if len(value.strip()) == 32 and value.strip().isalnum()}
-    by_pk: dict[str, str] = {}
-    if hashes:
-        names = Q()
-        for value in hashes:
-            names |= Q(stored_name__startswith=f"{value}.")
-        for pk, stored_name in Recording.objects.filter(names, deleted_at__isnull=True).values_list(
-            "pk", "stored_name"
-        ):
-            by_pk[str(pk)] = stored_name.split(".", 1)[0]
+    by_pk = {str(recording.pk): stem for stem, recording in find_recordings(hash).items()}
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
     tags = tags_on_objects(user, recording_ct, list(by_pk))
     log_activity(
