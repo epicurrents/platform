@@ -14,9 +14,9 @@ caller is therefore counted per account alone. A caller without an account is
 counted against the client IP always, under its own much higher ceiling
 (``API_THROTTLE_IP_RATE``), and in addition against the share token it presents
 and the session it holds, under the per-scope rates. The IP count is what binds an
-enumeration: the token and the session cookie are values the caller picks, and a
-fresh one per request was a fresh budget (0a-02). A session counts only when it
-exists on the server, for the same reason.
+enumeration: the token and the session cookie are values the caller picks, so a
+bucket keyed on either alone is a fresh budget per request (0a-02). A session counts only when it
+exists on the server.
 
 Counting reuses the cache ``add`` + ``incr`` idiom from
 ``federation.limits`` — atomic across workers when backed by Redis, fine on
@@ -45,8 +45,8 @@ from epicurrents.security_log import get_client_ip, log_security_event
 logger = logging.getLogger(__name__)
 
 # The API mount shape is the audit middleware's ``_API_PATH_RE``, read at call time because that module imports this
-# one. A second, narrower matcher left every plugin mount (``/plugin/<name>/api/vN/``) unthrottled (0a-03); one
-# matcher means a mount the audit trail covers is throttled too.
+# one. One matcher means every mount the audit trail covers, plugin mounts (``/plugin/<name>/api/vN/``) included, is
+# throttled too (0a-03).
 
 # Cache-key prefix — namespaced so an operator inspecting Redis can grep it.
 _PREFIX = "throttle:"
@@ -157,12 +157,12 @@ def check_request_throttle(request) -> int | None:
     """
     if not getattr(settings, "API_THROTTLE_ENABLED", False):
         return None
-    from epicurrents.middleware import _API_PATH_RE
-
-    path = request.path
-    if not _API_PATH_RE.match(path):
-        return None
     try:
+        from epicurrents.middleware import _API_PATH_RE
+
+        path = request.path
+        if not _API_PATH_RE.match(path):
+            return None
         scope = _scope_for_path(path)
         for kind, ident in _identities(request):
             retry = _count(scope, kind, ident, path)
