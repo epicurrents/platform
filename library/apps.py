@@ -133,6 +133,10 @@ class LibraryConfig(AppConfig):
         # run's date, never which members it released. No free text, nothing to
         # scrub; the link nulls with the account.
         register_export_relation("library.datasetreleasesignoff", "user", fields=("release", "created_at"))
+        # Adding a member to a dataset shares it, so it is the adder's activity record: when, never which object,
+        # whose hash may be another subject's data. The link nulls with the account, and the membership then conveys
+        # nothing (library.permissions._conveyed_memberships).
+        register_export_relation("library.datasetitem", "added_by", fields=("added_at",))
         from activity.erasure import register_subject_pii
 
         register_subject_pii(

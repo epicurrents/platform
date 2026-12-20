@@ -1408,9 +1408,10 @@ def export_collection_to_dataset(request, collection_id: int, payload: Collectio
     folders (root-collection items land at the dataset root). Membership is copied, never moved
     — the source collection is left untouched. Items the caller cannot read, soft-deleted
     objects, and FAILED recordings are skipped and counted in ``skipped_count``, so no export
-    can surface more than the caller already holds. Requires read access to the collection.
+    can surface more than the caller already holds. A dataset shares its members, so an item
+    the caller may read but not share is skipped too. Requires read access to the collection.
     """
-    from epicurrents.permissions import can_read_object
+    from epicurrents.granting import may_share_onward
     from recordings.models import Recording
 
     user = _require_auth(request)
@@ -1484,13 +1485,9 @@ def export_collection_to_dataset(request, collection_id: int, payload: Collectio
             if obj is None or (isinstance(obj, Recording) and obj.status == Recording.Status.FAILED):
                 skipped += 1
                 continue
-            readable = (
-                getattr(user, "is_superuser", False)
-                or getattr(obj, "author_id", None) == user.pk
-                or can_read_object(user=user, obj=obj)
-            )
-            if not readable or share_refusal(obj):
-                # An object a workflow holds is left behind as an unreadable one is: the dataset would share it.
+            if not may_share_onward(user, obj) or share_refusal(obj):
+                # Adding a member shares it, so what the caller may only read is left behind as an unreadable object
+                # is, and so is an object a workflow holds.
                 skipped += 1
                 continue
             DatasetItem.objects.create(
@@ -1498,6 +1495,7 @@ def export_collection_to_dataset(request, collection_id: int, payload: Collectio
                 content_type=item.content_type,
                 object_id=item.object_id,
                 folder=folder_by_collection.get(item.collection_id),
+                added_by=user,
             )
             exported += 1
 
@@ -1604,6 +1602,26 @@ def _check_item_readable(user, ct: ContentType, object_id: str):
         raise HttpError(403, f"You do not have permission to view this {ct.model}")
 
 
+def _check_item_shareable(user, ct: ContentType, object_id: str):
+    """Return the referenced object when the caller may add it to a dataset, or raise 403/404/422.
+
+    A dataset conveys read on its members to whoever the dataset is granted to, so adding an object shares it: the
+    caller must be its author or a superuser, or hold active ``can_share`` and ``can_read`` rows on it
+    (:func:`epicurrents.granting.may_share_onward`), the rule the resolvers apply to the membership at every read.
+    Read alone is enough for a collection, which grants nothing. The 404 and 422 are ``_check_item_readable``'s.
+    """
+    from epicurrents.granting import may_share_onward
+
+    _check_item_readable(user=user, ct=ct, object_id=object_id)
+    model_class = ct.model_class()
+    obj = model_class._default_manager.filter(pk=object_id).first()
+    if obj is None:
+        raise HttpError(404, f"{ct.model.capitalize()} {object_id} not found")
+    if not may_share_onward(user, obj):
+        raise HttpError(403, f"You do not have permission to share this {ct.model}")
+    return obj
+
+
 # ---------------------------------------------------------------------------
 # Dataset CRUD
 # ---------------------------------------------------------------------------
@@ -1643,7 +1661,8 @@ def create_dataset(request, payload: DatasetIn):
 
     The creator automatically receives full read/write/share access.
     If ``recording_hashes`` is provided, all recordings are added atomically —
-    the dataset is not persisted at all if any hash is invalid or unreadable.
+    the dataset is not persisted at all if any hash is invalid, or names a
+    recording the creator may not share (403), since the dataset shares it.
     ``warnings`` flags a name or description that looks like an identifier.
     """
     from recordings.models import Recording
@@ -1673,14 +1692,14 @@ def create_dataset(request, payload: DatasetIn):
 
         for hash_ in payload.recording_hashes:
             object_id = _resolve_recording_object_id(hash_)
-            _check_item_readable(user=user, ct=recording_ct, object_id=object_id)
-            refusal = share_refusal(Recording.objects.get(pk=object_id))
+            refusal = share_refusal(_check_item_shareable(user=user, ct=recording_ct, object_id=object_id))
             if refusal:
                 raise HttpError(409, refusal)
             DatasetItem.objects.get_or_create(
                 dataset=dataset,
                 content_type=recording_ct,
                 object_id=object_id,
+                defaults={"added_by": user},
             )
 
         log_activity(
@@ -2869,18 +2888,74 @@ def _visible_members(dataset: Dataset, user, share_token: str | None) -> tuple:
     gate would let read it: nothing gated to a share-token request, nothing unreleased to a
     non-manager, whichever dataset the listing is of. Ordering is the caller's, and a listing of a
     gated dataset to a reader who does not manage it must not order by arrival.
+
+    A reader who does not manage the dataset is listed only the members it conveys to them, and those they read
+    some other way (:func:`_unconveyed_members`): a member whose adder may no longer share it, or every member of a
+    dataset the caller reads only through another dataset, would otherwise be named to someone it is not shared with.
+    Managers are listed every member, since a member that is not listed cannot be removed.
     """
     from library.release import is_dataset_manager
 
     qs = DatasetItem.objects.filter(dataset=dataset)
+    manages = is_dataset_manager(user, dataset)
     manager = True
     if dataset.release_gated:
-        manager = is_dataset_manager(user, dataset)
+        manager = manages
         if not manager:
             qs = qs.filter(release__isnull=False)
     for member_ct, hidden in _gate_hidden_members(dataset, user, share_token).items():
         qs = qs.exclude(content_type=member_ct, object_id__in=hidden)
+    if not manages:
+        for member_ct, hidden in _unconveyed_members(dataset, user, share_token).items():
+            qs = qs.exclude(content_type=member_ct, object_id__in=hidden)
     return qs, manager
+
+
+def _unconveyed_members(dataset: Dataset, user, share_token: str | None) -> dict:
+    """Per member type, the ids among *dataset*'s items it does not convey to this caller and they do not read.
+
+    The dataset conveys a member when its own grants reach the caller (``dataset_conveys_read``) and the membership
+    has not lapsed (``lapsed_member_ids``). Whatever it does not convey is decided by the caller's own access, a
+    chunk at a time through ``get_read_access_results`` with their authorship added, so a member they authored or
+    hold a grant on stays listed. A reader of the dataset holding its grant pays for the lapsed members alone; a
+    caller who reads the dataset only through another dataset pays for every member.
+    """
+    from itertools import batched
+
+    from epicurrents.listings import READ_PAGE_CHUNK
+    from epicurrents.permissions import get_read_access_results
+    from library.permissions import dataset_conveys_read, lapsed_member_ids
+
+    conveys = dataset_conveys_read(user, dataset, share_token)
+    user_pk = getattr(user, "pk", None) if user is not None and getattr(user, "is_authenticated", False) else None
+    by_type: dict[int, list[str]] = {}
+    for content_type_id, object_id in DatasetItem.objects.filter(dataset=dataset).values_list(
+        "content_type_id", "object_id"
+    ):
+        by_type.setdefault(content_type_id, []).append(str(object_id))
+    hidden = {}
+    for content_type_id, object_ids in by_type.items():
+        member_ct = ContentType.objects.get_for_id(content_type_id)
+        unconveyed = lapsed_member_ids(dataset, member_ct, object_ids) if conveys else set(object_ids)
+        model = member_ct.model_class()
+        if not unconveyed:
+            continue
+        if model is None:
+            hidden[member_ct] = unconveyed
+            continue
+        keys = unconveyed
+        if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
+            keys = {key for key in unconveyed if key.isdigit()}
+        readable: set[str] = set()
+        has_author = any(field.attname == "author_id" for field in model._meta.concrete_fields)
+        for chunk in batched(sorted(keys), READ_PAGE_CHUNK):
+            objects = list(model._base_manager.filter(pk__in=chunk))
+            if has_author and user_pk is not None:
+                readable |= {str(obj.pk) for obj in objects if obj.author_id == user_pk}
+            readable |= set(get_read_access_results(user, objects, share_token=share_token))
+        if unconveyed - readable:
+            hidden[member_ct] = unconveyed - readable
+    return hidden
 
 
 def _gate_hidden_members(dataset: Dataset, user, share_token: str | None) -> dict:
@@ -2988,7 +3063,8 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
     """Add an object to the dataset.
 
     Requires write access to the dataset. The caller must also be able to
-    read the referenced object. A release-gated dataset takes only its author's
+    share the referenced object (403 otherwise), since the dataset shares it with
+    its readers for as long as the caller may. A release-gated dataset takes only its author's
     own objects, whoever adds them (409 otherwise). The new member is unsorted:
     it takes no place in the manual order until a manager gives it one.
     For ``recordings.Recording`` items the public hash (32-char hex) is also
@@ -3008,10 +3084,10 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
 
     object_id = _resolve_item_object_id(ct, payload.object_id)
 
-    _check_item_readable(user=user, ct=ct, object_id=object_id)
-    member = ct.model_class()._default_manager.filter(pk=object_id).first()
-    # A dataset conveys read access to its members, so adding an object a workflow holds shares it onward.
-    refusal = share_refusal(member) if member is not None else None
+    # A dataset conveys read access to its members, so adding an object shares it: the caller must be able to share
+    # it, and an object a workflow holds is refused.
+    member = _check_item_shareable(user=user, ct=ct, object_id=object_id)
+    refusal = share_refusal(member)
     if refusal:
         raise HttpError(409, refusal)
     if dataset.release_gated:
@@ -3026,6 +3102,7 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
             dataset=dataset,
             content_type=ct,
             object_id=object_id,
+            defaults={"added_by": user},
         )
         if not created:
             raise HttpError(409, "This object is already in the dataset")

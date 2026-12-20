@@ -13,12 +13,20 @@ object routes through the helpers here, so the rule has one construction site
 at object creation (e.g. the recordings upload endpoint) are outside this
 module's scope: their grantor is the author, whose rights are unrestricted.
 
+Adding an object to a dataset shares it too, with whoever the dataset is
+granted to, and the dataset's author is unrestricted on the dataset. So the
+membership is held to the same rule at read time rather than at the add:
+:func:`standing_delegations` answers, for many objects and their adders at once,
+which of them the adder may still share and on what terms, and the dataset
+resolvers in ``library/permissions.py`` convey a member only while it holds.
+
 The module also holds two registries a workflow fills: share guards, which
 refuse any further sharing of an object the workflow holds, and held grants,
 rows the workflow issued and revokes itself, kept off the platform's grant
 surfaces. See ``register_share_guard`` and ``register_held_grants``.
 
-Contract tests: ``library/tests/test_grant_capping.py``.
+Contract tests: ``library/tests/test_grant_capping.py``, and for the
+standing delegations ``library/tests/test_membership_sharing.py``.
 """
 
 from __future__ import annotations
@@ -65,7 +73,9 @@ def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
     their *active* direct rows (user- or group-targeted, unexpired) — expired
     share rows confer nothing.
     Extension-derived read access (dataset membership) never carries
-    ``can_share`` and therefore never reaches this fold.
+    ``can_share`` and therefore never reaches this fold, which is also why a
+    dataset membership conveys only what its adder may share
+    (:func:`standing_delegations`): the dataset's own rows say nothing of it.
     """
 
     if can_modify_object(user=user, obj=obj):
@@ -201,6 +211,125 @@ def ensure_can_revoke(
             object_id=str(obj.pk),
         )
         raise HttpError(403, "Only the author or a superuser may revoke the author's own access right")
+
+
+# ---------------------------------------------------------------------------
+# Standing delegations
+# ---------------------------------------------------------------------------
+#
+# A dataset member is shared by whoever put it in the dataset, for as long as that
+# person may share it. The resolvers decide that at read time, for many members and
+# their adders at once, so the rule is asked here in a batch form that takes no
+# request: a revocation, an expiry or a demotion of the adder reaches every reader
+# of the dataset at their next request.
+
+
+def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tuple[str, int], bool]:
+    """The objects each grantor may share onward now, with whether only de-identified, keyed by (object id, grantor id).
+
+    A pair is present when the grantor may share the object: they are its author or a superuser, or they hold an
+    active ``can_share`` row on it and an active ``can_read`` row, targeting them or one of their groups. The value is
+    the ``apply_middleware`` the grantor reads the object on, which caps what they pass on: ``False`` for an author or
+    a superuser, otherwise the terms of the row the direct resolver picks for them (their own user row, then the
+    de-identifying group row). Rows only: a grantor's read through a dataset or another extension carries no
+    ``can_share`` and conveys nothing onward. Expired rows count for nothing, so the answer is the one for now.
+
+    Four queries whatever the size: the superusers among the grantors, the authors of the objects, the grantors'
+    groups and the rows. *object_ids* are of *content_type*; an id the model cannot take is left out.
+    """
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+
+    keys = {str(object_id) for object_id in object_ids}
+    grantors = {int(grantor_id) for grantor_id in grantor_ids if grantor_id is not None}
+    if not keys or not grantors:
+        return {}
+
+    user_model = get_user_model()
+    superusers = set(user_model._base_manager.filter(pk__in=grantors, is_superuser=True).values_list("pk", flat=True))
+
+    authors: dict[str, int] = {}
+    model = content_type.model_class()
+    if model is not None and any(field.attname == "author_id" for field in model._meta.concrete_fields):
+        valid = keys
+        if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
+            valid = {key for key in keys if key.isdigit()}
+        if valid:
+            for pk, author_id in model._base_manager.filter(pk__in=valid).values_list("pk", "author_id"):
+                if author_id is not None:
+                    authors[str(pk)] = author_id
+
+    members_of: dict[int, set[int]] = {}
+    for user_id, group_id in user_model.groups.through.objects.filter(user_id__in=grantors).values_list(
+        "user_id", "group_id"
+    ):
+        members_of.setdefault(group_id, set()).add(user_id)
+
+    target_filter = Q(access_target_id__in=grantors)
+    if members_of:
+        target_filter |= Q(access_target_group_id__in=list(members_of))
+    rows = (
+        AccessRight.objects.active()
+        .filter(content_type=content_type, object_id__in=keys)
+        .filter(target_filter)
+        .values_list(
+            "object_id", "access_target_id", "access_target_group_id", "can_read", "can_share", "apply_middleware"
+        )
+    )
+    # Per (object, grantor): whether a share row reaches them, their own read row's terms, and their group read rows'.
+    shares: set[tuple[str, int]] = set()
+    own_read: dict[tuple[str, int], bool] = {}
+    group_read: dict[tuple[str, int], bool] = {}
+    for object_id, target_id, group_id, can_read, can_share, apply_middleware in rows:
+        reached = {target_id} if target_id in grantors else members_of.get(group_id, set())
+        for grantor in reached:
+            pair = (str(object_id), grantor)
+            if can_share:
+                shares.add(pair)
+            if not can_read:
+                continue
+            if target_id is not None:
+                own_read[pair] = apply_middleware
+            else:
+                # Among group rows the de-identifying one wins, as in the direct resolver.
+                group_read[pair] = group_read.get(pair, False) or apply_middleware
+
+    found: dict[tuple[str, int], bool] = {}
+    for key in keys:
+        for grantor in grantors:
+            pair = (key, grantor)
+            if grantor in superusers or authors.get(key) == grantor:
+                found[pair] = False
+            elif pair in shares and (pair in own_read or pair in group_read):
+                found[pair] = own_read[pair] if pair in own_read else group_read[pair]
+    return found
+
+
+def may_share_onward(user: Any, obj: Any) -> bool:
+    """Whether *user* may share *obj* onward now: the per-object form of :func:`standing_delegations`."""
+    user_id = getattr(user, "pk", None)
+    if user_id is None or not getattr(user, "is_authenticated", False) or getattr(obj, "pk", None) is None:
+        return False
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    return (str(obj.pk), user_id) in standing_delegations(content_type, [obj.pk], [user_id])
+
+
+def share_refused_ids(content_type: Any, object_ids) -> set[str]:
+    """The ids among *object_ids*, of *content_type*, that a registered share guard holds now.
+
+    The batch form of :func:`share_refusal` for the read-time dataset resolvers. No query when no guard is registered
+    for the model, which is the platform's own case; otherwise the objects are loaded and each guard asked of each.
+    """
+    label = f"{content_type.app_label}.{content_type.model}"
+    if not _SHARE_GUARDS.get(label):
+        return set()
+    model = content_type.model_class()
+    keys = {str(object_id) for object_id in object_ids}
+    if model is None or not keys:
+        return set()
+    if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
+        keys = {key for key in keys if key.isdigit()}
+    return {str(obj.pk) for obj in model._base_manager.filter(pk__in=keys) if share_refusal(obj)}
 
 
 # ---------------------------------------------------------------------------

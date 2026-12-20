@@ -66,7 +66,7 @@ def _tokens_to_writers() -> list[Defect]:
     """S-H4 (2d-02): the dataset access list serves every share token to write grantees, who may not share."""
     return [
         Defect("2d-02", "PR 4", state, "GET", _DS_ACCESS, ("wr", "wo"), "200 tok_d", "200")
-        for state in ("ready", "failed", "trashed", "gated", "media_trashed")
+        for state in ("ready", "failed", "trashed", "gated", "media_trashed", "lapsed")
     ]
 
 
