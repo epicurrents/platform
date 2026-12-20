@@ -345,8 +345,8 @@ def _create_signal_rows(meta, signal_infos, source_fields=None) -> None:
     """Write one ``SignalInfo`` row per parsed channel, in header order.
 
     *source_fields* maps a prior row's channel index to its ``(label, (source_label,
-    source_transducer_type, source_prefiltering, source_physical_unit, source_index))`` pair; the values are carried over
-    when the label still matches, and channels with no matching prior row (the file
+    source_transducer_type, source_prefiltering, source_physical_unit, source_index))`` pair; the values are
+    carried over when the label still matches, and channels with no matching prior row (the file
     gained or shifted channels) get empty strings.
     """
     from recordings.models import SignalInfo

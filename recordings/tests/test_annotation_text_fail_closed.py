@@ -23,7 +23,9 @@ from federation.middleware import DeidentifyEDFHeader, StripAnnotationTextMiddle
 from recordings.models import Recording, RecordingMeta, SignalInfo
 from recordings.processors.channel_labels import classify_channel
 from recordings.processors.edf import (
+    _TIMEKEEPING_ONLY,
     EdfParseError,
+    _encode_timekeeping_tal,
     is_annotation_label,
     parse_edf_header,
     parse_signal_infos,
@@ -163,12 +165,12 @@ class TestIngestFailsClosed:
     @pytest.mark.parametrize(
         "kwargs",
         [
-            {"declared_records": -1},
+            {"declared_records": -1, "trailing": b"REPORT " + MARK},
             {"declared_records": 1, "records": 3},
             {"declared_records": 5, "records": 3},
             {"trailing": b"REPORT " + MARK},
         ],
-        ids=["count_unknown", "count_understated", "count_overstated", "trailing_bytes"],
+        ids=["count_unknown_ragged", "count_understated", "count_overstated", "trailing_bytes"],
     )
     def test_a_length_the_header_does_not_describe_is_refused(self, tmp_path, kwargs):
         path = tmp_path / "file.edf"
@@ -177,6 +179,38 @@ class TestIngestFailsClosed:
         with pytest.raises(EdfParseError, match="length disagrees"):
             process_edf_file(path, modality="", strip_annotation_text=True)
         assert path.read_bytes() == content, "a refused file is not rewritten"
+
+    def test_an_unknown_count_over_whole_records_is_resolved_into_the_stored_header(self, tmp_path):
+        path, result = _process(tmp_path, build_edf(declared_records=-1), strip_annotation_text=True)
+        stored = path.read_bytes()
+        assert result.header.data_record_count == 3
+        assert parse_edf_header(stored).data_record_count == 3
+        assert MARK not in stored
+
+    @pytest.mark.parametrize(
+        "tal",
+        [
+            b"+0\x14" + MARK + b"\x14\x00",
+            b"+0,5\x14" + MARK + b"\x14\x00",
+            b"+0\x14" + MARK + b"\x14 ",
+            b" +0\x14" + MARK + b"\x14\x00",
+            b"\x00\x00+0\x14" + MARK + b"\x14\x00",
+            b"+0\x150,5\x14" + MARK + b"\x14\x00",
+        ],
+        ids=["grammar", "decimal_comma", "space_terminator", "leading_space", "leading_nulls", "comma_duration"],
+    )
+    def test_a_signal_carrying_tals_in_an_exporters_shape_is_refused(self, tmp_path, tal):
+        content = build_edf(extra_signal=("Events", tal.ljust(60, b"\x00")))
+        path = tmp_path / "file.edf"
+        path.write_bytes(content)
+        with pytest.raises(EdfParseError, match="Signal 4 carries annotation lists"):
+            process_edf_file(path, modality="", strip_annotation_text=True)
+
+    @pytest.mark.parametrize("onset", [0, 1, 0.5, 1e-5, 2.5e-7, -5, -0.25, 86399.999])
+    def test_the_timekeeping_the_strip_writes_reads_back_as_cleared(self, onset):
+        tal = _encode_timekeeping_tal(onset)
+        assert _TIMEKEEPING_ONLY.fullmatch(tal.rstrip(b"\x00"))
+        assert b"e" not in tal
 
     def test_a_signal_carrying_tals_under_another_label_is_refused(self, tmp_path):
         tal = _tal_record(0, [MARK], 60)
@@ -276,6 +310,16 @@ class TestWirePassFailsClosed:
         out = StripAnnotationTextMiddleware().transform_record(record, self._infos("EEG Fp1", "MISC_1"), 2)
         assert out == bytes(120)
 
+    @pytest.mark.parametrize(
+        "tal",
+        [b"+0,5\x14" + MARK + b"\x14\x00", b"+0\x14" + MARK + b"\x14 ", b" +0\x14" + MARK + b"\x14\x00"],
+        ids=["decimal_comma", "space_terminator", "leading_space"],
+    )
+    def test_a_tal_in_an_exporters_shape_is_zero_filled(self, tal):
+        record = bytes(60) + tal.ljust(60, b"\x00")
+        out = StripAnnotationTextMiddleware().transform_record(record, self._infos("EEG Fp1", "MISC_1"), 2)
+        assert out == bytes(120)
+
     def test_a_header_it_cannot_parse_is_blanked_not_served(self):
         content = build_edf()
         header = bytearray(content[: 256 * 5])
@@ -337,7 +381,9 @@ class TestThroughTheApi:
             assert status == 200
             assert MARK not in body
 
-    @pytest.mark.parametrize("kwargs", [{"declared_records": -1}, {"trailing": MARK}], ids=["unknown", "trailing"])
+    @pytest.mark.parametrize(
+        "kwargs", [{"declared_records": -1, "trailing": MARK}, {"trailing": MARK}], ids=["unknown", "trailing"]
+    )
     def test_a_length_mismatch_is_failed_with_the_reason(self, storage, make_user, kwargs):
         client = Client()
         client.force_login(make_user())
@@ -416,6 +462,12 @@ class TestStoredByAnOlderPass:
         assert status == 422
         assert MARK not in body
 
+    def test_the_authors_slice_is_cut_from_the_declared_records(self, storage, make_user):
+        client, recording, _ = self._older(storage, make_user)
+        status, body = _body(client, recording, "/slice?t_start=1")
+        assert status == 200
+        assert MARK not in body
+
     def test_a_de_identifying_download_refuses_it(self, storage, make_user):
         client, recording, reader = self._older(storage, make_user)
         client.force_login(reader)
@@ -485,3 +537,63 @@ def test_signal_rows_keep_the_unit_original(storage, make_user):
     rows = SignalInfo.objects.filter(meta__object_id=str(recording.pk), is_annotation_channel=False)
     assert {row.physical_unit for row in rows} == {"mmHg"}
     assert {row.source_physical_unit for row in rows} == {"mmHg"}
+
+
+def _recovered_samples(resp, info) -> bytes:
+    """The digital bytes a signal-route frame decodes back to, for *info*'s physical range."""
+    import numpy as np
+
+    length = int.from_bytes(resp.content[:4], "little")
+    values = np.frombuffer(resp.content[4 + length :], dtype="<f4").astype(np.float64)
+    gain = (info.physical_max - info.physical_min) / (info.digital_max - info.digital_min)
+    return np.rint((values - info.physical_min) / gain + info.digital_min).astype("<i2").tobytes()
+
+
+@pytest.mark.django_db
+class TestSignalRouteOnAnOlderFile:
+    """S-H2 on ``/versions/source/signal``: a stored file a pass before version 11 left with TALs in a signal
+    under a signal label, and with its source unit text, reaches a de-identifying reader as ``/file`` serves it."""
+
+    def _older(self, storage, make_user):
+        author, reader = make_user(), make_user()
+        client = Client()
+        client.force_login(author)
+        recording = _upload(client, build_edf(extra_signal=("Resp", b"\x01\x02" * 30)), user_access=f"{reader.pk}:r")
+        path = Path(recording.file_path)
+        stored = bytearray(path.read_bytes())
+        header = parse_edf_header(bytes(stored))
+        infos = parse_signal_infos(bytes(stored), header)
+        index = next(i for i, s in enumerate(infos) if not s.is_annotation_channel and s.sample_count == 30)
+        offset = sum(s.sample_count * 2 for s in infos[:index])
+        tal = (b"+0\x14" + MARK + b" seizure\x14\x00").ljust(60, b"\x00")
+        for record in range(header.data_record_count):
+            base = header.header_record_bytes + record * header.record_byte_size + offset
+            stored[base : base + 60] = tal
+        path.write_bytes(bytes(stored))
+        SignalInfo.objects.filter(meta__object_id=str(recording.pk), is_annotation_channel=False).update(
+            physical_unit="JDOE uV"
+        )
+        return client, recording, author, reader, infos[index]
+
+    def _signal(self, client, recording, name):
+        return client.get(f"/recordings/api/v1/{recording.stored_name[:32]}/versions/source/signal?channels={name}")
+
+    def test_a_de_identifying_reader_gets_no_text(self, storage, make_user):
+        client, recording, _, reader, info = self._older(storage, make_user)
+        client.force_login(reader)
+        resp = self._signal(client, recording, info.label.strip())
+        assert resp.status_code == 200
+        assert MARK not in _recovered_samples(resp, info)
+
+    def test_the_author_reads_the_stored_samples(self, storage, make_user):
+        client, recording, author, _, info = self._older(storage, make_user)
+        client.force_login(author)
+        resp = self._signal(client, recording, info.label.strip())
+        assert MARK in _recovered_samples(resp, info)
+
+    def test_a_grantee_gets_the_canonical_unit(self, storage, make_user):
+        client, recording, _, reader, _ = self._older(storage, make_user)
+        client.force_login(reader)
+        signals = client.get(f"/recordings/api/v1/{recording.stored_name[:32]}").json()["meta"]["signals"]
+        assert b"JDOE" not in json.dumps(signals).encode()
+        assert {row["physical_unit"] for row in signals if not row["is_annotation_channel"]} == {"a.u."}

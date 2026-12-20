@@ -7,7 +7,7 @@ an attached recording. A dropped action, a nested sequence the walk skips, a UID
 reads as a real value serves the patient's identity to all of them with every surface's own tests still green. The
 contract test is ``plugins/dicom/tests/test_deidentify.py``; ``DICOM_DEIDENTIFICATION_VERSION`` is pinned there to a
 digest of this module's definitions, of the Annex E table it applies and of the upload gate's allowlist in
-``ingest.py``, which decides the Patient Identity Removed stamp, so a behaviour change without a version bump fails
+``ingest.py``, so a behaviour change without a version bump fails
 the suite. Never re-pin an existing version: studies stamped with it were written by the old code.
 
 The tag table is the one dicom-anonymizer ships for the 2026c edition of the standard (``ANNEX_E_TABLE``). Its
@@ -47,11 +47,10 @@ What the pass does, wherever an attribute appears, top level or nested:
   file uses for a header of its own.
 - **Marked.** De-identification Method naming this version, the Annex E codes of what was applied to the header, and
   Longitudinal Temporal Information Modified ``REMOVED``, so a file that leaves the platform says what was done to
-  it. Patient Identity Removed is ``YES`` only for a file the upload gate's acquisition allowlist passed without
-  asking anyone (``ingest.pixel_review_required``), and ``NO`` for every other file: its header went through the
-  same pass, but its pixels were stored on the uploader's confirmation and nothing at the platform determined that
-  they carry no identity. PS3.3 C.7.1.1 requires the method attributes with ``YES`` and lets them be present
-  otherwise.
+  it. Patient Identity Removed is ``NO`` on every file from version 2: the pass is a best-effort failsafe over the
+  header attributes that reads no pixel, and no surface describes a stored study as de-identified (the owner's
+  ruling on 5d-01). Version 1 wrote ``YES`` for a file the upload gate's acquisition allowlist passed; such a file
+  keeps that stamp until it is uploaded again. PS3.3 C.7.1.1 lets the method attributes be present with ``NO``.
 
 The file meta header is rebuilt from the class, the new instance UID and the transfer syntax, which drops the source
 application entity titles and any private information it carried. Pixel data is untouched: text burned into the
@@ -367,8 +366,8 @@ def deidentify_dataset(
 
     *key* is ``DICOM_UID_KEY``, which must not be empty, and *author_id* the primary key of the user the file is
     stored for: UIDs are replaced under that author's key. *identity_removed* is the caller's statement that the
-    pixels need nobody's check. Up to version 1 it decided the Patient Identity Removed stamp; the stamp is now
-    ``NO`` on every file, and the argument is kept, without a default, so the callers written against version 1
+    pixels need nobody's check. Up to version 1 it decided the Patient Identity Removed stamp; from version 2 the stamp
+    is ``NO`` on every file, and the argument is kept, without a default, so the callers written against version 1
     keep saying it and the caller's own record of it (``DicomInstance.pixel_review``) stays the place it lives.
     """
     del identity_removed

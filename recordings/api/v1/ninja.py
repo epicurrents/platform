@@ -135,6 +135,7 @@ from recordings.models import Recording, stored_original_name
 from recordings.pipeline import SOURCE_VERSION_ID
 from recordings.pipelines import get_converter
 from recordings.processors.channel_labels import channel_map_paths, get_channel_map
+from recordings.processors.units import canonical_unit
 from recordings.public_source import normalise_public_source
 
 logger = logging.getLogger(__name__)
@@ -1062,13 +1063,17 @@ def _not_deidentifiable(code: str):
     )
 
 
-def _stored_geometry(file_path: Path, header_size: int, file_size: int):
+def _stored_geometry(file_path: Path, header_size: int, file_size: int, *, raw: bool = False):
     """The raw header and parsed header of the file at *file_path*, or ``None`` when its length disagrees with them.
 
     Every serving path that cuts a file into records takes the geometry from the file's own header and refuses one
     that is not exactly the header and its declared records (``record_layout_error``): bytes past the declared
     records are bytes no pass reads, and a record count read from anything else cuts the records wrong.
     *header_size* is the header length the caller expects, from the metadata or a version's own header.
+
+    *raw* is for a caller who reads the stored bytes as they are, the author or a raw grantee: bytes after the
+    declared records are tolerated, since such a caller can download them anyway and the cut never reaches them. A
+    file shorter than its declared records is refused for everyone.
     """
     from recordings.processors.edf import EdfParseError, parse_edf_header, parse_signal_infos, record_layout_error
 
@@ -1081,7 +1086,12 @@ def _stored_geometry(file_path: Path, header_size: int, file_size: int):
         parse_signal_infos(raw_header, header)
     except EdfParseError:
         return None
-    if header.header_record_bytes != header_size or record_layout_error(header, file_size) is not None:
+    if header.header_record_bytes != header_size:
+        return None
+    if raw and header.data_record_count >= 0 and header.record_byte_size > 0:
+        declared = header.header_record_bytes + header.data_record_count * header.record_byte_size
+        return (raw_header, header) if file_size >= declared else None
+    if record_layout_error(header, file_size) is not None:
         return None
     return raw_header, header
 
@@ -1478,7 +1488,12 @@ def _build_recording_out(
                     "sampling_rate": si.sampling_rate,
                     "is_annotation_channel": si.is_annotation_channel,
                     "signal_type": si.signal_type,
-                    "physical_unit": si.physical_unit,
+                    # A pass before version 11 stored the source's unit text; a grantee gets its canonical token.
+                    "physical_unit": (
+                        si.physical_unit
+                        if can_see_author_fields or not si.physical_unit
+                        else canonical_unit(si.physical_unit)
+                    ),
                     "physical_min": si.physical_min,
                     "physical_max": si.physical_max,
                     "digital_min": si.digital_min,
@@ -3127,11 +3142,12 @@ def slice_recording(
 
     file_path = _servable_file(recording)
 
-    # The geometry is the stored header's own, and a file holding anything but the header and its declared records
-    # is refused: a record size worked out from the file's length cuts a record past the count into a slice.
+    # The geometry is the stored header's own: a record size worked out from the file's length cuts a record past
+    # the count into a slice. Under middleware a file holding anything but the header and its declared records is
+    # refused; a raw reader's slice is cut from the declared records and leaves the rest.
     header_size = 256 * (1 + meta.signal_count)
     file_size = file_path.stat().st_size
-    geometry = _stored_geometry(file_path, header_size, file_size)
+    geometry = _stored_geometry(file_path, header_size, file_size, raw=not apply_middleware)
     if geometry is None:
         raise HttpError(422, "Recording file size is inconsistent with its header")
     stored = geometry[1]
@@ -3477,7 +3493,9 @@ def read_version_signal(
 
     Answers 202 while the version is being built, 409 when its build failed. The body is a little-endian ``uint32``
     header length, the header as UTF-8 JSON, then each channel's samples at its own rate in the order asked for.
-    Only signal channels are decoded — never annotation text — so a de-identifying grant reads the same samples.
+    Only signal channels are decoded — never annotation text. A de-identifying grant reads them as the wire pass
+    serves them (``read_window``'s *deidentify*): a signal whose bytes in a record are a TAL is zero there, which
+    matters for a file a pass before version 11 stored, and the unit is canonical.
     Unlike the contract's draft, the response is not marked cacheable: the platform keeps every PHI-bearing response
     out of shared caches (``SecurityHeadersMiddleware``).
     """
@@ -3533,7 +3551,7 @@ def read_version_signal(
     if not names:
         raise HttpError(400, "Name at least one channel.")
     try:
-        windows = read_window(path, names, int(start_record), int(n_records))
+        windows = read_window(path, names, int(start_record), int(n_records), deidentify=apply_middleware)
     except WindowError as exc:
         return JsonResponse({"detail": str(exc), "duration_seconds": total * record}, status=400)
     if sum(window.samples.size for window in windows) > _MAX_SIGNAL_SAMPLES:

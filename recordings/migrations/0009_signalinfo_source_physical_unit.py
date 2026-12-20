@@ -1,4 +1,4 @@
-"""Add ``SignalInfo.source_physical_unit``, the author-private original of the unit the pass now canonicalises.
+"""Add ``SignalInfo.source_physical_unit``, the author-private original of the unit the pass canonicalises from version 11.
 
 Rows written by an older pass keep it blank: their stored file still holds the unit as written, which the field
 ``physical_unit`` already shows.

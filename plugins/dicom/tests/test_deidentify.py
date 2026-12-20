@@ -3,9 +3,9 @@
 Every Annex E action class on a fixture dataset, top level and nested; the platform's dummies, never the library's;
 the fallback for an attribute the table does not list, and what it leaves for rendering; a UID declared under
 another VR; private attributes, overlays, the preamble and the file meta header; UIDs keyed per author, deterministic
-for one and unrelated between two; the marking attributes, with Patient Identity Removed following the caller's
-decision; the retain option; and the version-bump discipline: a digest of the pass's definitions, of the Annex E
-table and of the upload gate's allowlist is pinned against ``DICOM_DEIDENTIFICATION_VERSION``.
+for one and unrelated between two; the marking attributes, with Patient Identity Removed ``NO`` on every file; the
+retain option; and the version-bump discipline: a digest of the pass's definitions, of the Annex E table and of the
+upload gate's allowlist is pinned against ``DICOM_DEIDENTIFICATION_VERSION``.
 """
 
 import ast
@@ -42,7 +42,7 @@ REFERENCED_UID = "1.2.826.0.1.3680043.2.1125.4"
 CT_IMAGE = "1.2.840.10008.5.1.4.1.1.2"
 
 # One entry per version: the sha256 of the pass's definitions with docstrings removed, followed by the Annex E
-# table it applies and by the upload gate's rule and allowlist, which decide the Patient Identity Removed stamp. Add
+# table it applies and by the upload gate's rule and allowlist, which decide a file's pixel review. Add
 # the next version's digest in the commit that bumps DICOM_DEIDENTIFICATION_VERSION, and never re-pin an existing
 # version: studies stamped with it were written by the old code.
 PINNED_SOURCE_DIGESTS = {
@@ -606,8 +606,8 @@ def _pass_digest() -> str:
     definitions = [d for d in definitions if not d.startswith("DICOM_DEIDENTIFICATION_VERSION")]
     table = dicom_anonymization_database_selector(ANNEX_E_TABLE)
     table_text = json.dumps({k: sorted(map(list, v)) for k, v in table.items() if k != "ALL_TAGS"}, sort_keys=True)
-    # The upload gate decides which files the pass stamps Patient Identity Removed YES, so its rule and its
-    # allowlist are part of what the version describes although they live in ingest.py.
+    # The upload gate decides which files are stored without a pixel confirmation, so its rule and its allowlist
+    # are part of what the version describes although they live in ingest.py.
     gate = ast.unparse(_strip_docstrings(ast.parse(inspect.getsource(ingest.pixel_review_required))))
     allowlist = json.dumps({k: sorted(v) for k, v in ingest.ACQUISITION_ALLOWLIST.items()}, sort_keys=True)
     return hashlib.sha256("\n".join([*definitions, table_text, gate, allowlist]).encode()).hexdigest()

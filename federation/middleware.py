@@ -28,10 +28,10 @@ are in scope here:
    ``logger.exception`` so forensics has a trail.
 
 See AGENTS.md → *Load-bearing files* before modifying.  Contract tests
-are in ``federation/tests/test_middleware.py`` (65 cases covering
+are in ``federation/tests/test_middleware.py`` (73 cases covering
 pipeline shape, scope filtering, size-preserving properties, the
 actual PHI removal — ``"X X X X" in anon_hdr.patient_id`` — and the
-fail-open behaviour).  The companion file
+fail-closed fall-backs).  The companion file
 ``recordings/processors/edf.py`` (still on the LOAD-BEARING candidate
 watchlist) implements ``_build_clean_header`` that this module
 delegates to.
@@ -1041,7 +1041,7 @@ class StripAnnotationTextMiddleware(EDFSignalMiddleware):
                         "StripAnnotationTextMiddleware: TAL parse error; zero-filling the annotation signal"
                     )
                 result[offset : offset + size] = cleared
-            elif channel_bytes[:1] in (b"+", b"-") and looks_like_tal(channel_bytes):
+            elif (b"+" in channel_bytes[:9] or b"-" in channel_bytes[:9]) and looks_like_tal(channel_bytes):
                 result[offset : offset + size] = bytes(size)
             offset += size
         return bytes(result)

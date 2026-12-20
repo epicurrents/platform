@@ -129,9 +129,11 @@ _TAL_END = 0x00  # terminates a TAL (null byte)
 # served, names an annotation signal this way, whatever the source called it.
 ANNOTATION_LABELS = {"edf": "EDF Annotations", "bdf": "BDF Annotations"}
 
-# The start of a TAL: a signed onset, an optional duration, and the separator that ends the onset field. A signal
-# whose record opens with one carries annotation lists, whatever its label says.
-_TAL_START = re.compile(rb"[+-][0-9]{1,16}(?:\.[0-9]{0,16})?(?:\x15[0-9]{0,16}(?:\.[0-9]{0,16})?)?\x14")
+# The start of a TAL as exporters write it: up to eight bytes of space or null padding, a signed onset with a point
+# or a comma for its decimal mark, an optional duration, and the separator that ends the onset field. A signal whose
+# record opens with one, and holds another separator after it, carries annotation lists, whatever its label says.
+_TAL_PAD = 8
+_TAL_START = re.compile(rb"[ \x00]{0,8}[+-][0-9]{1,16}(?:[.,][0-9]{0,16})?(?:\x15[0-9]{0,16}(?:[.,][0-9]{0,16})?)?\x14")
 
 # Symbols with ASCII substitutions that preserve meaning in narrow fields.
 # Applied before NFKD decomposition so multi-char replacements are controlled.
@@ -390,12 +392,30 @@ def is_annotation_label(label: str) -> bool:
 
 
 def looks_like_tal(chunk: bytes | memoryview) -> bool:
-    """Whether one signal's bytes in one data record open with a TAL and close one.
+    """Whether one signal's bytes in one data record open with a TAL start and hold a later separator.
 
-    A signal that does carries annotation lists, whatever its label says. A recorded signal opening with a signed
-    decimal, a TAL separator and later a TAL terminator is not something an amplifier writes.
+    A signal that does carries annotation lists, whatever its label says. The test is wider than the EDF+ grammar
+    (:data:`_TAL_START`), since exporters pad the onset, write a decimal comma or end a TAL without its null, and
+    every shape it misses is text served as samples. A recorded signal opening with a signed decimal and a TAL
+    separator, with another separator later in the record, is not something an amplifier writes.
     """
-    return _TAL_START.match(bytes(chunk[:80])) is not None and b"\x14\x00" in bytes(chunk)
+    data = bytes(chunk)
+    match = _TAL_START.match(data[:96])
+    return match is not None and b"\x14" in data[match.end() :]
+
+
+def resolve_unknown_record_count(header: EdfHeader, file_size: int) -> None:
+    """Set a ``-1`` (unknown) ``data_record_count`` from the file's length, when that is a whole number of records.
+
+    An interrupted recording leaves the count unknown. The pass writes the resolved count into the stored header,
+    so every later reader cuts the file by it. A length that is not a whole number of records is left for
+    :func:`record_layout_error` to refuse.
+    """
+    if header.data_record_count >= 0 or header.record_byte_size <= 0:
+        return
+    data_length = file_size - header.header_record_bytes
+    if data_length > 0 and data_length % header.record_byte_size == 0:
+        header.data_record_count = data_length // header.record_byte_size
 
 
 def record_layout_error(header: EdfHeader, file_size: int) -> str | None:
@@ -1099,12 +1119,21 @@ def read_splice_positions(
 # ---------------------------------------------------------------------------
 
 
+def _format_onset(onset: float) -> bytes:
+    """An onset as the EDF+ grammar writes it: an explicit sign and a fixed-point decimal, never an exponent.
+
+    :data:`_TIMEKEEPING_ONLY` reads back what this writes, so a cleared signal is recognised as cleared.
+    """
+    text = f"{onset + 0.0:+.10f}".rstrip("0").rstrip(".")
+    return ("+0" if text in ("+", "-", "+0", "-0") else text).encode("ascii")
+
+
 def _encode_timekeeping_tal(onset: float) -> bytes:
     """Encode the mandatory timekeeping TAL for one data record.
 
     Format: ``+onset\\x14\\x14\\x00``
     """
-    return f"+{onset:.10g}".encode("ascii") + bytes([_TAL_FIELD_SEP, _TAL_FIELD_SEP, _TAL_END])
+    return _format_onset(onset) + bytes([_TAL_FIELD_SEP, _TAL_FIELD_SEP, _TAL_END])
 
 
 def _encode_tal_entry(onset: float, duration: float, label: str) -> bytes:
@@ -1112,9 +1141,9 @@ def _encode_tal_entry(onset: float, duration: float, label: str) -> bytes:
 
     Format: ``+onset[\\x15duration]\\x14label\\x14\\x00``
     """
-    buf = f"+{onset:.10g}".encode("ascii")
+    buf = _format_onset(onset)
     if duration:
-        buf += bytes([_TAL_DUR_SEP]) + f"{duration:.10g}".encode("ascii")
+        buf += bytes([_TAL_DUR_SEP]) + _format_onset(duration).lstrip(b"+")
     buf += bytes([_TAL_FIELD_SEP])
     buf += label.encode("utf-8")
     buf += bytes([_TAL_FIELD_SEP, _TAL_END])
@@ -1403,7 +1432,8 @@ def unnamed_annotation_signals(data, header: EdfHeader, signal_infos: Sequence[E
     """The indices of the signals that carry annotation lists under a label :func:`is_annotation_label` misses.
 
     *data* is the whole file, bytes or a memory map of it, and must hold every record the header declares. Every
-    record is checked, cheaply: only a signal whose bytes in a record open with a sign are read further.
+    record is checked, cheaply: only a signal whose bytes in a record hold a sign within the padding
+    :data:`_TAL_START` allows are read further.
     """
     import numpy as np
 
@@ -1419,8 +1449,8 @@ def unnamed_annotation_signals(data, header: EdfHeader, signal_infos: Sequence[E
     for index, info in enumerate(signal_infos):
         if info.is_annotation_channel or widths[index] == 0:
             continue
-        first = records[:, offsets[index]]
-        for record in np.flatnonzero((first == ord("+")) | (first == ord("-"))):
+        lead = records[:, offsets[index] : offsets[index] + min(widths[index], _TAL_PAD + 1)]
+        for record in np.flatnonzero(((lead == ord("+")) | (lead == ord("-"))).any(axis=1)):
             start = header.header_record_bytes + int(record) * record_size + offsets[index]
             if looks_like_tal(view[start : start + widths[index]]):
                 found.append(index)
@@ -2103,7 +2133,7 @@ def process_edf_file(
        (see :func:`normalise_edf_records`).  When normalisation rewrites the
        file, the clean de-identified header is included in the same write.
     5. If the file was *not* restructured, rewrite the header in-place to
-       apply de-identification.  When *strip_annotation_text* is ``True``,
+       apply de-identification. When *strip_annotation_text* is ``True``,
        overwrite the annotation channels to contain only timekeeping TALs
        (text content removed).
     6. Reorder the channels into the canonical homologous-pair order
@@ -2129,6 +2159,7 @@ def process_edf_file(
 
     header = parse_edf_header(data)
     signal_infos = parse_signal_infos(data, header, channel_map=channel_map)
+    resolve_unknown_record_count(header, len(data))
     problem = record_layout_error(header, len(data))
     if problem is not None:
         raise EdfParseError(f"The file's length disagrees with its header: {problem}.")

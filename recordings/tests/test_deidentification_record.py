@@ -79,7 +79,7 @@ PINNED_SOURCE_DIGESTS = {
     8: "39ecc141b1ca7cb098b527ec37b1ed5e075a372673e1aa9d4df8c5a289c8b5cb",
     9: "8f8b73b9cc4778b343808f276c223f4f88f5ec03c5323ecf9554fff53e7fe25a",
     10: "67999a2588c2b85e6c481cf2aedb4c4a516d529b1fb42ebd512dbd9dc6dfb157",
-    11: "8644708e1a6c612b4352afe7c23f411054e2a44eca4f06aaf5dd91eaeffc86d9",
+    11: "f4fb73c0167e61618e75e28bd4a7d60b195016262b4bc1a879c7e4614c66214f",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 
@@ -104,8 +104,10 @@ _PASS_SCOPE_EDF = (
     "parse_signal_infos",
     "ANNOTATION_LABELS",
     "is_annotation_label",
+    "_TAL_PAD",
     "_TAL_START",
     "looks_like_tal",
+    "resolve_unknown_record_count",
     "record_layout_error",
     "_channel_layout",
     "unnamed_annotation_signals",
@@ -116,6 +118,8 @@ _PASS_SCOPE_EDF = (
     "_strip_annotation_text_inplace",
     "_encode_tal_record",
     "_encode_timekeeping_tal",
+    "_encode_tal_entry",
+    "_format_onset",
     "rewrite_edf_header",
     "reorder_edf_channels",
 )
@@ -568,7 +572,7 @@ class TestReportCommand:
         assert row["behind"] is True
 
     def test_a_format_stored_without_a_pass_is_not_behind(self, user, tmp_path):
-        # Ingest no longer stores such a file as READY; one stored by an older version still is.
+        # A pass from version 11 fails such a file; one an older version stored is still READY.
         recording = _ingest(user, tmp_path, content=b"opaque bytes", ext=".bin")
         Recording.objects.filter(pk=recording.pk).update(status=Recording.Status.READY)
         report = json.loads(_run_report("--format", "json"))

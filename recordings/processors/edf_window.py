@@ -16,7 +16,15 @@ from pathlib import Path
 
 import numpy as np
 
-from recordings.processors.edf import EdfHeader, EdfSignalInfo, parse_edf_header, parse_signal_infos
+from recordings.processors.edf import (
+    EdfHeader,
+    EdfSignalInfo,
+    is_annotation_label,
+    looks_like_tal,
+    parse_edf_header,
+    parse_signal_infos,
+)
+from recordings.processors.units import canonical_unit
 
 
 class WindowError(ValueError):
@@ -44,17 +52,25 @@ def read_header(path: Path) -> tuple[EdfHeader, list[EdfSignalInfo]]:
     return header, parse_signal_infos(head, header)
 
 
-def read_window(path: Path, names: list[str], start_record: int, n_records: int) -> list[ChannelWindow]:
+def read_window(
+    path: Path, names: list[str], start_record: int, n_records: int, *, deidentify: bool = False
+) -> list[ChannelWindow]:
     """Decode *names* over data records ``[start_record, start_record + n_records)`` of the file at *path*.
 
     Channels come back in the order asked for. A name is matched against the stored label exactly; a label that
     appears twice answers with its first occurrence, as the stored file's naming ensures it does not.
+
+    *deidentify* applies what the wire pass (``StripAnnotationTextMiddleware``, ``DeidentifyEDFHeader``) applies to
+    a file served under middleware, for a file a pass before version 11 stored: a channel whose label reads as
+    annotations is not decoded, a record in which a channel's bytes are a TAL
+    (:func:`~recordings.processors.edf.looks_like_tal`) is decoded as zero bytes, and the unit is the canonical one.
     """
     header, infos = read_header(path)
     by_name: dict[str, int] = {}
     for index, info in enumerate(infos):
-        if not info.is_annotation_channel:
-            by_name.setdefault(info.label.strip(), index)
+        if info.is_annotation_channel or (deidentify and is_annotation_label(info.label)):
+            continue
+        by_name.setdefault(info.label.strip(), index)
     missing = [name for name in names if name not in by_name]
     if missing:
         raise WindowError(f"Channels not in this version: {', '.join(missing)}.")
@@ -77,13 +93,20 @@ def read_window(path: Path, names: list[str], start_record: int, n_records: int)
     for name in names:
         index = by_name[name]
         info = infos[index]
-        raw = records[:, offsets[index] : offsets[index] + sizes[index]].reshape(-1)
+        channel = records[:, offsets[index] : offsets[index] + sizes[index]]
+        if deidentify:
+            channel = channel.copy()
+            for row in channel:
+                if looks_like_tal(row.tobytes()):
+                    row[:] = 0
+        raw = channel.reshape(-1)
+        unit = info.physical_unit.strip()
         windows.append(
             ChannelWindow(
                 name=name,
                 fs=info.sample_count / duration if duration > 0 else 0.0,
                 start=start_record * info.sample_count,
-                units=info.physical_unit.strip(),
+                units=(canonical_unit(unit) if unit else "") if deidentify else unit,
                 samples=_physical(_digital(raw, width), info),
             )
         )

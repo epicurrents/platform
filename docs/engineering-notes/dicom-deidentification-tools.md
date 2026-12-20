@@ -232,7 +232,7 @@ same way.
 iteration — existing deployments hold non-de-identified studies, and
 flipping the default mid-life would create a mixed archive without an
 operator decision). When enabled: staged files are scrubbed before
-persistence, `PatientIdentityRemoved=YES` and `DeidentificationMethod` are
+persistence, `PatientIdentityRemoved=YES` (superseded: `NO` on every file from DICOM pass version 2) and `DeidentificationMethod` are
 written into the dataset, and the study endpoints / OHIF JSON / `wado_uri`
 all serve de-identified content for free because storage itself is clean.
 When disabled, behaviour is unchanged from today.
