@@ -4,6 +4,7 @@ get_read_access_result, ReadAccessTerms."""
 import pytest
 from django.contrib.contenttypes.models import ContentType
 
+from conftest import recording_hash
 from epicurrents.models import AccessRight
 from epicurrents.permissions import (
     ReadAccessTerms,
@@ -961,7 +962,7 @@ class TestRecordingVisibilityGate:
         client.force_login(reader)
         response = client.get(
             "/annotations/api/v1/annotations/",
-            {"target_content_type_id": ct.pk, "target_object_id": str(recording.pk)},
+            {"target_content_type_id": ct.pk, "target_object_id": recording_hash(recording)},
         )
         assert response.status_code == 404
 

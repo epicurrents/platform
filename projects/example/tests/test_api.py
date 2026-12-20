@@ -71,7 +71,7 @@ class TestGetNote:
         c.force_login(grantee)
         resp = c.get(note_url)
         assert resp.status_code == 404
-        assert resp.json()["detail"] == "Recording not found."
+        assert resp.json()["detail"] == "Recording not found"
 
     def test_failed_recording_note_stays_readable_to_the_author(self, auth_client, recording, note_url):
         c, _user = auth_client

@@ -16,7 +16,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.test import Client
 from model_bakery import baker
 
-from conftest import patch_json, post_json
+from conftest import patch_json, post_json, recording_hash
 from epicurrents.permissions import can_read_object
 from epicurrents.system_user import get_system_user
 from library.models import Dataset, DatasetItem, Tag, TaggedItem
@@ -76,7 +76,7 @@ class TestThirdPartyGate:
         _grant(pool, curator, target=other)
         client = _client(reader)
         mine = post_json(client, f"{DATASETS}/", {"name": "mine"}).json()["object_hash"]
-        item = {"content_type_id": _recording_ct().pk, "object_id": str(recording.pk)}
+        item = {"content_type_id": _recording_ct().pk, "object_id": recording_hash(recording)}
         # A reader may not share the member, and adding it to a dataset would (S-C1), gated or not.
         assert post_json(client, f"{DATASETS}/{mine}/items/", item).status_code == 403
         gated = post_json(client, f"{DATASETS}/", {"name": "gated"}).json()["object_hash"]
@@ -117,8 +117,10 @@ class TestThirdPartyGate:
         client = _client(superuser)
         url = f"{DATASETS}/{dataset.object_hash}/items/"
         ct_id = _recording_ct().pk
-        assert post_json(client, url, {"content_type_id": ct_id, "object_id": str(foreign.pk)}).status_code == 409
-        assert post_json(client, url, {"content_type_id": ct_id, "object_id": str(own.pk)}).status_code == 201
+        assert (
+            post_json(client, url, {"content_type_id": ct_id, "object_id": recording_hash(foreign)}).status_code == 409
+        )
+        assert post_json(client, url, {"content_type_id": ct_id, "object_id": recording_hash(own)}).status_code == 201
 
     def test_the_author_gates_a_dataset_of_their_own_recordings(self, make_user):
         author = make_user()

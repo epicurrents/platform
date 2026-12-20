@@ -141,16 +141,23 @@ class TestSort:
 
 
 class TestMembership:
-    def test_media_trashed_and_failed_members_are_left_out(self, user):
+    def test_media_trashed_and_failed_members_are_left_out(self, user, make_user):
+        """A FAILED member is listed to its author alone, as on every recordings route (rm-02)."""
         from media.models import MediaFile
 
+        reader = make_user()
         dataset = Dataset.objects.create(author=user, name="d")
         kept = _recording(user, index=0)
+        failed = _recording(user, index=2, status=Recording.Status.FAILED)
         _add(dataset, kept)
         _add(dataset, _recording(user, index=1, deleted_at=timezone.now()))
-        _add(dataset, _recording(user, index=2, status=Recording.Status.FAILED))
+        _add(dataset, failed)
         _add(dataset, baker.make(MediaFile, author=user))
+        _grant(dataset, user, target=reader)
         body = _browse(_client(user), dataset).json()
+        assert sorted(row["hash"] for row in body["items"]) == sorted([_hash(kept), _hash(failed)])
+        assert body["count"] == 2
+        body = _browse(_client(reader), dataset).json()
         assert [row["hash"] for row in body["items"]] == [_hash(kept)]
         assert body["count"] == 1
 

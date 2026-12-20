@@ -115,22 +115,47 @@ def _target_trashed(row) -> bool:
     return getattr(row.target_object, "deleted_at", None) is not None
 
 
-def _exclude_trashed_targets(queryset):
-    """*queryset* without the rows whose target is in the trash, decided in the query so a page keeps its size.
+def _exclude_hidden_targets(queryset, user):
+    """*queryset* without the rows whose target is in the trash or hidden from *user*, decided in the query so a page
+    keeps its size.
 
-    A model takes part when it has a ``deleted_at`` field; its trashed rows are read through the base manager, which
-    sees every row whatever a default manager hides.
+    A model takes part in the trash rule when it has a ``deleted_at`` field; its trashed rows are read through the base
+    manager, which sees every row whatever a default manager hides. A recording target is also left out when
+    ``recordings.lookup.recording_hidden_from`` would answer it 404: FAILED and not the caller's, or an unreleased
+    gated member the caller does not manage. The ``/mine`` listings named such a recording's hash beside the caller's
+    own annotation on it (rm-05), where the export left the row out.
     """
+    from library.release import hidden_member_ids
+    from recordings.models import Recording
+
     for content_type_id in queryset.order_by().values_list("target_content_type", flat=True).distinct():
-        model = ContentType.objects.get_for_id(content_type_id).model_class()
-        if model is None or "deleted_at" not in {field.name for field in model._meta.get_fields()}:
+        content_type = ContentType.objects.get_for_id(content_type_id)
+        model = content_type.model_class()
+        if model is None:
             continue
-        trashed = (
-            model._base_manager.filter(deleted_at__isnull=False)
-            .annotate(target_key=Cast("pk", CharField()))
-            .values("target_key")
+        if "deleted_at" in {field.name for field in model._meta.get_fields()}:
+            trashed = (
+                model._base_manager.filter(deleted_at__isnull=False)
+                .annotate(target_key=Cast("pk", CharField()))
+                .values("target_key")
+            )
+            queryset = queryset.exclude(target_content_type_id=content_type_id, target_object_id__in=trashed)
+        if model is not Recording:
+            continue
+        if not getattr(user, "is_superuser", False):
+            failed = (
+                Recording._base_manager.filter(status=Recording.Status.FAILED)
+                .exclude(author_id=getattr(user, "pk", None))
+                .annotate(target_key=Cast("pk", CharField()))
+                .values("target_key")
+            )
+            queryset = queryset.exclude(target_content_type_id=content_type_id, target_object_id__in=failed)
+        target_ids = set(
+            queryset.filter(target_content_type_id=content_type_id).values_list("target_object_id", flat=True)
         )
-        queryset = queryset.exclude(target_content_type_id=content_type_id, target_object_id__in=trashed)
+        gated = hidden_member_ids(user, content_type, target_ids)
+        if gated:
+            queryset = queryset.exclude(target_content_type_id=content_type_id, target_object_id__in=gated)
     return queryset
 
 
@@ -138,24 +163,38 @@ def _exclude_trashed_targets(queryset):
 _HASH_LENGTH = 32
 
 
-def _target_lookup(model_class, object_id: str) -> dict:
-    """The filter that finds the target *object_id* names: by its hash where it is one, by primary key otherwise.
+def _find_target(model_class, object_id: str):
+    """The object *object_id* names, or ``None``: a target by the identifier its own API serves, and only a model
+    that serves none by primary key.
 
-    A client knows a recording by its hash, since no response carries a recording's primary key, so the hash is how a
-    client names one; the primary key stays accepted for server-side callers. A recording's hash is its
-    ``stored_name`` prefix, as the recordings API resolves it, and any other model's is its ``object_hash``.
+    A recording is found as the recordings API finds it (``recordings.lookup.find_recording``), a media file or DICOM
+    study by its ``content_hash``, any other model with an ``object_hash`` by that. Never by primary key where a hash
+    exists: keys are sequential, so a 403 on one and a 404 on the next counted the deployment's recordings and gave
+    their order (2c-07).
     """
+    label = model_class._meta.label_lower
+    if label == "recordings.recording":
+        from recordings.lookup import find_recording
+
+        return find_recording(object_id)
     candidate = (object_id or "").strip()
-    if len(candidate) == _HASH_LENGTH and candidate.isalnum():
-        if model_class._meta.label == "recordings.Recording":
-            return {"stored_name__startswith": f"{candidate.upper()}."}
-        if any(field.name == "object_hash" for field in model_class._meta.get_fields()):
-            return {"object_hash": candidate.upper()}
-    return {"pk": candidate}
+    if label in _CONTENT_HASH_NAMED:
+        # Matched as the type's own API matches it: a media hash is stored upper-case, a DICOM study's as written.
+        value = candidate.upper() if label == "media.mediafile" else candidate
+        if not value or not value.isalnum():
+            return None
+        return model_class.objects.filter(content_hash=value).first()
+    has_object_hash = any(field.name == "object_hash" for field in model_class._meta.get_fields())
+    if has_object_hash and len(candidate) == _HASH_LENGTH and candidate.isalnum():
+        return model_class.objects.filter(object_hash=candidate.upper()).first()
+    try:
+        return model_class.objects.filter(pk=candidate).first()
+    except (ValueError, TypeError):
+        return None
 
 
 def _resolve_target_or_404(content_type_id: int, object_id: str, user):
-    """The content type and the object an annotation is attached to; see :func:`_target_lookup` for *object_id*.
+    """The content type and the object an annotation is attached to; see :func:`_find_target` for *object_id*.
 
     Callers store and filter by ``str(target.pk)``, never by *object_id*, so a row is keyed the same way whichever
     form named its target. A recording *user* may not see — trashed, FAILED and not theirs, or a release-gated
@@ -171,10 +210,7 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     if model_class is None:
         raise HttpError(404, "Target model is not available")
 
-    try:
-        target = model_class.objects.filter(**_target_lookup(model_class, object_id)).first()
-    except (ValueError, TypeError):
-        target = None
+    target = _find_target(model_class, object_id)
     if target is None or getattr(target, "deleted_at", None) is not None or _recording_hidden(target, user):
         raise HttpError(404, "Target object not found")
 
@@ -189,9 +225,9 @@ def _recording_hidden(target, user) -> bool:
         return False
     if target.deleted_at is not None:
         return True
-    from recordings.api.v1.ninja import _hidden_for_caller
+    from recordings.lookup import recording_hidden_from
 
-    return _hidden_for_caller(target, user, None)
+    return recording_hidden_from(target, user, None)
 
 
 def _newest_page(queryset, user, limit: int, cursor: str | None, *, listing: str) -> tuple[list, str | None]:
@@ -332,12 +368,18 @@ def _serialize_code(code: Code, *, withhold_meta: bool = False) -> dict:
     }
 
 
+#: The target types whose API addresses them by ``content_hash``.
+_CONTENT_HASH_NAMED = frozenset({"media.mediafile", "dicom.dicomstudy"})
+
+
 def _target_ref(obj, target=None) -> dict:
     """The row's target as ``target_type`` (``"app.model"``) and ``target_hash``, never its primary key.
 
-    A recording is named by its hash, the ``stored_name`` prefix the recordings API resolves, and a model with an
-    ``object_hash`` by that; a target with neither has no public name and serves ``null``. Pass *target* where the
-    caller has resolved it; a listing across targets prefetches ``target_object`` instead.
+    A target is named as its own API addresses it: a recording by its hash, the ``stored_name`` prefix the recordings
+    API resolves; a media file or a DICOM study by its ``content_hash``; another model by its ``object_hash``. A target
+    with none of these has no public name and serves ``null``. A media file's ``stored_name`` is its random on-disk
+    name, which no route resolves, so it is never served (2c-11). Pass *target* where the caller has resolved it;
+    a listing across targets prefetches ``target_object`` instead.
     """
     if target is None:
         target = obj.target_object
@@ -345,12 +387,15 @@ def _target_ref(obj, target=None) -> dict:
     ref = {"target_type": f"{content_type.app_label}.{content_type.model}", "target_hash": None}
     if target is None:
         return ref
-    stored_name = getattr(target, "stored_name", None)
-    if isinstance(stored_name, str) and stored_name:
-        ref["target_hash"] = stored_name.split(".", 1)[0]
+    label = f"{content_type.app_label}.{content_type.model}"
+    if label == "recordings.recording":
+        candidates = ((getattr(target, "stored_name", None) or "").split(".", 1)[0],)
+    elif label in _CONTENT_HASH_NAMED:
+        candidates = (getattr(target, "content_hash", None),)
     else:
-        object_hash = getattr(target, "object_hash", None)
-        ref["target_hash"] = object_hash if isinstance(object_hash, str) and object_hash else None
+        # An annotation's own content_hash is a digest of its text (6b-01) and is never served.
+        candidates = (getattr(target, "object_hash", None),)
+    ref["target_hash"] = next((value for value in candidates if isinstance(value, str) and value), None)
     return ref
 
 
@@ -593,15 +638,11 @@ def summarise_recording_codes(request, recording_hash: str):
 
     from django.db.models import Count
 
+    from recordings.lookup import resolve_recording
     from recordings.models import Recording
 
     user = _require_auth(request)
-    candidate = (recording_hash or "").strip()
-    recording = None
-    if len(candidate) == _HASH_LENGTH and candidate.isalnum():
-        recording = Recording.objects.filter(stored_name__startswith=f"{candidate.upper()}.").first()
-    if recording is None or _recording_hidden(recording, user):
-        raise HttpError(404, "Recording not found")
+    recording = resolve_recording(recording_hash, user, invalid_status=404)
     if not get_read_access_result(user=user, obj=recording).granted:
         raise HttpError(403, "You do not have permission to view this object")
 
@@ -717,7 +758,7 @@ def list_my_annotations(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        _exclude_trashed_targets(Annotation.objects.filter(author=user)).prefetch_related("target_object"),
+        _exclude_hidden_targets(Annotation.objects.filter(author=user), user).prefetch_related("target_object"),
         user,
         limit,
         cursor,
@@ -845,7 +886,7 @@ def list_my_events(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        _exclude_trashed_targets(Event.objects.filter(author=user)).prefetch_related("codes", "target_object"),
+        _exclude_hidden_targets(Event.objects.filter(author=user), user).prefetch_related("codes", "target_object"),
         user,
         limit,
         cursor,
@@ -982,7 +1023,9 @@ def list_my_interruptions(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        _exclude_trashed_targets(Interruption.objects.filter(author=user)).prefetch_related("codes", "target_object"),
+        _exclude_hidden_targets(Interruption.objects.filter(author=user), user).prefetch_related(
+            "codes", "target_object"
+        ),
         user,
         limit,
         cursor,
@@ -1115,7 +1158,7 @@ def list_my_labels(
 ):
     user = _require_auth(request)
     rows, next_cursor = _newest_page(
-        _exclude_trashed_targets(Label.objects.filter(author=user)).prefetch_related("codes", "target_object"),
+        _exclude_hidden_targets(Label.objects.filter(author=user), user).prefetch_related("codes", "target_object"),
         user,
         limit,
         cursor,

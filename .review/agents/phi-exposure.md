@@ -106,7 +106,7 @@ Any `Content-Disposition` header whose filename interpolates
 `recording.original_name` (or a variable holding that value) is a
 finding.
 
-### C5 — FAILED hiding via the visibility gate + `_failed_hidden_for_caller`
+### C5 — FAILED hiding via the visibility gate + `recording_hidden_from`
 
 Enforcement is two-layer. The resolver-level layer is the
 read-visibility gate `recordings/permissions.py:recording_hidden_from_reader`,
@@ -118,7 +118,7 @@ trashed recordings before any `AccessRight` row or extension grant,
 so surfaces that resolve recordings generically (the annotations
 app, extension grants) hide them without knowing the rule. The
 endpoint-side layer is
-`recordings/api/v1/ninja.py:_failed_hidden_for_caller`, checked on
+`recordings/lookup.py:recording_hidden_from`, checked on
 every recording surface **before** the permission or federated-grant
 check: it produces the 404 response shape (the resolver's denial
 reads as 403) so a direct hash lookup cannot surface the FAILED
@@ -272,7 +272,7 @@ The reviewer enforces the invariants only on:
 3. **Modified PHI-handling code in existing endpoints.** The diff
    touches any line within an endpoint body that contains
    `original_name`, `processing_error`, `display_name`,
-   `_can_see_original_name`, `_failed_hidden_for_caller`,
+   `_can_see_original_name`, `recording_hidden_from`,
    `recording_hidden_from_reader`, `register_read_visibility_gate`,
    `_download_filename`, `Content-Disposition`, `apply_middleware`,
    `MiddlewarePipeline`, or `RECORDINGS_ORIGINALS_PATH`.
@@ -360,7 +360,7 @@ matching `Content-Disposition`, inspect the filename source:
 
 **C5 (FAILED hiding).** For any endpoint that fetches a Recording by
 hash or returns a list of Recordings, search the function body for
-`_failed_hidden_for_caller`, an equivalent `status != FAILED` filter,
+`recording_hidden_from`, an equivalent `status != FAILED` filter,
 or an author/superuser gate that short-circuits the body, and
 confirm the check runs before the permission / federated-grant
 evaluation (after it, the resolver's gate turns the pinned 404 into
@@ -446,7 +446,7 @@ C4 — Content-Disposition leaks original_name:
   - <file>:<line> <function> — filename built from recording.original_name; use _download_filename
 
 C5 — missing FAILED hiding:
-  - <file>:<line> <function> — Recording lookup without _failed_hidden_for_caller filter
+  - <file>:<line> <function> — Recording lookup without recording_hidden_from filter
 
 C6 — apply_middleware not consulted / hardcoded:
   - <file>:<line> <function> — byte serving without apply_middleware resolution
@@ -479,7 +479,7 @@ What to do (skip blocks whose list above is empty):
   (recordings) or a hash-prefixed name (project-plugin derived bytes
   such as per-epoch downloads).
 
-  C5 — Call `_failed_hidden_for_caller(recording, user, fed)`
+  C5 — Call `recording_hidden_from(recording, user, fed, share_token)`
   immediately after the lookup — before the permission or
   federated-grant check — and respond 404 when it returns True. For
   listings, add the equivalent filter to the queryset. For a weakened
@@ -575,7 +575,7 @@ Echo a one-line confirmation on stdout: either
   *Preservation tiers*.
 - Canonical helpers:
   [recordings/api/v1/ninja.py](../../recordings/api/v1/ninja.py)
-  (`_can_see_original_name`, `_failed_hidden_for_caller`,
+  (`_can_see_original_name`, `recording_hidden_from`,
   `_download_filename`, `_resolve_display_name`).
 - Middleware pipeline contract:
   [federation/middleware.py](../../federation/middleware.py) — the

@@ -51,7 +51,7 @@ def _grant(scene, *, apply_middleware):
 def _events(client, scene):
     client.force_login(scene["grantee"])
     study = scene["study"]
-    return client.get(f"{EVENTS_URL}?target_content_type_id={_ct(study).pk}&target_object_id={study.pk}")
+    return client.get(f"{EVENTS_URL}?target_content_type_id={_ct(study).pk}&target_object_id={study.content_hash}")
 
 
 @pytest.mark.parametrize("apply_middleware", [True, False])

@@ -269,8 +269,8 @@ def requests_for(method: str, url: str, op, w: World) -> list[tuple[str, str, di
 
 def _requests(method: str, url: str, op, w: World):
     body = _default_body(op)
-    rec_target = {"target_content_type_id": _ct(w.rec).pk, "target_object_id": str(w.rec.pk)}
-    media_target = {"target_content_type_id": _ct(w.media).pk, "target_object_id": str(w.media.pk)}
+    rec_target = {"target_content_type_id": _ct(w.rec).pk, "target_object_id": w.rec_hash}
+    media_target = {"target_content_type_id": _ct(w.media).pk, "target_object_id": w.media.content_hash}
     last = url.rstrip("/").split("/")[-1]
     on_annotations = url.startswith("/annotations/api/v1/")
 
@@ -300,7 +300,7 @@ def _requests(method: str, url: str, op, w: World):
     if method == "POST" and url.endswith("/items/") and "/library/" in url:
         body = {"content_type_id": _ct(w.rec).pk, "object_id": w.rec_hash}
     elif method == "DELETE" and "/tags/" in url and url.endswith("/items/"):
-        query = {"content_type_id": _ct(w.rec).pk, "object_id": str(w.rec.pk)}
+        query = {"content_type_id": _ct(w.rec).pk, "object_id": w.rec_hash}
     elif url.endswith("/recording-tags/"):
         query = {"hash": w.rec_hash}
     elif url.endswith("/attachments/"):

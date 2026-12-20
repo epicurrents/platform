@@ -72,6 +72,7 @@ from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from federation.audit import log_federation_access
 from federation.auth import try_federation_auth
 from media.models import MediaFile
+from recordings.lookup import failed_hidden_from, find_recording, recording_hidden_from
 from recordings.models import Recording
 
 logger = logging.getLogger(__name__)
@@ -274,12 +275,8 @@ def _get_media_or_404(content_hash: str) -> MediaFile:
 
 
 def _get_recording_by_hash(content_hash: str) -> Recording | None:
-    """Resolve a recording by its public hash, or return None when missing."""
-    normalized = content_hash.upper()
-    return Recording.objects.filter(
-        stored_name__startswith=f"{normalized}.",
-        deleted_at__isnull=True,
-    ).first()
+    """Resolve a live recording by its public hash (``recordings.lookup.find_recording``), or return None."""
+    return find_recording(content_hash)
 
 
 # Registry of attachment target types. To add a new attachable model
@@ -288,8 +285,10 @@ def _get_recording_by_hash(content_hash: str) -> Recording | None:
 # not resolve. The same registry is used to serialise the parent back to
 # ``{type, id}`` on read.
 def _resolve_recording_for_attach(user, public_id: str) -> tuple[Recording, str]:
+    # A recording hidden from the caller answers as a missing one: the write check's 403 told a caller holding its hash
+    # that a FAILED recording exists (2c-10).
     rec = _get_recording_by_hash(public_id)
-    if rec is None:
+    if rec is None or recording_hidden_from(rec, user):
         raise HttpError(400, "Recording to attach to not found")
     ensure_can_write_object(user=user, obj=rec)
     return rec, rec.stored_name.split(".", 1)[0]
@@ -335,8 +334,50 @@ def _names_its_parent(media: MediaFile) -> bool:
     return _attachment_type_key(media) in _ATTACHMENT_TARGETS
 
 
-def _attachment_payload(media: MediaFile) -> dict | None:
-    """Serialise the attachment back to a ``{type, id}`` pair, or None."""
+def _hidden_parent_ids(rows, user, fed=None, share_token: str | None = None) -> set[int]:
+    """Primary keys of the recordings among *rows*' parents that are trashed or hidden from the caller.
+
+    The batch form of the check ``_attachment_payload`` makes for one row: the parents are prefetched, FAILED hiding
+    needs no query, and the release gate is asked once for the lot.
+    """
+    from library.release import hidden_member_ids
+
+    parents = {
+        media.attachment.pk: media.attachment
+        for media in rows
+        if _attachment_type_key(media) == "recording" and isinstance(media.attachment, Recording)
+    }
+    hidden = {
+        pk for pk, parent in parents.items() if parent.deleted_at is not None or failed_hidden_from(parent, user, fed)
+    }
+    rest = [pk for pk in parents if pk not in hidden]
+    if rest and not getattr(user, "is_superuser", False):
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        hidden |= {int(pk) for pk in hidden_member_ids(user, recording_ct, [str(pk) for pk in rest], share_token)}
+    return hidden
+
+
+def _parent_hidden(target, user, fed=None, share_token: str | None = None) -> bool:
+    """Whether a media file's parent *target* is trashed or, for a recording, hidden from the caller."""
+    if getattr(target, "deleted_at", None) is not None:
+        return True
+    return isinstance(target, Recording) and recording_hidden_from(target, user, fed, share_token)
+
+
+def _attachment_payload(
+    media: MediaFile,
+    user=None,
+    *,
+    fed=None,
+    share_token: str | None = None,
+    hidden_parents: set[int] | None = None,
+) -> dict | None:
+    """Serialise the attachment back to a ``{type, id}`` pair, or None.
+
+    A parent that is trashed or hidden from the caller is not named: a reader of the media file who could not see the
+    recording learned its hash here (2c-11). *hidden_parents*, from ``_hidden_parent_ids``, answers that for a listing;
+    without it the parent is checked on its own.
+    """
     type_key = _attachment_type_key(media)
     if type_key is None:
         return None
@@ -349,11 +390,24 @@ def _attachment_payload(media: MediaFile) -> dict | None:
     target = media.attachment  # GenericFK fetches lazily
     if target is None:
         return None
+    if hidden_parents is not None:
+        if target.pk in hidden_parents:
+            return None
+    elif _parent_hidden(target, user, fed, share_token):
+        return None
     return {"type": type_key, "id": spec["public_id"](target)}
 
 
-def _serialise(media: MediaFile, user, detail: bool = False) -> dict:
-    """Build the response payload for a single media file."""
+def _serialise(
+    media: MediaFile,
+    user,
+    detail: bool = False,
+    *,
+    fed=None,
+    share_token: str | None = None,
+    hidden_parents: set[int] | None = None,
+) -> dict:
+    """Build the response payload for a single media file; the keyword arguments go to ``_attachment_payload``."""
     base = {
         "content_hash": media.content_hash,
         "media_type": media.media_type,
@@ -361,7 +415,9 @@ def _serialise(media: MediaFile, user, detail: bool = False) -> dict:
         "file_extension": media.file_extension,
         "file_size": media.file_size,
         "is_supported": _is_supported(media),
-        "attached_to": _attachment_payload(media),
+        "attached_to": _attachment_payload(
+            media, user, fed=fed, share_token=share_token, hidden_parents=hidden_parents
+        ),
         "time_offset": media.time_offset,
         "created_at": media.created_at.isoformat() if media.created_at else "",
         "modified_at": media.modified_at.isoformat() if media.modified_at else "",
@@ -622,7 +678,7 @@ def upload_media(
         "file_size": media.file_size,
         "file_hash": media.file_hash,
         "is_supported": _is_supported(media),
-        "attached_to": _attachment_payload(media),
+        "attached_to": _attachment_payload(media, user),
         "time_offset": media.time_offset,
         "created_at": media.created_at.isoformat(),
         "modified_at": media.modified_at.isoformat(),
@@ -699,7 +755,8 @@ def list_media(
         if v
     }
     log_activity(verb="media.list", metadata=filters or None)
-    return [_serialise(m, user) for m in rows]
+    hidden_parents = _hidden_parent_ids(rows, user)
+    return [_serialise(m, user, hidden_parents=hidden_parents) for m in rows]
 
 
 @api.get("/{content_hash}", response=MediaFileDetailOut)
@@ -748,7 +805,7 @@ def get_media_detail(request, content_hash: str, share_token: str | None = None)
         target=media,
         metadata={"share_token_used": bool((share_token or "").strip())},
     )
-    return _serialise(media, user, detail=True)
+    return _serialise(media, user, detail=True, fed=fed[0] if fed else None, share_token=share_token)
 
 
 @api.get("/{content_hash}/file")

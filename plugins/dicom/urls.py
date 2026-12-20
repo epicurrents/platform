@@ -359,18 +359,23 @@ def _resolve_attachment(user, attached_to_type: str | None, attached_to_id: str 
             400,
             f"Unsupported attached_to_type {attached_to_type!r}. Allowed: ['recording']",
         )
+    from recordings.lookup import find_recording, normalise_recording_hash, recording_hidden_from
     from recordings.models import Recording
 
     identifier = attached_to_id.strip()
     active = Recording.objects.filter(deleted_at__isnull=True).order_by("-created_at", "-pk")
-    if len(identifier) == 32 and identifier.isalnum():
-        normalized = identifier.upper()
-        candidates = active.filter(stored_name__startswith=f"{normalized}.") or active.filter(stored_name=normalized)
+    if normalise_recording_hash(identifier) is not None:
+        found = find_recording(identifier)
+        candidates = [found] if found is not None else []
     elif identifier:
-        candidates = active.filter(content_hash=identifier)
+        candidates = active.filter(content_hash=identifier)[:_ATTACHMENT_CANDIDATES]
     else:
-        candidates = Recording.objects.none()
-    recording = next((r for r in candidates[:_ATTACHMENT_CANDIDATES] if can_write_object(user, r)), None)
+        candidates = []
+    # A recording hidden from the caller answers as a missing one, though a write grant reaches it (2a-03).
+    recording = next(
+        (r for r in candidates if not recording_hidden_from(r, user) and can_write_object(user, r)),
+        None,
+    )
     if recording is None:
         raise HttpError(404, "Attachment target not found.")
     return recording

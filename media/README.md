@@ -154,6 +154,14 @@ at serialise time: if the target row no longer exists, the response
 returns `"attached_to": null` and the row reads as detached. Operators
 can re-attach via PATCH.
 
+A parent that is trashed, or a recording hidden from the caller
+(FAILED and not theirs, or an unreleased gated member they do not
+manage; [recordings/lookup.py](../recordings/lookup.py)), is served as
+`"attached_to": null` as well, so a reader of the media file is not
+handed the hash of a recording every recordings route answers 404 for
+(2c-11). Attaching to such a recording answers 400 as for a missing one,
+where the write check's 403 confirmed it existed (2c-10).
+
 ## API
 
 Mounted at `/media/api/v1/`.

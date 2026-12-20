@@ -230,7 +230,7 @@ class TestAttachmentsListing:
 class TestGatedMembers:
     """A member of a release-gated dataset the caller may not see lists nothing, as a recording that does not exist.
 
-    The listing's form of the 404 the per-recording endpoints answer through ``_hidden_for_caller``: it names no
+    The listing's form of the 404 the per-recording endpoints answer through ``recording_hidden_from``: it names no
     recording that fails, so a hidden one contributes nothing and reads as one with nothing attached.
     """
 

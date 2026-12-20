@@ -27,12 +27,15 @@ def _recording_ct():
 
 
 def _members(author):
-    """Eight live recordings, a trashed and a FAILED one among them early, and a trashed media file."""
+    """Nine listed recordings, a trashed one among them early, and a trashed media file.
+
+    One of the nine is FAILED, which its author, the reader here, is listed as on every recordings route.
+    """
     recordings = [_recording(author, index) for index in range(10)]
     Recording.objects.filter(pk=recordings[1].pk).update(deleted_at=timezone.now())
     Recording.objects.filter(pk=recordings[3].pk).update(status=Recording.Status.FAILED)
     media = baker.make(MediaFile, author=author, deleted_at=timezone.now())
-    live = [rec for index, rec in enumerate(recordings) if index not in (1, 3)]
+    live = [rec for index, rec in enumerate(recordings) if index != 1]
     return recordings, media, live
 
 

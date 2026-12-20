@@ -44,6 +44,7 @@ from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.permissions import can_read_object, ensure_can_write_object
 from projects.example.models import RecordingNote
+from recordings.lookup import resolve_recording
 from recordings.models import Recording
 
 api = NinjaAPI(
@@ -120,24 +121,15 @@ def _require_superuser(request):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_recording_or_404(recording_hash: str) -> Recording:
-    """Resolve the public recording hash, or raise 404.
+def _resolve_recording_or_404(recording_hash: str, user) -> Recording:
+    """The recording *recording_hash* names, or 404 for a missing one and one hidden from *user*.
 
-    The public ``hash`` every recording response serves is the 32-character
-    prefix of ``Recording.stored_name`` — not ``content_hash``, which is a
-    content fingerprint the platform rewrites during de-identification. Match the
-    prefix the same way the core recordings API does.
+    The public ``hash`` every recording response serves is the 32-character prefix of ``Recording.stored_name``, not
+    ``content_hash``, which is a content fingerprint the platform rewrites during de-identification. The platform's
+    resolver (``recordings.lookup.resolve_recording``) finds it and applies the FAILED-hidden rule and the release
+    gate, so a project route answers a hidden recording as the core recordings API does, writes included.
     """
-    normalized = (recording_hash or "").strip().upper()
-    if len(normalized) != 32 or not normalized.isalnum():
-        raise HttpError(404, "Recording not found.")
-    recording = Recording.objects.filter(
-        stored_name__startswith=f"{normalized}.",
-        deleted_at__isnull=True,
-    ).first()
-    if recording is None:
-        raise HttpError(404, "Recording not found.")
-    return recording
+    return resolve_recording(recording_hash, user, invalid_status=404)
 
 
 # ---------------------------------------------------------------------------
@@ -189,18 +181,10 @@ def get_note(request, recording_hash: str):
     does not have access, or no note has been created yet.
     """
     user = _require_auth(request)
-    recording = _resolve_recording_or_404(recording_hash)
+    recording = _resolve_recording_or_404(recording_hash, user)
 
     if not can_read_object(user, recording):
-        raise HttpError(404, "Recording not found.")
-
-    # FAILED-hidden rule (AGENTS.md): a failed upload is visible only to its
-    # author and superusers, and every grantee-facing surface that resolves a
-    # Recording — project endpoints included — must 404 it indistinguishably
-    # from absence. A failed upload's existence, confirmed to a grantee,
-    # would leak alongside its PHI-bearing original filename elsewhere.
-    if recording.status == Recording.Status.FAILED and not (user == recording.author or user.is_superuser):
-        raise HttpError(404, "Recording not found.")
+        raise HttpError(404, "Recording not found")
 
     try:
         note = recording.example_note
@@ -226,7 +210,7 @@ def upsert_note(request, recording_hash: str, payload: NoteIn):
     ``projects/example/settings.py``).
     """
     user = _require_auth(request)
-    recording = _resolve_recording_or_404(recording_hash)
+    recording = _resolve_recording_or_404(recording_hash, user)
 
     # ensure_can_write_object raises HttpError(403) if the caller lacks access.
     ensure_can_write_object(user, recording)

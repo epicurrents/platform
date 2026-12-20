@@ -85,15 +85,8 @@ export async function listMediaFiles(opts: {
 }
 
 /**
- * Internal primary key of a media file by its public ``content_hash``.
- * The library generic-items endpoint uses internal PKs for object_id;
- * this helper resolves the hash so add-media flows can pass the right
- * value without bumping the API contract.
- *
- * Returns the integer PK as a string (matches the library endpoint's
- * ``object_id`` shape) — the detail endpoint exposes ``content_hash``
- * publicly but the integer PK is exposed only through this lookup, used
- * exclusively for membership writes.
+ * Full metadata of one media file, addressed by its public ``content_hash``. The library item endpoints take the
+ * same hash as ``object_id``; no media response carries a primary key.
  */
 export async function getMediaDetail(contentHash: string, shareToken?: string): Promise<MediaFileDetail> {
     const res = await http.get<MediaFileDetail>(`/media/api/v1/${contentHash}`, {

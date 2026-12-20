@@ -1,8 +1,9 @@
 """Activity v1 REST endpoints — change-log listing, single + bulk rollback."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from django.conf import settings
+from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from ninja import NinjaAPI, Query, Schema
 from ninja.errors import HttpError
@@ -70,14 +71,14 @@ class ChangeLogOut(Schema):
     id: int
     action: str
     model: str
-    object_id: str  # stringified PK of the target object
+    object_id: str  # stringified PK of the target object; a recording's hash for anyone but a superuser
     project: str
     performed_by: int | None = None  # PK of the User who performed the change; null for system/unauthenticated actions
     activity_id: int | None = None  # PK of the parent Activity row, if the change was made within an API request
     after_hash: str  # 32-char integrity hash from audit.compute_audit_hash
     verified: bool  # True when after_hash matches a fresh recompute of the row's contents; False on tamper / corruption
     erased: bool  # True when the row was erased (subject erasure or row scrub); payload is scrubbed, rollback refused
-    created_at: datetime
+    created_at: datetime  # month-truncated on a recording's entry for anyone but its author and superusers
 
 
 class ChangeLogPageOut(Schema):
@@ -85,6 +86,87 @@ class ChangeLogPageOut(Schema):
 
     items: list[ChangeLogOut]
     next_cursor: str | None = None  # null on the last page; otherwise the next request's ``cursor``
+
+
+class _RecordingEntries:
+    """The recordings a set of change entries names, and how each entry on one is served to the caller.
+
+    The change listing and the rollback answers named a recording by its sequential primary key, at the millisecond,
+    to a write grantee, and listed the entries of a FAILED recording that every recordings route answers 404 (0b-07).
+    A recording entry hidden from the caller (``recordings.lookup``) is left out of the listing and refused as a
+    missing entry; one the caller may see is named by its hash, and dated to the month for anyone but the recording's
+    author, as ``created_at`` is on the recordings API. A superuser is served every entry as stored.
+    """
+
+    def __init__(self, user, changes):
+        from recordings.models import Recording
+
+        self.user = user
+        self.superuser = bool(getattr(user, "is_superuser", False))
+        self.content_type_id = ContentType.objects.get_for_model(Recording, for_concrete_model=False).pk
+        keys = {
+            change.object_id
+            for change in changes
+            if change.content_type_id == self.content_type_id and str(change.object_id).isdigit()
+        }
+        self.recordings = {str(rec.pk): rec for rec in Recording._base_manager.filter(pk__in=keys)} if keys else {}
+        self.hidden = self._hidden_keys() if not self.superuser else set()
+
+    def _hidden_keys(self) -> set[str]:
+        """Keys of the live recordings hidden from the caller: FAILED and not theirs, or an unreleased gated member."""
+        from library.release import hidden_member_ids
+        from recordings.lookup import failed_hidden_from
+
+        hidden = {key for key, rec in self.recordings.items() if failed_hidden_from(rec, self.user)}
+        rest = [key for key in self.recordings if key not in hidden]
+        if rest:
+            content_type = ContentType.objects.get_for_id(self.content_type_id)
+            hidden |= hidden_member_ids(self.user, content_type, rest)
+        return hidden
+
+    def is_hidden(self, change) -> bool:
+        """Whether *change* is an entry on a recording hidden from the caller.
+
+        A recording that is gone is judged by its stored state: FAILED and not the caller's is hidden.
+        """
+        if self.superuser or change.content_type_id != self.content_type_id:
+            return False
+        if change.object_id in self.hidden:
+            return True
+        if change.object_id in self.recordings:
+            return False
+        for state in (change.after_state, change.before_state):
+            if isinstance(state, dict) and state.get("status"):
+                return state["status"] == "failed" and state.get("author_id") != getattr(self.user, "pk", None)
+        return False
+
+    def object_id(self, change) -> str:
+        """The identifier *change*'s target is served by: a recording's hash for a non-superuser, else the key."""
+        if self.superuser or change.content_type_id != self.content_type_id:
+            return change.object_id
+        recording = self.recordings.get(change.object_id)
+        stored_name = getattr(recording, "stored_name", None)
+        if not stored_name:
+            for state in (change.after_state, change.before_state):
+                if isinstance(state, dict) and state.get("stored_name"):
+                    stored_name = state["stored_name"]
+                    break
+        return str(stored_name or "").split(".", 1)[0]
+
+    def created_at(self, change) -> datetime:
+        """When *change* was made, as the caller may see it: to the month on a recording that is not theirs."""
+        if self.superuser or change.content_type_id != self.content_type_id or change.created_at is None:
+            return change.created_at
+        recording = self.recordings.get(change.object_id)
+        author_id = getattr(recording, "author_id", None)
+        if author_id is None:
+            for state in (change.after_state, change.before_state):
+                if isinstance(state, dict) and state.get("author_id") is not None:
+                    author_id = state["author_id"]
+                    break
+        if author_id is not None and author_id == self.user.pk:
+            return change.created_at
+        return change.created_at.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
 def _require_auth(request):
@@ -131,6 +213,8 @@ def rollback_bulk_endpoint(request, payload: BulkRollbackIn):
             change = ObjectChangeLog.objects.select_related("content_type").get(pk=change_id)
         except ObjectChangeLog.DoesNotExist:
             raise HttpError(404, f"Change log entry {change_id} not found.")
+        if _RecordingEntries(user, [change]).is_hidden(change):
+            raise HttpError(404, f"Change log entry {change_id} not found.")
         if not can_rollback_change(user, change):
             raise HttpError(
                 403,
@@ -139,31 +223,22 @@ def rollback_bulk_endpoint(request, payload: BulkRollbackIn):
         changes[change_id] = change
 
     # ── Execute all rollbacks in one transaction ──────────────────────────
+    entries = _RecordingEntries(user, list(changes.values()))
     results: list[dict] = []
     try:
         with transaction.atomic():
             for change_id in payload.change_ids:
                 restored = rollback_change(user=user, change_id=change_id)
                 change = changes[change_id]
-                if restored is not None:
-                    results.append(
-                        {
-                            "change_id": change_id,
-                            "model": restored._meta.label,
-                            "object_id": str(restored.pk),
-                            "status": "rolled_back",
-                        }
-                    )
-                else:
-                    # CREATE rollback: object was deleted; use stored identifiers.
-                    results.append(
-                        {
-                            "change_id": change_id,
-                            "model": change.content_type.model,
-                            "object_id": change.object_id,
-                            "status": "rolled_back",
-                        }
-                    )
+                # The target named as the listing names it: a recording by its hash for a non-superuser.
+                results.append(
+                    {
+                        "change_id": change_id,
+                        "model": restored._meta.label if restored is not None else change.content_type.model,
+                        "object_id": entries.object_id(change),
+                        "status": "rolled_back",
+                    }
+                )
     except ChangeHashMismatch as exc:
         # rollback_change emits the security event before raising; the
         # transaction has already been rolled back by exit. Surface a 409
@@ -196,6 +271,11 @@ def rollback_change_endpoint(request, change_id: int):
     """
     user = _require_auth(request)
 
+    # An entry on a recording hidden from the caller answers as a missing entry, before anything is decided on it.
+    candidate = ObjectChangeLog.objects.filter(pk=change_id).first()
+    if candidate is not None and _RecordingEntries(user, [candidate]).is_hidden(candidate):
+        raise HttpError(404, "Change log entry not found")
+
     try:
         restored = rollback_change(user=user, change_id=change_id)
     except ObjectChangeLog.DoesNotExist:
@@ -212,12 +292,8 @@ def rollback_change_endpoint(request, change_id: int):
     # the underlying object was deleted by rollback_change.
     change = ObjectChangeLog.objects.select_related("content_type").get(pk=change_id)
 
-    if restored is not None:
-        model_label = restored._meta.label
-        target_object_id = str(restored.pk)
-    else:
-        model_label = change.content_type.model
-        target_object_id = change.object_id
+    model_label = restored._meta.label if restored is not None else change.content_type.model
+    target_object_id = _RecordingEntries(user, [change]).object_id(change)
 
     # target=change records the rolled-back ObjectChangeLog; the underlying
     # restored / deleted object is captured by the linked ObjectChangeLog
@@ -294,10 +370,13 @@ def list_change_logs(
     if getattr(user, "is_superuser", False):
         rows = queryset[: limit + 1]
     else:
-        rows = iter_readable(
-            iter_rollback_candidates(user, queryset),
-            lambda chunk: rollbackable_change_ids(user, chunk),
-        )
+        # The entries on a recording hidden from the caller are left out with those the rule refuses.
+        def allowed(chunk):
+            chunk = list(chunk)
+            entries = _RecordingEntries(user, chunk)
+            return rollbackable_change_ids(user, chunk) - {change.pk for change in chunk if entries.is_hidden(change)}
+
+        rows = iter_readable(iter_rollback_candidates(user, queryset), allowed)
     page, next_cursor = cut_page(rows, limit=limit, scope=_CHANGES_CURSOR, user=user)
 
     log_activity(
@@ -312,19 +391,20 @@ def list_change_logs(
         },
     )
 
+    entries = _RecordingEntries(user, page)
     items = [
         {
             "id": change.pk,
             "action": change.action,
             "model": change.content_type.model,
-            "object_id": change.object_id,
+            "object_id": entries.object_id(change),
             "project": change.project,
             "performed_by": change.performed_by_id,
             "activity_id": change.activity_id,
             "after_hash": change.after_hash,
             "verified": verify_change_hash(change),
             "erased": change.erased_at is not None,
-            "created_at": change.created_at,
+            "created_at": entries.created_at(change),
         }
         for change in page
     ]

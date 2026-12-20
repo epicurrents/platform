@@ -748,7 +748,7 @@ class TestFederatedAudit:
         """FAILED + grant must audit as 404, not 200.
 
         Pre-fix the per-endpoint ``log_federation_access`` ran on the
-        granted branch before ``_failed_hidden_for_caller`` raised 404,
+        granted branch before ``recording_hidden_from`` raised 404,
         so the audit trail recorded successful access for requests that
         actually returned 404.  Compliance reconstructions would have
         misclassified every FAILED hit as a delivered response.
