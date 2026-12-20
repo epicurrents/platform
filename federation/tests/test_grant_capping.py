@@ -465,3 +465,172 @@ class TestTermsRefusalsReachPeers:
         )
         monkeypatch.setitem(permissions._TERMS_REFUSALS, "recordings.recording", [lambda obj: True])
         assert get_federated_read_access_result(peer, "42", rec).granted
+
+
+class TestReReviewOfTheCap:
+    """The owner's re-review of PR 41: renewal held to creation, shortening an over-cap grant, the media flag through
+    subclasses and the exact-user grant, the migration and the report of what the cap would refuse today."""
+
+    def _raw_grant_by_deidentified_delegate(self, rec, owner, delegate, peer, **fields):
+        """The S-H6 shape as a row from before the cap: a de-identified delegate's raw grant to a peer."""
+        _delegate_row(rec, owner, delegate)
+        return AccessRight.objects.create(
+            content_type=_ct(rec),
+            object_id=str(rec.pk),
+            access_giver=delegate,
+            federated_peer=peer,
+            can_read=True,
+            apply_middleware=False,
+            **fields,
+        )
+
+    def test_extending_a_grant_to_an_untrusted_peer_is_refused(self, client, make_user, tmp_path, federation):
+        peer, _key = federation
+        owner = make_user()
+        rec, _content = _edf_recording(owner, tmp_path)
+        expired = timezone.now() - timedelta(days=1)
+        grant = AccessRight.objects.create(
+            content_type=_ct(rec),
+            object_id=str(rec.pk),
+            access_giver=owner,
+            federated_peer=peer,
+            can_read=True,
+            expires_at=expired,
+        )
+        FederatedPeer.objects.filter(pk=peer.pk).update(is_trusted=False)
+        client.force_login(owner)
+        assert _patch(client, f"{GRANTS}{grant.pk}/", {"expires_at": None}).status_code == 409
+        grant.refresh_from_db()
+        assert grant.expires_at == expired
+
+    def test_extending_a_grant_on_a_held_object_is_refused(self, client, make_user, tmp_path, federation, monkeypatch):
+        from epicurrents import granting
+
+        peer, _key = federation
+        owner = make_user()
+        rec, _content = _edf_recording(owner, tmp_path)
+        client.force_login(owner)
+        grant_id = _post(client, GRANTS, _grant(rec, peer, expires_at=timezone.now().isoformat())).json()["id"]
+        monkeypatch.setitem(granting._SHARE_GUARDS, "recordings.recording", [lambda obj: "Held for review."])
+        assert _patch(client, f"{GRANTS}{grant_id}/", {"expires_at": None}).status_code == 409
+
+    def test_a_delegate_may_shorten_an_over_cap_grant(self, client, make_user, tmp_path, federation):
+        peer, _key = federation
+        owner, delegate = make_user(), make_user()
+        rec, _content = _edf_recording(owner, tmp_path)
+        grant = self._raw_grant_by_deidentified_delegate(rec, owner, delegate, peer)
+        client.force_login(delegate)
+        soon = (timezone.now() + timedelta(hours=1)).isoformat()
+        assert _patch(client, f"{GRANTS}{grant.pk}/", {"expires_at": soon}).status_code == 200
+        later = (timezone.now() + timedelta(days=2)).isoformat()
+        assert _patch(client, f"{GRANTS}{grant.pk}/", {"expires_at": later}).status_code == 403
+
+    def test_the_author_may_renew_a_delegates_raw_grant(self, client, make_user, tmp_path, federation):
+        peer, _key = federation
+        owner, delegate = make_user(), make_user()
+        rec, _content = _edf_recording(owner, tmp_path)
+        grant = self._raw_grant_by_deidentified_delegate(rec, owner, delegate, peer, expires_at=timezone.now())
+        client.force_login(owner)
+        assert _patch(client, f"{GRANTS}{grant.pk}/", {"expires_at": None}).status_code == 200
+
+    def test_a_proxy_of_the_media_model_needs_the_flag(self):
+        from types import SimpleNamespace
+
+        from epicurrents.permissions import is_federated_media
+        from media.models import MediaFile
+
+        class _Proxy:
+            _meta = SimpleNamespace(concrete_model=MediaFile, get_parent_list=list)
+
+        proxy_ct = SimpleNamespace(app_label="plugin", model="mediaproxy", model_class=lambda: _Proxy)
+        parent_ct = SimpleNamespace(
+            app_label="plugin",
+            model="mediachild",
+            model_class=lambda: SimpleNamespace(
+                _meta=SimpleNamespace(concrete_model=Recording, get_parent_list=lambda: [MediaFile])
+            ),
+        )
+        assert is_federated_media(proxy_ct) and is_federated_media(parent_ct)
+        other = SimpleNamespace(app_label="recordings", model="recording", model_class=lambda: Recording)
+        assert not is_federated_media(other)
+
+    def test_a_named_users_grant_without_media_beats_a_wildcard_with_it(self, make_user, tmp_path, federation):
+        from library.models import Dataset, DatasetItem
+        from library.permissions import _federated_dataset_terms
+
+        peer, _key = federation
+        owner = make_user()
+        media, _stored = _media(owner, tmp_path)
+        named, wildcard = (Dataset.objects.create(author=owner, name=name) for name in ("named", "wildcard"))
+        for dataset in (named, wildcard):
+            DatasetItem.objects.create(dataset=dataset, content_type=_ct(media), object_id=str(media.pk))
+        for dataset, remote_user, include_media in ((named, "alice", False), (wildcard, "", True)):
+            AccessRight.objects.create(
+                content_type=_ct(dataset),
+                object_id=str(dataset.pk),
+                access_giver=owner,
+                federated_peer=peer,
+                remote_user_id=remote_user,
+                can_read=True,
+                include_media=include_media,
+            )
+        assert _federated_dataset_terms(peer, "alice", _ct(media)) == {}
+        assert set(_federated_dataset_terms(peer, "bob", _ct(media))) == {str(media.pk)}
+
+    def test_the_migration_acknowledges_existing_direct_media_grants_only(self, make_user, tmp_path, federation):
+        from importlib import import_module
+
+        from django.apps import apps
+
+        from library.models import Dataset
+
+        peer, _key = federation
+        owner = make_user()
+        media, _stored = _media(owner, tmp_path)
+        dataset = Dataset.objects.create(author=owner, name="set")
+        direct, on_dataset = (
+            AccessRight.objects.create(
+                content_type=_ct(obj), object_id=str(obj.pk), access_giver=owner, federated_peer=peer, can_read=True
+            )
+            for obj in (media, dataset)
+        )
+        local = AccessRight.objects.get(object_id=str(media.pk), access_target=owner)
+        import_module("epicurrents.migrations.0003_accessright_include_media").acknowledge_direct_media_grants(
+            apps, None
+        )
+        flags = dict(
+            AccessRight.objects.filter(pk__in=[direct.pk, on_dataset.pk, local.pk]).values_list("pk", "include_media")
+        )
+        assert flags == {direct.pk: True, on_dataset.pk: False, local.pk: False}
+
+    def test_the_report_lists_what_the_cap_would_refuse_today(self, make_user, tmp_path, federation, capsys):
+        peer, _key = federation
+        owner, delegate = make_user(), make_user()
+        rec, _content = _edf_recording(owner, tmp_path)
+        over = self._raw_grant_by_deidentified_delegate(rec, owner, delegate, peer)
+        writes = AccessRight.objects.create(
+            content_type=_ct(rec),
+            object_id=str(rec.pk),
+            access_giver=owner,
+            federated_peer=peer,
+            remote_user_id="alice",
+            can_read=True,
+            can_write=True,
+        )
+        fine = AccessRight.objects.create(
+            content_type=_ct(rec),
+            object_id=str(rec.pk),
+            access_giver=owner,
+            federated_peer=peer,
+            remote_user_id="bob",
+            can_read=True,
+        )
+        call_command("overcap_grants", "--format", "json")
+        rows = {row["right"]: row["reasons"] for row in json.loads(capsys.readouterr().out)}
+        assert rows[over.pk] == ["beyond_giver:apply_middleware"]
+        assert rows[writes.pk] == ["federated_write_or_share"]
+        assert fine.pk not in rows
+        AccessRight.objects.filter(access_target=delegate).delete()
+        call_command("overcap_grants", "--format", "json")
+        rows = {row["right"]: row["reasons"] for row in json.loads(capsys.readouterr().out)}
+        assert rows[over.pk][0] == "giver_may_not_share"

@@ -98,8 +98,8 @@ class _Latest:
         return None if self.unbounded else self.latest
 
 
-def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
-    """Resolve the rights *user* may confer on *obj*.
+def conferrable_rights(user: Any, obj: Any, *, excluding: int | None = None) -> ConferrableRights:
+    """Resolve the rights *user* may confer on *obj*; *excluding* names a row to resolve as if it were gone.
 
     Authors and superusers are unrestricted. Everyone else is resolved from their *active* direct rows (user- or
     group-targeted, unexpired); expired rows confer nothing. Whether they may confer raw access is decided as the
@@ -118,7 +118,10 @@ def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
     share, read, write = _Latest(), _Latest(), _Latest()
     own_read: tuple[bool, datetime | None] | None = None
     group_raw, group_deidentified = _Latest(), False
-    for row in AccessRight.objects.for_object(obj).for_target(user).active():
+    rows = AccessRight.objects.for_object(obj).for_target(user).active()
+    if excluding is not None:
+        rows = rows.exclude(pk=excluding)
+    for row in rows:
         if row.can_share:
             share.add(row.expires_at)
         if row.can_write:
@@ -277,8 +280,11 @@ def ensure_can_revoke(
     A share-holder revoking arbitrary rows is the intended management surface, but two rows are not theirs to
     remove. The author's own row is load-bearing (several read paths resolve the author's access through it), so
     deleting it is a lockout, not management. And a de-identifying read row that reaches the delegate (their own,
-    or one on a group of theirs) is what keeps them from a raw row elsewhere: removing it would widen their own
-    terms, which no grant of theirs could. Only the author or a superuser may remove either.
+    or one on a group of theirs) may be what keeps them from raw access: it is refused when the delegate's rows
+    without it would read raw, or would leave them no read row at all, since their terms would then come from
+    whatever else reaches them, a dataset included, which the rows do not say. A row that another de-identifying row
+    stands behind, or one their own user row overrides, is theirs to remove. Only the author or a superuser may remove
+    a refused one.
     """
 
     if rights.unrestricted:
@@ -287,9 +293,16 @@ def ensure_can_revoke(
     if author_id is not None and right.access_target_id == author_id:
         log_security_event("permission.author_grant_revoke_refused", **_revoke_fields(request, user, obj))
         raise HttpError(403, "Only the author or a superuser may revoke the author's own access right")
-    if right.can_read and right.apply_middleware and _reaches(right, user):
+    if right.can_read and right.apply_middleware and _reaches(right, user) and _widens_without(right, user, obj):
         log_security_event("permission.own_grant_revoke_refused", **_revoke_fields(request, user, obj))
         raise HttpError(403, "Only the author or a superuser may revoke a de-identifying right you read by")
+
+
+def _widens_without(right: AccessRight, user: Any, obj: Any) -> bool:
+    """Whether removing *right* could widen *user*'s read terms on *obj*: their rows without it read raw, or none
+    reads at all."""
+    without = conferrable_rights(user, obj, excluding=right.pk)
+    return without.raw_access or not without.can_read
 
 
 def _reaches(right: AccessRight, user: Any) -> bool:

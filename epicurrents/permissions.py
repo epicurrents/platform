@@ -259,10 +259,23 @@ def register_federated_media_model(model_label: str) -> None:
 
 
 def is_federated_media(content_type: Any) -> bool:
-    """Whether objects of *content_type* need ``include_media`` on a federated grant to reach a peer."""
+    """Whether objects of *content_type* need ``include_media`` on a federated grant to reach a peer.
+
+    A proxy or multi-table subclass of a registered model holds the same files, so it needs the flag too, as
+    ``_refused_under_terms`` walks the same models for the terms refusals.
+    """
     if content_type is None:
         return False
-    return f"{content_type.app_label}.{content_type.model}" in _FEDERATED_MEDIA_MODELS
+    if f"{content_type.app_label}.{content_type.model}" in _FEDERATED_MEDIA_MODELS:
+        return True
+    model = content_type.model_class()
+    if model is None:
+        return False
+    meta = model._meta
+    return any(
+        related._meta.label_lower in _FEDERATED_MEDIA_MODELS
+        for related in (meta.concrete_model, *meta.get_parent_list())
+    )
 
 
 def _extension_terms(answer: Any) -> ReadAccessTerms:

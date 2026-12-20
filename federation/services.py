@@ -406,14 +406,25 @@ def renew_grant(*, grant: AccessRight, actor, expires_at, ip: str | None = None)
     """Set a grant's expiry. The original giver, the object's author or a superuser may.
 
     ``expires_at=None`` makes the grant non-expiring. This is the only update path for ``AccessRight.expires_at``
-    on the federation surface, so the delegation cap is asked again here: a giver who is neither the author nor a
-    superuser must still hold share authority on the object, and the new expiry must stay within the rows the grant
-    rests on now. A delegate whose own right was revoked or has run out cannot keep extending the grants they gave.
+    on the federation surface. Bringing the expiry forward narrows the grant and is always allowed, an over-cap grant
+    from before the cap included, so its giver can shorten what they cannot revoke for a reason of their own.
+    Anything else extends the grant, which shares the object again, so it is held to what creation asks: the peer
+    must be trusted (409), no share guard may hold the object (409), and a giver who is neither the author nor a
+    superuser must still hold share authority on it with the new expiry inside the rows the grant rests on now (403).
+    A delegate whose own right was revoked or has run out cannot keep extending the grants they gave.
     """
     obj = _require_grant_control(grant, actor)
-    if actor is not None:
+    narrows = expires_at is not None and (grant.expires_at is None or expires_at <= grant.expires_at)
+    if not narrows:
         if obj is None:
             raise FederationServiceError(404, _NO_OBJECT)
+        peer = grant.federated_peer
+        if peer is not None and not peer.is_trusted:
+            raise FederationServiceError(409, "The peer is not trusted. Trust it before renewing its access.")
+        refusal = share_refusal(obj)
+        if refusal:
+            raise FederationServiceError(409, refusal)
+    if actor is not None and not narrows:
         rights = conferrable_rights(actor, obj)
         if not (rights.unrestricted or rights.can_share):
             raise FederationServiceError(403, "You may no longer share this object, so you cannot renew its grant.")

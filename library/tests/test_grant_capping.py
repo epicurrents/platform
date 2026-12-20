@@ -455,3 +455,39 @@ class TestWriteImpliesRead:
             client, _grant_url(dataset), {"access_target_id": third.pk, "can_read": False, "can_write": True}
         )
         assert resp.status_code == 403
+
+
+class TestOwnRowRevocationIsExact:
+    """PR 41 re-review: the own-row rule refuses only a removal that could widen the delegate's terms."""
+
+    def test_delegate_may_revoke_a_group_row_their_own_row_overrides(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        group = Group.objects.create(name="de-identified")
+        sharer.groups.add(group)
+        row = _group_right(dataset, group, apply_middleware=True)
+        _make_right(dataset, sharer, can_share=True, apply_middleware=True)
+        client.force_login(sharer)
+        assert client.delete(_revoke_url(dataset, row.pk)).status_code == 200
+
+    def test_delegate_may_revoke_own_row_with_a_deidentifying_group_row_behind_it(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        group = Group.objects.create(name="de-identified")
+        sharer.groups.add(group)
+        _group_right(dataset, group, apply_middleware=True, can_share=True)
+        own = _make_right(dataset, sharer, apply_middleware=True)
+        client.force_login(sharer)
+        assert client.delete(_revoke_url(dataset, own.pk)).status_code == 200
+
+    def test_delegate_cannot_revoke_the_only_read_row_they_hold(self, client, make_user):
+        """With no read row left their terms would come from whatever else reaches them, which the rows do not say."""
+        author, sharer = make_user(), make_user()
+        dataset = _make_dataset(author)
+        own = _make_right(dataset, sharer, can_share=True, apply_middleware=True)
+        client.force_login(sharer)
+        assert client.delete(_revoke_url(dataset, own.pk)).status_code == 403
