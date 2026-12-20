@@ -95,32 +95,42 @@ def test_upload_scope_has_its_own_tighter_limit(rf, django_user_model):
     assert throttle.check_request_throttle(other) is None
 
 
+class _Session(SimpleNamespace):
+    """A session stub whose ``exists`` answers for the keys it was told about."""
+
+    def exists(self, key):
+        return key in getattr(self, "known", ())
+
+
 @override_settings(API_THROTTLE_ENABLED=True, API_THROTTLE_RATES=RATES, API_THROTTLE_IP_RATE=0)
-def test_identity_priority_user_over_token_over_session(rf, django_user_model):
+def test_a_user_is_counted_alone_and_anyone_else_by_ip_token_and_session(rf, django_user_model):
     user = django_user_model.objects.create_user(username="t3", password="x")
     request = rf.get("/api/v1/x", {"share_token": "tok"})
     request.user = user
-    request.session = SimpleNamespace(session_key="sess")
-    assert throttle._identity(request) == ("user", str(user.pk))
+    request.session = _Session(session_key="sess", known={"sess"})
+    assert throttle._identities(request) == [("user", str(user.pk))]
 
     request.user = AnonymousUser()
-    assert throttle._identity(request)[0] == "token"
-
-    request = _api_get(rf)
-    request.session = SimpleNamespace(session_key="sess")
-    kind, identity = throttle._identity(request)
-    assert kind == "session"
+    kinds = [kind for kind, _ in throttle._identities(request)]
+    assert kinds == ["ip", "token", "session"]
     # The session key is a bearer credential — the identity component must be
     # its hash, never the raw key.
+    identity = dict(throttle._identities(request))["session"]
     assert identity != "sess"
     assert identity == hashlib.sha256(b"sess").hexdigest()[:32]
+
+
+def test_a_session_the_server_does_not_hold_is_no_identity(rf):
+    request = _api_get(rf)
+    request.session = _Session(session_key="madeupsession", known=set())
+    assert [kind for kind, _ in throttle._identities(request)] == ["ip"]
 
 
 @override_settings(API_THROTTLE_ENABLED=True, API_THROTTLE_RATES=RATES, API_THROTTLE_IP_RATE=2)
 def test_ip_backstop_uses_its_own_ceiling(rf):
     # Anonymous, no token, no session → keyed on IP against API_THROTTLE_IP_RATE.
     request = _api_get(rf)
-    assert throttle._identity(request)[0] == "ip"
+    assert throttle._identities(request) == [("ip", "127.0.0.1")]
     assert throttle.check_request_throttle(request) is None
     assert throttle.check_request_throttle(request) is None
     assert isinstance(throttle.check_request_throttle(request), int)

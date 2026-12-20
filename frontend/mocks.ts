@@ -101,7 +101,7 @@
  *   DELETE /api/v1/library/datasets/{id}/access/{rightId}/
  */
 
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
@@ -1726,7 +1726,17 @@ function arrangeMockItems(sequence: number[], itemId: number, action: string): n
  *  who may assess every grant. */
 function accessOut(access: MockAccess) {
     const { _parent_id: _, ...rest } = access
-    return { ...rest, can_assess: true }
+    const kind = access.access_target_id != null
+        ? 'user'
+        : access.access_target_group_id != null
+            ? 'group'
+            : 'token'
+    return { ...rest, kind, can_assess: true }
+}
+
+/** A share token as the server makes one: 32 random bytes, URL-safe base64 without padding. */
+function newShareToken(): string {
+    return randomBytes(32).toString('base64url')
 }
 
 /** The grantee-visible label: the custom name if set, else the hash-prefix fallback. */
@@ -3721,7 +3731,8 @@ export async function handleMock(
                     _parent_id: dsId,
                     access_target_id: (body.access_target_id as number | null) ?? null,
                     access_target_group_id: (body.access_target_group_id as number | null) ?? null,
-                    public_share_token: (body.public_share_token as string | null) ?? null,
+                    // Generated, as on the server, which refuses a client-chosen token.
+                    public_share_token: body.share_link ? newShareToken() : null,
                     // Write implies read, as on the server.
                     can_read: body.can_read !== false || Boolean(body.can_write),
                     can_write: Boolean(body.can_write),

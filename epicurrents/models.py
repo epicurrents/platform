@@ -200,7 +200,8 @@ class AccessRight(models.Model):
             if self.access_target_group_id is not None
             else f"peer:{self.federated_peer_id}"
             if self.federated_peer_id is not None
-            else f"token:{(self.public_share_token or '')[:8]}…"
+            # Never any of the token: a typed token can be short enough for a prefix to be all of it.
+            else "share link"
         )
         perms = "/".join(
             p
