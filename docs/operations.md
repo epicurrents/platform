@@ -364,7 +364,7 @@ It is **on by default in production**, off in development, gated by `API_THROTTL
 
 - `API_THROTTLE_RATES` — per-minute ceilings for identified callers, keyed by scope. Defaults: `default` 300/min, `upload` 30/min. Override the individual values with `API_THROTTLE_RATE_DEFAULT` / `API_THROTTLE_RATE_UPLOAD`.
 - `API_THROTTLE_SCOPE_MAP` — ordered `(path-prefix, scope)` pairs mapping paths to a scope; first match wins, everything else is `default`.
-- `API_THROTTLE_IP_RATE` — the single high ceiling (default 1000/min) per client IP for every caller without an account, share-token readers included. Set to `0` to defer IP-level limiting entirely to the reverse proxy.
+- `API_THROTTLE_IP_RATE` — the single high ceiling (default 1000/min) per client IP for every caller without an account, share-token readers included. Set to `0` to defer IP-level limiting entirely to the reverse proxy. With `0`, nothing in the application bounds token guessing by a caller without an account, since every guessed token is a fresh bucket of its own: the proxy must then rate-limit the share-token routes per address.
 
 A throttled request gets HTTP 429 with a `Retry-After` header and emits a `throttle.rate_limited` security-log event (the event carries the identity *kind*, not the identity itself). The throttle fails open: a cache outage lets requests through rather than 500-ing the API.
 

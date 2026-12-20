@@ -3297,7 +3297,8 @@ class DatasetFolderOut(Schema):
     """Dataset folder response."""
 
     id: int
-    dataset_id: int
+    # Null for a reader without an account, who holds the dataset by its hash and share token only.
+    dataset_id: int | None
     parent_id: int | None
     name: str
     position: int
@@ -3384,10 +3385,20 @@ def list_dataset_folders(request, dataset_id: str, share_token: str | None = Non
         },
     )
     if user is None:
-        # Without an account the times go to the month, as the dataset's own do.
-        for folder in folders:
-            folder.created_at = _to_month(folder.created_at)
-            folder.modified_at = _to_month(folder.modified_at)
+        # Without an account the times go to the month, as the dataset's own do, and the dataset key stays out: the
+        # reader holds the dataset by its hash.
+        return [
+            {
+                "id": folder.pk,
+                "dataset_id": None,
+                "parent_id": folder.parent_id,
+                "name": folder.name,
+                "position": folder.position,
+                "created_at": _to_month(folder.created_at),
+                "modified_at": _to_month(folder.modified_at),
+            }
+            for folder in folders
+        ]
     return folders
 
 
@@ -3651,7 +3662,8 @@ class DatasetSnapshotOut(Schema):
     """Snapshot response. ``manifest`` is included on the detail endpoint only."""
 
     object_hash: str
-    dataset_id: int
+    # Null for a reader without an account, as the folder listing's is.
+    dataset_id: int | None
     dataset_object_hash: str
     # Null for a snapshot read through a share token without an account, as a dataset's author is.
     author_id: int | None
@@ -3722,7 +3734,7 @@ def _snapshot_out(snapshot: DatasetSnapshot, *, include_manifest: bool = False, 
     """Serialise *snapshot*; a caller without an account is served it as ``_dataset_out`` serves the dataset."""
     return {
         "object_hash": snapshot.object_hash,
-        "dataset_id": snapshot.dataset_id,
+        "dataset_id": snapshot.dataset_id if account else None,
         "dataset_object_hash": snapshot.dataset.object_hash,
         "author_id": snapshot.author_id if account else None,
         "label": snapshot.label,

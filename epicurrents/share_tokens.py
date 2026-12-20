@@ -12,6 +12,13 @@ would let them read past their own terms (2d-02, 2b-02).
 
 Tokens created before generation was enforced keep working; ``manage.py weak_share_tokens`` lists them for their
 owners to revoke and re-create.
+
+:func:`new_share_token` is the one way to make a token. The platform's endpoints call it; nothing in the model does,
+so a project that writes token rows itself must call it too, or its rows are listed by the report as not generated.
+
+The value is a credential, so the audit trail withholds it (``register_masked_fields(..., withhold=True)``): a digest
+of a short typed token could be reversed by trying values. A rollback therefore cannot bring a deleted link back, and
+:func:`refuse_token_restore` says so instead of writing a row with no target.
 """
 
 from __future__ import annotations
@@ -68,3 +75,21 @@ def token_value_visible(rights: Any, right: Any) -> bool:
         expires_at=right.expires_at,
     )
     return refused is None
+
+
+def refuse_token_restore(change: Any, existing_obj: Any) -> str | None:
+    """Rollback guard: refuse to restore a deleted share-token row whose value the trail withheld.
+
+    The restored row would have no token and so no target. A row deleted before the value was withheld still carries
+    it and is restored as before.
+    """
+    from activity.audit import WITHHELD_SENTINEL
+    from activity.models import ObjectChangeLog
+
+    if existing_obj is not None or change.action == ObjectChangeLog.ACTION_CREATE:
+        return None
+    if (change.before_state or {}).get("public_share_token") == WITHHELD_SENTINEL:
+        return (
+            "A share link's value is not kept in the audit trail, so a rollback cannot restore it; create a new link."
+        )
+    return None

@@ -111,7 +111,8 @@ export interface DatasetItemOrderResult {
 /** A presentation-only folder in a dataset's tree. */
 export interface DatasetFolder {
     id: number
-    dataset_id: number
+    /** Null for a reader without an account, who holds the dataset by its hash. */
+    dataset_id: number | null
     parent_id: number | null
     name: string
     position: number
