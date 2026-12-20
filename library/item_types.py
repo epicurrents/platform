@@ -129,7 +129,8 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
 
     A member its type withholds under ``apply_middleware`` is listed on the terms the caller reads that member by, as
     ``get_read_access_result`` ranks them: the caller's direct row on the member where one exists, the dataset's
-    terms otherwise. A de-identifying reader of the dataset therefore keeps a member a raw grant of their own reaches
+    terms otherwise, held at de-identified where the member's adder reads it so (a member whose membership lapsed counts
+    as de-identified). A de-identifying reader of the dataset therefore keeps a member a raw grant of their own reaches
     and loses the rest, and a raw reader of the dataset loses a member their own direct row de-identifies. The
     caller's own members are exempt, as they are from the terms refusal.
 
@@ -142,6 +143,7 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
     because a member that is not listed cannot be removed.
     """
     from epicurrents.permissions import ReadAccessTerms, get_direct_read_terms, get_read_access_result
+    from library.permissions import membership_floors
 
     types = registered_item_types()
     if not types:
@@ -181,7 +183,14 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
         # One query for the caller's direct rows on the withheld members, ranked as the per-object check ranks them.
         token = share_token if item_type.serves_share_tokens else None
         direct = get_direct_read_terms(user, ct, withheld_keys, share_token=token)
-        refused = [key for key in withheld_keys if direct.get(key, type_terms).apply_middleware]
+        # Without a direct row a member is read on the dataset's terms held at its adder's: de-identified where the
+        # adder reads it so, and refused where the membership no longer conveys at all.
+        floors = membership_floors(dataset, ct, withheld_keys)
+        refused = [
+            key
+            for key in withheld_keys
+            if (direct[key].apply_middleware if key in direct else type_terms.apply_middleware or floors.get(key, True))
+        ]
         if refused:
             qs = qs.exclude(content_type=ct, object_id__in=refused)
     return qs

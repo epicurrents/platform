@@ -172,7 +172,8 @@ class TestDatasetItemWrites:
     def test_an_add_response_carries_the_item_id(self, shared, caller, kind, casefile):
         target = Dataset.objects.create(author=shared["author"], name="target")
         _grant(target, shared["author"], target=shared["writer"], can_write=True)
-        # The writer reads the member through the dataset that already holds it.
+        # Adding a member shares it, so the writer holds a share row on it.
+        _grant(shared["objects"][kind], shared["author"], target=shared["writer"], can_share=True)
         content_type = _recording_ct() if kind == "recording" else casefile
         response = post_json(
             _client(shared[caller]),
@@ -183,6 +184,7 @@ class TestDatasetItemWrites:
         row = response.json()
         item = DatasetItem.objects.get(dataset=target)
         assert (row["id"], row["object_hash"]) == (item.pk, shared["hashes"][kind])
+        assert item.added_by == shared[caller]
         assert "object_id" not in row
 
     @pytest.mark.parametrize("caller", ["author", "superuser", "writer"])

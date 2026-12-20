@@ -205,8 +205,10 @@ class TestWithheldUnderMiddleware:
         writer = member_author or author
         raw = Dataset.objects.create(author=writer, name="raw", description=self.RAW)
         passed = Dataset.objects.create(author=writer, name="passed")
+        # The members' writer adds them, as only they may share them.
         _add(holder, raw)
         _add(holder, passed)
+        DatasetItem.objects.filter(dataset=holder).update(added_by=writer)
         return holder, raw, passed
 
     def _listed(self, client, holder, **query) -> set[str]:
@@ -288,6 +290,16 @@ class TestWithheldUnderMiddleware:
         holder, raw, passed = self._holder(user, member_author=reader)
         _grant(holder, user, target=reader, apply_middleware=True)
         assert self._agrees(reader, holder, [raw, passed]) == {"raw", "passed"}
+
+    def test_a_raw_reader_loses_a_member_its_adder_shares_de_identified(self, user, make_user, withholding):
+        """The membership is held at its adder's terms, so the dataset's raw row does not list the raw member."""
+        owner, reader = make_user(), make_user()
+        holder, raw, passed = self._holder(user, member_author=owner)
+        for member in (raw, passed):
+            _grant(member, owner, target=user, can_share=True, apply_middleware=True)
+        DatasetItem.objects.filter(dataset=holder).update(added_by=user)
+        _grant(holder, user, target=reader, apply_middleware=False)
+        assert self._agrees(reader, holder, [raw, passed]) == {"passed"}
 
     def test_the_dataset_author_is_listed_their_own_raw_member(self, user, withholding):
         """The review reproduction: the author's own row on the dataset carries ``apply_middleware`` at its default."""

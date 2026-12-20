@@ -40,7 +40,7 @@ CALLERS: tuple[str, ...] = (
     "su",  # superuser
 )
 
-STATES: tuple[str, ...] = ("ready", "failed", "trashed", "gated", "media_trashed", "ds_trashed")
+STATES: tuple[str, ...] = ("ready", "failed", "trashed", "gated", "media_trashed", "ds_trashed", "lapsed")
 
 TOKENS = {"R": "tok-rec-matrix-0123456789", "M": "tok-med-matrix-0123456789", "D": "tok-ds-matrix-0123456789"}
 MEDIA_BYTES = b"%PDF-1.4 route-matrix"
@@ -289,6 +289,9 @@ def build_world(make_user, make_superuser, tmp_path, state: str) -> World:
         Dataset.objects.filter(pk=dataset.pk).update(deleted_at=now)
     elif state == "gated":
         Dataset.objects.filter(pk=dataset.pk).update(release_gated=True)
+    elif state == "lapsed":
+        # D's members were added by a reader who may not share them, so D conveys neither to anyone (S-C1).
+        DatasetItem.objects.filter(dataset=dataset).update(added_by=callers["rd"])
     for obj in (rec, media, dataset):
         obj.refresh_from_db()
 

@@ -181,6 +181,8 @@ class TestNarrowedListing:
                 content_type=recording_ct,
                 object_id=str(recording.pk),
                 release=release if index % 3 == 0 else None,
+                # bulk_create skips save(), which would take the dataset's author as the adder.
+                added_by=user,
             )
             for index, recording in enumerate(recordings)
         )

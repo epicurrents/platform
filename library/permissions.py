@@ -15,12 +15,19 @@ Three silent-failure classes are in scope:
    in ``ReadAccessTerms``; dropping that propagation silently switches
    EDF serving from de-identified to raw (or vice versa).
 
+4. **Membership is sharing.** A member conveys read only while the account
+   that added it (``DatasetItem.added_by``) may still share it, on terms no
+   better than that account's own, decided at read time
+   (``_conveyed_memberships``). Dropping that check lets any reader of an object
+   put it in a dataset of their own and grant it onward raw, past the owner's
+   revocation.
+
 See AGENTS.md → *Load-bearing files* before modifying. Contract tests
-in `library/tests/test_permissions.py` cover all three classes,
+in `library/tests/test_permissions.py` cover all four classes,
 including ``apply_middleware`` propagation for both true and false.
 
 ``read_via_dataset_batch`` is the extension for a page of objects and shares all
-three classes. It has to grant what ``can_read_via_dataset`` grants each object,
+four classes. It has to grant what ``can_read_via_dataset`` grants each object,
 on the same terms; `library/tests/test_batch_read_parity.py` holds the two
 together.
 
@@ -31,7 +38,8 @@ sharing unit, and the Collection → Dataset export is the path for sharing
 what a collection organises.
 
 Dataset access rights propagate *downward* to contained items:
-a ``can_read`` AccessRight on a Dataset grants read access to every item in it.
+a ``can_read`` AccessRight on a Dataset grants read access to every item in it
+whose adder may still share it.
 This is enforced transparently via the ``can_read_via_dataset`` extension
 registered in ``library.apps.LibraryConfig.ready()``, so all existing API
 endpoints honour Dataset membership without modification.
@@ -83,64 +91,261 @@ def ensure_can_write_collection(user, collection: Collection) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _dataset_read_right(user, token_value: str, dataset_ids):
-    """The active ``can_read`` right on one of *dataset_ids* that targets the caller, or ``None``.
+def _conveyed_memberships(content_type, memberships) -> dict[tuple[str, int], bool]:
+    """Which of *memberships* still convey read, each with the ``apply_middleware`` its adder caps it at.
 
-    The caller is *user*, one of their groups, or the holder of the share token *token_value*. Where several rows
-    match, the one returned is the one ``get_read_access_result`` picks for a dataset: the caller's direct user row
-    before group and token rows, and the de-identifying row among equals. A dataset listing resolves its terms through
-    that resolver, so any other choice here lets the listing and the per-object check disagree on a member.
+    *memberships* are ``(object_id, dataset_id, added_by_id)`` triples of members of *content_type*. Adding an object to
+    a dataset shares it, so a membership conveys only while its adder may share the member
+    (:func:`epicurrents.granting.standing_delegations`) and no share guard holds the member, both decided now. The
+    value is ``True`` when the adder reads the member de-identified, which then holds whatever the dataset's own grant
+    says. A membership with no adder, its account erased, conveys nothing. Keyed by ``(object_id, dataset_id)``.
+    """
+    from epicurrents.granting import share_refused_ids, standing_delegations
+
+    memberships = [(str(object_id), dataset_id, added_by_id) for object_id, dataset_id, added_by_id in memberships]
+    if not memberships:
+        return {}
+    object_ids = {object_id for object_id, _, _ in memberships}
+    delegations = standing_delegations(content_type, object_ids, {added_by for _, _, added_by in memberships})
+    held = share_refused_ids(content_type, object_ids)
+    conveyed: dict[tuple[str, int], bool] = {}
+    for object_id, dataset_id, added_by_id in memberships:
+        if added_by_id is None or object_id in held:
+            continue
+        floor = delegations.get((object_id, added_by_id))
+        if floor is None:
+            continue
+        # One object is in a dataset once, so one membership answers for the pair.
+        conveyed[(object_id, dataset_id)] = floor
+    return conveyed
+
+
+def _member_models():
+    """The models a dataset member can be, with an ``author_id`` field: recordings, media and the registered types."""
+    from django.apps import apps
+
+    from library.item_types import registered_item_types
+
+    labels = [
+        "recordings.recording",
+        "media.mediafile",
+        *(item_type.model_label for item_type in registered_item_types()),
+    ]
+    models = []
+    for label in dict.fromkeys(labels):
+        try:
+            model = apps.get_model(label)
+        except LookupError:
+            # Its app is not installed.
+            continue
+        if any(field.attname == "author_id" for field in model._meta.concrete_fields):
+            models.append(model)
+    return models
+
+
+def delegation_conditions() -> dict:
+    """The three ways a membership's adder may share its member, as conditions on a ``DatasetItem`` queryset.
+
+    The database form of :func:`epicurrents.granting.standing_delegations`, for a listing that decides many memberships
+    without sending their ids to the database and back: ``superuser`` (the adder is one), ``author`` (the adder wrote
+    the member) and ``rows`` (the adder holds active ``can_share`` and ``can_read`` rows on the member, targeting them
+    or a group of theirs). Each is a ``Q``. A membership with no adder meets none. Share guards are not in them; see
+    :func:`conveying_memberships`.
     """
     from django.contrib.contenttypes.models import ContentType
-    from django.db.models import F, Q
+    from django.db.models import CharField, Exists, OuterRef, Q
+    from django.db.models.functions import Cast
 
     from epicurrents.models import AccessRight
-    from library.models import Dataset
 
-    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    rows = (
+        AccessRight.objects.active()
+        .filter(content_type=OuterRef("content_type"), object_id=OuterRef("object_id"))
+        .filter(Q(access_target_id=OuterRef("added_by_id")) | Q(access_target_group__user=OuterRef("added_by_id")))
+    )
+    author = Q(pk__in=[])
+    for model in _member_models():
+        member_ct = ContentType.objects.get_for_model(model, for_concrete_model=False)
+        written = (
+            model._base_manager.filter(author_id=OuterRef("added_by_id"))
+            .alias(member_key=Cast("pk", CharField()))
+            .filter(member_key=OuterRef("object_id"))
+        )
+        author |= Q(content_type=member_ct) & Exists(written)
+    return {
+        "superuser": Q(added_by__is_superuser=True),
+        "author": author,
+        "rows": Exists(rows.filter(can_share=True)) & Exists(rows.filter(can_read=True)),
+    }
 
-    # Gate the user-id branch on is_authenticated — an unauthenticated caller
-    # with a pk set (mock / stub) should never contribute to target_filter.
+
+def conveying_memberships(memberships):
+    """Narrow a ``DatasetItem`` queryset to the memberships that convey read now: the database form of
+    :func:`_conveyed_memberships`, without the terms.
+
+    The adder may share the member (:func:`delegation_conditions`) and no share guard holds it. The guards are Python,
+    so where one is registered for a member type the members of that type in *memberships* are loaded and asked; the
+    platform registers none, and the rest stays one query, lazy until evaluated.
+    """
+    from django.contrib.contenttypes.models import ContentType
+
+    from epicurrents.granting import _SHARE_GUARDS, share_refused_ids
+
+    conditions = delegation_conditions()
+    conveying = memberships.filter(added_by__isnull=False).filter(
+        conditions["superuser"] | conditions["author"] | conditions["rows"]
+    )
+    for label, guards in _SHARE_GUARDS.items():
+        if not guards:
+            continue
+        app_label, _, model_name = label.partition(".")
+        member_ct = ContentType.objects.filter(app_label=app_label, model=model_name).first()
+        if member_ct is None:
+            continue
+        object_ids = memberships.filter(content_type=member_ct).values_list("object_id", flat=True)
+        held = share_refused_ids(member_ct, list(object_ids))
+        if held:
+            conveying = conveying.exclude(content_type=member_ct, object_id__in=held)
+    return conveying
+
+
+def _caller_filter(caller):
+    """The ``AccessRight`` targets of a :class:`epicurrents.permissions.ReadCaller`: their user, groups and token."""
+    from django.db.models import Q
+
     target_filter = Q()
-    user_id = getattr(user, "pk", None)
-    if user_id is not None and getattr(user, "is_authenticated", False):
-        target_filter |= Q(access_target_id=user_id)
-        group_ids = list(user.groups.values_list("id", flat=True))
-        if group_ids:
-            target_filter |= Q(access_target_group_id__in=group_ids)
+    if caller.user_id is not None:
+        target_filter |= Q(access_target_id=caller.user_id)
+        if caller.group_ids:
+            target_filter |= Q(access_target_group_id__in=list(caller.group_ids))
+    token_value = (caller.share_token or "").strip()
     if token_value:
         target_filter |= Q(public_share_token=token_value)
+    return target_filter
 
-    if not target_filter:
-        return None
 
-    return (
+def _dataset_terms(caller, content_type, keys) -> dict:
+    """The terms the caller reads each object of *keys* on through a dataset, an object not reached being absent.
+
+    The one resolution behind :func:`can_read_via_dataset` and :func:`read_via_dataset_batch`. Three steps, each over
+    every object at once: the memberships of the objects in live datasets (none in a release-gated one for a share
+    token), the caller's active ``can_read`` rows on those datasets, and, among the memberships of the datasets a row
+    reaches, those that still convey (:func:`_conveyed_memberships`). The rows come before the delegations, so a caller
+    holding none, the usual case for an object read some other way, costs no delegation queries. Each pair of a
+    conveying membership and a row gives terms: the row's ``apply_middleware``, held at ``True`` where the adder reads
+    the member de-identified. Among an object's pairs the one kept is ranked as the direct resolver ranks rows: the
+    caller's own user row before group and token rows, then the de-identifying terms. The rank is taken on the capped
+    terms, so which dataset answers never depends on the database's row order.
+    """
+    from django.contrib.contenttypes.models import ContentType
+
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import ReadAccessTerms
+    from library.models import Dataset, DatasetItem
+
+    keys = {str(key) for key in keys}
+    target_filter = _caller_filter(caller)
+    if not keys or not target_filter:
+        return {}
+
+    memberships = DatasetItem.objects.filter(
+        content_type=content_type,
+        object_id__in=keys,
+        dataset__deleted_at__isnull=True,
+    )
+    # A release-gated dataset conveys nothing to a request carrying a share token, whoever controls its members: no
+    # gated member resolves for a forwardable link.
+    if (caller.share_token or "").strip():
+        memberships = memberships.exclude(dataset__release_gated=True)
+    memberships = list(memberships.values_list("object_id", "dataset_id", "added_by_id"))
+    if not memberships:
+        return {}
+
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    rows_of: dict[int, list[tuple]] = {}
+    rights = (
         AccessRight.objects.active()
         .filter(
             content_type=dataset_ct,
-            object_id__in=[str(did) for did in dataset_ids],
+            object_id__in=sorted({str(dataset_id) for _, dataset_id, _ in memberships}),
             can_read=True,
         )
         .filter(target_filter)
-        # The direct-row resolver's own expression. Unlike that query this one can span every dataset holding the
-        # object, so two rows of equal specificity are ordinary here, and the second key settles them toward
-        # de-identification rather than leaving the choice to the database's row order.
-        .order_by(F("access_target_id").asc(nulls_last=True), "-apply_middleware")
-        .only("apply_middleware")
-        .first()
+        .values_list("object_id", "access_target_id", "apply_middleware")
     )
+    for object_id, access_target_id, apply_middleware in rights:
+        if str(object_id).isdigit():
+            rows_of.setdefault(int(object_id), []).append((access_target_id, apply_middleware))
+    conveyed = _conveyed_memberships(content_type, [row for row in memberships if row[1] in rows_of])
+
+    best: dict[str, tuple] = {}
+    for (object_id, dataset_id), floor in conveyed.items():
+        for access_target_id, apply_middleware in rows_of.get(dataset_id, ()):
+            # The direct resolver's sort key: access_target_id ascending with nulls last, then de-identifying first.
+            rank = (access_target_id is None, access_target_id or 0, not (apply_middleware or floor))
+            if object_id not in best or rank < best[object_id]:
+                best[object_id] = rank
+    return {key: ReadAccessTerms(granted=True, apply_middleware=not rank[2]) for key, rank in best.items()}
 
 
 def dataset_conveys_read(user, dataset, share_token: str | None = None) -> bool:
-    """Whether *dataset* itself grants this caller read on its members, as :func:`can_read_via_dataset` decides it.
+    """Whether *dataset*'s own grants reach this caller, so that its conveying members resolve through it.
 
-    The batch form of the extension for the members of one dataset: when true, every member resolves through the
-    dataset, short of a read-visibility gate hiding it. A release-gated dataset conveys nothing to a share token.
+    True when the caller holds an active ``can_read`` row on the live dataset, by user, group or share token; a
+    release-gated dataset conveys nothing to a share token. Not every member then resolves: one whose membership no
+    longer conveys (:func:`lapsed_member_ids`) does not, and a read-visibility gate may hide one.
     """
+    from django.contrib.contenttypes.models import ContentType
+
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import _read_caller
+    from library.models import Dataset
+
     token_value = (share_token or "").strip()
     if dataset.deleted_at is not None or (token_value and dataset.release_gated):
         return False
-    return _dataset_read_right(user, token_value, [dataset.pk]) is not None
+    target_filter = _caller_filter(_read_caller(user, token_value or None))
+    if not target_filter:
+        return False
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    return (
+        AccessRight.objects.active()
+        .filter(content_type=dataset_ct, object_id=str(dataset.pk), can_read=True)
+        .filter(target_filter)
+        .exists()
+    )
+
+
+def lapsed_member_ids(dataset, content_type, object_ids=None) -> set[str]:
+    """The ids of *dataset*'s members of *content_type* whose membership conveys read to nobody now.
+
+    A member lapses when the account that added it may no longer share it, or a share guard holds it
+    (:func:`conveying_memberships`). Its row stays, so the dataset's managers see it and can remove it or add it again
+    themselves; its readers are no longer listed it. *object_ids*, when given, limits the answer to those members.
+    Decided in the database; the ids that come back are the lapsed ones only.
+    """
+    from library.models import DatasetItem
+
+    memberships = DatasetItem.objects.filter(dataset=dataset, content_type=content_type)
+    if object_ids is not None:
+        memberships = memberships.filter(object_id__in=[str(object_id) for object_id in object_ids])
+    conveying = conveying_memberships(memberships).values("pk")
+    return {str(object_id) for object_id in memberships.exclude(pk__in=conveying).values_list("object_id", flat=True)}
+
+
+def membership_floors(dataset, content_type, object_ids) -> dict[str, bool]:
+    """The ``apply_middleware`` each conveying member of *object_ids* is held at in *dataset*, keyed by object id.
+
+    ``True`` where the member's adder reads it de-identified, ``False`` where they read it raw; a member whose
+    membership no longer conveys is absent. For a listing that reads members on the dataset's terms without the
+    per-object resolver.
+    """
+    from library.models import DatasetItem
+
+    rows = DatasetItem.objects.filter(
+        dataset=dataset, content_type=content_type, object_id__in=[str(key) for key in object_ids]
+    ).values_list("object_id", "dataset_id", "added_by_id")
+    return {object_id: floor for (object_id, _), floor in _conveyed_memberships(content_type, rows).items()}
 
 
 def can_read_via_dataset(user, obj, share_token: str | None = None):
@@ -151,123 +356,49 @@ def can_read_via_dataset(user, obj, share_token: str | None = None):
 
     A user (or group, or share-token holder) can read an item via dataset when:
     - The item appears in at least one non-deleted Dataset as a DatasetItem.
+    - The account that added it there may still share it: its author, a
+      superuser, or a holder of active ``can_share`` and ``can_read`` rows on it,
+      and no share guard holds it. Adding a member is sharing it, so the adder's
+      revocation, expiry or loss of ``can_share`` ends the membership's reach.
     - That Dataset has a non-expired ``can_read=True`` AccessRight targeting
       the user, one of their groups, or the provided share token.
 
     Write access is never granted through Datasets.
 
     ``apply_middleware`` in the returned ``ReadAccessTerms`` reflects the matching
-    Dataset ``AccessRight`` row, so EDF content is de-identified (or not) according
-    to the sharer's choice — consistent with direct-right behaviour.
+    Dataset ``AccessRight`` row, held at de-identified where the adder reads the
+    member de-identified, so a sharer cannot pass on more than they hold.
 
     A release-gated dataset conveys nothing to a request carrying a share token, so no
     member of one resolves through it for a forwardable link, whoever controls the member.
     """
     from django.contrib.contenttypes.models import ContentType
 
-    from epicurrents.permissions import ReadAccessTerms
-    from library.models import DatasetItem
+    from epicurrents.permissions import ReadAccessTerms, _read_caller
 
     object_pk = getattr(obj, "pk", None)
     if object_pk is None:
         return ReadAccessTerms(granted=False)
-
-    user_id = getattr(user, "pk", None)
-    token_value = (share_token or "").strip()
-
-    if user_id is None and not token_value:
-        return ReadAccessTerms(granted=False)
-
+    caller = _read_caller(user, share_token)
     obj_ct = ContentType.objects.get_for_model(obj, for_concrete_model=False)
-
-    # Reverse lookup: which active datasets contain this object? A release-gated
-    # dataset conveys nothing to a request carrying a share token, whoever
-    # controls its members: no gated member resolves for a forwardable link.
-    memberships = DatasetItem.objects.filter(
-        content_type=obj_ct,
-        object_id=str(object_pk),
-        dataset__deleted_at__isnull=True,
-    )
-    if token_value:
-        memberships = memberships.exclude(dataset__release_gated=True)
-    dataset_ids = list(memberships.values_list("dataset_id", flat=True))
-    if not dataset_ids:
-        return ReadAccessTerms(granted=False)
-
-    right = _dataset_read_right(user, token_value, dataset_ids)
-    if right is None:
-        return ReadAccessTerms(granted=False)
-    return ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware)
+    terms = _dataset_terms(caller, obj_ct, [object_pk])
+    return terms.get(str(object_pk), ReadAccessTerms(granted=False))
 
 
 def read_via_dataset_batch(caller, objects) -> dict:
     """The batch form of :func:`can_read_via_dataset`: terms per id of the *objects* the caller reads through a dataset.
 
     Registered beside the extension for ``get_read_access_results`` and held to it by
-    ``library/tests/test_batch_read_parity.py``. Two queries whatever the batch: the memberships of the objects in
-    live datasets, then the rights on those datasets that target the :class:`epicurrents.permissions.ReadCaller`.
-    An object in several datasets takes the row :func:`_dataset_read_right` returns for it, found by sorting on that
-    query's own keys: the caller's user row before group and token rows, the de-identifying row among equals.
+    ``library/tests/test_batch_read_parity.py``. Both run :func:`_dataset_terms`, a fixed number of queries whatever
+    the batch.
     """
     from django.contrib.contenttypes.models import ContentType
-    from django.db.models import Q
-
-    from epicurrents.models import AccessRight
-    from epicurrents.permissions import ReadAccessTerms
-    from library.models import Dataset, DatasetItem
 
     by_key = {str(obj.pk): obj for obj in objects if getattr(obj, "pk", None) is not None}
-    token_value = (caller.share_token or "").strip()
-    target_filter = Q()
-    if caller.user_id is not None:
-        target_filter |= Q(access_target_id=caller.user_id)
-        if caller.group_ids:
-            target_filter |= Q(access_target_group_id__in=list(caller.group_ids))
-    if token_value:
-        target_filter |= Q(public_share_token=token_value)
-    if not by_key or not target_filter:
+    if not by_key:
         return {}
-
     obj_ct = ContentType.objects.get_for_model(next(iter(by_key.values())), for_concrete_model=False)
-    memberships = DatasetItem.objects.filter(
-        content_type=obj_ct,
-        object_id__in=list(by_key),
-        dataset__deleted_at__isnull=True,
-    )
-    # A release-gated dataset conveys nothing to a request carrying a share token.
-    if token_value:
-        memberships = memberships.exclude(dataset__release_gated=True)
-    datasets_of: dict[str, set[int]] = {}
-    for object_id, dataset_id in memberships.values_list("object_id", "dataset_id"):
-        datasets_of.setdefault(str(object_id), set()).add(dataset_id)
-    if not datasets_of:
-        return {}
-
-    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
-    dataset_ids = set().union(*datasets_of.values())
-    rights = (
-        AccessRight.objects.active()
-        .filter(content_type=dataset_ct, object_id__in=[str(pk) for pk in dataset_ids], can_read=True)
-        .filter(target_filter)
-        .values_list("object_id", "access_target_id", "apply_middleware")
-    )
-    # The sort key of the per-object query: ``access_target_id`` ascending with nulls last, then the de-identifying
-    # row. The smallest key among a dataset's rows, and then among an object's datasets, is that query's first row.
-    best_of_dataset: dict[int, tuple] = {}
-    for object_id, access_target_id, apply_middleware in rights:
-        if not str(object_id).isdigit():
-            continue
-        rank = (access_target_id is None, access_target_id or 0, not apply_middleware)
-        dataset_pk = int(object_id)
-        if dataset_pk not in best_of_dataset or rank < best_of_dataset[dataset_pk]:
-            best_of_dataset[dataset_pk] = rank
-
-    found = {}
-    for key, memberships_of in datasets_of.items():
-        ranks = [best_of_dataset[pk] for pk in memberships_of if pk in best_of_dataset]
-        if ranks:
-            found[key] = ReadAccessTerms(granted=True, apply_middleware=not min(ranks)[2])
-    return found
+    return _dataset_terms(caller, obj_ct, by_key)
 
 
 def dataset_read_candidate_ids(user, content_type):
@@ -277,7 +408,8 @@ def dataset_read_candidate_ids(user, content_type):
     decided. It is a queryset of the member ids and runs nothing until it is evaluated, so a listing that filters by
     it carries it as a subquery: a reader of a large dataset would otherwise have every member id sent to them and
     back with each listing. No share token is considered, which is the case where a release-gated dataset conveys
-    nothing, so gated datasets are kept here as the extension keeps them.
+    nothing, so gated datasets are kept here as the extension keeps them. A membership that no longer conveys is left
+    out (:func:`conveying_memberships`), in the same subquery, so a lapsed member is no candidate through it.
     """
     from django.contrib.contenttypes.models import ContentType
     from django.db.models import CharField, Q
@@ -301,9 +433,61 @@ def dataset_read_candidate_ids(user, content_type):
         .filter(key__in=held)
         .values("pk")
     )
-    return DatasetItem.objects.filter(content_type=content_type, dataset__in=datasets).values_list(
-        "object_id", flat=True
+    members = DatasetItem.objects.filter(content_type=content_type, dataset__in=datasets)
+    return conveying_memberships(members).values_list("object_id", flat=True)
+
+
+def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None) -> dict:
+    """The terms a peer reaches each object of *content_type* on through datasets shared with it.
+
+    The one resolution behind :func:`can_read_via_dataset_federated` and :func:`federated_dataset_visible_terms`,
+    for the objects of *keys*, or every member when ``None``. The peer's active dataset grants (a wildcard,
+    ``remote_user_id=""``, or one naming the remote user), the members of those live datasets, and the memberships
+    among them that still convey (:func:`_conveyed_memberships`). Each pair of a conveying membership and a grant gives
+    the grant's ``apply_middleware``, held at ``True`` where the adder reads the member de-identified. Ranked as the
+    direct federated resolver ranks rows: the exact-user grant before the wildcard, then the de-identifying terms. A
+    federated grant de-identifies by default, and the cap means a dataset carries no member to a peer on terms its
+    adder could not have given.
+    """
+    from django.contrib.contenttypes.models import ContentType
+    from django.db.models import Q
+
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import ReadAccessTerms
+    from library.models import Dataset, DatasetItem
+
+    if peer is None:
+        return {}
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    grants = (
+        AccessRight.objects.active()
+        .filter(content_type=dataset_ct, can_read=True, federated_peer=peer)
+        .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
+        .values_list("object_id", "remote_user_id", "apply_middleware")
     )
+    grants_of: dict[int, list[tuple]] = {}
+    for object_id, grant_user_id, apply_middleware in grants:
+        if str(object_id).isdigit():
+            grants_of.setdefault(int(object_id), []).append((bool(grant_user_id), apply_middleware))
+    if not grants_of:
+        return {}
+
+    items = DatasetItem.objects.filter(
+        dataset_id__in=list(grants_of),
+        dataset__deleted_at__isnull=True,
+        content_type=content_type,
+    )
+    if keys is not None:
+        items = items.filter(object_id__in=[str(key) for key in keys])
+    conveyed = _conveyed_memberships(content_type, items.values_list("object_id", "dataset_id", "added_by_id"))
+
+    best: dict[str, tuple[bool, bool]] = {}
+    for (object_id, dataset_id), floor in conveyed.items():
+        for exact, apply_middleware in grants_of.get(dataset_id, ()):
+            rank = (exact, bool(apply_middleware or floor))
+            if object_id not in best or rank > best[object_id]:
+                best[object_id] = rank
+    return {key: ReadAccessTerms(granted=True, apply_middleware=rank[1]) for key, rank in best.items()}
 
 
 def can_read_via_dataset_federated(peer, remote_user_id: str, obj):
@@ -317,127 +501,32 @@ def can_read_via_dataset_federated(peer, remote_user_id: str, obj):
 
     A wildcard grant (``remote_user_id=""``) covers any user from that peer;
     an exact match covers one. ``apply_middleware`` comes from the dataset's grant
-    row, so a sharer who chose de-identification keeps it on every recording the
-    dataset carries.
+    row, held at de-identified where the member's adder reads it de-identified, and
+    a member whose adder may no longer share it is not reached (see
+    :func:`_federated_dataset_terms`).
 
     Returns ``None`` when no dataset grant reaches the object, which is how the
     resolver tells "not mine to grant" from "granted with these terms".
     """
     from django.contrib.contenttypes.models import ContentType
-    from django.db.models import Q
-
-    from epicurrents.models import AccessRight
-    from epicurrents.permissions import ReadAccessTerms
-    from library.models import Dataset, DatasetItem
 
     object_pk = getattr(obj, "pk", None)
     if object_pk is None or peer is None:
         return None
-
     obj_ct = ContentType.objects.get_for_model(obj, for_concrete_model=False)
-    dataset_ids = list(
-        DatasetItem.objects.filter(
-            content_type=obj_ct,
-            object_id=str(object_pk),
-            dataset__deleted_at__isnull=True,
-        ).values_list("dataset_id", flat=True)
-    )
-    if not dataset_ids:
-        return None
-
-    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
-    right = (
-        AccessRight.objects.active()
-        .filter(
-            content_type=dataset_ct,
-            object_id__in=[str(did) for did in dataset_ids],
-            can_read=True,
-            federated_peer=peer,
-        )
-        .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
-        # Two tiers, as the direct-grant resolver orders them. An exact-user row
-        # comes before the peer-wide wildcard, so the specific grant's terms win
-        # whichever way it is set. Among rows of equal specificity the
-        # de-identifying one wins — and unlike the direct-grant resolver, this
-        # query spans every dataset holding the object, so equal-specificity ties
-        # are ordinary here rather than impossible: one recording in two datasets
-        # shared with the same peer produces two wildcard rows. Without the
-        # second key the database's row order picks between them, and picking the
-        # raw one serves the peer a file the sharer de-identified for them.
-        .order_by("-remote_user_id", "-apply_middleware")
-        .only("apply_middleware")
-        .first()
-    )
-    if right is None:
-        return None
-    return ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware)
+    return _federated_dataset_terms(peer, remote_user_id, obj_ct, [object_pk]).get(str(object_pk))
 
 
 def federated_dataset_visible_terms(peer, remote_user_id: str, content_type):
     """Objects of *content_type* a peer reaches through datasets shared with it, with terms.
 
     The listing half of the pair registered with
-    ``register_federated_read_extension``. Two queries — the peer's dataset grants,
-    then the items in those datasets — because listing endpoints resolve hundreds of
-    rows and cannot call the per-object check on each.
-
-    Terms rather than bare ids: ``apply_middleware`` lives on the dataset's grant
-    row, and the federated listing also advertises a download size that depends on
-    whether the bytes are transformed. An item in two shared datasets takes the
-    de-identifying grant, the safe direction and the one the resolver picks among
-    equals.
+    ``register_federated_read_extension``, resolved by the same
+    :func:`_federated_dataset_terms` as the per-object half, so the two cannot
+    disagree: a listing that advertises a size computed one way for bytes decided
+    the other is the failure the shared resolution prevents.
 
     Deleted datasets are excluded; the items' own visibility is the caller's
     business, as it is for directly granted ids.
     """
-    from django.contrib.contenttypes.models import ContentType
-    from django.db.models import Q
-
-    from epicurrents.models import AccessRight
-    from epicurrents.permissions import ReadAccessTerms
-    from library.models import Dataset, DatasetItem
-
-    if peer is None:
-        return {}
-
-    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
-    grants = (
-        AccessRight.objects.active()
-        .filter(content_type=dataset_ct, can_read=True, federated_peer=peer)
-        .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
-        .values_list("object_id", "remote_user_id", "apply_middleware")
-    )
-    # Each grant is ranked the way the per-object query sorts: specificity first,
-    # de-identification second. Comparing the ranks reproduces that ordering here
-    # rather than restating it as a different rule, which is what let the two
-    # halves disagree — the listing folded a dataset's wildcard and exact-user
-    # rows together toward de-identification, where the per-object half lets the
-    # exact row win outright. A peer then saw a size computed one way and
-    # received bytes decided the other.
-    rank_by_dataset: dict[int, tuple[int, int]] = {}
-    for object_id, grant_user_id, apply_middleware in grants:
-        if not str(object_id).isdigit():
-            continue
-        dataset_pk = int(object_id)
-        rank = (1 if grant_user_id else 0, 1 if apply_middleware else 0)
-        if rank_by_dataset.get(dataset_pk, (-1, -1)) < rank:
-            rank_by_dataset[dataset_pk] = rank
-    if not rank_by_dataset:
-        return {}
-
-    # An object in several shared datasets takes the highest-ranked of their
-    # grants, which is the row the per-object query's `.first()` would return.
-    rank_by_object: dict[str, tuple[int, int]] = {}
-    items = DatasetItem.objects.filter(
-        dataset_id__in=list(rank_by_dataset),
-        dataset__deleted_at__isnull=True,
-        content_type=content_type,
-    ).values_list("object_id", "dataset_id")
-    for object_id, dataset_id in items:
-        rank = rank_by_dataset.get(dataset_id)
-        if rank is None:
-            continue
-        key = str(object_id)
-        if rank_by_object.get(key, (-1, -1)) < rank:
-            rank_by_object[key] = rank
-    return {key: ReadAccessTerms(granted=True, apply_middleware=bool(rank[1])) for key, rank in rank_by_object.items()}
+    return _federated_dataset_terms(peer, remote_user_id, content_type)

@@ -318,7 +318,9 @@ class TestUnreadableMembers:
         from epicurrents import permissions
 
         owner = make_user()
-        dataset, _ = self._dataset(user, owner)
+        dataset, theirs = self._dataset(user, owner)
+        # The owner lets the dataset's author share their recording, so the membership conveys.
+        _grant(theirs, owner, target=user, can_share=True)
         reader = make_user()
         _grant(dataset, user, target=reader)
 
@@ -334,3 +336,13 @@ class TestUnreadableMembers:
         response = page.get(f"{DATASETS}/{dataset.object_hash}/browse/")
         assert response.status_code == 200, response.content
         assert _names(response.json()) == ["rec 01", "rec 02"]
+
+    def test_a_member_its_adder_may_not_share_is_left_out_for_the_datasets_reader(self, user, make_user):
+        """S-C1: a recording the dataset's author only reads is not shared by putting it in their dataset."""
+        owner = make_user()
+        dataset, theirs = self._dataset(user, owner)
+        _grant(theirs, owner, target=user)
+        reader = make_user()
+        _grant(dataset, user, target=reader)
+        page = _browse(_client(reader), dataset)
+        assert _names(page) == ["rec 02"] and page["count"] == 1

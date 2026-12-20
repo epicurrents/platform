@@ -22,6 +22,7 @@ from pathlib import Path
 from django.contrib.auth import get_user_model
 from django.contrib.sessions.models import Session
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Count
 
 from activity.models import Activity
 from activity.system_activity import with_system_activity
@@ -87,6 +88,7 @@ class Command(BaseCommand):
 
         inventory = self._inventory(user)
         self._print_inventory(user, inventory)
+        self._print_lapsing_memberships(user)
         preserved = self._preserved_stored_names(user)
 
         if not options["yes"]:
@@ -192,6 +194,32 @@ class Command(BaseCommand):
             "plus every other row cascading from the user FK (access rights, "
             "annotations, library memberships, project data)."
         )
+
+    def _lapsing_memberships(self, user):
+        """Memberships the user added to datasets that survive the erasure.
+
+        ``DatasetItem.added_by`` is SET_NULL, and a membership with no adder
+        conveys nothing (``library.permissions``), so each of these stops
+        granting read to the dataset's grantees once the account is gone. The
+        dataset's author can add the member again to restore it.
+        """
+        from library.models import DatasetItem
+
+        return DatasetItem.objects.filter(added_by=user).exclude(dataset__author=user)
+
+    def _print_lapsing_memberships(self, user):
+        lapsing = self._lapsing_memberships(user)
+        count = lapsing.count()
+        if not count:
+            return
+        self.stdout.write(
+            self.style.WARNING(
+                f"{count} dataset membership(s) this user added to other users' datasets will stop "
+                "conveying read; their datasets' authors must add the members again:"
+            )
+        )
+        for row in lapsing.values("dataset_id").annotate(n=Count("pk")).order_by("dataset_id"):
+            self.stdout.write(f"  dataset id={row['dataset_id']}: {row['n']}")
 
     def _preserved_stored_names(self, user) -> list:
         """Stored names of owned recordings, and plugin originals directories, when preservation is on.

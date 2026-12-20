@@ -21,6 +21,7 @@ from model_bakery import baker
 from activity.models import Activity, ObjectChangeLog
 from epicurrents.models import AccessRight
 from epicurrents.permissions import can_read_object, get_federated_read_access_result
+from epicurrents.system_user import get_system_user
 from library.models import Dataset, DatasetItem, DatasetRelease
 from library.release import (
     ReleaseDecision,
@@ -81,7 +82,11 @@ def _gated_dataset(author, *members):
 
 def _add(dataset, obj):
     ct = ContentType.objects.get_for_model(obj, for_concrete_model=False)
-    return DatasetItem.objects.create(dataset=dataset, content_type=ct, object_id=str(obj.pk))
+    # A system-authored recording is a pool's, which the ingest adds as the system user; anything else is added by
+    # the dataset's author, the model's default.
+    system = get_system_user()
+    added_by = system if getattr(obj, "author_id", None) == system.pk else None
+    return DatasetItem.objects.create(dataset=dataset, content_type=ct, object_id=str(obj.pk), added_by=added_by)
 
 
 def _release(dataset, *items, on=date(2026, 10, 1)):

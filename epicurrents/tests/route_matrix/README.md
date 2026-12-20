@@ -6,7 +6,7 @@ The contract test in [../test_route_matrix.py](../test_route_matrix.py) sends ev
 
 | File | What it holds |
 |---|---|
-| [world.py](world.py) | The one world, the 15 caller classes (`CALLERS`), the six states (`STATES`), the planted strings (`World.needles`) and the ones nobody may be served (`NEVER_SERVED`). |
+| [world.py](world.py) | The one world, the 15 caller classes (`CALLERS`), the seven states (`STATES`), the planted strings (`World.needles`) and the ones nobody may be served (`NEVER_SERVED`). |
 | [harness.py](harness.py) | The resolver walk and the views it leaves out (`NOT_NINJA`), path filling, request bodies, the run over one state and the table format. |
 | [defects.py](defects.py) | Cells that are wrong today, each with its finding, the fixing PR, today's answer and the correct one. |
 | `expected/<state>.md` | One table per state: the correct answer per (method, route) and caller. |
@@ -15,7 +15,7 @@ The world is a recording R with meta and a channel row, a media file M attached 
 
 The features a deployment opts into are on: remote maintenance (with the spool in the test's temporary directory, emptied after every cell), the public dataset listing, and `.pdf` in the media allowlist, so media bytes are served. OIDC stays off, since a configured provider would send the login routes to a network discovery document.
 
-The callers: `anon` (no session), `unr` (signed in, no grant), `stf` (staff), `rd` (de-identifying direct rows), `raw` (raw direct rows), `grp` (de-identifying group rows), `dsr` (read on D only), `rcr` (read on R only), `wr` (read and write), `wo` (write without read), `shr` (read and share), `tok` (the share token of R, M or D by route), `xtok` (another object's token: D's on R's and M's routes, R's on M's and D's), `auth` (author), `su` (superuser). The states: `ready`, `failed` (R FAILED), `trashed` (R trashed), `gated` (D release-gated, R unreleased), `media_trashed`, `ds_trashed`.
+The callers: `anon` (no session), `unr` (signed in, no grant), `stf` (staff), `rd` (de-identifying direct rows), `raw` (raw direct rows), `grp` (de-identifying group rows), `dsr` (read on D only), `rcr` (read on R only), `wr` (read and write), `wo` (write without read), `shr` (read and share), `tok` (the share token of R, M or D by route), `xtok` (another object's token: D's on R's and M's routes, R's on M's and D's), `auth` (author), `su` (superuser). The states: `ready`, `failed` (R FAILED), `trashed` (R trashed), `gated` (D release-gated, R unreleased), `media_trashed`, `ds_trashed`, `lapsed` (R and M were added to D by `rd`, who may not share them, so D conveys neither).
 
 ## Reading a cell
 

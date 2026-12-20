@@ -19,7 +19,7 @@ from model_bakery import baker
 from conftest import patch_json, post_json
 from epicurrents.permissions import can_read_object
 from epicurrents.system_user import get_system_user
-from library.models import Dataset, Tag, TaggedItem
+from library.models import Dataset, DatasetItem, Tag, TaggedItem
 from library.release import WITHHELD_DATE, member_hidden_from_reader, stored_digest_withheld
 from library.tests.test_release import HASHES, _add, _gated_dataset, _grant, _recording, _release
 from recordings.models import Recording
@@ -77,11 +77,19 @@ class TestThirdPartyGate:
         client = _client(reader)
         mine = post_json(client, f"{DATASETS}/", {"name": "mine"}).json()["object_hash"]
         item = {"content_type_id": _recording_ct().pk, "object_id": str(recording.pk)}
-        assert post_json(client, f"{DATASETS}/{mine}/items/", item).status_code == 201
-        assert patch_json(client, f"{DATASETS}/{mine}/", {"release_gated": True}).status_code == 409
+        # A reader may not share the member, and adding it to a dataset would (S-C1), gated or not.
+        assert post_json(client, f"{DATASETS}/{mine}/items/", item).status_code == 403
         gated = post_json(client, f"{DATASETS}/", {"name": "gated"}).json()["object_hash"]
         assert patch_json(client, f"{DATASETS}/{gated}/", {"release_gated": True}).status_code == 200
-        assert post_json(client, f"{DATASETS}/{gated}/items/", item).status_code == 409
+        assert post_json(client, f"{DATASETS}/{gated}/items/", item).status_code == 403
+        # Put there another way, it conveys nothing, and the dataset holding it still cannot be gated.
+        DatasetItem.objects.create(
+            dataset=Dataset.objects.get(object_hash=mine),
+            content_type=_recording_ct(),
+            object_id=str(recording.pk),
+            added_by=reader,
+        )
+        assert patch_json(client, f"{DATASETS}/{mine}/", {"release_gated": True}).status_code == 409
         assert can_read_object(user=other, obj=recording) is True
 
     def test_a_third_partys_gated_dataset_hides_nothing_it_does_not_own(self, make_user):

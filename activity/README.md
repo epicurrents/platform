@@ -508,6 +508,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `library.dataset.access.revoke` | `revoke_dataset_access` |
 | `library.dataset.access_report` | `handle` † |
 | `library.dataset.anonymity_report` | `handle` † |
+| `library.dataset.lapsed_report` | `handle` † |
 | `library.dataset.create` | `create_dataset` |
 | `library.dataset.folder.create` | `create_dataset_folder` |
 | `library.dataset.folder.delete` | `delete_dataset_folder` |

@@ -169,6 +169,32 @@ def world(make_user, make_superuser):
     _add(expired_set, recordings["expired"])
     recordings["nowhere"] = _recording(owner)
 
+    # Membership is sharing (S-C1). An adder who only reads the member conveys nothing through the reader's raw row;
+    # an adder who may share it but reads it de-identified conveys it de-identified; a share row that has expired
+    # conveys nothing, and neither does a membership whose adder is gone.
+    def _added_by(dataset, member, adder):
+        item = _add(dataset, member)
+        DatasetItem.objects.filter(pk=item.pk).update(added_by=adder)
+
+    recordings["added_by_a_reader"] = _recording(owner)
+    _grant(recordings["added_by_a_reader"], owner, target=meddler, apply_middleware=False)
+    _added_by(user_set, recordings["added_by_a_reader"], meddler)
+    recordings["added_by_a_de_identified_sharer"] = _recording(owner)
+    _grant(recordings["added_by_a_de_identified_sharer"], owner, target=meddler, can_share=True, apply_middleware=True)
+    _added_by(user_set, recordings["added_by_a_de_identified_sharer"], meddler)
+    recordings["added_by_a_lapsed_sharer"] = _recording(owner)
+    _grant(
+        recordings["added_by_a_lapsed_sharer"],
+        owner,
+        target=meddler,
+        can_share=True,
+        apply_middleware=False,
+        expires_at=timezone.now() - timedelta(days=1),
+    )
+    _added_by(user_set, recordings["added_by_a_lapsed_sharer"], meddler)
+    recordings["added_by_nobody"] = _recording(owner)
+    _added_by(open_set, recordings["added_by_nobody"], None)
+
     datasets = [gated, pool, trashed, open_set, user_set, group_set, raw_group_set, expired_set, both_set]
     for dataset in datasets:
         dataset.refresh_from_db()
@@ -203,6 +229,7 @@ class TestParityOverTheCast:
             "user_and_group_row_on_one_set": RAW,
             "deidentifying_among_group_rows": DEIDENTIFIED,
             "group_row_and_token_row": RAW,
+            "added_by_a_de_identified_sharer": DEIDENTIFIED,
         }
 
     def test_manager_reads_unreleased_members_and_a_direct_grantee_does_not(self, world):

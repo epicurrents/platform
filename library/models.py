@@ -13,7 +13,9 @@
     ``library.permissions.can_read_via_dataset``.
 
 ``DatasetItem``
-    Generic membership record linking any object to a Dataset.
+    Generic membership record linking any object to a Dataset. Adding one shares
+    the object, so the row records who added it (``added_by``) and conveys read
+    only while that account may still share the object.
 
 ``DatasetFolder``
     Presentation-only folder tree inside a Dataset for organising its items.
@@ -576,11 +578,33 @@ class DatasetItem(models.Model):
     # Never written on arrival: a counter assigned as members are added would be an arrival order, which a
     # release-gated dataset must not show (library.release.dataset_member_ordering).
     position = models.PositiveIntegerField(null=True, blank=True)
+    # Who put the object in the dataset. Adding a member shares it with the dataset's readers, so the membership
+    # conveys read only while this account may still share the object, on terms no better than its own
+    # (library.permissions._conveyed_memberships). SET_NULL with an erased account, and a membership without an
+    # adder conveys nothing: nobody stands behind it any more.
+    added_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="dataset_items_added",
+    )
 
     added_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self) -> str:
         return f"DatasetItem({self.content_type_id}/{self.object_id} in dataset={self.dataset_id})"
+
+    def save(self, *args, **kwargs):
+        """Save, taking the dataset's author as the adder of a new row that names none.
+
+        An endpoint names the caller. Code acting for a dataset's author, a project's own workflow or a test, may
+        leave it out, and the author is then who shares the member: the delegation is still checked at read time, so
+        a default never conveys what the author could not share themselves.
+        """
+        if self._state.adding and self.added_by_id is None and self.dataset_id is not None:
+            self.added_by_id = Dataset.objects.filter(pk=self.dataset_id).values_list("author_id", flat=True).first()
+        super().save(*args, **kwargs)
 
     class Meta:
         constraints = [

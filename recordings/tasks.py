@@ -1338,7 +1338,9 @@ def _ingest_submission_file(item) -> str | None:
                 can_write=True,
                 can_share=True,
             )
-            member = DatasetItem.objects.create(dataset=pool, content_type=recording_ct, object_id=str(recording.pk))
+            member = DatasetItem.objects.create(
+                dataset=pool, content_type=recording_ct, object_id=str(recording.pk), added_by=system_user
+            )
             # The gate checked these under the pool's lock, and a pool with an accepted file refuses every
             # schema change; checked again so an undeclared value fails the file rather than reaching the pool.
             subject_values = apply_values(schema_of(pool), {}, (item.sidecar or {}).get(SUBJECT_FIELDS_KEY) or {})

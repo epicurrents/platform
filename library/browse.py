@@ -275,37 +275,42 @@ def readable_ids(rows, *, dataset, user, share_token: str | None = None) -> set[
 
     *rows* are live, not FAILED, and among the members the release gate lets the caller see, so no read-visibility
     gate is left to hide one. A superuser reads them all, and so does a caller the dataset's own grant conveys read
-    to (:func:`library.permissions.dataset_conveys_read`): one query for the dataset. Anyone else, an author browsing
+    to (:func:`library.permissions.dataset_conveys_read`), short of its lapsed members. Anyone else, an author browsing
     a dataset they hold no grant on, reads the recordings they authored and those
-    :func:`epicurrents.listings.readable_keys` grants, decided a chunk at a time. ``TestBrowserMembers`` in
+    :func:`epicurrents.listings.readable_keys` grants, decided a chunk at a time, and so is a member whose membership
+    has lapsed (:func:`library.permissions.lapsed_member_ids`), which the dataset no longer conveys to anyone. ``TestBrowserMembers`` in
     ``library/tests/test_batch_read_parity.py`` holds both routes to the per-object check.
     """
     from itertools import batched
 
     from epicurrents.listings import READ_PAGE_CHUNK, readable_keys
-    from library.permissions import dataset_conveys_read
+    from library.permissions import dataset_conveys_read, lapsed_member_ids
 
     pks = {pk for pk, _ in rows}
     if user is not None and getattr(user, "is_superuser", False):
         return pks
-    if dataset_conveys_read(user, dataset, share_token):
-        return pks
     user_pk = getattr(user, "pk", None)
     readable = {pk for pk, author_id in rows if user_pk is not None and author_id == user_pk}
+    if dataset_conveys_read(user, dataset, share_token):
+        recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        # Asked of the whole dataset rather than of *pks*, so no id list goes to the database; few members lapse.
+        lapsed = {int(key) for key in lapsed_member_ids(dataset, recording_ct) if key.isdigit()}
+        readable |= pks - lapsed
     for chunk in batched(sorted(pks - readable), READ_PAGE_CHUNK):
         readable |= readable_keys(user, Recording.objects.filter(pk__in=chunk), authored=False, share_token=share_token)
     return readable
 
 
 def member_facts(
-    member_ids, *, dataset, schema, user, share_token: str | None = None
+    member_ids, *, dataset, schema, user, share_token: str | None = None, decided: bool = False
 ) -> tuple[dict[int, MemberFacts], dict[int, Any]]:
     """The modality, shown subject values and tag ids of each recording among *member_ids* the browser lists, and the
     ``Tag`` rows those ids name.
 
     Only the members the caller can read (:func:`readable_ids`) have facts, so a member listed in a dataset whose
-    author can no longer read it has no row and is in no count. A caller without an account, *user* ``None``, is
-    served no tags.
+    author can no longer read it has no row and is in no count. With *decided*, *member_ids* are already those the
+    caller reads, as the member listing of a reader who does not manage the dataset decides them, and the decision is
+    not taken twice. A caller without an account, *user* ``None``, is served no tags.
     """
     from library.subjects import values_by_object_id
     from library.tag_scope import tags_on_objects
@@ -316,9 +321,12 @@ def member_facts(
         .exclude(status=Recording.Status.FAILED)
         .values_list("pk", "author_id", "modality")
     )
-    readable = readable_ids(
-        [(pk, author_id) for pk, author_id, _ in rows], dataset=dataset, user=user, share_token=share_token
-    )
+    if decided:
+        readable = {pk for pk, _, _ in rows}
+    else:
+        readable = readable_ids(
+            [(pk, author_id) for pk, author_id, _ in rows], dataset=dataset, user=user, share_token=share_token
+        )
     rows = [(pk, modality) for pk, _, modality in rows if pk in readable]
     pks = [pk for pk, _ in rows]
     values = values_by_object_id(dataset, recording_ct, pks, schema)
