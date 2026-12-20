@@ -165,7 +165,7 @@ class EpicurrentsConfig(AppConfig):
         self._warn_debug_mode()
 
     def _register_erasure(self):
-        """Put the sharer's assessment reference in scope for Art. 17 scrubbing.
+        """Put the sharer's assessment reference in scope for Art. 17 scrubbing, and keep share tokens out of the trail.
 
         ``AccessRight.assessment_reference`` is free text the giver typed and
         shown to nobody but them, so it is their data on both subject surfaces:
@@ -181,6 +181,13 @@ class EpicurrentsConfig(AppConfig):
             owner_field="access_giver_id",
             pii_fields={"assessment_reference"},
         )
+
+        # A share token is a bearer credential: the trail records that a link was made or revoked, never its value.
+        from activity.audit import register_masked_fields, register_rollback_guard
+        from epicurrents.share_tokens import refuse_token_restore
+
+        register_masked_fields("epicurrents.accessright", {"public_share_token"}, withhold=True)
+        register_rollback_guard("epicurrents.accessright", refuse_token_restore)
 
     def _validate_plugins(self):
         """Validate enabled plugins now that the app registry is populated.
