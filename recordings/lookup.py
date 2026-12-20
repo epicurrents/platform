@@ -10,9 +10,6 @@ A recording is hidden from a caller when it is FAILED and the caller is neither 
 is an unreleased member of a release-gated dataset the caller does not manage (``library.release``). Both rules also
 run inside the permission resolver as read-visibility gates; the resolver's denial reads as 403, and a 403 confirms
 that the hash exists. The write routes ask the same predicate, since ``can_write_object`` consults no gate.
-
-The code-health pass of the December 2026 review counted about 22 inline copies of the lookup and four hiding
-predicates with three answers (404, 422, 403); this module replaces them.
 """
 
 from __future__ import annotations

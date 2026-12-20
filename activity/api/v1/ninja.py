@@ -125,8 +125,20 @@ class _RecordingEntries:
         return hidden
 
     def is_hidden(self, change) -> bool:
-        """Whether *change* is an entry on a recording hidden from the caller."""
-        return change.content_type_id == self.content_type_id and change.object_id in self.hidden
+        """Whether *change* is an entry on a recording hidden from the caller.
+
+        A recording that is gone is judged by its stored state: FAILED and not the caller's is hidden.
+        """
+        if self.superuser or change.content_type_id != self.content_type_id:
+            return False
+        if change.object_id in self.hidden:
+            return True
+        if change.object_id in self.recordings:
+            return False
+        for state in (change.after_state, change.before_state):
+            if isinstance(state, dict) and state.get("status"):
+                return state["status"] == "failed" and state.get("author_id") != getattr(self.user, "pk", None)
+        return False
 
     def object_id(self, change) -> str:
         """The identifier *change*'s target is served by: a recording's hash for a non-superuser, else the key."""

@@ -378,7 +378,7 @@ def _target_ref(obj, target=None) -> dict:
     A target is named as its own API addresses it: a recording by its hash, the ``stored_name`` prefix the recordings
     API resolves; a media file or a DICOM study by its ``content_hash``; another model by its ``object_hash``. A target
     with none of these has no public name and serves ``null``. A media file's ``stored_name`` is its random on-disk
-    name, which no route resolves, and was served here before (2c-11). Pass *target* where the caller has resolved it;
+    name, which no route resolves, so it is never served (2c-11). Pass *target* where the caller has resolved it;
     a listing across targets prefetches ``target_object`` instead.
     """
     if target is None:

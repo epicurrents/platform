@@ -1,4 +1,4 @@
-"""Regression tests for the one recording resolver (fix PR 5 of the December 2026 security review).
+"""Regression tests for the one recording resolver in recordings/lookup.py.
 
 Each class reproduces a finding's proof of concept against the fixed code: a recording is named by its hash alone on
 every public route, and a recording hidden from the caller (FAILED and not theirs, or an unreleased gated member they
@@ -323,3 +323,35 @@ class TestChangeListing:
         assert items
         assert {item["object_id"] for item in items} == {READY_HASH}
         assert all(item["created_at"].startswith(items[0]["created_at"][:8] + "01T00:00:00") for item in items)
+
+
+class TestReviewFollowUps:
+    """Two gaps the review of this change found: a collection move named an unreleased gated member, and the change
+    listing judged a purged recording by nothing."""
+
+    def test_a_collection_move_does_not_name_a_gated_member_the_caller_cannot_see(self, people):
+        author, _grantee, stranger = people
+        recording = _recording(author, READY_HASH)
+        _grant(recording, author, stranger)
+        source = baker.make(Collection, author=stranger)
+        target = baker.make(Collection, author=stranger)
+        item = CollectionItem.objects.create(
+            collection=source, content_type=_ct(Recording), object_id=str(recording.pk)
+        )
+        gated = Dataset.objects.create(author=author, name="gated", release_gated=True)
+        DatasetItem.objects.create(dataset=gated, content_type=_ct(Recording), object_id=str(recording.pk))
+        moved = post_json(
+            _client(stranger),
+            f"/api/v1/library/collections/{source.pk}/items/{item.pk}/move",
+            {"target_collection_id": target.pk},
+        )
+        assert moved.status_code == 404
+        assert READY_HASH not in moved.content.decode()
+
+    def test_a_purged_failed_recordings_entries_stay_hidden(self, people, failed):
+        _author, grantee, _stranger = people
+        _rename(failed)
+        Recording._base_manager.filter(pk=failed.pk).delete()
+        assert ObjectChangeLog.objects.filter(content_type=_ct(Recording), object_id=str(failed.pk)).exists()
+        items = _client(grantee).get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        assert FAILED_HASH not in {item["object_id"] for item in items}

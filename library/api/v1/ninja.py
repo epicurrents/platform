@@ -838,16 +838,25 @@ def _enrich_collection_items(items: list, user) -> list[dict]:
     return result
 
 
-def _listed_row(item, user, missing: str) -> dict:
+def _listed_row(item, user, missing: str, *, gated: bool = False) -> dict:
     """*item* as the listing would serve it to *user*, or 404 with *missing* when the listing leaves it out.
 
-    A move answered the enrichment's first row, and the enrichment drops a member that is trashed or hidden from the
-    caller, so moving such an item raised ``IndexError`` (rm-03). Asked before the write as well as after it, so an
-    item the caller cannot see is not moved.
+    The enrichment drops a member that is trashed or hidden from the caller, so a move cannot take its first row as the
+    moved item (rm-03). Asked before the write as well as after it, so an item the caller cannot see is not moved.
     """
+    from recordings.lookup import recording_hidden_from
+    from recordings.models import Recording
+
     rows = _enrich_collection_items([item], user)
     if not rows:
         raise HttpError(404, missing)
+    # The enrichment drops FAILED and trashed members only. With *gated*, a recording the release gate hides from the
+    # caller answers 404 as well: a collection's listing hides it through its read check, where a dataset's listing
+    # serves its managers the members the dataset holds.
+    if gated and rows[0]["object_type"] == "recording":
+        recording = Recording.objects.filter(pk=item.object_id).first()
+        if recording is None or recording_hidden_from(recording, user):
+            raise HttpError(404, missing)
     return rows[0]
 
 
@@ -1269,9 +1278,9 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
     if item is None:
         raise HttpError(404, "Item not found in this collection")
 
-    _listed_row(item, user, "Item not found in this collection")
+    _listed_row(item, user, "Item not found in this collection", gated=True)
     if payload.target_collection_id == source.id:
-        return _listed_row(item, user, "Item not found in this collection")
+        return _listed_row(item, user, "Item not found in this collection", gated=True)
 
     target = _get_active_collection(payload.target_collection_id)
     ensure_can_write_collection(user=user, collection=target)
@@ -1288,7 +1297,7 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
             },
         )
 
-    return _listed_row(item, user, "Item not found in this collection")
+    return _listed_row(item, user, "Item not found in this collection", gated=True)
 
 
 @api.post(
