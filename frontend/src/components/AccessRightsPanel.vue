@@ -104,6 +104,13 @@ watch(grantMode, (mode) => {
     }
 })
 
+// Write implies read: ticking Write ticks Read, which stays ticked while Write is.
+watch(() => grantPerms.canWrite, (canWrite) => {
+    if (canWrite) {
+        grantPerms.canRead = true
+    }
+})
+
 // ── Token ─────────────────────────────────────────────────────────────────────
 
 const tokenInput = reactive({ value: '' })
@@ -146,7 +153,8 @@ async function submitGrant() {
 
     const isToken = grantMode.value === 'token'
     const payload: GrantAccessPayload = {
-        can_read: grantPerms.canRead,
+        // Write implies read; the server stores it that way whatever is sent.
+        can_read: grantPerms.canRead || (!isToken && grantPerms.canWrite),
         can_write: isToken ? false : grantPerms.canWrite,
         can_share: isToken ? false : grantPerms.canShare,
         apply_middleware: isToken ? !tokenSettings.originalData : undefined,
@@ -663,7 +671,7 @@ function userDisplayName(user: UserSearchResult): string {
             <div class="perm-form">
                 <p class="perm-heading">{{ t('Permissions', SCOPE) }}</p>
                 <wa-checkbox
-                    :disabled="grantLoading || grantMode === 'token'"
+                    :disabled="grantLoading || grantMode === 'token' || grantPerms.canWrite"
                     v-wa="[grantPerms, 'canRead']"
                 >
                     {{ readPermLabel ?? t('Read', SCOPE) }}

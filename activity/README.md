@@ -461,6 +461,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 
 | Verb | Emitted by |
 |---|---|
+| `epicurrents.access_rights.overcap_report` | `handle` † |
 | `epicurrents.access_rights.purge` | `purge_expired_access_rights` † |
 | `epicurrents.grant_assessments` | `handle` † |
 | `epicurrents.viewer_config.read` | `get_viewer_config` |

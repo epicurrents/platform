@@ -156,6 +156,17 @@ class AccessRight(models.Model):
         ),
     )
 
+    # A federated grant serves a media file, which no pass de-identifies, only
+    # when its giver said so on this row: for a direct grant on the file and for
+    # every media member of a dataset granted to a peer. Local rows ignore it.
+    include_media = models.BooleanField(
+        default=False,
+        help_text=(
+            "Federated grants only: serve media files to the peer under this grant, unchanged. A dataset granted "
+            "to a peer without it conveys its signals and none of its media."
+        ),
+    )
+
     # The sharer's contextual assessment for this grant, where one exists: a
     # reference to the document and the date it was made. The platform holds
     # the finding beside the grant and reports when it is due for re-checking;

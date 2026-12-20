@@ -3854,13 +3854,15 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         )
     if not (payload.can_read or payload.can_write or payload.can_share):
         raise HttpError(400, "At least one permission flag must be true")
+    # Write implies read: a write grantee reads the object through the answers to its writes anyway.
+    can_read = payload.can_read or payload.can_write
 
     ensure_can_confer(
         request,
         user,
         dataset,
         rights,
-        can_read=payload.can_read,
+        can_read=can_read,
         can_write=payload.can_write,
         can_share=payload.can_share,
         apply_middleware=payload.apply_middleware,
@@ -3874,7 +3876,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         "content_type": dataset_ct,
         "object_id": str(dataset.pk),
         "access_giver": user,
-        "can_read": payload.can_read,
+        "can_read": can_read,
         "can_write": payload.can_write,
         "can_share": payload.can_share,
         "apply_middleware": payload.apply_middleware,

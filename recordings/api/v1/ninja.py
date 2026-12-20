@@ -86,7 +86,7 @@ from activity.audit import log_activity
 from epicurrents.api.schemas import AccessRightOut, AssessmentIn, access_right_out, apply_assessment
 from epicurrents.assessment import assessment_visible, ensure_can_assess
 from epicurrents.auth import enforce_session_csrf
-from epicurrents.granting import held_grant_ids
+from epicurrents.granting import conferrable_rights, ensure_can_revoke, held_grant_ids
 from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
@@ -801,29 +801,35 @@ def _parse_access_flags(raw_rights: str) -> tuple[bool, bool, bool, bool]:
 
     Recognised tokens (comma- or pipe-separated):
     - ``r`` / ``read``       → can_read
-    - ``w`` / ``write``      → can_write
+    - ``w`` / ``write``      → can_write, and can_read with it (write implies read)
     - ``s`` / ``share``      → can_share
-    - ``m`` / ``middleware`` → apply_middleware (pipe EDF content through the
-                               configured middleware pipeline before serving)
+    - ``raw``                → serve the raw file (``apply_middleware=False``)
+    - ``m`` / ``middleware`` → apply_middleware; accepted and the default, so it changes nothing
+
+    A grant de-identifies unless ``raw`` is named, as every other grant surface does: an empty string is
+    de-identified read. ``raw`` together with ``m`` is a contradiction and refused.
     """
 
     normalized = (raw_rights or "").strip().lower().replace("|", ",")
     if not normalized:
-        return True, False, False, False
+        return True, False, False, True
 
     tokens = {item.strip() for item in normalized.split(",") if item.strip()}
-    can_read = bool(tokens & {"r", "read"})
     can_write = bool(tokens & {"w", "write"})
+    can_read = bool(tokens & {"r", "read"}) or can_write
     can_share = bool(tokens & {"s", "share"})
-    apply_middleware = bool(tokens & {"m", "middleware"})
+    raw = "raw" in tokens
+    if raw and tokens & {"m", "middleware"}:
+        raise HttpError(400, "Invalid access rights: 'raw' and 'middleware' contradict each other.")
+    unknown = tokens - {"r", "read", "w", "write", "s", "share", "m", "middleware", "raw"}
 
-    if not (can_read or can_write or can_share):
+    if unknown or not (can_read or can_share):
         raise HttpError(
             400,
-            "Invalid access rights. Use read/write/share (or r/w/s), optionally with middleware (m).",
+            "Invalid access rights. Use read/write/share (or r/w/s), optionally with raw to serve the raw file.",
         )
 
-    return can_read, can_write, can_share, apply_middleware
+    return can_read, can_write, can_share, not raw
 
 
 def _parse_target_access_list(
@@ -3891,7 +3897,7 @@ def revoke_recording_access(request, hash: str, right_id: int):
     while unable to read or download it, and with no endpoint that creates a
     grant there would be no way back.
     """
-    _user, recording = _require_access_manager(request, hash)
+    user, recording = _require_access_manager(request, hash)
     recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
 
     right = AccessRight.objects.filter(
@@ -3908,6 +3914,8 @@ def revoke_recording_access(request, hash: str, right_id: int):
             "This grant is what gives the recording's author read access to it. Revoking it would leave the "
             "author unable to read their own recording, with no way to restore the grant.",
         )
+    # A delegate does not widen their own terms by revoking the de-identifying row they read by.
+    ensure_can_revoke(request, user, recording, right, conferrable_rights(user, recording))
 
     target_kind = (
         "user"

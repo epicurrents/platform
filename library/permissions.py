@@ -446,6 +446,9 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
     among them that still convey (:func:`_conveyed_memberships`). Each pair of a conveying membership and a grant gives
     the grant's ``apply_middleware``, held at ``True`` where the adder reads the member de-identified. Ranked as the
     direct federated resolver ranks rows: the exact-user grant before the wildcard, then the de-identifying terms. A
+    media member (``register_federated_media_model``) is reached only where the grant that wins carries
+    ``include_media``; among equals the one without it wins, so a wildcard with media does not override a named user's
+    grant without. A
     federated grant de-identifies by default, and the cap means a dataset carries no member to a peer on terms its
     adder could not have given.
     """
@@ -453,22 +456,22 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
     from django.db.models import Q
 
     from epicurrents.models import AccessRight
-    from epicurrents.permissions import ReadAccessTerms
+    from epicurrents.permissions import ReadAccessTerms, is_federated_media
     from library.models import Dataset, DatasetItem
 
     if peer is None:
         return {}
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
-    grants = (
-        AccessRight.objects.active()
-        .filter(content_type=dataset_ct, can_read=True, federated_peer=peer)
-        .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
-        .values_list("object_id", "remote_user_id", "apply_middleware")
+    media = is_federated_media(content_type)
+    grants = AccessRight.objects.active().filter(content_type=dataset_ct, can_read=True, federated_peer=peer)
+    grants = grants.filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id)).values_list(
+        "object_id", "remote_user_id", "apply_middleware", "include_media"
     )
     grants_of: dict[int, list[tuple]] = {}
-    for object_id, grant_user_id, apply_middleware in grants:
+    for object_id, grant_user_id, apply_middleware, include_media in grants:
         if str(object_id).isdigit():
-            grants_of.setdefault(int(object_id), []).append((bool(grant_user_id), apply_middleware))
+            withholds = media and not include_media
+            grants_of.setdefault(int(object_id), []).append((bool(grant_user_id), apply_middleware, withholds))
     if not grants_of:
         return {}
 
@@ -481,13 +484,13 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
         items = items.filter(object_id__in=[str(key) for key in keys])
     conveyed = _conveyed_memberships(content_type, items.values_list("object_id", "dataset_id", "added_by_id"))
 
-    best: dict[str, tuple[bool, bool]] = {}
+    best: dict[str, tuple[bool, bool, bool]] = {}
     for (object_id, dataset_id), floor in conveyed.items():
-        for exact, apply_middleware in grants_of.get(dataset_id, ()):
-            rank = (exact, bool(apply_middleware or floor))
+        for exact, apply_middleware, withholds in grants_of.get(dataset_id, ()):
+            rank = (exact, bool(apply_middleware or floor), withholds)
             if object_id not in best or rank > best[object_id]:
                 best[object_id] = rank
-    return {key: ReadAccessTerms(granted=True, apply_middleware=rank[1]) for key, rank in best.items()}
+    return {key: ReadAccessTerms(granted=True, apply_middleware=rank[1]) for key, rank in best.items() if not rank[2]}
 
 
 def can_read_via_dataset_federated(peer, remote_user_id: str, obj):

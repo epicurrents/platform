@@ -405,9 +405,10 @@ def _serve_media_file(request, media: MediaFile, file_path: Path):
     Returns ``(response, range_start)``. ``range_start`` is the first byte
     offset served — 0 for a full response or a ``bytes=0-`` range, the
     requested offset for a mid-file seek, and ``None`` for an unsatisfiable
-    range (416). The caller logs the download only when ``range_start`` is 0
-    so seeking a video does not write one audit row per seek: every playback
+    range (416). The caller logs a local download only when ``range_start`` is
+    0 so seeking a video does not write one audit row per seek: every playback
     session starts by fetching from byte 0, while seeks request a later offset.
+    A peer's read is logged whatever the offset.
 
     ``Accept-Ranges: bytes`` is always advertised so a client can issue ranges
     without a prior 416 probe. Audio, images and video are served inline;
@@ -810,20 +811,23 @@ def download_media(request, content_hash: str, share_token: str | None = None):
 
     response, range_start = _serve_media_file(request, media, file_path)
 
-    # Log only the first request of a playback session — a full download or a
-    # ``bytes=0-`` range (both report range_start 0). A seeking video client
-    # issues many mid-file range requests; logging each would flood the audit
-    # trail with a row per seek. An unsatisfiable range (416, range_start None)
-    # is not a successful read and is not logged either.
+    # A peer's read is written to the federation trail on every request that
+    # serves bytes, mid-file ranges included: that table is what answers which
+    # peer read which object, and a range past byte 0 is the whole file but a
+    # byte. A local playback session logs its first request only — a full
+    # download or a ``bytes=0-`` range (both report range_start 0) — since a
+    # seeking video client issues many mid-file range requests and the trail
+    # would get a row per seek. An unsatisfiable range (416, range_start None)
+    # is not a successful read and is logged by neither.
+    if fed is not None and range_start is not None:
+        log_federation_access(
+            peer=fed[0],
+            remote_user_id=fed[1],
+            action="media_download",
+            target=media,
+            status_code=response.status_code,
+        )
     if range_start == 0:
-        if fed is not None:
-            log_federation_access(
-                peer=fed[0],
-                remote_user_id=fed[1],
-                action="media_download",
-                target=media,
-                status_code=200,
-            )
         log_activity(
             verb="media.download",
             target=media,

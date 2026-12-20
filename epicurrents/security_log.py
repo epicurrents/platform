@@ -106,14 +106,19 @@ Event types in current use:
   is carried in the ``permission`` field.
 - ``permission.grant_amplification_refused`` — a grant-creation request tried
   to confer rights beyond those the grantor holds on the object (write without
-  write, raw bytes without raw access, or an expiry outliving the grantor's
-  own share grant). ``actor_id``, ``object_type``, ``object_id``, ``reason``
-  (the refused dimension). A run of these from one actor is what probing the
-  delegation cap looks like.
+  write, raw bytes to a grantor served de-identified, or an expiry outliving
+  a row the grant depends on). Local and federated grants alike; a refusal
+  from a management command carries no ``ip``. ``actor_id``,
+  ``object_type``, ``object_id``, ``reason`` (the refused dimension). A run
+  of these from one actor is what probing the delegation cap looks like.
 - ``permission.author_grant_revoke_refused`` — a share-holder tried to revoke
   the object author's own access-right row, which would lock the author out
   of read paths that resolve through it. ``actor_id``, ``object_type``,
   ``object_id``.
+- ``permission.own_grant_revoke_refused`` — a share-holder tried to revoke a
+  de-identifying read row that reaches them (their own or their group's),
+  which would widen the terms they are served. ``actor_id``,
+  ``object_type``, ``object_id``.
 - ``federation.auth_failed`` — inbound FederatedBearer JWT rejected at
   ``parse_federation_auth``. The ``reason`` field carries the specific cause
   (malformed, expired, unknown peer, signature, replay, audience, …).

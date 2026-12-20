@@ -34,8 +34,8 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
-from epicurrents.models import AccessRight
 from epicurrents.permissions import get_federated_read_access_result
+from epicurrents.security_log import get_client_ip
 from federation import services
 from federation.audit import log_federation_access
 from federation.auth import parse_federation_auth
@@ -99,6 +99,9 @@ class FederatedGrantIn(Schema):
     # None applies the fail-safe default (True): EDF/BDF bytes served under
     # the grant are de-identified. Explicit False serves raw bytes.
     apply_middleware: bool | None = None
+    # The giver's acknowledgement that media files reach the peer unchanged:
+    # required on a media file, and what lets a dataset grant carry its media.
+    include_media: bool = False
     expires_at: datetime | None = None
     # The giver's contextual assessment for this grant, where one exists. Both
     # or neither; see epicurrents.assessment.
@@ -121,7 +124,10 @@ class FederatedGrantPatchIn(Schema):
 
 
 class FederatedGrantOut(Schema):
-    """A federation grant as served to its giver; the assessment pair is ``None`` when none is recorded."""
+    """A federation grant as served to its giver or its object's author.
+
+    The assessment pair is ``None`` when none is recorded.
+    """
 
     id: int
     federated_peer_id: int
@@ -132,6 +138,7 @@ class FederatedGrantOut(Schema):
     can_write: bool
     can_share: bool
     apply_middleware: bool
+    include_media: bool
     expires_at: datetime | None
     created_at: datetime
     assessment_reference: str | None = None
@@ -295,13 +302,9 @@ def refresh_peer_key(request, peer_id: int):
 
 @api.get("/grants/", response=list[FederatedGrantOut])
 def list_grants(request):
-    """List federation grants I have given (authenticated users)."""
+    """List the federation grants I have given, and those on objects I authored (authenticated users)."""
     user = _require_auth(request)
-    qs = AccessRight.objects.filter(
-        access_giver=user,
-        federated_peer__isnull=False,
-    ).order_by("-created_at")
-    grants = list(qs)
+    grants = services.grants_visible_to(user)
     log_activity(
         verb="federation.grant.list",
         metadata={"returned_count": len(grants)},
@@ -311,10 +314,11 @@ def list_grants(request):
 
 @api.post("/grants/", response=FederatedGrantOut)
 def create_grant(request, payload: FederatedGrantIn):
-    """Create a federation access right.
+    """Create a federation access right: read, for a trusted peer, within the caller's own rights.
 
-    The caller must hold ``can_share=True`` on the target object
-    (or be its author / superuser).
+    The caller must be the object's author, a superuser, or hold ``can_share`` on it, and a delegate confers no more
+    than they hold (see ``federation.services.create_grant`` and ``epicurrents.granting``). An object that does not
+    exist and one the caller may not share both answer 404.
     """
 
     user = _require_auth(request)
@@ -325,7 +329,7 @@ def create_grant(request, payload: FederatedGrantIn):
 
     ct = ContentType.objects.filter(pk=payload.content_type_id).first()
     if ct is None:
-        raise HttpError(404, "Content type not found")
+        raise HttpError(404, "Object not found.")
 
     return _service_call(
         services.create_grant,
@@ -338,19 +342,22 @@ def create_grant(request, payload: FederatedGrantIn):
         can_write=payload.can_write,
         can_share=payload.can_share,
         apply_middleware=payload.apply_middleware,
+        include_media=payload.include_media,
         expires_at=payload.expires_at,
         assessment_reference=payload.assessment_reference,
         assessment_date=payload.assessment_date,
+        ip=get_client_ip(request),
     )
 
 
 @api.patch("/grants/{grant_id}/", response=FederatedGrantOut)
 def patch_grant(request, grant_id: int, payload: FederatedGrantPatchIn):
-    """Set a federation grant's expiry or record its assessment (the original giver or a superuser).
+    """Set a grant's expiry or record its assessment (the original giver, the object's author or a superuser).
 
     This is the only update path for a grant's ``expires_at``: the provided value
     replaces the current expiry, and ``null`` makes the grant non-expiring. A
-    body carrying only the assessment pair leaves the expiry alone.
+    body carrying only the assessment pair leaves the expiry alone. A renewal by
+    a delegate is capped as a new grant is, by the rights they hold now.
     """
     user = _require_auth(request)
     grant = _service_call(services.get_grant, grant_id)
@@ -368,13 +375,19 @@ def patch_grant(request, grant_id: int, payload: FederatedGrantPatchIn):
                 assessment_date=payload.assessment_date,
             )
         if "expires_at" in sent or not assessing:
-            grant = _service_call(services.renew_grant, grant=grant, actor=user, expires_at=payload.expires_at)
+            grant = _service_call(
+                services.renew_grant,
+                grant=grant,
+                actor=user,
+                expires_at=payload.expires_at,
+                ip=get_client_ip(request),
+            )
     return grant
 
 
 @api.delete("/grants/{grant_id}/")
 def delete_grant(request, grant_id: int):
-    """Revoke a federation grant (must be the original giver or superuser)."""
+    """Revoke a federation grant (the original giver, the object's author or a superuser)."""
     user = _require_auth(request)
     grant = _service_call(services.get_grant, grant_id)
     _service_call(services.revoke_grant, grant=grant, actor=user)

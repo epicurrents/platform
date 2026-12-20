@@ -387,7 +387,8 @@ class TestGrantCreate:
                 "can_read": True,
             },
         )
-        assert resp.status_code == 403
+        # Answered as a missing object would be, so the endpoint is no existence test.
+        assert resp.status_code == 404
 
     def test_unknown_peer_returns_404(self, auth_client, make_user):
         client, author = auth_client

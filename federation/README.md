@@ -203,12 +203,15 @@ Federation grants are not a separate model — they're rows in the core `AccessR
 |---|---|
 | `federated_peer` | The peer this grant applies to. |
 | `remote_user_id` | The remote user (their PK on the peer) this grant is for. **Empty string is a wildcard** — grants apply to any authenticated user from that peer. |
-| `can_read` / `can_write` / `can_share` | Same semantics as regular grants. Federation is read-oriented today; write/share is technically possible but no UI surfaces it. |
+| `can_read` / `can_write` / `can_share` | Read only. No federated route honours write or share, and a row holding them would go live the day one did, so the grant surfaces refuse both (400). |
 | `apply_middleware` | When `True`, served EDF/BDF content passes through the configured middleware pipeline before transmission. |
+| `include_media` | The giver's acknowledgement that media files reach the peer unchanged, since no pass applies to them. A direct grant on a media file requires it, and a grant on a dataset conveys its media members only with it; where several dataset grants reach the peer, the one that wins by the usual ranking (exact user, then de-identifying) decides, and among equals the one without the flag. A proxy or subclass of a registered media model needs it too. Local rows ignore it. |
 | `expires_at` | Optional, same as regular grants. |
 
+**A federated grant is capped like a local one.** [`services.create_grant`](services.py) resolves the giver's `conferrable_rights` and asks `confer_refusal` from [epicurrents/granting.py](../epicurrents/granting.py), the same core the dataset and DICOM grant routes use: a delegate who reads de-identified cannot give a peer raw bytes, and no grant outlives the rows it rests on. A registered share guard refuses the grant (409), a peer that is not trusted gets none (409), and an object the giver may not share answers the same 404 as a missing one. Bringing an expiry forward is always allowed, so a giver can shorten an over-cap grant from before the cap; extending one shares the object again and is held to what creation asks (a trusted peer, no share guard, the cap), so a delegate whose right was revoked or has run out cannot keep extending what they gave. A delegated grant does not lapse with its giver's right as a dataset membership does: the object's author revokes it, and `manage.py overcap_grants` lists the ones whose giver may no longer share.
 
-**Container grants cross too.** A `can_read` grant on a Dataset reaches every recording the dataset holds, for the peer it names — the federated counterpart of local dataset inheritance, registered by library through `register_federated_read_extension`. Direct rows still win: a per-object grant on a recording carries its own terms, and only a miss falls through to the dataset. Placement within the dataset is not carried; the peer sees a flat list.
+
+**Container grants cross too.** A `can_read` grant on a Dataset reaches every member the dataset holds whose adder may still share it, for the peer it names (media members only with `include_media`) — the federated counterpart of local dataset inheritance, registered by library through `register_federated_read_extension`. Direct rows still win: a per-object grant on a recording carries its own terms, and only a miss falls through to the dataset. Placement within the dataset is not carried; the peer sees a flat list.
 
 Before that registration existed the federated resolver read direct rows only, so a dataset grant was created, reported, and conveyed nothing — an empty listing for the peer and a refusal per object. Datasets being the platform's only sharing unit, that was the whole container-sharing surface.
 ## API
@@ -228,14 +231,14 @@ Mounted at `/api/v1/federation/`. Full request/response detail in [api/v1/ninja.
 
 ### Grants (any authenticated user)
 
-Symmetric to local grants — the caller must hold `can_share=True` on the target object, or be its author, or be a superuser.
+Symmetric to local grants — the caller must hold `can_share=True` on the target object, or be its author, or be a superuser, and a delegate confers no more than they hold (see Federation grants under [Models](#models)).
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/grants/` | List federation grants the caller has issued. |
-| `POST` | `/grants/` | Create a grant. Payload: `federated_peer_id`, `content_type_id`, `object_id`, `remote_user_id` (empty for wildcard), permission flags, optional `expires_at`, and optionally the giver's contextual assessment as `assessment_reference` + `assessment_date` (both or neither). Returns 409 when a grant for the same `(peer, remote_user_id)` already exists on the object — revoke it first. |
-| `PATCH` | `/grants/{id}/` | Update the grant's expiry, its assessment, or both. `expires_at` keeps its replace semantics — the value sent, or `null` for non-expiring — and is applied whenever it is sent or when the body carries nothing else; `assessment_reference` + `assessment_date` are applied only when sent, so a body carrying just the pair leaves the expiry alone. Only the original `access_giver` or a superuser. Responses carry the pair, `null` when none is recorded. |
-| `DELETE` | `/grants/{id}/` | Revoke. Only the original `access_giver` or a superuser may revoke. |
+| `GET` | `/grants/` | List federation grants the caller has issued, and those on objects the caller authored. |
+| `POST` | `/grants/` | Create a read grant for a trusted peer. Payload: `federated_peer_id`, `content_type_id`, `object_id`, `remote_user_id` (empty for wildcard), `apply_middleware` (default `true`), `include_media`, optional `expires_at`, and optionally the giver's contextual assessment as `assessment_reference` + `assessment_date` (both or neither). Returns 409 when a grant for the same `(peer, remote_user_id)` already exists on the object — revoke it first. |
+| `PATCH` | `/grants/{id}/` | Update the grant's expiry, its assessment, or both. `expires_at` keeps its replace semantics — the value sent, or `null` for non-expiring — and is applied whenever it is sent or when the body carries nothing else; `assessment_reference` + `assessment_date` are applied only when sent, so a body carrying just the pair leaves the expiry alone. The original `access_giver`, the object's author or a superuser; a delegate's renewal is capped as a new grant is. Responses carry the pair, `null` when none is recorded. |
+| `DELETE` | `/grants/{id}/` | Revoke. The original `access_giver`, the object's author or a superuser. |
 
 The peer and grant endpoints share their implementation with the [management commands](#management-commands) through [`services.py`](services.py) — one copy of the SSRF guard, the trust gate, the object-level share check, and the audited writes. The endpoints keep the request-layer concerns (session-CSRF, superuser gating); the services carry the domain logic.
 
@@ -379,7 +382,7 @@ The peer and grant operators below are CLI equivalents of the [API](#api), shari
 | `federation_trust_peer --peer <ref> [--fingerprint <fp>] [--untrust]` | Set the trust flag. With `--fingerprint`, the flip fails unless the stored key matches — turning the documented TOFU check into an enforced one. |
 | `federation_refresh_peer_key --peer <ref>` | Re-fetch the peer's key after a rotation; warns on an unexpected change. |
 | `federation_list_peers` | List peers with trust state and key fingerprints. |
-| `federation_grant --peer <ref> --giver <user> (--recording <hash> \| --content-type <app.model> --object-id <id>) [--remote-user] [--no-read] [--write] [--share] [--apply-middleware] [--expires <iso>]` | Grant a peer (optionally a specific remote user) access to an object. `--giver` must hold share rights on it. `--recording` takes the 32-character hash a recording's URL carries, or its full `content_hash`. |
+| `federation_grant --peer <ref> --giver <user> (--recording <hash> \| --content-type <app.model> --object-id <id>) [--remote-user] [--no-apply-middleware] [--include-media] [--expires <iso>]` | Grant a peer (optionally a specific remote user) read access to an object, capped by what `--giver` holds on it, as through the API. `--recording` takes the 32-character hash a recording's URL carries, or its full `content_hash`. |
 | `federation_renew_grant --grant-id <id> (--expires <iso> \| --no-expiry) [--actor]` | Set or clear a grant's expiry — the CLI side of `PATCH /grants/{id}/`. |
 | `federation_assess_grant --grant-id <id> (--reference <ref> --date <YYYY-MM-DD> \| --clear) [--actor]` | Record, update or clear the giver's contextual assessment on a grant — the other half of `PATCH /grants/{id}/`. `federation_grant` takes the same pair as `--assessment-reference` / `--assessment-date` at creation. |
 | `federation_revoke_grant --grant-id <id> [--actor]` | Revoke a grant. |

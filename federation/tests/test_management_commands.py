@@ -186,12 +186,11 @@ def test_grant_wildcard_and_flags(trusted_peer, make_superuser):
         peer=str(trusted_peer.pk),
         giver="fedadmin3",
         recording="hash-flags",
-        share=True,
         apply_middleware=True,
     )
     grant = AccessRight.objects.get(federated_peer=trusted_peer)
     assert grant.remote_user_id == ""  # wildcard
-    assert grant.can_share is True
+    assert (grant.can_read, grant.can_write, grant.can_share) == (True, False, False)
     assert grant.apply_middleware is True
 
 

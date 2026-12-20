@@ -15,12 +15,15 @@ import base64
 import hashlib
 import logging
 
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from activity.audit import log_activity
 from epicurrents.assessment import normalise_assessment
+from epicurrents.granting import confer_refusal, conferrable_rights, log_amplification_refused, share_refusal
 from epicurrents.models import AccessRight
+from epicurrents.permissions import is_federated_media
 from federation.auth import fetch_peer_public_key
 from federation.models import FederatedPeer
 
@@ -190,14 +193,28 @@ def delete_peer(peer: FederatedPeer) -> None:
         peer.delete()
 
 
-def _resolve_object(content_type, object_id):
+def _resolve_object(content_type, object_id, *, every: bool = False):
+    """The object a grant names, or ``None`` when it does not exist or the key cannot name one.
+
+    A trashed object (``deleted_at`` set) counts as missing, since no grant on it would convey anything, unless
+    *every*: a grant already given stays the author's to manage whatever became of its object.
+    """
     model_class = content_type.model_class()
     if model_class is None:
-        raise FederationServiceError(404, "Content type model not available.")
-    obj = model_class.objects.filter(pk=object_id).first()
-    if obj is None:
-        raise FederationServiceError(404, "Object not found.")
+        return None
+    try:
+        obj = model_class._base_manager.filter(pk=object_id).first()
+    except (TypeError, ValueError, ValidationError):
+        # A key of the wrong shape for the model names no object; answered as a missing one, not a 500.
+        return None
+    if obj is not None and not every and getattr(obj, "deleted_at", None) is not None:
+        return None
     return obj
+
+
+#: One answer for an object that does not exist and one the giver may not share, so the grant endpoint is no
+#: existence test for every model addressed by key.
+_NO_OBJECT = "Object not found."
 
 
 def create_grant(
@@ -211,57 +228,85 @@ def create_grant(
     can_write: bool = False,
     can_share: bool = False,
     apply_middleware: bool | None = None,
+    include_media: bool = False,
     expires_at=None,
     assessment_reference: str = "",
     assessment_date=None,
+    ip: str | None = None,
 ) -> AccessRight:
     """Create a federation grant on an object for a peer (optionally a specific remote user).
 
-    ``giver`` must be the object's author, a superuser, or hold ``can_share`` on
-    it — the same share authority the local grant surface enforces. An empty
-    ``remote_user_id`` is the wildcard "any authenticated user from that peer".
-    ``apply_middleware`` left as ``None`` applies the fail-safe default for
-    cross-instance sharing: ``True``, so EDF/BDF bytes served under the grant
-    pass through the de-identification pipeline (de-identified header, stripped
-    annotation text). Pass ``False`` explicitly to serve raw bytes to the
-    peer — a deliberate cross-controller PHI disclosure. ``assessment_reference``
-    and ``assessment_date`` record the giver's contextual assessment where one
-    exists, both or neither; see :mod:`epicurrents.assessment`.
+    The same delegation cap as every local grant surface (:mod:`epicurrents.granting`): ``giver`` must be the
+    object's author, a superuser, or hold an active ``can_share`` row on it, and a delegate confers no more than
+    they hold. Raw bytes (``apply_middleware=False``) only from a giver served the object raw, and no expiry beyond
+    the rows the grant rests on. A registered share guard refuses the grant (409). A missing object and one the
+    giver may not share are answered alike (404).
+
+    A federated grant carries read and nothing else: no federated route honours write or share, and a row holding
+    them would go live the day one did, so both are refused (400). The peer must be trusted (409): a grant waiting
+    on an untrusted peer would go live the moment someone trusted it, for a reason that had nothing to do with it.
+
+    ``apply_middleware`` left as ``None`` applies the fail-safe default for cross-instance sharing: ``True``, so
+    EDF/BDF bytes served under the grant pass through the de-identification pipeline. ``include_media`` is the
+    giver's acknowledgement that media files go to the peer unchanged, since no pass applies to them: a direct
+    grant on a media file requires it (400), and a grant on a dataset conveys its media members only with it. An
+    empty ``remote_user_id`` is the wildcard "any authenticated user from that peer". ``assessment_reference`` and
+    ``assessment_date`` record the giver's contextual assessment where one exists, both or neither; see
+    :mod:`epicurrents.assessment`. ``ip`` goes to the security log with a refusal.
     """
-    obj = _resolve_object(content_type, object_id)
-    assessment_reference, assessment_date = _assessment_values(assessment_reference, assessment_date)
-
-    is_author = getattr(obj, "author_id", None) == giver.pk
-    if not is_author and not getattr(giver, "is_superuser", False):
-        has_share = AccessRight.objects.active().for_object(obj).for_target(giver).filter(can_share=True).exists()
-        if not has_share:
-            raise FederationServiceError(403, "The giver does not have permission to share this object.")
-
-    if not (can_read or can_write or can_share):
+    if can_write or can_share:
+        raise FederationServiceError(400, "A federated grant carries read only; write and share are not honoured.")
+    if not can_read:
         raise FederationServiceError(400, "At least one permission flag must be set.")
+    if not peer.is_trusted:
+        raise FederationServiceError(409, "The peer is not trusted. Trust it before granting it access.")
 
-    fields = {
-        "content_type": content_type,
-        "object_id": str(object_id),
-        "access_giver": giver,
-        "federated_peer": peer,
-        "remote_user_id": remote_user_id,
-        "can_read": can_read,
-        "can_write": can_write,
-        "can_share": can_share,
-        "expires_at": expires_at,
-        "assessment_reference": assessment_reference,
-        "assessment_date": assessment_date,
-    }
+    obj = _resolve_object(content_type, object_id)
+    if obj is None:
+        raise FederationServiceError(404, _NO_OBJECT)
+    rights = conferrable_rights(giver, obj)
+    if not (rights.unrestricted or rights.can_share):
+        raise FederationServiceError(404, _NO_OBJECT)
+    refusal = share_refusal(obj)
+    if refusal:
+        raise FederationServiceError(409, refusal)
+    if is_federated_media(content_type) and not include_media:
+        raise FederationServiceError(
+            400, "A media file reaches the peer unchanged. Set include_media to acknowledge that and grant it."
+        )
+
+    assessment_reference, assessment_date = _assessment_values(assessment_reference, assessment_date)
     # A federated grant crosses to another controller, so de-identification is
     # on unless explicitly declined. The model default agrees; the explicit
     # resolution stays so that a None from the API means "the safe choice"
     # here rather than "whatever the model says".
-    fields["apply_middleware"] = True if apply_middleware is None else apply_middleware
+    apply_middleware = True if apply_middleware is None else apply_middleware
+    refused = confer_refusal(
+        rights, can_read=True, can_write=False, apply_middleware=apply_middleware, expires_at=expires_at
+    )
+    if refused is not None:
+        log_amplification_refused(giver, obj, refused, ip=ip)
+        raise FederationServiceError(403, "You cannot confer rights beyond those you hold on this object.")
+
+    fields = {
+        "content_type": content_type,
+        "object_id": str(obj.pk),
+        "access_giver": giver,
+        "federated_peer": peer,
+        "remote_user_id": remote_user_id,
+        "can_read": True,
+        "can_write": False,
+        "can_share": False,
+        "apply_middleware": apply_middleware,
+        "include_media": include_media,
+        "expires_at": expires_at,
+        "assessment_reference": assessment_reference,
+        "assessment_date": assessment_date,
+    }
 
     if AccessRight.objects.filter(
         content_type=content_type,
-        object_id=str(object_id),
+        object_id=str(obj.pk),
         federated_peer=peer,
         remote_user_id=remote_user_id,
     ).exists():
@@ -297,30 +342,102 @@ def get_grant(grant_id: int) -> AccessRight:
     return grant
 
 
+def _granted_object(grant: AccessRight):
+    """The object *grant* is on, or ``None`` when it no longer exists."""
+    return _resolve_object(grant.content_type, grant.object_id, every=True)
+
+
 def _require_grant_control(grant: AccessRight, actor):
-    # ``actor=None`` is a trusted system/operator caller (a management command run
-    # with shell access); the authority check applies only to request-layer users.
-    if actor is None:
-        return
-    if grant.access_giver_id != actor.pk and not getattr(actor, "is_superuser", False):
-        raise FederationServiceError(403, "You do not have permission to modify this grant.")
+    """Require *actor* to be the grant's giver, the author of its object or a superuser; return the object.
+
+    The author decides who reads their object, so a grant a delegate gave on it is theirs to revoke or change too,
+    not only the delegate's. ``actor=None`` is a trusted system/operator caller (a management command run with shell
+    access); the authority check applies only to request-layer users.
+    """
+    obj = _granted_object(grant)
+    if actor is None or getattr(actor, "is_superuser", False) or grant.access_giver_id == actor.pk:
+        return obj
+    if obj is not None and getattr(obj, "author_id", None) == actor.pk:
+        return obj
+    raise FederationServiceError(403, "You do not have permission to modify this grant.")
+
+
+def grants_visible_to(user):
+    """The federation grants *user* gave, and those on objects *user* authored, newest first.
+
+    The author sees every grant reaching a peer from their object, whoever gave it, which is what lets them revoke
+    one. Grants are few next to objects, so the authorship is resolved per content type over the grants' objects.
+    """
+    grants = list(
+        AccessRight.objects.filter(federated_peer__isnull=False)
+        .select_related("content_type")
+        .order_by("-created_at", "-pk")
+    )
+    others: dict = {}
+    for grant in grants:
+        if grant.access_giver_id != user.pk:
+            others.setdefault(grant.content_type, set()).add(grant.object_id)
+    authored: set = set()
+    for content_type, object_ids in others.items():
+        model = content_type.model_class()
+        if model is None or not any(field.attname == "author_id" for field in model._meta.concrete_fields):
+            continue
+        keys = object_ids
+        if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
+            keys = {key for key in object_ids if key.isdigit()}
+        for pk in model._base_manager.filter(pk__in=keys, author_id=user.pk).values_list("pk", flat=True):
+            authored.add((content_type.pk, str(pk)))
+    return [
+        grant
+        for grant in grants
+        if grant.access_giver_id == user.pk or (grant.content_type_id, grant.object_id) in authored
+    ]
 
 
 def revoke_grant(*, grant: AccessRight, actor) -> None:
-    """Revoke a grant. Only the original giver or a superuser may."""
+    """Revoke a grant. The original giver, the object's author or a superuser may."""
     _require_grant_control(grant, actor)
     with transaction.atomic():
         log_activity(verb="federation.grant.revoke", target=grant)
         grant.delete()
 
 
-def renew_grant(*, grant: AccessRight, actor, expires_at) -> AccessRight:
-    """Set a grant's expiry. Only the original giver or a superuser may.
+def renew_grant(*, grant: AccessRight, actor, expires_at, ip: str | None = None) -> AccessRight:
+    """Set a grant's expiry. The original giver, the object's author or a superuser may.
 
-    ``expires_at=None`` makes the grant non-expiring. This is the only update
-    path for ``AccessRight.expires_at`` on the federation surface.
+    ``expires_at=None`` makes the grant non-expiring. This is the only update path for ``AccessRight.expires_at``
+    on the federation surface. Bringing the expiry forward narrows the grant and is always allowed, an over-cap grant
+    from before the cap included, so its giver can shorten what they cannot revoke for a reason of their own.
+    Anything else extends the grant, which shares the object again, so it is held to what creation asks: the peer
+    must be trusted (409), no share guard may hold the object (409), and a giver who is neither the author nor a
+    superuser must still hold share authority on it with the new expiry inside the rows the grant rests on now (403).
+    A delegate whose own right was revoked or has run out cannot keep extending the grants they gave.
     """
-    _require_grant_control(grant, actor)
+    obj = _require_grant_control(grant, actor)
+    narrows = expires_at is not None and (grant.expires_at is None or expires_at <= grant.expires_at)
+    if not narrows:
+        if obj is None:
+            raise FederationServiceError(404, _NO_OBJECT)
+        peer = grant.federated_peer
+        if peer is not None and not peer.is_trusted:
+            raise FederationServiceError(409, "The peer is not trusted. Trust it before renewing its access.")
+        refusal = share_refusal(obj)
+        if refusal:
+            raise FederationServiceError(409, refusal)
+    if actor is not None and not narrows:
+        rights = conferrable_rights(actor, obj)
+        if not (rights.unrestricted or rights.can_share):
+            raise FederationServiceError(403, "You may no longer share this object, so you cannot renew its grant.")
+        refused = confer_refusal(
+            rights,
+            can_read=grant.can_read,
+            can_write=grant.can_write,
+            apply_middleware=grant.apply_middleware,
+            expires_at=expires_at,
+        )
+        if refused is not None:
+            log_amplification_refused(actor, obj, refused, ip=ip)
+            raise FederationServiceError(403, "You cannot confer rights beyond those you hold on this object.")
     grant.expires_at = expires_at
     with transaction.atomic():
         grant.save(update_fields=["expires_at"])
@@ -333,7 +450,7 @@ def renew_grant(*, grant: AccessRight, actor, expires_at) -> AccessRight:
 def record_assessment(*, grant: AccessRight, actor, reference: str, assessment_date) -> AccessRight:
     """Record, update or clear the giver's contextual assessment on a grant.
 
-    Only the original giver or a superuser may. Both values or neither: an empty
+    The original giver, the object's author or a superuser may. Both values or neither: an empty
     reference with no date clears the record.
     """
     _require_grant_control(grant, actor)
