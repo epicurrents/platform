@@ -58,7 +58,7 @@ import hashlib
 import json
 from datetime import UTC, date, datetime
 from itertools import islice
-from typing import Literal
+from typing import Any, Literal
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -1411,7 +1411,7 @@ def export_collection_to_dataset(request, collection_id: int, payload: Collectio
     can surface more than the caller already holds. A dataset shares its members, so an item
     the caller may read but not share is skipped too. Requires read access to the collection.
     """
-    from epicurrents.granting import may_share_onward
+    from epicurrents.granting import standing_delegations
     from recordings.models import Recording
 
     user = _require_auth(request)
@@ -1474,18 +1474,40 @@ def export_collection_to_dataset(request, collection_id: int, payload: Collectio
                         next_frontier.append(sub.pk)
                 frontier = next_frontier
 
+        # Decide every item up front, a few queries per content type rather than per item: the live object, whether
+        # the caller may share it onward and whether a workflow holds it.
+        live: dict[tuple[int, str], Any] = {}
+        shareable: set[tuple[int, str]] = set()
+        by_ct: dict[int, tuple[Any, set[str]]] = {}
         for item in items:
-            model_class = item.content_type.model_class()
-            obj = None
-            if model_class is not None:
-                qs = model_class.objects.filter(pk=item.object_id)
-                if hasattr(model_class, "deleted_at"):
-                    qs = qs.filter(deleted_at__isnull=True)
-                obj = qs.first()
+            by_ct.setdefault(item.content_type_id, (item.content_type, set()))[1].add(str(item.object_id))
+        for ct_id, (content_type, object_ids) in by_ct.items():
+            model_class = content_type.model_class()
+            if model_class is None:
+                continue
+            keys = object_ids
+            if model_class._meta.pk.get_internal_type() in (
+                "AutoField",
+                "BigAutoField",
+                "IntegerField",
+                "BigIntegerField",
+            ):
+                keys = {key for key in keys if key.isdigit()}
+            qs = model_class.objects.filter(pk__in=keys)
+            if hasattr(model_class, "deleted_at"):
+                qs = qs.filter(deleted_at__isnull=True)
+            for obj in qs:
+                live[(ct_id, str(obj.pk))] = obj
+            delegations = standing_delegations(content_type, [key for (c, key) in live if c == ct_id], [user.pk])
+            shareable |= {(ct_id, key) for (key, _grantor) in delegations}
+
+        for item in items:
+            key = (item.content_type_id, str(item.object_id))
+            obj = live.get(key)
             if obj is None or (isinstance(obj, Recording) and obj.status == Recording.Status.FAILED):
                 skipped += 1
                 continue
-            if not may_share_onward(user, obj) or share_refusal(obj):
+            if key not in shareable or share_refusal(obj):
                 # Adding a member shares it, so what the caller may only read is left behind as an unreadable object
                 # is, and so is an object a workflow holds.
                 skipped += 1
@@ -2642,8 +2664,50 @@ def list_dataset_items(
     # managers alone, gated or not: to any other reader it would count the deployment's memberships in add order.
     from library.release import is_dataset_manager
 
-    _null_sequential_ids(rows, user, all_rows=not (manager and is_dataset_manager(user, dataset)))
+    manages = manager and is_dataset_manager(user, dataset)
+    if manages:
+        _withhold_unshared_members(rows, dataset, user)
+    _null_sequential_ids(rows, user, all_rows=not manages)
     return rows
+
+
+def _withhold_unshared_members(rows: list[dict], dataset: Dataset, user) -> None:
+    """Null what names a member on a manager's rows whose membership lapsed and whose member they do not read.
+
+    A manager is listed every member so they can remove one, and the item id is enough for that: once the adder may
+    no longer share a member, its name and hash would tell the manager about an object nobody shares with them. The
+    page's rows only, so it costs what the page holds. Superusers read everything and keep every row whole.
+    """
+    from epicurrents.permissions import get_read_access_results
+    from library.permissions import lapsed_member_ids
+
+    if getattr(user, "is_superuser", False):
+        return
+    by_type: dict[int, set[str]] = {}
+    for row in rows:
+        by_type.setdefault(row["content_type_id"], set()).add(str(row[MEMBER_PK]))
+    unread: set[tuple[int, str]] = set()
+    for content_type_id, object_ids in by_type.items():
+        member_ct = ContentType.objects.get_for_id(content_type_id)
+        model = member_ct.model_class()
+        lapsed = lapsed_member_ids(dataset, member_ct, object_ids)
+        if not lapsed or model is None:
+            continue
+        objects = list(model._base_manager.filter(pk__in=[key for key in lapsed if key.isdigit()]))
+        readable = set(get_read_access_results(user, objects))
+        readable |= {str(obj.pk) for obj in objects if getattr(obj, "author_id", None) == user.pk}
+        unread |= {(content_type_id, key) for key in lapsed - readable}
+    for row in rows:
+        if (row["content_type_id"], str(row[MEMBER_PK])) in unread:
+            for field in (
+                "object_name",
+                "object_hash",
+                "media_type",
+                "file_extension",
+                "is_supported",
+                "platform_pass",
+            ):
+                row[field] = None
 
 
 #: The most tags a browser row carries; the rest are listed by ``GET /recording-tags/``.
@@ -2663,8 +2727,16 @@ def _browse_facts(request, dataset: Dataset, user, share_token: str | None) -> t
         filters = parse_filters(request.GET, schema, tags_allowed=user is not None)
     except ValueError as exc:
         raise HttpError(400, f"Unknown filter: {exc}") from exc
+    from library.release import is_dataset_manager
+
+    # A non-manager's members are already the ones they read; a manager's listing holds every member.
     facts, tag_rows = member_facts(
-        member_recording_ids(members), dataset=dataset, schema=schema, user=user, share_token=share_token
+        member_recording_ids(members),
+        dataset=dataset,
+        schema=schema,
+        user=user,
+        share_token=share_token,
+        decided=not is_dataset_manager(user, dataset),
     )
     return schema, filters, facts, tag_rows
 
@@ -2890,7 +2962,7 @@ def _visible_members(dataset: Dataset, user, share_token: str | None) -> tuple:
     gated dataset to a reader who does not manage it must not order by arrival.
 
     A reader who does not manage the dataset is listed only the members it conveys to them, and those they read
-    some other way (:func:`_unconveyed_members`): a member whose adder may no longer share it, or every member of a
+    some other way (:func:`_members_conveyed_to`): a member whose adder may no longer share it, or every member of a
     dataset the caller reads only through another dataset, would otherwise be named to someone it is not shared with.
     Managers are listed every member, since a member that is not listed cannot be removed.
     """
@@ -2906,56 +2978,89 @@ def _visible_members(dataset: Dataset, user, share_token: str | None) -> tuple:
     for member_ct, hidden in _gate_hidden_members(dataset, user, share_token).items():
         qs = qs.exclude(content_type=member_ct, object_id__in=hidden)
     if not manages:
-        for member_ct, hidden in _unconveyed_members(dataset, user, share_token).items():
-            qs = qs.exclude(content_type=member_ct, object_id__in=hidden)
+        qs = qs.filter(pk__in=_members_conveyed_to(dataset, user, share_token))
     return qs, manager
 
 
-def _unconveyed_members(dataset: Dataset, user, share_token: str | None) -> dict:
-    """Per member type, the ids among *dataset*'s items it does not convey to this caller and they do not read.
+def _members_conveyed_to(dataset: Dataset, user, share_token: str | None):
+    """The ids of *dataset*'s items a non-manager is listed: those it conveys to them, and those they read otherwise.
 
     The dataset conveys a member when its own grants reach the caller (``dataset_conveys_read``) and the membership
-    has not lapsed (``lapsed_member_ids``). Whatever it does not convey is decided by the caller's own access, a
-    chunk at a time through ``get_read_access_results`` with their authorship added, so a member they authored or
-    hold a grant on stays listed. A reader of the dataset holding its grant pays for the lapsed members alone; a
-    caller who reads the dataset only through another dataset pays for every member.
+    still conveys (``conveying_memberships``), which the database decides inside the listing's own query, so a page
+    costs no more for a larger dataset than the query does. A member it does not convey is listed when the caller
+    reads it some other way: authored it, or reads it through a grant. Those are narrowed in the database to the
+    caller's read candidates (``read_candidate_filter``, and a presented token's own rows) before the resolver decides
+    them a chunk at a time, so a dataset whose members have all lapsed costs what the caller holds on them, not what
+    it holds. A member type whose candidates cannot be named is decided member by member, as before.
     """
     from itertools import batched
 
-    from epicurrents.listings import READ_PAGE_CHUNK
-    from epicurrents.permissions import get_read_access_results
-    from library.permissions import dataset_conveys_read, lapsed_member_ids
+    from django.db.models import CharField, Exists, OuterRef, Q
+    from django.db.models.functions import Cast
 
+    from epicurrents.listings import READ_PAGE_CHUNK
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import get_read_access_results, read_candidate_filter
+    from library.permissions import conveying_memberships, dataset_conveys_read
+
+    items = DatasetItem.objects.filter(dataset=dataset)
     conveys = dataset_conveys_read(user, dataset, share_token)
+    if conveys:
+        # The lapsed memberships are named once, here, so the listing's own query excludes a list of keys rather than
+        # deciding every membership of the dataset again inside its sort.
+        lapsed = items.exclude(pk__in=conveying_memberships(items).values("pk"))
+        lapsed_pks: dict[int, list[int]] = {}
+        for pk, content_type_id in lapsed.values_list("pk", "content_type_id"):
+            lapsed_pks.setdefault(content_type_id, []).append(pk)
+        if not lapsed_pks:
+            return items.values("pk")
+        rest = {content_type_id: lapsed.filter(content_type_id=content_type_id) for content_type_id in lapsed_pks}
+    else:
+        rest = {
+            content_type_id: items.filter(content_type_id=content_type_id)
+            for content_type_id in items.values_list("content_type_id", flat=True).distinct().order_by()
+        }
     user_pk = getattr(user, "pk", None) if user is not None and getattr(user, "is_authenticated", False) else None
-    by_type: dict[int, list[str]] = {}
-    for content_type_id, object_id in DatasetItem.objects.filter(dataset=dataset).values_list(
-        "content_type_id", "object_id"
-    ):
-        by_type.setdefault(content_type_id, []).append(str(object_id))
-    hidden = {}
-    for content_type_id, object_ids in by_type.items():
+    token_value = (share_token or "").strip()
+    readable_items: set[int] = set()
+    for content_type_id, of_type in rest.items():
         member_ct = ContentType.objects.get_for_id(content_type_id)
-        unconveyed = lapsed_member_ids(dataset, member_ct, object_ids) if conveys else set(object_ids)
         model = member_ct.model_class()
-        if not unconveyed:
-            continue
         if model is None:
-            hidden[member_ct] = unconveyed
             continue
-        keys = unconveyed
+        candidates = read_candidate_filter(user, member_ct, "object_id")
+        if candidates is not None:
+            narrowed = candidates
+            if token_value:
+                narrowed |= Q(
+                    object_id__in=AccessRight.objects.active()
+                    .filter(content_type=member_ct, public_share_token=token_value, can_read=True)
+                    .values("object_id")
+                )
+            if user_pk is not None and any(field.attname == "author_id" for field in model._meta.concrete_fields):
+                written = (
+                    model._base_manager.filter(author_id=user_pk)
+                    .alias(member_key=Cast("pk", CharField()))
+                    .filter(member_key=OuterRef("object_id"))
+                )
+                narrowed |= Exists(written)
+            of_type = of_type.filter(narrowed)
+        pairs = list(of_type.values_list("pk", "object_id"))
+        keys = {object_id for _, object_id in pairs}
         if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
-            keys = {key for key in unconveyed if key.isdigit()}
+            keys = {key for key in keys if key.isdigit()}
         readable: set[str] = set()
-        has_author = any(field.attname == "author_id" for field in model._meta.concrete_fields)
         for chunk in batched(sorted(keys), READ_PAGE_CHUNK):
             objects = list(model._base_manager.filter(pk__in=chunk))
-            if has_author and user_pk is not None:
-                readable |= {str(obj.pk) for obj in objects if obj.author_id == user_pk}
+            if user_pk is not None:
+                readable |= {str(obj.pk) for obj in objects if getattr(obj, "author_id", None) == user_pk}
             readable |= set(get_read_access_results(user, objects, share_token=share_token))
-        if unconveyed - readable:
-            hidden[member_ct] = unconveyed - readable
-    return hidden
+        readable_items |= {pk for pk, object_id in pairs if object_id in readable}
+    if conveys:
+        hidden = [pk for pks in lapsed_pks.values() for pk in pks if pk not in readable_items]
+        if len(hidden) + len(readable_items) < items.count():
+            return items.exclude(pk__in=hidden).values("pk")
+    return items.filter(pk__in=readable_items).values("pk")
 
 
 def _gate_hidden_members(dataset: Dataset, user, share_token: str | None) -> dict:
@@ -3537,9 +3642,12 @@ def _canonical_manifest(dataset: Dataset) -> list[dict]:
     annotation types, and ``pk:<id>`` as the documented last resort for models with no hash
     identity. Soft-deleted and FAILED recordings are excluded — the manifest pins the set every
     serving surface actually offers, and a member nobody can read would make the snapshot
-    unsatisfiable from birth. Ordering is (content_type label, identity), so equal membership
-    always serialises to equal bytes.
+    unsatisfiable from birth. So is a member whose membership no longer conveys read, its adder
+    no longer able to share it: the dataset serves it to none of its readers, and the manifest
+    is served to every one of them. Ordering is (content_type label, identity), so equal
+    membership always serialises to equal bytes.
     """
+    from library.permissions import conveying_memberships
     from recordings.models import Recording
 
     entries: list[dict] = []
@@ -3547,7 +3655,7 @@ def _canonical_manifest(dataset: Dataset) -> list[dict]:
     # accepted N+1 as the per-item access checks (see README → Gotchas).
     # Snapshot creation is a rare governance act, not a hot path; the batched
     # rewrite rides the ROADMAP's batched-permission-helper entry if it comes.
-    items = DatasetItem.objects.filter(dataset=dataset).select_related("content_type")
+    items = conveying_memberships(DatasetItem.objects.filter(dataset=dataset)).select_related("content_type")
     for item in items:
         # An unreleased member of a gated dataset is on no serving surface yet,
         # and a manifest naming it would tell a reader what is coming.

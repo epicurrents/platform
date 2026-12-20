@@ -15,6 +15,8 @@ restoring what those paths would refuse:
   something that happened, and restoring or removing one rewrites what a release relied on;
 - a membership rollback in a release-gated dataset or a pool, or one that moves a member's release
   pointer: members arrive through the gate or the add endpoint and leave through purge or veto;
+- a membership rollback restoring a member its recorded adder may no longer share, or one recorded
+  before the adder was, and any rollback changing who added a member: the add endpoint asks for share;
 - a dataset metadata rollback that changes the subject schema, which the schema endpoint checks
   against the values in use and the pool's lock, and any rollback of a member's subject values,
   which the trail withholds and so cannot restore;
@@ -116,6 +118,48 @@ def _membership_refusal(change, existing_obj: Any, datasets: dict) -> str | None
             return "The members of a release-gated dataset are not changed by rollback."
     if existing_obj is not None and "release_id" in state and state["release_id"] != existing_obj.release_id:
         return "A member's release is not changed by rollback."
+    return _adder_refusal(change, existing_obj, state)
+
+
+def _adder_refusal(change, existing_obj: Any, state: dict) -> str | None:
+    """Refuse a membership rollback the add endpoint would refuse: restoring one its adder may no longer share.
+
+    Adding an object to a dataset shares it, so the add route asks for share. A rollback restoring a removed
+    membership is held to the same: it needs the recorded adder, who may share the member now. One recorded before
+    the adder was is refused, since the row would take the dataset's author, who did not add it. A rollback that
+    changes a membership's adder or its member is refused outright; the adder is a record of who shared what.
+    """
+    from django.contrib.contenttypes.models import ContentType
+
+    from epicurrents.granting import share_refusal, standing_delegations
+
+    if not state:
+        # A creation's rollback removes the membership, which shares nothing.
+        return None
+    if existing_obj is not None:
+        if "added_by_id" in state and state["added_by_id"] != existing_obj.added_by_id:
+            return "Who added a member is not changed by rollback."
+        for field in ("content_type_id", "object_id"):
+            if field in state and str(state[field]) != str(getattr(existing_obj, field)):
+                return "A membership's member is not changed by rollback; add the object instead."
+        return None
+    adder = state.get("added_by_id")
+    if adder is None:
+        return "This membership was recorded without its adder, so it cannot be restored; add the member again."
+    content_type_id, object_id = state.get("content_type_id"), state.get("object_id")
+    unknown = "The membership's member cannot be read from its record, so it is not restored by rollback."
+    if content_type_id is None or object_id is None:
+        return unknown
+    try:
+        member_ct = ContentType.objects.get_for_id(int(content_type_id))
+    except (ContentType.DoesNotExist, TypeError, ValueError):
+        return unknown
+    if (str(object_id), int(adder)) not in standing_delegations(member_ct, [object_id], [adder]):
+        return "The member's adder may no longer share it, so the membership is not restored by rollback."
+    model = member_ct.model_class()
+    member = model._base_manager.filter(pk=object_id).first() if model is not None else None
+    if member is not None and share_refusal(member):
+        return "The member is held from further sharing, so the membership is not restored by rollback."
     return None
 
 
