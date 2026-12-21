@@ -208,6 +208,46 @@ class TestRestorePerformerKeys:
         row.refresh_from_db()
         assert row.performed_by_id is None and not row.legacy_seal
 
+    def test_a_v1_erasure_with_a_legacy_seal_is_matched_under_the_seal(self, make_user, settings):
+        # The legacy seal covers the performer although the v1 erased seal does not (Copilot on PR 49).
+        from django.utils import timezone
+
+        from activity.audit import compute_erased_hash, compute_legacy_seal
+
+        actor = make_user()
+        row = _tag_rows(actor, make_user)[0]
+        actor_pk = actor.pk
+        erased_at = timezone.now()
+        row.erased_at, row.erased_hash_algorithm = erased_at, "v1"
+        row.erased_hash = compute_erased_hash(
+            before_state=row.before_state,
+            changes=row.changes,
+            after_hash=row.after_hash,
+            content_type_id=row.content_type_id,
+            object_id=row.object_id,
+            action=row.action,
+            erased_at=erased_at.isoformat(),
+            algorithm="v1",
+            hash_key_version=None,
+        )
+        version = settings.ACTIVITY_HASH_KEY_CURRENT
+        seal = compute_legacy_seal(row, hash_key_version=version)
+        ObjectChangeLog.objects.filter(pk=row.pk).update(
+            erased_at=erased_at,
+            erased_hash=row.erased_hash,
+            erased_hash_algorithm="v1",
+            legacy_seal=seal,
+            legacy_seal_key_version=version,
+            performed_by=None,
+        )
+        actor.delete()
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        row.refresh_from_db()
+        assert not verify_change_hash(row)
+        call_command("restore_performer_keys", stdout=StringIO())
+        row.refresh_from_db()
+        assert row.performed_by_id == actor_pk and verify_change_hash(row)
+
     def test_a_key_the_trail_names_above_the_sequence_is_still_tried(self, make_user):
         from unittest import mock
 

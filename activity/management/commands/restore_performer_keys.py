@@ -92,8 +92,9 @@ class Command(BaseCommand):
                     break
                 last_pk = batch[-1].pk
                 for row in batch:
-                    if verifies(row) or verifies(row, seal_required=False):
-                        # Intact, or failing only for want of a legacy seal: the hash holds without a performer.
+                    if verifies(row) or (not row.legacy_seal and verifies(row, seal_required=False)):
+                        # Intact, or failing only for want of a legacy seal: the hash holds without a performer. A
+                        # legacy seal covers the performer, so a sealed row goes on to be matched under it.
                         continue
                     match = _match(row, candidates, verifies)
                     if match is None:
