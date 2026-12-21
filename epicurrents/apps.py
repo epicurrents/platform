@@ -154,6 +154,7 @@ class EpicurrentsConfig(AppConfig):
         self._guard_placeholder_secret_key()
         self._guard_placeholder_admin_password()
         self._guard_activity_hash_key()
+        self._guard_digest_key()
         self._guard_proxy_body_limit()
         self._guard_placeholder_frontend_url()
         self._warn_insecure_cookies()
@@ -674,6 +675,21 @@ class EpicurrentsConfig(AppConfig):
                 "behind HTTPS should leave these unset (default True).",
                 ", ".join(loosened),
             )
+
+    def _guard_digest_key(self):
+        """Refuse to start with a malformed or short ``DIGEST_KEY``, in any mode.
+
+        The key is first read on a write: an audited save masks through it, and an annotation save digests its text
+        with it. A bad value therefore boots cleanly and then fails every login and annotation write with a 500.
+        ``manage.py check`` reports it as E050, but nothing runs ``check`` before the web tier starts. An empty value
+        is allowed: digests fall back to a key derived from ``SECRET_KEY``, which check W050 reports.
+        """
+        if any(arg in _SKIP_PLACEHOLDER_CHECK_COMMANDS for arg in sys.argv):
+            return
+
+        from epicurrents.digests import digest_key
+
+        digest_key()
 
     def _guard_activity_hash_key(self):
         """Refuse to start in production without an audit-trail HMAC key

@@ -249,6 +249,28 @@ class TestSnapshotRead:
         assert resp.status_code == 200, resp.content
         assert resp.json()["manifest"] == snapshot.manifest
 
+    def test_a_legacy_text_digest_of_an_annotation_member_is_not_served(self, dataset, user, make_user):
+        grantee = make_user()
+        _grant(dataset, user, grantee)
+        manifest = [
+            {"content_type": "annotations.event", "identity": "e" * 64},
+            {"content_type": "annotations.event", "identity": "A" * 32},
+            {"content_type": "recordings.recording", "identity": "B" * 64},
+        ]
+        snapshot = DatasetSnapshot.objects.create(
+            dataset=dataset, author=user, manifest=manifest, manifest_hash="0" * 64
+        )
+        c = Client()
+        c.force_login(grantee)
+        served = c.get(f"{DATASETS_URL}snapshots/{snapshot.object_hash}/").json()["manifest"]
+        assert served == [
+            {"content_type": "annotations.event", "identity": "withheld"},
+            {"content_type": "annotations.event", "identity": "A" * 32},
+            {"content_type": "recordings.recording", "identity": "B" * 64},
+        ]
+        snapshot.refresh_from_db()
+        assert snapshot.manifest == manifest
+
     def test_non_grantee_gets_404_not_403(self, dataset, user, make_user):
         snapshot = self._snapshot(dataset, user)
         other = make_user()

@@ -1,6 +1,7 @@
 """Tests for recordings Celery tasks — process_recording and purge_deleted_recordings."""
 
 import hashlib
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -191,9 +192,9 @@ class TestProcessRecording:
         assert len(modify_rows) >= 2
         # The final row carries the SignalInfo digest in extra_payload.
         final = modify_rows[-1]
-        assert "signal_info_digest" in final.extra_payload
-        assert isinstance(final.extra_payload["signal_info_digest"], str)
-        assert len(final.extra_payload["signal_info_digest"]) == 64
+        assert "signal_info_digest_v2" in final.extra_payload
+        assert isinstance(final.extra_payload["signal_info_digest_v2"], str)
+        assert len(final.extra_payload["signal_info_digest_v2"]) == 64
         # The final row's diff must cover the actual state transition.
         # Regression guard: capturing before_state from the already-mutated
         # in-memory recording would leave file_path / status out of the
@@ -237,7 +238,7 @@ class TestProcessRecording:
         )
         result = verify_derived_state(final)
         assert result.ok is True
-        assert result.digests == {"signal_info_digest": "ok"}
+        assert result.digests == {"signal_info_digest_v2": "ok"}
 
     def test_signal_info_tamper_is_detected(self, user, tmp_path):
         """Tampering with SignalInfo (after process_recording committed)
@@ -305,7 +306,7 @@ class TestProcessRecording:
         )
         result = verify_derived_state(final)
         assert result.ok is False
-        assert result.digests == {"signal_info_digest": "mismatch"}
+        assert result.digests == {"signal_info_digest_v2": "mismatch"}
 
     def test_canonical_label_excluded_from_signal_info_digest(self, user, tmp_path):
         """``canonical_label`` is a derived view of ``label`` and is excluded
@@ -871,3 +872,102 @@ class TestPurgeDeletedRecordingsContract:
             "purge_deleted_recordings must never touch the originals volume — see AGENTS.md load-bearing block"
         )
         assert marker.read_bytes() == b"operator regulatory backstop"
+
+
+@pytest.mark.django_db
+class TestLegacySignalInfoDigest:
+    """Rows baselined before the ``source_*`` fields were withheld keep verifying."""
+
+    def _recording_with_source_label(self, user):
+        from django.contrib.contenttypes.models import ContentType
+        from model_bakery import baker
+
+        from recordings.models import RecordingMeta, SignalInfo
+
+        recording = baker.make("recordings.Recording", author=user)
+        meta = RecordingMeta.objects.create(
+            content_type=ContentType.objects.get_for_model(Recording),
+            object_id=str(recording.pk),
+            format="edf",
+            duration=0.0,
+            data_record_count=0,
+            data_record_duration=0.0,
+            signal_count=1,
+        )
+        signal = SignalInfo.objects.create(
+            meta=meta,
+            index=0,
+            label="EEG Fp1",
+            source_label="EEG Fp1-site",
+            source_index=0,
+            physical_min=0.0,
+            physical_max=1.0,
+            digital_min=0,
+            digital_max=1,
+            units_per_bit=1.0,
+            digital_offset=0.0,
+            sample_count=0,
+            sampling_rate=0.0,
+        )
+        return recording, signal
+
+    def _pre_upgrade_digest(self, recording, monkeypatch):
+        from activity import audit
+        from recordings.audit_digests import compute_signal_info_digest
+
+        withheld = dict(audit._WITHHELD_FIELDS)
+        withheld.pop("recordings.signalinfo", None)
+        with monkeypatch.context() as patch:
+            patch.setattr(audit, "_WITHHELD_FIELDS", withheld)
+            return compute_signal_info_digest(recording)
+
+    def test_a_pre_upgrade_baseline_still_verifies(self, user, monkeypatch):
+        from activity.audit import record_modify_change, serialize_instance
+        from activity.derived_state import verify_derived_state
+        from recordings.audit_digests import LEGACY_SIGNAL_INFO_DIGEST_KEY
+
+        recording, signal = self._recording_with_source_label(user)
+        baseline = self._pre_upgrade_digest(recording, monkeypatch)
+        row = record_modify_change(
+            actor=None,
+            obj=recording,
+            before_state=serialize_instance(recording),
+            extra_payload={LEGACY_SIGNAL_INFO_DIGEST_KEY: baseline},
+        )
+        assert verify_derived_state(row).digests == {LEGACY_SIGNAL_INFO_DIGEST_KEY: "ok"}
+
+        SignalInfo = type(signal)
+        SignalInfo.objects.filter(pk=signal.pk).update(source_label="EEG Fp1-other")
+        assert verify_derived_state(row).digests == {LEGACY_SIGNAL_INFO_DIGEST_KEY: "mismatch"}
+
+    def test_a_baseline_from_before_the_physical_unit_field_still_verifies(self, user):
+        from activity.audit import record_modify_change, serialize_instance
+        from activity.derived_state import verify_derived_state
+        from recordings.audit_digests import LEGACY_SIGNAL_INFO_DIGEST_KEY, _serialize_signal_raw
+
+        recording, signal = self._recording_with_source_label(user)
+        data = _serialize_signal_raw(signal)
+        assert data["source_label"] == "EEG Fp1-site"
+        data.pop("source_physical_unit")
+        baseline = hashlib.sha256(
+            json.dumps([data], sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        row = record_modify_change(
+            actor=None,
+            obj=recording,
+            before_state=serialize_instance(recording),
+            extra_payload={LEGACY_SIGNAL_INFO_DIGEST_KEY: baseline},
+        )
+        assert verify_derived_state(row).digests == {LEGACY_SIGNAL_INFO_DIGEST_KEY: "ok"}
+
+        type(signal).objects.filter(pk=signal.pk).update(source_physical_unit="uV")
+        assert verify_derived_state(row).digests == {LEGACY_SIGNAL_INFO_DIGEST_KEY: "mismatch"}
+
+    def test_the_current_digest_holds_no_source_value(self, user, monkeypatch):
+        from recordings.audit_digests import compute_signal_info_digest
+
+        recording, signal = self._recording_with_source_label(user)
+        current = compute_signal_info_digest(recording)
+        assert current != self._pre_upgrade_digest(recording, monkeypatch)
+        type(signal).objects.filter(pk=signal.pk).update(source_label="EEG Fp1-other")
+        assert compute_signal_info_digest(recording) == current

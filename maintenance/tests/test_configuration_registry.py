@@ -58,6 +58,7 @@ SHELL_ONLY = {
     "ACTIVITY_HASH_KEY_V1",
     "ACTIVITY_HASH_KEY_CURRENT",
     "DICOM_UID_KEY",
+    "DIGEST_KEY",
     "WEBPUSH_VAPID_PUBLIC_KEY",
     "WEBPUSH_VAPID_SUBJECT",
     # Transport security and the proxy relationship: a wrong value can make the

@@ -108,7 +108,22 @@ def _request_body(client, recording, shape, file_size):
         stored = Path(recording.file_path)
         built = stored.with_name("version-" + stored.name)
         built.write_bytes(stored.read_bytes())
-        with patch("recordings.lifecycle.version_file", return_value=built):
+        # Named as ``default``: a reader the stored digest is withheld from, as for a linked recording, may not name
+        # a version id, which is that digest in another form (2b-08).
+        with (
+            patch("recordings.lifecycle.version_file", return_value=built),
+            patch("recordings.lifecycle.versions", return_value={"default_version": _VERSION_ID}),
+        ):
+            resp = client.get(base, {"version": "default"})
+    elif shape == "download_version_id":
+        # The same version named by its id, as a caller the stored digest is not withheld from may still do.
+        stored = Path(recording.file_path)
+        built = stored.with_name("version-" + stored.name)
+        built.write_bytes(stored.read_bytes())
+        with (
+            patch("recordings.lifecycle.version_file", return_value=built),
+            patch("recordings.lifecycle.versions", return_value={"default_version": _VERSION_ID}),
+        ):
             resp = client.get(base, {"version": _VERSION_ID})
     else:
         raise AssertionError(f"unknown request shape {shape!r}")
@@ -155,7 +170,30 @@ class TestServePipelineParity:
         assert record_onset == pytest.approx(0.0)
         assert annotations == []
 
-    @pytest.mark.parametrize("shape", _SERVING_SHAPES)
+    def test_a_version_named_by_id_is_sanitised_too(self, user, make_user, tmp_path):
+        """A middleware reader may name a version id where the stored digest is not withheld from them, as on a
+        managed recording whose annotation text ingest stripped; that path serves through the same pipeline."""
+        recording, header_bytes, eeg_data, content = _make_recording_with_meta(user, tmp_path)
+        reader = make_user()
+        _grant_with_middleware(user, reader, recording)
+        client = Client()
+        client.force_login(reader)
+
+        with (
+            patch("recordings.api.v1.ninja._annotation_text_preserved", return_value=False),
+            patch("recordings.api.v1.ninja._stored_digest_withheld", return_value=False),
+        ):
+            status, body = _request_body(client, recording, "download_version_id", len(content))
+        assert status == 200
+        assert len(body) == len(content)
+        assert parse_edf_header(body).patient_id == "X X X X"
+        header_size = len(header_bytes)
+        assert body[header_size : header_size + 16] == eeg_data
+        anno_out = body[header_size + 16 : header_size + 16 + _ANNO_SAMPLE_COUNT * 2]
+        _onset, annotations = _parse_tal_record(anno_out)
+        assert annotations == []
+
+    @pytest.mark.parametrize("shape", [*_SERVING_SHAPES, "download_version_id"])
     def test_author_gets_raw_bytes(self, user, tmp_path, shape):
         recording, _, _, content = _make_recording_with_meta(user, tmp_path)
         client = Client()

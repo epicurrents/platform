@@ -552,6 +552,12 @@ def _discover_activity_hash_keys() -> dict[int, bytes]:
 ACTIVITY_HASH_KEYS: dict[int, bytes] = _discover_activity_hash_keys()
 ACTIVITY_HASH_KEY_CURRENT: int = config("ACTIVITY_HASH_KEY_CURRENT", default=1, cast=int)
 
+# Keyed-digest key: base64url, at least 32 bytes. Every digest the platform keeps or serves of
+# protected content (withheld annotation text, audit masks, searched names, a new recording's
+# content_hash) is an HMAC under it, so none of them is an offline oracle. Empty falls back to a
+# key derived from SECRET_KEY, with a system-check warning. See epicurrents/digests.py.
+DIGEST_KEY: str = config("DIGEST_KEY", default="")
+
 
 # CIDR ranges whose REMOTE_ADDR is treated as a trusted reverse proxy.
 # ``epicurrents.security_log.get_client_ip`` honours X-Forwarded-For only when

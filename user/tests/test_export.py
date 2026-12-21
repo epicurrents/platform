@@ -13,7 +13,7 @@ import json
 import pytest
 from django.contrib.auth import get_user_model
 
-from activity.audit import register_masked_fields, registered_masked_fields
+from activity.audit import _MASKED_FIELDS, _WITHHELD_FIELDS, register_masked_fields, registered_masked_fields
 from user.export import (
     RELATION_HANDLING,
     export_user_data,
@@ -99,13 +99,16 @@ class TestCredentialsAreExcluded:
         before = export_user_data(user)["data"]["user.userpreference:user"]
         assert before and "values" in before[0], "precondition: the field is exported when not masked"
 
+        saved = dict(_MASKED_FIELDS)
         register_masked_fields(model._meta.label_lower, set(original) | {"values"})
         try:
             after = export_user_data(user)["data"]["user.userpreference:user"]
             assert after and "values" not in after[0], "a registered credential field still reached the export"
             assert "scope" in after[0], "masking one field must not drop the rest"
         finally:
-            register_masked_fields(model._meta.label_lower, original)
+            # Registrations accumulate, so the test restores the registry itself.
+            _MASKED_FIELDS.clear()
+            _MASKED_FIELDS.update(saved)
 
 
 class TestScoping:
@@ -230,8 +233,8 @@ class TestDeclaredFieldsActuallyArrive:
 
         UserPreference.objects.create(user=user, scope="viewer", values={"montage": "longitudinal"})
         label = apps.get_model("user.UserPreference")._meta.label_lower
-        original = registered_masked_fields(label)
         monkeypatch.setitem(RELATION_HANDLING, f"{label}:user", RELATION_HANDLING[f"{label}:user"])
+        saved = dict(_WITHHELD_FIELDS)
         register_masked_fields(label, {"values"}, withhold=True)
         try:
             register_export_relation(label, "user", fields=("scope", "values"))
@@ -239,8 +242,8 @@ class TestDeclaredFieldsActuallyArrive:
             register_export_relation(label, "user", fields=("scope", "values"), include_masked=("values",))
             assert export_user_data(user)["data"][f"{label}:user"][0]["values"] == {"montage": "longitudinal"}
         finally:
-            register_masked_fields(label, set(), withhold=True)
-            register_masked_fields(label, original)
+            _WITHHELD_FIELDS.clear()
+            _WITHHELD_FIELDS.update(saved)
 
     def test_the_uploaded_filename_reaches_the_subject(self, user, tmp_path):
         """The concrete case, stated on its own: an author asking what is held

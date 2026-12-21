@@ -330,6 +330,44 @@ class TestStoredHashOfPreservedText:
         response = client.get(f"/recordings/api/v1/{_hash(recording)}/file?expect_stored_hash={recording.stored_hash}")
         assert response.status_code == 200
 
+    def test_the_patch_response_withholds_it_from_a_de_identifying_writer(self, preserved, make_user):
+        """2b-04: the PATCH response used to build the row without its metadata and serve the digest."""
+        recording = preserved["recording"]
+        writer = make_user()
+        AccessRight.objects.create(
+            content_type=AccessRight.objects.filter(object_id=str(recording.pk)).first().content_type,
+            object_id=str(recording.pk),
+            access_giver=preserved["author"],
+            access_target=writer,
+            can_read=True,
+            can_write=True,
+            apply_middleware=True,
+        )
+        client = Client()
+        client.force_login(writer)
+        response = client.patch(f"/recordings/api/v1/{_hash(recording)}", "{}", content_type="application/json")
+        assert response.status_code == 200, response.content
+        assert response.json()["stored_hash"] == ""
+        assert response.json()["meta"] is not None
+
+    def test_a_version_id_is_refused_to_a_de_identifying_reader(self, preserved):
+        """2b-08: a version id is a digest of ``stored_hash`` and the public stage list, so 200 against 409 for a
+        computed id would confirm a guess at the withheld digest. 'source' and 'default' still answer."""
+        recording = preserved["recording"]
+        client = Client()
+        client.force_login(preserved["grantee"])
+        base = f"/recordings/api/v1/{_hash(recording)}/file"
+        assert client.get(f"{base}?version={'a' * 64}").status_code == 400
+        assert client.get(f"{base}?version=default").status_code == 200
+        assert client.get(f"{base}?version=source").status_code == 200
+
+    def test_a_version_id_still_answers_the_author(self, preserved):
+        recording = preserved["recording"]
+        client = Client()
+        client.force_login(preserved["author"])
+        response = client.get(f"/recordings/api/v1/{_hash(recording)}/file?version={'a' * 64}")
+        assert response.status_code == 409
+
 
 @pytest.mark.django_db
 class TestDatasetBrowserRowShape:

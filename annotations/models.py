@@ -3,7 +3,10 @@
 All concrete types (``Annotation``, ``Event``, ``Interruption``, ``Label``) extend
 ``AnnotationBase``, which provides the generic FK target pair, a 32-character
 ``object_hash`` (unique per target), and a 64-character ``content_hash`` that
-covers all type-specific fields plus any attached ``Code`` objects.
+covers all type-specific fields plus any attached ``Code`` objects. The digest is
+keyed (``epicurrents.digests``): it covers the text a de-identified reader is not
+given, so an unkeyed one would let that reader confirm a guess offline (6b-01).
+It is served as null on a row whose text is withheld.
 
 ``Code`` stores standardised classification codes (ICD-10, SNOMED, LOINC, etc.)
 and attaches via a generic FK to ``Event``, ``Interruption``, or ``Label``.
@@ -11,7 +14,6 @@ Code mutations trigger ``recompute_content_hash`` on the parent via a signal in
 ``annotations/signals.py``.
 """
 
-import hashlib
 import json
 
 from django.conf import settings
@@ -104,11 +106,19 @@ class AnnotationBase(models.Model):
         return {}
 
     def build_content_hash(self, *, extra: dict | None = None) -> str:
+        """The row's keyed content digest over its type, author, target type, ``object_hash``, fields and codes.
+
+        An HMAC under ``DIGEST_KEY``, never a plain hash: the payload holds the annotation's text, which a
+        de-identified reader is not given. The target's primary key is not in it. Under a plain hash it was the one
+        unknown a reader had to search for, which gave the recording's key away (6b-01). Which target a row belongs to
+        is the row's own columns; the digest describes its content.
+        """
+        from epicurrents.digests import keyed_digest
+
         payload = {
             "model": self.__class__.__name__,
             "author_id": self.author_id,
             "target_content_type_id": self.target_content_type_id,
-            "target_object_id": str(self.target_object_id or ""),
             "object_hash": (self.object_hash or "").upper(),
             **self._hash_fields(),
             **(extra or {}),
@@ -124,7 +134,7 @@ class AnnotationBase(models.Model):
         if version_id not in ("", "source"):
             payload["version_id"] = version_id
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        return keyed_digest("annotation.content", encoded)
 
     def _codes_hash_extra(self) -> dict:
         """Return a stable sorted codes payload for hash inclusion if this type has codes.
@@ -144,7 +154,9 @@ class AnnotationBase(models.Model):
             [{"standard": c.standard, "value": c.value, "meta": c.meta} for c in self.codes.all()],
             key=lambda x: (x["standard"], x["value"]),
         )
-        return {"codes": codes_data}
+        # No codes contributes nothing, as on the first save before the row has a key, so a row's digest is the same
+        # whichever path computed it.
+        return {"codes": codes_data} if codes_data else {}
 
     def recompute_content_hash(self) -> None:
         """Recompute and persist content_hash including current codes.

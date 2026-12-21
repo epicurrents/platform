@@ -598,8 +598,11 @@ class TestUserAuditTrail:
         assert activity.target_content_type_id == user_ct.pk
         assert activity.target_object_id == str(user.pk)
         assert activity.metadata["found"] is True
-        expected_hash = hashlib.sha256(b"alice_rp@example.com").hexdigest()
-        assert activity.metadata["email_hash"] == expected_hash
+        # Keyed, unlike the security log's hash: the Activity row is kept for good beside the account it names.
+        from epicurrents.digests import keyed_digest
+
+        assert activity.metadata["email_digest"] == keyed_digest("user.email", "alice_rp@example.com")
+        assert activity.metadata["email_digest"] != hashlib.sha256(b"alice_rp@example.com").hexdigest()
 
     def test_reset_password_unknown_email_records_not_found(self, client):
         from activity.models import Activity
@@ -639,11 +642,14 @@ class TestUserAuditTrail:
 
         activity = Activity.objects.filter(verb="user.search").latest("created_at")
         # The raw query is deliberately not stored (third-party PII); the
-        # hashed form keeps repeated searches correlatable.
+        # keyed digest keeps repeated searches correlatable, and a plain hash
+        # of the query, which a list of names reverses, is not what is kept (6c-08).
         import hashlib
 
-        expected_hash = hashlib.sha256(b"searchable").hexdigest()[:16]
-        assert activity.metadata["query_hash"] == expected_hash
+        from epicurrents.digests import keyed_digest
+
+        assert activity.metadata["query_digest"] == keyed_digest("user.search", "searchable")[:16]
+        assert activity.metadata["query_digest"] != hashlib.sha256(b"searchable").hexdigest()[:16]
         assert activity.metadata["query_length"] == len("searchable")
         assert "query" not in activity.metadata
         assert activity.metadata["returned_count"] >= 1

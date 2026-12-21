@@ -1422,6 +1422,24 @@ def _serve_recording_slice(
     return response
 
 
+def _recording_meta_by_pk(recording) -> dict:
+    """The ``meta_by_pk`` mapping :func:`_build_recording_out` takes, for one recording.
+
+    Every single-recording response passes it: without the metadata row the builder cannot tell that ``stored_hash``
+    digests annotation text the caller's grant strips, and would serve it (2b-04).
+    """
+    from recordings.models import RecordingMeta
+
+    recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+    return {
+        int(m.object_id): m
+        for m in RecordingMeta.objects.filter(
+            content_type=recording_ct,
+            object_id=str(recording.pk),
+        ).prefetch_related("signals")
+    }
+
+
 def _build_recording_out(
     recording,
     meta_by_pk: dict | None = None,
@@ -2666,7 +2684,8 @@ def list_recording_annotations(
         base = {
             "author_id": ann.author_id,
             "object_hash": ann.object_hash,
-            "content_hash": ann.content_hash,
+            # A digest of the withheld content is withheld with it (6b-01).
+            "content_hash": None if withhold_text else ann.content_hash,
             "text_withheld": withhold_text,
         }
         if withhold_text:
@@ -2827,16 +2846,7 @@ def recording_detail(request, hash: str, share_token: str | None = None):
 
     prefetch_related_objects([recording], "events", "interruptions", "labels")
 
-    from recordings.models import RecordingMeta
-
-    recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
-    meta_by_pk = {
-        int(m.object_id): m
-        for m in RecordingMeta.objects.filter(
-            content_type=recording_ct,
-            object_id=str(recording.pk),
-        ).prefetch_related("signals")
-    }
+    meta_by_pk = _recording_meta_by_pk(recording)
 
     log_activity(
         verb="recordings.read",
@@ -2968,6 +2978,19 @@ def download_recording(
             f"Recording is not yet available for download (status: {recording.status})",
         )
 
+    def digest_withheld() -> bool:
+        return _version_digest_withheld(
+            recording,
+            user=user,
+            author_view=_can_see_original_name(user, recording, fed),
+            apply_middleware=apply_middleware,
+        )
+
+    # A version id is a SHA-256 over the stored digest and the public stage list, so a caller the digest is withheld
+    # from could compute one from candidate bytes and read 200 against 409 as whether the guess was right (2b-08).
+    # Such a caller names the stored file or the recording's default version, never an id.
+    if version not in (None, SOURCE_VERSION_ID, "default") and digest_withheld():
+        raise HttpError(400, "Only 'source' or 'default' can be requested for this recording.")
     version_id = _requested_version(recording, version)
     if version_id != SOURCE_VERSION_ID:
         if expect_stored_hash is not None:
@@ -2977,13 +3000,7 @@ def download_recording(
     _ensure_pinned_content(
         recording,
         expect_stored_hash,
-        digest_withheld=expect_stored_hash is not None
-        and (
-            _stored_digest_withheld(
-                recording, can_see_author_fields=_can_see_original_name(user, recording, fed), user=user
-            )
-            or (apply_middleware and _annotation_text_preserved(recording))
-        ),
+        digest_withheld=expect_stored_hash is not None and digest_withheld(),
     )
 
     file_path = _servable_file(recording)
@@ -3721,7 +3738,10 @@ def update_recording(request, hash: str, payload: RecordingPatchIn):
     if payload.public_source is not None:
         written_labels["public_source"] = recording.public_source
     label_warnings = name_warnings(**written_labels)
-    return {**_build_recording_out(recording, user=user), "warnings": label_warnings}
+    return {
+        **_build_recording_out(recording, _recording_meta_by_pk(recording), user=user),
+        "warnings": label_warnings,
+    }
 
 
 def _require_access_manager(request, hash: str):

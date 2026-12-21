@@ -38,7 +38,7 @@ PII models register the same way.
 
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from django.apps import apps
@@ -58,7 +58,9 @@ ERASED_SENTINEL = "<erased>"
 
 # Activity.metadata keys that carry (pseudonymous) personal data and are
 # stripped from the subject's targeted Activity rows during erasure.
-ACTIVITY_METADATA_PII_KEYS = frozenset({"email_hash"})
+# ``email_hash`` is the unkeyed form rows held before keyed digests; ``rekey_digests`` drops it, and erasure still
+# reaches it on a deployment that has not run the command yet.
+ACTIVITY_METADATA_PII_KEYS = frozenset({"email_digest", "email_hash"})
 
 
 @dataclass(frozen=True)
@@ -115,22 +117,34 @@ def registered_subject_pii() -> dict[str, SubjectPiiSpec]:
     return dict(_SUBJECT_PII)
 
 
-def _scrub_row(row: ObjectChangeLog, pii_fields: frozenset[str]) -> bool:
+def _scrub_row(
+    row: ObjectChangeLog, pii_fields: frozenset[str], *, keep: Callable[[object], bool] | None = None
+) -> bool:
     """Tombstone one change-log row: scrub PII fields and re-seal.
 
     Returns ``True`` when the row was mutated. Rows with nothing left to
     scrub are left untouched, so repeat erasure runs are idempotent and do
-    not churn the seal.
+    not churn the seal. A value *keep* accepts is left in place, and a change
+    whose two sides it accepts likewise; a row holding only such values is not
+    touched at all.
     """
     mutated = False
     for field in pii_fields:
-        if field in row.before_state and row.before_state[field] != ERASED_SENTINEL:
+        if (
+            field in row.before_state
+            and row.before_state[field] != ERASED_SENTINEL
+            and not (keep is not None and keep(row.before_state[field]))
+        ):
             row.before_state[field] = ERASED_SENTINEL
             mutated = True
+        change = row.changes.get(field) if row.changes else None
         if (
             row.changes
             and field in row.changes
             and row.changes[field] != {"from": ERASED_SENTINEL, "to": ERASED_SENTINEL}
+            and not (
+                keep is not None and isinstance(change, dict) and keep(change.get("from")) and keep(change.get("to"))
+            )
         ):
             row.changes[field] = {
                 "from": ERASED_SENTINEL,
@@ -300,7 +314,9 @@ def _validate_scrub(scrub: RowScrub):
     return ContentType.objects.get_for_model(model, for_concrete_model=False)
 
 
-def scrub_rows(scrubs: Iterable[RowScrub], *, reason: str, performed_by=None) -> dict[str, int]:
+def scrub_rows(
+    scrubs: Iterable[RowScrub], *, reason: str, performed_by=None, keep: Callable[[object], bool] | None = None
+) -> dict[str, int]:
     """Scrub the named fields from every change-log row of the named objects, and record the run.
 
     Each row is tombstoned and sealed as ``erase_subject`` does it, so the chain keeps verifying
@@ -312,6 +328,9 @@ def scrub_rows(scrubs: Iterable[RowScrub], *, reason: str, performed_by=None) ->
     random run id as their object id. The record carries the row count and the field names per
     model and *reason*, a lower-case code; it names no object, because the objects are what the
     scrub exists to stop joining.
+
+    *keep*, when given, spares every value it accepts (see ``_scrub_row``), so a caller scrubbing
+    only some values of a field leaves the rows that hold none of them unsealed and rollbackable.
 
     Every scrub is validated before any write, and the whole run is atomic. Returns the scrubbed
     row count per model label.
@@ -333,7 +352,7 @@ def scrub_rows(scrubs: Iterable[RowScrub], *, reason: str, performed_by=None) ->
                     object_id__in=scrub.object_ids[start : start + _ID_CHUNK],
                 ).exclude(action=ObjectChangeLog.ACTION_ERASE)
                 for row in rows.iterator():
-                    if _scrub_row(row, scrub.fields):
+                    if _scrub_row(row, scrub.fields, keep=keep):
                         scrubbed += 1
             summary[scrub.model_label] = summary.get(scrub.model_label, 0) + scrubbed
             fields.setdefault(scrub.model_label, set()).update(scrub.fields)

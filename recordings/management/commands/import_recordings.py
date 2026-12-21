@@ -854,7 +854,6 @@ class Command(BaseCommand):
         """
         from django.contrib.contenttypes.models import ContentType
 
-        from activity.audit import serialize_instance
         from annotations.models import Annotation
         from epicurrents.models import AccessRight
         from epicurrents.system_user import get_system_user
@@ -867,9 +866,9 @@ class Command(BaseCommand):
             _determine_modality,
             _save_edf_results,
             _write_final_recording_transition,
+            recording_content_digest,
         )
 
-        file_hash = fields["file_hash"]
         with transaction.atomic():
             recording = Recording.objects.create(
                 author=owner,
@@ -907,11 +906,7 @@ class Command(BaseCommand):
             modality = self._modality or _determine_modality(result.signal_infos)
             recording.status = Recording.Status.READY
             recording.modality = modality
-            payload = serialize_instance(recording)
-            combined = hashlib.sha256()
-            combined.update(file_hash.encode("utf-8"))
-            combined.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
-            content_hash = combined.hexdigest()
+            content_hash = recording_content_digest(recording)
 
             # Shared helper handles bulk-update + DB-state before_state
             # capture + record_modify_change with SignalInfo digest.

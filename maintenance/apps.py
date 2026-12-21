@@ -48,7 +48,9 @@ class MaintenanceConfig(AppConfig):
         # file that cannot be registered raises here, at boot, as a malformed
         # operation does.
         load_registry(settings_paths(settings.BASE_DIR, get_active_project(), get_active_plugins()))
-        register_masked_fields("maintenance.maintenancejob", {"output"})
+        # A job's output is free text a command printed, so a mask of it could be confirmed against a guess. Rollback
+        # of a job is refused anyway, so the trail needs only that it changed.
+        register_masked_fields("maintenance.maintenancejob", {"output"}, withhold=True)
         register_rollback_guard("maintenance.maintenancejob", refuse_job_rollback)
         register_rollback_guard("maintenance.maintenancepackage", refuse_package_rollback)
         register_export_relation(

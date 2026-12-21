@@ -1520,6 +1520,9 @@ class TestWithholdText:
         assert (label["name"], label["value"], label["text_withheld"]) == ("", None, True)
         assert body["metadata"]["text_withheld"] is True
         assert "SECRET" not in json.dumps(body)
+        # The digest of the withheld text leaves with it (6b-01).
+        assert withheld["content_hash"] is None
+        assert label["content_hash"] is None
 
     def test_the_exporters_own_rows_keep_their_text(self, client, make_user):
         staff, rater, own, other, other_label = self._scene(make_user)
@@ -1529,6 +1532,7 @@ class TestWithholdText:
         mine = next(row for row in body["events"] if row["object_hash"] == own.object_hash)
 
         assert (mine["name"], mine["value"], mine["text_withheld"]) == ("own spike", {"note": "mine"}, False)
+        assert mine["content_hash"] == Event.objects.get(pk=own.pk).content_hash
 
     def test_machine_produced_rows_keep_their_text(self, client, make_user, monkeypatch):
         from annotations import redaction

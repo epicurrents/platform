@@ -51,6 +51,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.digests import keyed_digest
 from epicurrents.security_log import get_client_ip, log_security_event
 from user import agreement as user_agreement
 from user import lockout
@@ -926,7 +927,11 @@ def request_password_reset(request, payload: PasswordResetRequestIn):
         log_activity(
             verb="user.password.reset.request",
             target=users[0],
-            metadata={"email_hash": email_key, "found": True, "refused_external": len(refused)},
+            metadata={
+                "email_digest": keyed_digest("user.email", address.lower()),
+                "found": True,
+                "refused_external": len(refused),
+            },
         )
     else:
         # Several accounts share the address. The row cannot target all of them,
@@ -969,14 +974,15 @@ def search_users(request, q: str):
         ).order_by("username")[:20]
     )
     # The raw query string is somebody's name or email more often than not,
-    # and Activity rows are permanent — store a hash so repeated searches
-    # remain correlatable without retaining third-party personal data that
-    # no erasure request could ever locate.
-    query_hash = hashlib.sha256(q.strip().lower().encode()).hexdigest()[:16]
+    # and Activity rows are permanent — store a keyed digest so repeated
+    # searches remain correlatable without retaining third-party personal data
+    # that no erasure request could ever locate. Keyed, because a plain hash of
+    # a short name is reversed from a list of names in milliseconds (6c-08).
+    query_hash = keyed_digest("user.search", q.strip().lower())[:16]
     log_activity(
         verb="user.search",
         metadata={
-            "query_hash": query_hash,
+            "query_digest": query_hash,
             "query_length": len(q.strip()),
             "returned_count": len(results),
         },

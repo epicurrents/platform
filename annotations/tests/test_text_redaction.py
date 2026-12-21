@@ -212,6 +212,53 @@ class TestListsUnderASanitisingGrant:
 
 
 @pytest.mark.django_db
+class TestWithheldRowsCarryNoDigest:
+    """6b-01: ``content_hash`` digests the row's text, so a row served without its text is served without it."""
+
+    @pytest.mark.parametrize(
+        ("url", "key"),
+        [
+            (EVENTS_URL, "event"),
+            (LABELS_URL, "label"),
+            (ANNOTATIONS_URL, "bundle"),
+            (INTERRUPTIONS_URL, "interruption"),
+        ],
+    )
+    def test_null_on_a_withheld_row(self, client, scene, url, key):
+        _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
+        client.force_login(scene["grantee"])
+
+        row = _row(_list(client, url, scene["recording"]).json()["items"], scene[key].object_hash)
+
+        assert row["content_hash"] is None
+
+    def test_served_on_the_callers_own_row(self, client, scene):
+        _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
+        client.force_login(scene["grantee"])
+
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["own_event"].object_hash)
+
+        assert row["content_hash"] == Event.objects.get(pk=scene["own_event"].pk).content_hash
+
+    def test_served_under_a_raw_grant(self, client, scene):
+        _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=False)
+        client.force_login(scene["grantee"])
+
+        row = _row(_list(client, EVENTS_URL, scene["recording"]).json()["items"], scene["event"].object_hash)
+
+        assert row["content_hash"] == Event.objects.get(pk=scene["event"].pk).content_hash
+
+    def test_null_on_the_recording_bundle_route(self, client, scene):
+        _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=True)
+        client.force_login(scene["grantee"])
+        stored_hash = scene["recording"].stored_name.split(".")[0]
+
+        row = _row(client.get(RECORDING_BUNDLES_URL.format(hash=stored_hash)).json(), scene["bundle"].object_hash)
+
+        assert row["content_hash"] is None
+
+
+@pytest.mark.django_db
 class TestCallersWhoSeeEverything:
     def test_a_raw_grant_serves_the_text(self, client, scene):
         _grant(scene["recording"], scene["owner"], scene["grantee"], apply_middleware=False)
