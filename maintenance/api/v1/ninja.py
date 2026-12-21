@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from ninja import NinjaAPI, Schema
@@ -547,12 +548,33 @@ def _serialize_package(package, *, held_from=None) -> dict:
         "size": package.size,
         "key_id": package.key_id,
         "agent_version": _manifest_agent_version(package.manifest),
-        "uploaded_by": package.uploaded_by.username if package.uploaded_by is not None else None,
+        "uploaded_by": _uploader_name(package),
         "uploaded_at": package.uploaded_at.isoformat(),
         "state": package.state,
         "applicable": _package_applicable(package),
-        "needs_other_superuser": held_from is not None and package.uploaded_by_id == held_from,
+        "needs_other_superuser": held_from is not None and _held_package(package, held_from),
     }
+
+
+def _uploader_name(package) -> str | None:
+    """The uploader's username; ``None`` when none is recorded or the account is gone (its key stays on the row)."""
+    if package.uploaded_by_id is None:
+        return None
+    try:
+        uploader = package.uploaded_by
+    except ObjectDoesNotExist:
+        return None
+    # A select_related join finds no row for a deleted account and gives None rather than raising.
+    return uploader.username if uploader is not None else None
+
+
+def _held_package(package, held_from: int) -> bool:
+    """Whether the account *held_from* may not apply *package*: it uploaded it, or no uploader is recorded (6c-13).
+
+    A package without an uploader, such as one an operator dropped into the spool by hand, cannot show that the
+    caller is not the one who supplied it, so under the second-superuser rule nobody applies it until it is uploaded.
+    """
+    return package.uploaded_by_id is None or package.uploaded_by_id == held_from
 
 
 def _manifest_agent_version(manifest) -> int:
@@ -900,9 +922,16 @@ def create_job(request, payload: JobCreateIn):
                 raise HttpError(400, "No uploaded package has that hash, or it has not been verified.")
             if not _package_applicable(package):
                 raise HttpError(400, f"Package {package.version} is not newer than the installed {__version__}.")
-            if package.uploaded_by_id == user.pk and _second_superuser_rule():
+            unattributed = package.uploaded_by_id is None
+            if (unattributed or package.uploaded_by_id == user.pk) and _second_superuser_rule():
                 if _held_from(user) is not None:
                     _deny(request, "maintenance.second_superuser", user)
+                    if unattributed:
+                        raise HttpError(
+                            403,
+                            "No uploader is recorded for this package, and this deployment has a second superuser "
+                            "apply what another uploaded. Upload the package through the maintenance page first.",
+                        )
                     raise HttpError(
                         403,
                         "You uploaded this package, and this deployment has another superuser apply an update. "

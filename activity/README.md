@@ -43,7 +43,7 @@ One row per auditable interaction. Lives in `activity_activity`. The row is crea
 
 | Field | Notes |
 |---|---|
-| `actor` | FK to user; `null` for anonymous requests and for system-initiated rows. `SET_NULL` on user delete. |
+| `actor` | FK to user; `null` for anonymous requests and for system-initiated rows. `DO_NOTHING` with no database constraint: the key outlives the account, so the record of who read what keeps its attribution through an erasure (Art. 17(3)(b) and (e)). `actor` raises `DoesNotExist` for a deleted account, and a `select_related` join gives `None`; read `actor_id`. |
 | `interface` | `"api"` / `"celery"` / `"command"`. Indexed. Tells audit views which caller-type produced the row. Defaults to `"api"` so existing migrated rows interpret correctly without backfill. |
 | `verb` | `<app>.<resource>.<action>` taxonomy string. The middleware seeds it with the lowercased HTTP method; endpoints override via `log_activity`. `with_system_activity` callers pass it explicitly. |
 | `method`, `path` | HTTP method and request path. Empty strings for `celery` / `command` rows. |
@@ -69,7 +69,7 @@ One row per tracked create / modify / delete / rollback. Lives in `activity_obje
 | `content_type`, `object_id`, `content_object` | Generic FK to the affected object. `content_type` cascades on delete (a removed model means the change log can no longer be replayed against it). |
 | `action` | `"create"` / `"modify"` / `"delete"` / `"rollback"`. |
 | `project` | Mirror of `Activity.project`; explicit so post-archive queries can still filter by project without joining. |
-| `performed_by` | FK to user; `SET_NULL` on user delete. |
+| `performed_by` | FK to user; `DO_NOTHING` with no database constraint. `performed_by_id` is in every hash and erased seal, so it never changes after the write; nulling it on the account's deletion broke verification of every row the account performed (S-H9). Rows nulled before that are repaired by [`restore_performer_keys`](#subject-erasure-gdpr-art-17). |
 | `before_state` | `JSONField`. For CREATE entries this stores the initial values (so rollback-of-rollback can recreate). For MODIFY/DELETE/ROLLBACK it stores the state at the start of the change. |
 | `changes` | `JSONField` of `{field: {"from": ..., "to": ...}}`. Populated only for MODIFY entries. |
 | `after_hash` | 32-char hex prefix computed under `hash_algorithm` over the payload (`after_state` + identity metadata + (for v3 and v4) `prev_hash`; for v4 also `before_state`, `changes`, `activity_id` and `project`). See [Threat model](#threat-model) for the per-version guarantee. |
@@ -141,7 +141,9 @@ The audit trail is append-only, but a data subject's erasure request has to reac
 - **Record** — the scrub appends a chained `erase` row on the user shard summarising what was erased (row counts per model, no PII), so the erasure event is itself part of the tamper-evident record.
 - **Refuse rollback** — erased rows and erasure records raise on `rollback_change`; their state payload is gone by design.
 
-`Activity` rows targeting the subject get their PII-bearing metadata keys (currently `email_hash`) replaced by the sentinel. Integer FK values referencing the user elsewhere in the trail are retained deliberately: once the account row and its payloads are erased, a bare pk no longer relates to an identifiable person.
+`Activity` rows targeting the subject get their PII-bearing metadata keys (currently `email_hash`) replaced by the sentinel. Integer FK values referencing the user elsewhere in the trail are retained deliberately: once the account row and its payloads are erased, a bare pk no longer relates to an identifiable person. `ObjectChangeLog.performed_by` and `Activity.actor` keep theirs through the deletion itself, which `SET_NULL` used to null.
+
+**Rows nulled before the key was kept.** On a deployment that erased or deleted an account before the upgrade, that account's rows hold no performer and fail verification, every shard it wrote reports a chain break on each integrity run, and a new break is lost among them. `manage.py restore_performer_keys` (`--dry-run` first) tries, for each row with no performer that fails, the keys of accounts that no longer exist (the spool's erasure record and the trail's erase and delete rows of users, never a live account) and writes back the one under which the row's own hash or erased seal recomputes. A row none of them verifies is left alone and counted. Older rows were left unsealed by `seal_audit_history` because they failed, so run `restore_performer_keys` first; with the floor already set, the command reports how many restored rows still need the reseal step under [Threat model](#threat-model). Reads attributed before the upgrade have no hash to recover them from, and stay unattributed.
 
 Which models and fields participate is a registration, not a hardcode: owning apps call `register_subject_pii(model_label, owner_field=..., pii_fields=...)` from `AppConfig.ready()`. Core registrations live in [user/apps.py](../user/apps.py) (`user.user`, `user.externalidentity`) and [notifications/apps.py](../notifications/apps.py) (`notifications.pushsubscription`). A project plugin whose models store user-linked personal data registers the same way.
 
@@ -426,6 +428,8 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | Verb | Emitted by |
 |---|---|
 | `activity.changelog.list` | `list_change_logs` |
+| `activity.history.restore_performers` | `restore_performer_keys` † |
+| `activity.history.seal` | `seal_audit_history` † |
 | `activity.rollback` | `rollback_change_endpoint` |
 | `activity.rollback.bulk` | `rollback_bulk_endpoint` |
 

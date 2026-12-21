@@ -1016,13 +1016,29 @@ class TestSecondSuperuser:
                 assert self._request(ready.client, sha_of(data)).status_code == 202
         assert "sole_superuser" not in Activity.objects.get(verb="maintenance.job.create").metadata
 
-    def test_a_package_nobody_is_recorded_as_uploading_is_held_from_nobody(
-        self, ready, make_superuser, django_capture_on_commit_callbacks
-    ):
-        # Placed on the host by an operator, or uploaded by an account since erased.
-        make_superuser(password=PASSWORD)
+    def test_a_package_nobody_is_recorded_as_uploading_is_held_from_everyone(self, ready, make_superuser, client):
+        # Placed on the host by an operator: nothing shows the caller did not supply it (6c-13).
+        other = make_superuser(password=PASSWORD)
         data = tarball()
         upload(ready, data)
         MaintenancePackage.objects.update(uploaded_by=None)
-        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True), django_capture_on_commit_callbacks(execute=True):
-            assert self._request(ready.client, sha_of(data)).status_code == 202
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
+            for caller in (ready.user, other):
+                client.force_login(caller)
+                assert self._listed(client, sha_of(data))["needs_other_superuser"] is True
+                response = self._request(client, sha_of(data))
+                assert response.status_code == 403 and "No uploader is recorded" in response.json()["detail"]
+        assert not MaintenanceJob.objects.exists()
+
+    def test_the_uploader_key_outlives_the_account(self, ready, make_superuser):
+        # Nulled, the key left the package applicable by anyone (6c-13).
+        uploader = make_superuser(password=PASSWORD)
+        data = tarball()
+        upload(ready, data)
+        MaintenancePackage.objects.update(uploaded_by=uploader)
+        uploader_pk = uploader.pk
+        uploader.delete()
+        assert MaintenancePackage.objects.get(sha256=sha_of(data)).uploaded_by_id == uploader_pk
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
+            row = self._listed(ready.client, sha_of(data))
+        assert row["uploaded_by"] is None and row["needs_other_superuser"] is False

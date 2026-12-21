@@ -120,7 +120,8 @@ def registered_subject_pii() -> dict[str, SubjectPiiSpec]:
 def _verified_before_scrub(row: ObjectChangeLog, performer_candidates) -> bool:
     """Whether *row* verifies as it stands, before a scrub seals it.
 
-    A row whose performer was deleted reads ``performed_by_id`` as ``None`` and no longer verifies (S-H9);
+    The performer key now survives the account's deletion, but a row whose performer was deleted before it did reads
+    ``performed_by_id`` as ``None`` and no longer verifies (S-H9) until ``restore_performer_keys`` has run;
     *performer_candidates* are the ids it may have held, such as the account being erased, tried in turn.
     """
     from activity.audit import ActivityHashKeyMissing, verify_change_hash
@@ -264,6 +265,9 @@ def erase_subject(user_pk, *, erased_by=None) -> dict:
     Integer foreign keys referencing the user elsewhere in the trail are
     intentionally retained — once the account row and its payloads are
     erased, the bare pk no longer relates to an identifiable person.
+    ``ObjectChangeLog.performed_by`` and ``Activity.actor`` keep theirs
+    through the account's deletion: the first is hashed, and the second is
+    the record of who read what, which Art. 17(3)(b) and (e) exempt.
 
     Returns a summary dict: per-model scrub counts plus the count of
     Activity rows whose metadata was stripped.

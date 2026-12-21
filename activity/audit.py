@@ -836,7 +836,7 @@ def _unkeyed_refused(change, algorithm: str) -> bool:
     return floor is not None and (change.pk is None or change.pk > floor)
 
 
-def verify_change_hash(change) -> bool:
+def verify_change_hash(change, *, seal_required: bool = True) -> bool:
     """Recompute the integrity hash for *change* and compare to the stored value.
 
     Returns ``True`` when the row's stored ``after_hash`` matches a fresh
@@ -863,9 +863,13 @@ def verify_change_hash(change) -> bool:
     :func:`unkeyed_floor`, does not verify. Raising instead would stop the
     integrity check for every shard after it and make each listing page that
     holds the row answer 500.
+
+    ``seal_required=False`` checks the row's own hash or erased seal and skips the legacy-seal requirement the unkeyed
+    floor adds. Only ``restore_performer_keys`` passes it, to recognise which deleted account a row names; a row that
+    passes only that way still fails verification.
     """
     try:
-        return _verify_change_hash(change)
+        return _verify_change_hash(change, seal_required=seal_required)
     except (ValueError, TypeError, AttributeError):
         # A malformed algorithm name, or a state column that is not the dict or diff it must be: tampering, which
         # must read as a failed row rather than an error that stops a listing or a shard walk.
@@ -885,14 +889,14 @@ def _legacy_seal_holds(change) -> bool:
     return _same_hash(compute_legacy_seal(change, hash_key_version=change.legacy_seal_key_version), change.legacy_seal)
 
 
-def _verify_change_hash(change) -> bool:
+def _verify_change_hash(change, *, seal_required: bool = True) -> bool:
     if change.hash_algorithm in CHAINED_ALGORITHMS and change.sequence_no is None:
         # Written with a chain position by construction; without one it was copied or cut out of its chain.
         return False
     # Once the floor is set the history was sealed (seal_audit_history runs first), so an older row with no seal had
     # its seal stripped or was inserted since. Failing here, not only at rollback, is what lets the integrity check
     # see it and keeps a later seal run from sealing it.
-    closed = unkeyed_floor() is not None
+    closed = seal_required and unkeyed_floor() is not None
     if change.erased_at is not None:
         if _unkeyed_refused(change, change.erased_hash_algorithm):
             return False
@@ -919,7 +923,9 @@ def _verify_change_hash(change) -> bool:
         return _same_hash(expected, change.erased_hash)
     if _unkeyed_refused(change, change.hash_algorithm):
         return False
-    needs_seal = change.legacy_seal or (closed and change.hash_algorithm not in STATE_SEALING_ALGORITHMS)
+    needs_seal = seal_required and (
+        bool(change.legacy_seal) or (closed and change.hash_algorithm not in STATE_SEALING_ALGORITHMS)
+    )
     if needs_seal and not _legacy_seal_holds(change):
         return False
     expected = compute_audit_hash(

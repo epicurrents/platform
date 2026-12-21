@@ -186,6 +186,17 @@ class TestErasureRecord:
 
         assert read_records()[0]["date_joined"] == joined
 
+    def test_a_scrub_only_run_is_recorded(self, make_user, tmp_path, settings):
+        spool = tmp_path / "update"
+        spool.mkdir()
+        settings.MAINTENANCE_SPOOL_PATH = str(spool)
+        user = make_user(username=USERNAME, email=EMAIL)
+        user_pk = user.pk
+        user.delete()
+        call_command("erase_user", "--user-id", str(user_pk), "--yes", stdout=StringIO())
+        [line] = (spool / "erasures.jsonl").read_text().splitlines()
+        assert json.loads(line)["user_id"] == user_pk and json.loads(line)["scrub_only"] is True
+
     def test_an_unwritable_spool_still_erases_and_warns(self, make_user, tmp_path, settings):
         settings.MAINTENANCE_SPOOL_PATH = str(tmp_path / "absent")
         user = make_user(username=USERNAME, email=EMAIL)

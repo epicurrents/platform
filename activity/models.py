@@ -20,7 +20,21 @@ verifying.
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import models
+
+
+def _user_label(row, field: str, none: str) -> str:
+    """The account a row names, by its key alone once the account is gone; the key outlives it by design."""
+    key = getattr(row, f"{field}_id")
+    if key is None:
+        return none
+    try:
+        account = getattr(row, field)
+    except ObjectDoesNotExist:
+        account = None
+    # A select_related join gives None for a deleted account where a plain access raises.
+    return str(account) if account is not None else f"deleted user {key}"
 
 
 class ActiveActivityManager(models.Manager):
@@ -48,9 +62,13 @@ class Activity(models.Model):
         CELERY = "celery", "Celery"
         COMMAND = "command", "Command"
 
+    # The key outlives the account (S-H9, 6c-07): deleting or erasing a user leaves ``actor_id`` in place, so the
+    # record of who read what keeps its attribution, which Art. 17(3)(b) and (e) exempt from erasure. No database
+    # constraint, so the delete does not cascade or null it; ``actor`` raises DoesNotExist for a deleted account.
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
+        on_delete=models.DO_NOTHING,
+        db_constraint=False,
         related_name="activities",
         null=True,
         blank=True,
@@ -90,7 +108,7 @@ class Activity(models.Model):
     including_archived = models.Manager()
 
     def __str__(self) -> str:
-        actor_str = str(self.actor) if self.actor_id is not None else "anonymous"
+        actor_str = _user_label(self, "actor", "anonymous")
         return f"Activity({self.method} {self.path} by {actor_str} [{self.status_code}])"
 
     class Meta:
@@ -144,9 +162,13 @@ class ObjectChangeLog(models.Model):
     # changes written outside a request context (e.g. management commands).
     project = models.CharField(max_length=64, blank=True, default="")
 
+    # ``performed_by_id`` is in every hash payload and erased seal, so it must never change after the write: nulling it
+    # when the account is deleted broke verification of every row the account performed (S-H9). No database
+    # constraint and no cascade; ``performed_by`` raises DoesNotExist for a deleted account, ``performed_by_id`` stays.
     performed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
+        on_delete=models.DO_NOTHING,
+        db_constraint=False,
         related_name="performed_object_changes",
         null=True,
         blank=True,
@@ -206,7 +228,7 @@ class ObjectChangeLog(models.Model):
     created_at = models.DateTimeField()
 
     def __str__(self) -> str:
-        performer = str(self.performed_by) if self.performed_by_id is not None else "unknown"
+        performer = _user_label(self, "performed_by", "unknown")
         return f"ObjectChangeLog({self.action} {self.content_type}/{self.object_id} by {performer})"
 
     class Meta:

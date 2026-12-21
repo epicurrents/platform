@@ -46,9 +46,12 @@ class MaintenancePackage(models.Model):
     size = models.BigIntegerField(default=0)
     key_id = models.CharField(max_length=16, blank=True)
     manifest = models.JSONField(default=dict, blank=True)
+    # The key outlives the account (6c-13): the second-superuser rule compares it with the caller, and a key nulled
+    # by the uploader's deletion let anyone apply the package. ``uploaded_by`` raises DoesNotExist once it is gone.
     uploaded_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
+        on_delete=models.DO_NOTHING,
+        db_constraint=False,
         null=True,
         blank=True,
         related_name="maintenance_packages",
