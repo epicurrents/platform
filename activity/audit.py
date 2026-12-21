@@ -1591,12 +1591,16 @@ def _first_refusal(guards, change: ObjectChangeLog, existing_obj) -> str | None:
     return None
 
 
-def can_rollback_change(user, change: ObjectChangeLog, existing_obj=None) -> bool:
+def can_rollback_change(user, change: ObjectChangeLog, existing_obj=None, *, check_references: bool = True) -> bool:
     """Return True when user may rollback the given change log entry and no registered guard refuses it.
 
     The access half is :func:`_may_rollback_by_access`; a guard refusal (:func:`rollback_refusal`)
     makes the answer False for every caller, superusers included, so a listing of rollbackable
     changes and a bulk pre-flight never offer what execution would refuse.
+
+    ``check_references=False`` leaves out the check that the rows the entry's foreign keys would name exist. The bulk
+    path passes it: a parent its own batch restores does not exist yet at the pre-flight, and the batch checks the
+    references once after its last entry instead (:func:`dangling_reference_refusal`).
     """
     if existing_obj is None:
         existing_obj = _live_object(change)
@@ -1605,7 +1609,7 @@ def can_rollback_change(user, change: ObjectChangeLog, existing_obj=None) -> boo
     return (
         rollback_refusal(change, existing_obj) is None
         and _trash_refusal(user, change, existing_obj) is None
-        and _missing_reference_refusal(change, existing_obj) is None
+        and (not check_references or _missing_reference_refusal(change, existing_obj) is None)
     )
 
 
@@ -1901,6 +1905,28 @@ def _missing_reference_refusal(change: ObjectChangeLog, existing_obj) -> str | N
     return None
 
 
+def dangling_reference_refusal(instance) -> str | None:
+    """Refuse when a foreign key of *instance*, as it now stands, names a row that does not exist.
+
+    The bulk rollback asks it of each restored row after its last entry, inside its transaction, so a batch may
+    restore a cascade's parent and its children in any order, as it could before the per-entry check existed.
+    """
+    if instance is None:
+        return None
+    for field in instance._meta.concrete_fields:
+        if not field.is_relation or not getattr(field, "db_constraint", False):
+            continue
+        value = getattr(instance, field.attname)
+        if value is None:
+            continue
+        if not field.related_model._base_manager.filter(**{field.target_field.attname: value}).exists():
+            return (
+                f"A rollback in this batch would point {field.name} at a {field.related_model._meta.label_lower} row "
+                "that no longer exists; add the entry that restores it."
+            )
+    return None
+
+
 def _trash_refusal(user, change: ObjectChangeLog, existing_obj) -> str | None:
     """Refuse a rollback that trashes or untrashes an object for anyone but its author and superusers.
 
@@ -1987,7 +2013,7 @@ def _create_rollback_activity(*, user, change: ObjectChangeLog):
     )
 
 
-def rollback_change(*, user, change_id: int):
+def rollback_change(*, user, change_id: int, check_references: bool = True):
     """Rollback an object to the state saved in a change log entry.
 
     For ACTION_CREATE entries the rollback is a deletion — soft (via
@@ -2033,7 +2059,7 @@ def rollback_change(*, user, change_id: int):
         refusal = (
             rollback_refusal(change, existing_obj)
             or _trash_refusal(user, change, existing_obj)
-            or _missing_reference_refusal(change, existing_obj)
+            or (_missing_reference_refusal(change, existing_obj) if check_references else None)
         )
         if refusal:
             raise RollbackRefused(refusal)

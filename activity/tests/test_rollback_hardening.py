@@ -580,3 +580,56 @@ def test_group_creation_rollback_with_members_is_refused(superuser, make_user):
         rollback_change(user=superuser, change_id=_rows(group, action="create").get().pk)
     assert Group.objects.filter(pk=group.pk).exists()
     assert member.groups.filter(pk=group.pk).exists()
+
+
+@pytest.mark.django_db
+class TestBulkCascadeRestore:
+    """A bulk call restores a cascade delete in any order; references are checked after its last entry."""
+
+    def _deleted_cascade(self, user):
+        recordings = baker.make("recordings.Recording", author=user, _quantity=2)
+        with _scope(actor=user):
+            tag = baker.make("library.Tag", author=user, name="t")
+            child = baker.make("library.Tag", author=user, name="c", parent=tag)
+            items = [
+                baker.make(
+                    "library.TaggedItem",
+                    tag=tag,
+                    content_type=ContentType.objects.get_for_model(recording),
+                    object_id=str(recording.pk),
+                )
+                for recording in recordings
+            ]
+        with _scope(actor=user):
+            tag_pk = tag.pk
+            tag.delete()
+        activity_id = _rows(child, action="modify").get().activity_id
+        entries = list(ObjectChangeLog.objects.filter(activity_id=activity_id).order_by("pk"))
+        return tag_pk, child, items, entries
+
+    @pytest.mark.parametrize("order", ["as_listed", "reversed"])
+    def test_bulk_restores_the_cascade_in_any_order(self, superuser_client, user, order):
+        from conftest import post_json
+        from library.models import Tag, TaggedItem
+
+        client, _superuser = superuser_client
+        tag_pk, child, items, entries = self._deleted_cascade(user)
+        ids = [entry.pk for entry in entries]
+        if order == "reversed":
+            ids.reverse()
+        response = post_json(client, "/api/v1/activity/rollback/bulk", {"change_ids": ids})
+        assert response.status_code == 200, response.content
+        assert Tag.objects.filter(pk=tag_pk).exists()
+        assert TaggedItem.objects.filter(pk__in=[item.pk for item in items]).count() == 2
+        assert Tag.objects.get(pk=child.pk).parent_id == tag_pk
+
+    def test_bulk_without_the_parent_is_refused_and_writes_nothing(self, superuser_client, user):
+        from conftest import post_json
+        from library.models import Tag
+
+        client, _superuser = superuser_client
+        tag_pk, child, items, entries = self._deleted_cascade(user)
+        pointer_only = [entry.pk for entry in entries if entry.action == "modify"]
+        response = post_json(client, "/api/v1/activity/rollback/bulk", {"change_ids": pointer_only})
+        assert response.status_code == 400
+        assert Tag.objects.get(pk=child.pk).parent_id is None
