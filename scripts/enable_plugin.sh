@@ -41,7 +41,7 @@ fi
 . "$SCRIPT_DIR/lib/compose.sh"
 compose_detect_runtime
 compose_require_runtime || exit 1
-COMPOSE+=(-f "$ROOT/docker-compose.yml")
+compose_add_stack_files "$ROOT"
 
 # Return the comma-separated value of KEY from FILE (empty if absent/blank).
 read_list() {

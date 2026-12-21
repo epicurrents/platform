@@ -91,7 +91,7 @@ class TestRestoreSequencing:
         calls = fakebin.calls()
         restore_idx = next(i for i, c in enumerate(calls) if "borgmatic restore" in c)
         migrate_idx = next(i for i, c in enumerate(calls) if "manage.py migrate" in c)
-        start_idx = next(i for i, c in enumerate(calls) if "compose start" in c)
+        start_idx = next(i for i, c in enumerate(calls) if " start web celery celery-beat" in c)
         assert restore_idx < migrate_idx < start_idx
 
     def test_the_schema_is_cleared_before_the_db_restore(self, fakebin, tmp_path):
@@ -102,7 +102,7 @@ class TestRestoreSequencing:
         calls = fakebin.calls()
         drop_idx = next(i for i, c in enumerate(calls) if "DROP SCHEMA IF EXISTS public CASCADE" in c)
         restore_idx = next(i for i, c in enumerate(calls) if "borgmatic restore" in c)
-        stop_idx = next(i for i, c in enumerate(calls) if "compose stop" in c)
+        stop_idx = next(i for i, c in enumerate(calls) if " stop web celery celery-beat" in c)
         assert stop_idx < drop_idx < restore_idx
 
     def test_a_failed_schema_clear_restores_nothing(self, fakebin, tmp_path):
@@ -110,3 +110,21 @@ class TestRestoreSequencing:
         result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
         assert result.returncode != 0
         assert not fakebin.has_call("borgmatic restore")
+
+
+class TestRestoreComposeFiles:
+    """The restore and its migrate run through the deployment's own compose files (review finding B-05)."""
+
+    def test_a_deployment_is_restored_through_the_production_overlay(self, fakebin, tmp_path):
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        compose = f"docker compose -f {tmp_path}/docker-compose.yml -f {tmp_path}/docker-compose.prod.yml"
+        assert fakebin.has_call(f"{compose} run --rm --no-deps --entrypoint python web manage.py migrate")
+        assert fakebin.has_call(f"{compose} run --rm borg borgmatic restore")
+
+    def test_a_development_stack_uses_the_base_file(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("DJANGO_MODE=development\n")
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call(f"docker compose -f {tmp_path}/docker-compose.yml run --rm --no-deps")
+        assert not fakebin.has_call("docker-compose.prod.yml")

@@ -13,7 +13,8 @@
 # already, since a root-owned caller's host may not have sudo at all.
 #
 # Who sources this and who cannot. The checkout-only operator scripts do:
-# switch_project.sh, enable_plugin.sh, disable_plugin.sh, rebuild-frontend.sh.
+# manage.sh, logs.sh, backup.sh, restore.sh, switch_project.sh,
+# enable_plugin.sh, disable_plugin.sh, rebuild-frontend.sh.
 # update.sh, the updater agent and the start.sh a package carries each keep
 # their own copy of the detection, because each runs as a single file with no
 # lib/ beside it — update.sh at a package's root and as the agent's root-owned
@@ -78,6 +79,51 @@ compose_add_production_overlays() {
         && [ -f anchor-signing-key ] && [ -f shipper-password ]; then
         COMPOSE+=(-f examples/evidence-host/docker-compose.anchor.yml)
     fi
+    return 0
+}
+
+# Append the compose files of the stack this checkout runs to COMPOSE, and set
+# COMPOSE_STACK to "production" or "development". $1 is the deployment root;
+# the files are named by absolute path under it, so the command also works, and
+# prints as a command that works, from another directory. Development only when
+# $1/.env says DJANGO_MODE=development, the rule reset.sh applies before it
+# wipes anything; any other value, or none, is a deployment and gets the files
+# compose_add_production_overlays chooses. The base file alone runs web with
+# DJANGO_MODE=development and the checkout bind-mounted, so a command a script
+# runs through it on a production host reaches the production database under
+# development settings: no boot guards, the in-process cache, and whatever
+# code the checkout holds. Prints the stack it chose to stderr, so a developer
+# whose .env still carries .env.example's DJANGO_MODE=production sees why the
+# production overlay was used.
+compose_add_stack_files() {
+    local root="$1" env_file="$1/.env" mode="" start here word previous=""
+    if [ -f "$env_file" ]; then
+        mode="$(grep -E '^DJANGO_MODE=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'"'"'' || true)"
+    fi
+    if [ "$mode" = development ]; then
+        # shellcheck disable=SC2034  # read by the sourcing script.
+        COMPOSE_STACK=development
+        COMPOSE+=(-f "$root/docker-compose.yml")
+    else
+        # shellcheck disable=SC2034  # read by the sourcing script.
+        COMPOSE_STACK=production
+        # compose_add_production_overlays names its files relative to the root,
+        # which it also checks them from; make each one absolute afterwards.
+        start=${#COMPOSE[@]}
+        here="$(pwd)"
+        cd "$root" || return 1
+        compose_add_production_overlays .env
+        cd "$here" || return 1
+        while [ "$start" -lt "${#COMPOSE[@]}" ]; do
+            word="${COMPOSE[$start]}"
+            if [ "$previous" = "-f" ]; then
+                COMPOSE[start]="$root/$word"
+            fi
+            previous="$word"
+            start=$((start + 1))
+        done
+    fi
+    echo "Using the $COMPOSE_STACK compose stack (DJANGO_MODE=${mode:-<unset>} in $env_file)." >&2
     return 0
 }
 

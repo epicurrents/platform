@@ -21,4 +21,13 @@ if [ $# -eq 0 ]; then
     exit 1
 fi
 
-exec docker compose run --rm web python manage.py "$@"
+# The stack's own compose files, so a command on a deployment runs under the
+# production settings and image, not the base file's development model against
+# the same database. Docker or Podman, as every operator script settles it.
+# shellcheck source=scripts/lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
+compose_detect_runtime
+compose_require_runtime || exit 1
+compose_add_stack_files "$(pwd)"
+
+exec "${COMPOSE[@]}" run --rm web python manage.py "$@"

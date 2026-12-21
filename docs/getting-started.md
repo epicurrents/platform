@@ -107,7 +107,7 @@ Two characters need care in any value you paste in here, because each takes the 
 
 > If you already have the project checked out — a developer working on it, or a deployment restored from a backup — put it at `projects/<name>/` and leave `EPICURRENTS_PROJECT_REPO` blank. Bootstrap only clones when the directory is missing, and never touches one that exists.
 
-> You don't need to run `activate_project` for a fresh deployment — that command exists for *switching* between projects on an already-running deployment (see [`scripts/switch_project.sh`](../scripts/switch_project.sh)). On a first-time install, simply having `EPICURRENTS_PROJECT` set in `.env` is enough; the `migrate` service picks it up on the first `up -d`.
+> You don't need to run `activate_project` for a fresh deployment — that command exists for *switching* between projects on a development stack (see [`scripts/switch_project.sh`](../scripts/switch_project.sh)); a deployment keeps one project, and the switch is refused under production settings. On a first-time install, simply having `EPICURRENTS_PROJECT` set in `.env` is enough; the `migrate` service picks it up on the first `up -d`.
 
 ### 4. Run bootstrap.sh (second pass)
 
@@ -271,7 +271,7 @@ The mock dev server (defined in `frontend/mocks.ts`) provides an in-memory API w
 
 ### 5. Run a real backend in Docker alongside frontend dev
 
-If you want the frontend dev server to talk to a real backend, leave `VITE_BACKEND_URL` set to a URL like `http://localhost:8000`. Start the stack in another terminal:
+If you want the frontend dev server to talk to a real backend, leave `VITE_BACKEND_URL` set to a URL like `http://localhost:8000`. Set `DJANGO_MODE=development` in the platform's `.env` (`.env.example` ships `production`): plain `docker compose` runs the development stack either way, but the operator scripts (`scripts/manage.sh`, `logs.sh`, `backup.sh`, `restore.sh`, the plugin and project scripts) read the value to choose between the base file and the production overlays, and treat anything but `development` as a deployment. Start the stack in another terminal:
 
 ```bash
 docker compose up -d
@@ -437,7 +437,7 @@ Check that your project's endpoints respond at `/project/api/v1/`:
 curl http://localhost:8000/project/api/v1/
 ```
 
-For a more complete worked walkthrough of switching between projects (deactivate one, activate another), see [`scripts/switch_project.sh`](../scripts/switch_project.sh).
+For a more complete worked walkthrough of switching between projects on a development stack (deactivate one, activate another), see [`scripts/switch_project.sh`](../scripts/switch_project.sh). It refuses unless `.env` says `DJANGO_MODE=development`, because a switched deployment keeps archived tables whose foreign keys block the retention purge and account erasure.
 
 ## Packaging a distribution to share
 
@@ -549,7 +549,7 @@ It's a thin wrapper around `docker compose run --rm web python manage.py`. **Alw
 - **Python file** (a view, a task) → `scripts/apply-changes.sh` or `docker compose restart web celery celery-beat`.
 - **Model change** → first `docker compose exec web python manage.py makemigrations && docker compose exec web python manage.py migrate`, then restart.
 - **Frontend file** → either let the Vite dev server hot-reload (if running) or `scripts/rebuild-frontend.sh`.
-- **`.env` change** → `docker compose restart` for most variables; for some (e.g. `EPICURRENTS_PROJECT`) the full sequence of [`scripts/switch_project.sh`](../scripts/switch_project.sh).
+- **`.env` change** → `docker compose restart` for most variables; for some (e.g. `EPICURRENTS_PROJECT`, on a development stack) the full sequence of [`scripts/switch_project.sh`](../scripts/switch_project.sh).
 
 The intent-keyed cookbook in [docs/operations.md](operations.md) covers more cases.
 

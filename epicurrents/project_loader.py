@@ -163,6 +163,45 @@ def set_project_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2, default=str) + "\n")
 
 
+#: The option that lets a project lifecycle command run under production settings.
+ALLOW_PRODUCTION_OPTION = "--allow-production"
+
+
+def add_allow_production_argument(parser) -> None:
+    """Register ``--allow-production`` on a project lifecycle command's parser."""
+    parser.add_argument(
+        ALLOW_PRODUCTION_OPTION,
+        action="store_true",
+        default=False,
+        dest="allow_production",
+        help=(
+            "Run under production settings. A deployment keeps one project for its whole life: tables a project "
+            "leaves behind keep their foreign keys into core tables and block the retention purge and account "
+            "erasure. Use only to repair a deployment, with a backup taken first."
+        ),
+    )
+
+
+def refuse_in_production(command: str, allowed: bool, reason: str) -> None:
+    """Raise ``CommandError`` when *command* runs under production settings without ``--allow-production``.
+
+    Project switching is a development feature (review finding 5e-01): a switched deployment carries archived tables
+    whose foreign keys into core tables Django no longer knows about, so ``recording.delete()`` and
+    ``user.delete()`` fail at the database. *reason* names the specific hazard of *command*. The test is the
+    settings module that is actually loaded, not ``DJANGO_MODE``, because that is what decides which database and
+    which guards are in force.
+    """
+    from django.conf import settings
+    from django.core.management.base import CommandError
+
+    if allowed or not getattr(settings, "SETTINGS_MODULE", "").endswith(".production"):
+        return
+    raise CommandError(
+        f"{command} refuses to run under production settings: {reason} Project switching is for development "
+        f"stacks. If this deployment needs repairing, take a backup and rerun with {ALLOW_PRODUCTION_OPTION}."
+    )
+
+
 def rename_db_table(cursor, old: str, new: str) -> None:
     """Rename a database table using a vendor-appropriate DDL statement.
 

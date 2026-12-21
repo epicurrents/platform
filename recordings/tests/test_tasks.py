@@ -841,6 +841,36 @@ class TestPurgeDeletedRecordingsContract:
         assert result["errors"] >= 1
         assert result["orphaned"] == 0
 
+    def test_a_row_the_database_refuses_does_not_stop_the_run(self, user, tmp_path, monkeypatch):
+        """A delete the database refuses, as a foreign key from a deactivated project's archived table does
+        (review finding 5e-01), is counted and skipped: the next trashed recording and the orphan reaper still
+        run. Before, the first refusal ended the task on every nightly run."""
+        from django.db import IntegrityError
+
+        def make(n, **kwargs):
+            return _make_recording(user, tmp_path, name=f"rec{n}.edf", stored=f"{n}" * 32 + ".edf", **kwargs)
+
+        blocked = make(1, deleted_at=timezone.now() - timezone.timedelta(days=45))
+        trashed = make(2, deleted_at=timezone.now() - timezone.timedelta(days=40))
+        orphan = make(3, status=Recording.Status.PENDING)
+        Recording.objects.filter(pk=orphan.pk).update(created_at=timezone.now() - timezone.timedelta(days=31))
+
+        real_delete = Recording.delete
+
+        def refuse_one(self, *args, **kwargs):
+            if self.pk == blocked.pk:
+                raise IntegrityError('violates foreign key constraint on table "_archived_example_note"')
+            return real_delete(self, *args, **kwargs)
+
+        monkeypatch.setattr(Recording, "delete", refuse_one)
+
+        with override_settings(RECORDINGS_TRASH_RETENTION_DAYS=30):
+            result = purge_deleted_recordings()
+
+        assert Recording.objects.filter(pk=blocked.pk).exists()
+        assert not Recording.objects.filter(pk__in=[trashed.pk, orphan.pk]).exists()
+        assert result == {"purged": 1, "orphaned": 1, "errors": 1}
+
     # ── Originals volume non-interaction ────────────────────────────────────
 
     def test_originals_volume_is_not_touched(self, user, tmp_path):

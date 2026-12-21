@@ -24,6 +24,11 @@ uses this variable to add the project app to ``INSTALLED_APPS`` so that
 
 The server must not be running while this command executes.
 
+Under production settings a project switch is refused unless
+``--allow-production`` is passed: ``--fresh``, archived project tables in the
+database, or migration history for an app that is not installed. The first
+activation of a deployment, and a re-run for the same project, pass.
+
 Examples
 --------
 ::
@@ -32,6 +37,7 @@ Examples
     EPICURRENTS_PROJECT=clinic_eeg python manage.py activate_project clinic_eeg --fresh
 """
 
+from django.apps import apps
 from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection
@@ -39,8 +45,10 @@ from django.db import connection
 from epicurrents.project_loader import (
     _BASE_DIR,
     ARCHIVE_PREFIX,
+    add_allow_production_argument,
     get_active_project,
     get_project_state,
+    refuse_in_production,
     rename_db_table,
     set_project_state,
 )
@@ -64,6 +72,7 @@ class Command(BaseCommand):
                 "manually restoring the archived tables."
             ),
         )
+        add_allow_production_argument(parser)
 
     def handle(self, *args, **options):
         name = options["name"]
@@ -89,6 +98,8 @@ class Command(BaseCommand):
                 "so the project app is included in INSTALLED_APPS."
             )
 
+        self._refuse_a_switch_in_production(name, options)
+
         if options["fresh"]:
             self._activate_fresh(name)
         else:
@@ -99,6 +110,44 @@ class Command(BaseCommand):
         state[name] = {"status": "active", "archived_at": None}
         set_project_state(state)
         self.stdout.write(self.style.SUCCESS(f"Project {name!r} is now active."))
+
+    # ── Production guard ──────────────────────────────────────────────────────
+
+    def _refuse_a_switch_in_production(self, name: str, options: dict) -> None:
+        """Refuse, under production settings, an activation that is part of a project switch.
+
+        The first activation on a deployment (bootstrap's step) and a re-run for the same project pass. A switch is
+        recognised by what the database holds: archived project tables, which only ``deactivate_project`` writes,
+        or migration history for an app that is not installed, which is what a project or plugin leaves behind when
+        ``.env`` was edited to another name without deactivating it first. ``--fresh`` is refused too, because it
+        discards the project's migration history.
+        """
+        if options["allow_production"]:
+            return
+        if options["fresh"]:
+            refuse_in_production(
+                "activate_project --fresh", False, "it discards the project's migration history and tables."
+            )
+        with connection.cursor() as cursor:
+            archived = [t for t in connection.introspection.table_names(cursor) if t.startswith(ARCHIVE_PREFIX)]
+            cursor.execute("SELECT DISTINCT app FROM django_migrations")
+            migrated = {row[0] for row in cursor.fetchall()}
+        installed = {config.label for config in apps.get_app_configs()}
+        strangers = sorted(migrated - installed - {name})
+        if archived:
+            refuse_in_production(
+                "activate_project",
+                False,
+                f"the database holds {len(archived)} archived project table(s), so this activation is a project "
+                "switch.",
+            )
+        if strangers:
+            refuse_in_production(
+                "activate_project",
+                False,
+                f"the database has migration history for apps that are not installed ({', '.join(strangers)}), so "
+                "this activation would leave another project's or plugin's tables live and unknown to Django.",
+            )
 
     # ── Restore mode ──────────────────────────────────────────────────────────
 
