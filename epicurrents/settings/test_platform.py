@@ -7,6 +7,8 @@ from .common import *
 # exercise the keyed-hash path without env setup.
 ACTIVITY_HASH_KEYS = {1: b"a" * 32}
 ACTIVITY_HASH_KEY_CURRENT = 1
+# Deterministic digest key (epicurrents.digests): 32 bytes of "d", base64url, for the same reason.
+DIGEST_KEY = "ZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQ"
 
 DATABASES = {
     "default": {

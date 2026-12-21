@@ -399,12 +399,18 @@ def _target_ref(obj, target=None) -> dict:
     return ref
 
 
-def _serialize_base(obj, *, target=None) -> dict:
+def _serialize_base(obj, *, withhold: bool, target=None) -> dict:
+    """The fields every annotation type serves: author, target, ``object_hash`` and ``content_hash``.
+
+    ``content_hash`` digests the row's text and code ``meta``, so it is null wherever those are withheld (*withhold*,
+    keyword-only and undefaulted like the serialisers' own flags): even keyed, a digest of withheld text tells the
+    reader when two rows' hidden text is equal.
+    """
     return {
         "author_id": obj.author_id,
         **_target_ref(obj, target),
         "object_hash": obj.object_hash,
-        "content_hash": obj.content_hash,
+        "content_hash": None if withhold else obj.content_hash,
     }
 
 
@@ -415,7 +421,7 @@ def _serialize_annotation(annotation: Annotation, *, withhold_text: bool, target
     serialise annotation text without deciding whether this caller may read it.
     :func:`annotations.redaction.withheld_row_ids` is what answers that.
     """
-    base = _serialize_base(annotation, target=target)
+    base = _serialize_base(annotation, withhold=withhold_text, target=target)
     if withhold_text:
         return {**base, "value": None, "text_withheld": True}
     content = annotation.content
@@ -436,7 +442,7 @@ def _serialize_event(event: Event, *, withhold_text: bool, target=None) -> dict:
     :func:`_serialize_annotation` on why the flag is keyword-only and undefaulted.
     """
     return {
-        **_serialize_base(event, target=target),
+        **_serialize_base(event, withhold=withhold_text, target=target),
         "name": "" if withhold_text else event.name,
         "timestamp": event.timestamp,
         "duration": event.duration,
@@ -454,7 +460,7 @@ def _serialize_interruption(interruption: Interruption, *, withhold_meta: bool =
     carry, which is text like any other.
     """
     return {
-        **_serialize_base(interruption, target=target),
+        **_serialize_base(interruption, withhold=withhold_meta, target=target),
         "timestamp": interruption.timestamp,
         "duration": interruption.duration,
         "codes": [_serialize_code(c, withhold_meta=withhold_meta) for c in interruption.codes.all()],
@@ -467,7 +473,7 @@ def _serialize_label(label: Label, *, withhold_text: bool, target=None) -> dict:
     See :func:`_serialize_annotation` on why the flag is keyword-only and undefaulted.
     """
     return {
-        **_serialize_base(label, target=target),
+        **_serialize_base(label, withhold=withhold_text, target=target),
         "name": "" if withhold_text else label.name,
         "value": None if withhold_text else label.value,
         "codes": [_serialize_code(c, withhold_meta=withhold_text) for c in label.codes.all()],

@@ -828,14 +828,14 @@ def _serialise_row(row, type_name: str, *, targets, extras, withhold_text: bool)
 
     ``created_at`` / ``modified_at`` are not emitted; see the note on :data:`_COLUMNS`.
     Extension columns for the row's target, if any, are appended after the base fields.
-    With ``withhold_text`` the row keeps its timing, hashes, author id and codes but leaves without
-    ``name``, ``value`` and code ``meta``, the same shape the per-target serialisers give a
+    With ``withhold_text`` the row keeps its timing, ``object_hash``, author id and codes but leaves without
+    ``name``, ``value``, code ``meta`` and the ``content_hash`` that digests them, the same shape the per-target serialisers give a
     de-identifying reader. The flag is keyword-only and undefaulted for the reason those are.
     """
     target = targets[(row.target_content_type_id, row.target_object_id)]
     common = {
         "object_hash": row.object_hash,
-        "content_hash": row.content_hash,
+        "content_hash": None if withhold_text else row.content_hash,
         "author_id": row.author_id,
         "target_type": target.type_name,
         "target_ref": target.ref,

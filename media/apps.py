@@ -51,7 +51,7 @@ class MediaConfig(AppConfig):
         )
 
         # The uploaded filename is author-private and can embed subject
-        # identifiers; mask it out of audit payloads at write time.
+        # identifiers; withhold it from audit payloads at write time.
         from activity.audit import register_masked_fields
 
-        register_masked_fields("media.mediafile", {"original_name"})
+        register_masked_fields("media.mediafile", {"original_name"}, withhold=True)

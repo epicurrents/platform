@@ -89,14 +89,13 @@ def _json_safe(value):
 
 # Credential fields that must never reach the audit trail in the clear.
 # Keyed by "app_label.model_name"; each set holds field attnames whose
-# values are replaced by a masked digest at serialization time. Owning
+# values are replaced by a keyed masked digest at serialization time. Owning
 # apps register their own fields from AppConfig.ready() — see
 # user/apps.py and notifications/apps.py for the core registrations.
 _MASKED_FIELDS: dict[str, frozenset[str]] = {}
-# Fields replaced by one constant rather than a digest of their value. A digest is
-# recomputable by anyone holding the value, so it hides a value only from someone
-# who does not already have it; these fields are ones whose value exists elsewhere
-# in the trail, where a digest of it would be a join.
+# Fields replaced by one constant rather than a digest of their value. Personal
+# data goes here: a digest, keyed or not, still links every row that holds the
+# same value, and anyone holding the digest key can test a guess against it.
 _WITHHELD_FIELDS: dict[str, frozenset[str]] = {}
 
 MASK_PREFIX = "<masked:"
@@ -104,24 +103,30 @@ WITHHELD_SENTINEL = f"{MASK_PREFIX}withheld>"
 
 
 def register_masked_fields(model_label: str, fields, *, withhold: bool = False) -> None:
-    """Register credential fields of *model_label* for write-time masking.
+    """Register fields of *model_label* to be masked or withheld in the audit trail.
 
     ``model_label`` is the lowercase ``app_label.model_name`` pair. Masking
     replaces the value with an opaque digest sentinel before the state
     reaches ``before_state`` / ``changes`` / the integrity hash, so secrets
     (password hashes, push-encryption keys) never persist in the audit trail
-    while unequal secrets still produce a visible diff.
+    while unequal secrets still produce a visible diff. The digest is keyed
+    (``epicurrents.digests``) and truncated, so it is fit only for values that
+    are high-entropy already: a guessable value is recovered by whoever holds
+    the key, and equal values mask alike, linking the rows that hold them.
 
     With ``withhold`` the fields are written as the constant
-    ``WITHHELD_SENTINEL`` instead. The digest is an unsalted hash of the value,
-    so it can be recomputed from a copy of the value held anywhere else, the
-    trail included; withhold a field whose value is also recorded under another
-    row that must not be joinable to this one. A change to a withheld field
-    leaves no diff. The two registrations are kept apart, so a model may mask
-    some fields and withhold others.
+    ``WITHHELD_SENTINEL`` instead. Withhold personal data (filenames, paths,
+    demographics, free text, source labels) and any value that is also
+    recorded under another row that must not be joinable to this one. A
+    change to a withheld field leaves no diff. A field registered both ways is
+    withheld.
+
+    Registrations accumulate: a second call for a label adds its fields to the
+    first, so a project or plugin adding a field to a core model cannot unmask
+    one the core registered (0b-11).
     """
     registry = _WITHHELD_FIELDS if withhold else _MASKED_FIELDS
-    registry[model_label] = frozenset(fields)
+    registry[model_label] = registry.get(model_label, frozenset()) | frozenset(fields)
 
 
 def registered_masked_fields(model_label: str) -> frozenset[str]:
@@ -144,13 +149,14 @@ def registered_masked_fields(model_label: str) -> frozenset[str]:
 def _mask_value(value) -> str:
     """Return the masked sentinel for a credential value.
 
-    The digest is over the stored value itself (for a password that is the
-    salted hash, so the digest cannot be brute-forced without the salt).
-    Equal values mask to equal sentinels, keeping ``diff_states`` quiet when
-    a secret did not change and producing a visible — but opaque — diff when
-    it did.
+    The digest is a keyed HMAC over the stored value itself, so it cannot be
+    tested against a guess without ``DIGEST_KEY`` (0b-05). Equal values mask
+    to equal sentinels, keeping ``diff_states`` quiet when a secret did not
+    change and producing a visible — but opaque — diff when it did.
     """
-    digest = hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]
+    from epicurrents.digests import keyed_digest
+
+    digest = keyed_digest("audit.mask", str(value))[:12]
     return f"{MASK_PREFIX}{digest}>"
 
 

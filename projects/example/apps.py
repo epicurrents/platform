@@ -72,17 +72,18 @@ class ExampleConfig(AppConfig):
         #
         # - register_subject_pii: fields identifying a platform *user*, keyed
         #   by a user FK — scrubbed from audit payloads on account erasure.
-        # - register_masked_fields: credentials and data-subject identifiers
-        #   with no user FK (patient names, clinical free text) — masked out
-        #   of audit payloads at write time.
+        # - register_masked_fields: credentials (masked, a keyed digest that
+        #   still shows a change) and data-subject identifiers with no user FK
+        #   (patient names, clinical free text), which are withheld: a digest
+        #   of a guessable value is a confirmation oracle.
         #
         # RecordingNote demonstrates the second case: clinical notes and the
         # site identifier concern the recording's subject, not a platform
-        # account, so masking is the only lever that keeps them out of the
+        # account, so withholding is the only lever that keeps them out of the
         # permanent audit trail.
         from activity.audit import register_masked_fields
 
-        register_masked_fields("example.recordingnote", {"notes", "site_id"})
+        register_masked_fields("example.recordingnote", {"notes", "site_id"}, withhold=True)
 
         # Subject-access export. `notes` and `site_id` are registered as masked
         # fields above, so the export drops them even if named here — the review

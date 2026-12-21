@@ -1,14 +1,14 @@
 """Tests for the template's ``AppConfig.ready()`` registrations — the hook half of the extension contract.
 
 ``RecordingNote.notes`` and ``site_id`` carry data about the recording's subject, not a platform
-account, so ``apps.py`` registers them as masked fields: they must never reach the permanent audit
-trail in the clear. The export-relation registration is the mirror obligation — the reviewer's
+account, so ``apps.py`` registers them as withheld fields: they must never reach the permanent audit
+trail, in the clear or as a digest a guess could be tested against. The export-relation registration is the mirror obligation — the reviewer's
 rows appear in their Art. 15 export, with the masked fields dropped.
 """
 
 import pytest
 
-from activity.audit import registered_masked_fields, serialize_instance
+from activity.audit import WITHHELD_SENTINEL, registered_masked_fields, serialize_instance
 from projects.example.models import RecordingNote
 
 
@@ -27,10 +27,10 @@ class TestMaskedFieldRegistration:
         blob = str(payload)
         assert "Hansen" not in blob
         assert "SITE-SECRET" not in blob
-        # The masked marker replaces the value, so a reviewer can still see
-        # that the field changed without seeing what it holds.
-        assert str(payload["notes"]).startswith("<masked:")
-        assert str(payload["site_id"]).startswith("<masked:")
+        # A constant replaces the value: a digest of a guessable site id or a
+        # name would be a confirmation oracle (0b-05).
+        assert payload["notes"] == WITHHELD_SENTINEL
+        assert payload["site_id"] == WITHHELD_SENTINEL
 
     def test_audit_trail_rows_carry_no_clinical_text(self, auth_client, recording, note_url):
         import json

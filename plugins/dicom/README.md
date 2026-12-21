@@ -69,7 +69,7 @@ One row per DICOM study **per author**. The same `StudyInstanceUID` uploaded by 
 | `study_instance_uid` | DICOM (0020,000D); unique per author (`dicomstudy_unique_uid_per_author`). |
 | `study_date`, `study_time` | DICOM (0008,0020) and (0008,0030). YYYYMMDD / HHMMSS strings. |
 | `study_description` | DICOM (0008,1030). |
-| `patient_name`, `patient_id`, `patient_birth_date`, `patient_sex`, `patient_age` | Patient demographics, as parsed from the stored file, so with [de-identification](#de-identification) on they hold its dummies. Masked out of audit payloads either way. |
+| `patient_name`, `patient_id`, `patient_birth_date`, `patient_sex`, `patient_age` | Patient demographics, as parsed from the stored file, so with [de-identification](#de-identification) on they hold its dummies. Withheld from audit payloads either way, as are `accession_number`, the study, series and instance UIDs, `frame_of_reference_uid`, the study and series dates, the study time and both descriptions (5d-05): with de-identification off they are the source's own, and the descriptions are kept even when it is on. A mask was an unsalted digest a guess recovers (0b-05). |
 | `accession_number` | DICOM (0008,0050). |
 | `num_instances` | Cached count of ready instances; refreshed by `ingest.refresh_study_aggregates`. |
 | `modalities` | Comma-joined set of modality codes found across all series. |

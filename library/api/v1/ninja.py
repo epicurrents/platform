@@ -3713,7 +3713,9 @@ def _canonical_manifest(dataset: Dataset) -> list[dict]:
                 continue
             identity = obj.content_hash
         else:
-            identity = getattr(obj, "content_hash", "") or getattr(obj, "object_hash", "") or f"pk:{obj.pk}"
+            # ``object_hash`` first: an annotation's ``content_hash`` digests its text, which a snapshot reader
+            # under a de-identifying grant is not given (6b NV-3). Media and DICOM have no ``object_hash``.
+            identity = getattr(obj, "object_hash", "") or getattr(obj, "content_hash", "") or f"pk:{obj.pk}"
         entries.append(
             {
                 "content_type": f"{item.content_type.app_label}.{item.content_type.model}",

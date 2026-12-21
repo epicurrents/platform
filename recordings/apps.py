@@ -51,19 +51,21 @@ class RecordingsConfig(AppConfig):
 
         validate_settings()
         # Patient-side PHI must not persist in audit payloads: the uploaded
-        # filename and the processing-error text (paths, traces) are masked
-        # at write time. The live row keeps both for the author-only API
-        # surfaces.
+        # filename and the processing-error text (paths, traces, quoted header
+        # text) are withheld at write time. The live row keeps both for the
+        # author-only API surfaces. Withheld rather than masked: a filename is
+        # guessable, and a digest of it, keyed or not, is a confirmation for
+        # whoever holds the key and a join between rows that share it (0b-05).
         from activity.audit import register_masked_fields
 
-        register_masked_fields("recordings.recording", {"original_name", "processing_error"})
+        register_masked_fields("recordings.recording", {"original_name", "processing_error"}, withhold=True)
         # A linked recording's file_path is the operator's own path to the
         # source file, directory and filename included, which in a clinical
         # archive is routinely named after the patient (recordings.linked).
         # Registration is per field, so the path is kept out of every
         # recording's trail; a managed path is a random stored_name the trail
-        # gains nothing from. Withheld rather than masked, because an unsalted
-        # digest of a guessable path is a confirmation oracle. Rollback skips
+        # gains nothing from. Withheld rather than masked, because a digest of
+        # a guessable path is a confirmation oracle. Rollback skips
         # withheld values, so a live row keeps its path; the one restore it
         # cannot complete is of a hard-deleted row, whose managed file every
         # deletion path has already unlinked.
@@ -74,10 +76,11 @@ class RecordingsConfig(AppConfig):
         # operator-supplied directory it came from, which in practice is named
         # after whatever the export was of. `error` is `processing_error`'s
         # counterpart. All three land in the change log on the status write that
-        # follows each file, so masking them is what keeps a bulk import from
-        # writing to the permanent trail what a single upload does not.
-        register_masked_fields("recordings.importjob", {"source_path"})
-        register_masked_fields("recordings.importjobfile", {"relative_path", "error"})
+        # follows each file, so withholding them is what keeps a bulk import
+        # from writing to the permanent trail what a single upload does not
+        # (6c-09).
+        register_masked_fields("recordings.importjob", {"source_path"}, withhold=True)
+        register_masked_fields("recordings.importjobfile", {"relative_path", "error"}, withhold=True)
         # A submission file's declared hash becomes Recording.file_hash at ingest,
         # its size is the recording's size and its sidecar is what the recording's
         # labels are written from, so any of them in the permanent trail joins a
@@ -85,16 +88,31 @@ class RecordingsConfig(AppConfig):
         # once ingested; the trail must not keep what the row gives up. They are
         # withheld rather than masked: the recording's own trail rows carry the
         # hash and the size in the clear, and a mask is a digest recomputable from
-        # them. `error` may quote paths and joins nothing, so a mask does.
+        # them. `error` may quote paths, so it is withheld as well.
         # `not_before` is set once for a whole batch of files the server accepts,
         # so in the trail it would group those rows across ledgers and state the
         # deployment's backup horizon; it is withheld with the rest.
         register_masked_fields(
             "recordings.submissionfile",
-            {"file_hash", "file_size", "sidecar", "sidecar_hash", "not_before"},
+            {"file_hash", "file_size", "sidecar", "sidecar_hash", "not_before", "error"},
             withhold=True,
         )
-        register_masked_fields("recordings.submissionfile", {"error"})
+        # A channel's labels as the file gave them are what ingest de-identifies
+        # away from the stored file and hides from every reader but the author.
+        # The rows are bulk-created, so ingest writes no trail of them, but a
+        # purge or an erasure deletes them one by one inside an audited scope,
+        # and each DELETE row would otherwise keep the values for good (6c-04).
+        register_masked_fields(
+            "recordings.signalinfo",
+            {
+                "source_label",
+                "source_transducer_type",
+                "source_prefiltering",
+                "source_physical_unit",
+                "source_index",
+            },
+            withhold=True,
+        )
         # Art. 15: a ledger is the contributor's own activity record. It carries
         # the pool and the count; the sidecars and hashes are gone with the
         # file rows, so nothing of another subject is in it.

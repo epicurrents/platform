@@ -162,6 +162,8 @@ _KEY_REPLACEMENTS: dict[str, callable] = {
     # The dicom plugin's UID-replacement key. Generated on every deployment so
     # enabling the plugin later needs no edit; unused until it is enabled.
     "DICOM_UID_KEY": _env_file_safe(_random_hmac_key),
+    # The keyed-digest key (epicurrents.digests).
+    "DIGEST_KEY": _env_file_safe(_random_hmac_key),
 }
 
 _VAPID_PUBLIC_KEY = "WEBPUSH_VAPID_PUBLIC_KEY"

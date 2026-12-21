@@ -563,7 +563,7 @@ Linked recordings shipped 2026-10-08 ([recordings/README.md → Linked recording
 
 The upload endpoint in [recordings/api/v1/ninja.py](recordings/api/v1/ninja.py) computes `file_hash = sha256(file bytes)` during the streaming write, then unconditionally calls `Recording.objects.create(...)`. `Recording.content_hash` is **indexed but not unique**, and `Recording.file_hash` — the field a dedup check would query — carries **no index at all**, so adding one is part of this work rather than a precondition it can assume ([recordings/models.py](recordings/models.py)). So byte-identical uploads produce N distinct Recording rows sharing a `file_hash` — visible to the author as N library entries that are the same recording. The flat-upload path that lands in the same commit cycle as this entry makes the failure mode slightly easier to hit: dragging a folder twice (or once with the new `(N)`-suffix dedup masking the collision) produces silent duplicates.
 
-`content_hash` is **not** the right dedup signal: it's `sha256(file_hash + serialize_instance(recording))`, and the serialised payload includes `original_name`, so a `(2)`-suffixed copy gets a different `content_hash` despite identical bytes. `file_hash` is the right signal.
+`content_hash` is **not** the right dedup signal: it's a keyed digest of `file_hash + serialize_instance(recording)`, and the serialised payload includes `original_name`, so a `(2)`-suffixed copy gets a different `content_hash` despite identical bytes. `file_hash` is the right signal.
 
 ### Design choices to settle before implementing
 

@@ -110,6 +110,13 @@ class DicomConfig(PluginConfig):
             )
         )
 
+        # Header-derived values stay out of the permanent trail, which neither
+        # the purge nor an erasure reaches. Withheld, not masked: demographics
+        # are guessable, and a digest of a birth date is recovered by trying
+        # every date (0b-05). With de-identification off the dates, times and
+        # UIDs are the source's own, and the descriptions are kept by the pass
+        # even when it is on (5d-05); the UIDs are withheld either way, since
+        # the replacements are pseudonyms of the source UIDs.
         register_masked_fields(
             "dicom.dicomstudy",
             {
@@ -119,7 +126,22 @@ class DicomConfig(PluginConfig):
                 "patient_sex",
                 "patient_age",
                 "accession_number",
+                "study_instance_uid",
+                "study_date",
+                "study_time",
+                "study_description",
             },
+            withhold=True,
+        )
+        register_masked_fields(
+            "dicom.dicomseries",
+            {"series_instance_uid", "series_description", "series_date"},
+            withhold=True,
+        )
+        register_masked_fields(
+            "dicom.dicominstance",
+            {"sop_instance_uid", "frame_of_reference_uid"},
+            withhold=True,
         )
 
         # The as-uploaded digest links a stored file to the original held by

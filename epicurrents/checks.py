@@ -1,5 +1,5 @@
 """Django system checks: the platform pin, the text-hygiene patterns, the anonymisation assessment's age, the backup
-horizon and the read extensions a listing cannot narrow by.
+horizon, the read extensions a listing cannot narrow by and the digest key.
 
 A project lives in its own repository now, and nothing keeps it in step with the
 platform it is checked out beside. The failure that follows is rarely a clean
@@ -261,3 +261,33 @@ def check_read_extension_batch_forms(app_configs, **kwargs):
         )
         for checker in read_extensions_without_batch()
     ]
+
+
+@register(Tags.security)
+def check_digest_key(app_configs, **kwargs):
+    """Error on a malformed or short ``DIGEST_KEY``; warn when it is empty and digests run on the fallback.
+
+    The fallback is derived from ``SECRET_KEY``, so rotating that to end sessions would also change every keyed
+    digest computed afterwards. A deployment updated from a release before ``epicurrents.digests`` has no line for
+    the key, and refusing the boot over it would fail the update's health check; the warning names the fix instead.
+    """
+    from django.core.exceptions import ImproperlyConfigured
+
+    from epicurrents.digests import digest_key, digest_key_configured
+
+    try:
+        digest_key()
+    except ImproperlyConfigured as exc:
+        return [Error(str(exc), hint="Generate one with `python manage.py init_env`.", id="epicurrents.E050")]
+    if not digest_key_configured():
+        return [
+            Warning(
+                "DIGEST_KEY is empty, so keyed digests use a key derived from SECRET_KEY.",
+                hint=(
+                    "Set DIGEST_KEY in .env (docs/operations.md, Keyed digests), recreate the containers and run "
+                    "`python manage.py rekey_digests`. Rotating SECRET_KEY changes digests while this lasts."
+                ),
+                id="epicurrents.W050",
+            )
+        ]
+    return []

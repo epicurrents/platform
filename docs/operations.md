@@ -370,6 +370,23 @@ A throttled request gets HTTP 429 with a `Retry-After` header and emits a `throt
 
 A project plugin that runs a shared-account population (the canonical case is a classroom on one student login) can disable or raise the limits in its `settings.py` — set `API_THROTTLE_ENABLED = False`, or widen `API_THROTTLE_RATES`. Because such a deployment keys everyone onto one `user` identity, the per-user ceiling is the one that bites; raise it or turn the throttle off there.
 
+### Keyed digests
+
+Every digest the platform keeps or serves of protected content is an HMAC under `DIGEST_KEY` ([epicurrents/README.md → Keyed digests](../epicurrents/README.md#keyed-digests)). `init_env` generates it on a new deployment. On one upgraded from an earlier release, add the key once and recompute what the earlier release stored:
+
+```bash
+# On the host, in the deployment root. A key .env already sets is left alone.
+grep -q '^DIGEST_KEY=.' .env || {
+    sed -i '/^DIGEST_KEY=$/d' .env
+    printf 'DIGEST_KEY=%s\n' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')" >> .env
+}
+docker compose up -d        # the containers read .env at start
+docker compose run --rm web python manage.py rekey_digests --dry-run
+docker compose run --rm web python manage.py rekey_digests
+```
+
+Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use a key derived from `SECRET_KEY`. `rekey_digests` recomputes every annotation's digest and scrubs from the change log the values of withheld fields that rows written before still hold (uploaded filenames, import paths, processing errors, DICOM header values, channels' source labels), sealing each scrubbed row as an erasure does. Keep the key with the rest of `.env`; changing it later means running `rekey_digests` again.
+
 ### Bound the workers
 
 `CELERY_MEM_LIMIT` and `CELERY_CPUS` cap the worker container; `CELERY_CONCURRENCY` sets how many jobs run inside it. The two caps default to unset, which compose emits as no limit, and production warns at boot while the memory limit is unset. Setting `CELERY_MEM_LIMIT=0` is how you record a deliberate decision to run unbounded; it silences the warning without applying a cap. The pool size does carry a default of 2, because celery's own default is the host's CPU count, which sizes the container's peak by the host rather than by the workload.

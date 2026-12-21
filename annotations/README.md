@@ -29,11 +29,13 @@ For server-generated annotations created during recording ingest, `annotation_ha
 
 ### `content_hash`
 
-SHA-256 hex of a sorted JSON payload covering author, target, `object_hash`, the type-specific fields, *and* any attached codes. Recomputed on every `save()` and (for codeable types) after every `Code` mutation via a `post_save` / `post_delete` signal — the parent's hash stays in sync with its codes without the caller doing anything.
+HMAC-SHA256 under `DIGEST_KEY` ([epicurrents/digests.py](../epicurrents/digests.py)) of a sorted JSON payload covering the type, author, target content type, `object_hash`, the type-specific fields, *and* any attached codes. Recomputed on every `save()` and (for codeable types) after every `Code` mutation via a `post_save` / `post_delete` signal — the parent's hash stays in sync with its codes without the caller doing anything.
 
-Two consequences:
+It is keyed and leaves out the target's primary key because it digests text a de-identified reader is not given: as a plain SHA-256 over the target's key it let such a reader confirm a guessed text offline, recover the recording's key from a row with no unknown text, and match a held original's annotations (6b-01). A row served with its text withheld is served with `content_hash: null` too, on every listing, the recording bundle route and the export. `manage.py rekey_digests` recomputes stored rows after an upgrade or a new key.
 
-- **The hash is meaningful.** Two annotations with the same `content_hash` are bit-for-bit equivalent. Use it for dedup checks and integrity verification.
+Three consequences:
+
+- **The hash is meaningful within one deployment.** Two annotations with the same `content_hash` are equivalent in content. Use it for dedup checks and integrity verification; it is not comparable across deployments or across a change of `DIGEST_KEY`.
 - **Adding a field to `AnnotationBase` invalidates every stored hash.** Don't add fields there for project-specific concerns; use `Code` (see [Project-specific labelling via `Code`](#project-specific-labelling-via-code)).
 
 ## API

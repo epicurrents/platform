@@ -639,11 +639,14 @@ class TestUserAuditTrail:
 
         activity = Activity.objects.filter(verb="user.search").latest("created_at")
         # The raw query is deliberately not stored (third-party PII); the
-        # hashed form keeps repeated searches correlatable.
+        # keyed digest keeps repeated searches correlatable, and a plain hash
+        # of the query, which a list of names reverses, is not what is kept (6c-08).
         import hashlib
 
-        expected_hash = hashlib.sha256(b"searchable").hexdigest()[:16]
-        assert activity.metadata["query_hash"] == expected_hash
+        from epicurrents.digests import keyed_digest
+
+        assert activity.metadata["query_hash"] == keyed_digest("user.search", "searchable")[:16]
+        assert activity.metadata["query_hash"] != hashlib.sha256(b"searchable").hexdigest()[:16]
         assert activity.metadata["query_length"] == len("searchable")
         assert "query" not in activity.metadata
         assert activity.metadata["returned_count"] >= 1

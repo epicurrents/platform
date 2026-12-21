@@ -39,6 +39,21 @@ _EDF_EXTENSIONS = {".edf", ".bdf"}
 _annotation_hash = annotation_hash
 
 
+def recording_content_digest(recording) -> str:
+    """The ``content_hash`` a recording is given at the end of ingest: a keyed digest of its ``file_hash`` and row.
+
+    Served to every reader, so it must not be a function of ``file_hash`` anyone could evaluate: a plain SHA-256
+    turns into the membership test that withholding ``file_hash`` exists to prevent as soon as a surface gives the
+    row's exact timestamps away (2b-14, 6b-08). Keyed under ``DIGEST_KEY``. Computed once and stored, because it is an
+    identifier that snapshots and exports name, so a recording keeps the value it was given.
+    """
+    from activity.audit import serialize_instance
+    from epicurrents.digests import keyed_digest
+
+    payload = json.dumps(serialize_instance(recording), sort_keys=True)
+    return keyed_digest("recording.content", recording.file_hash + "\x00" + payload)
+
+
 def _write_final_recording_transition(*, recording, update_fields: dict, channel_map=None):
     """Apply ``update_fields`` to ``recording``, emit the final audit row, and return the status it ended in.
 
@@ -410,7 +425,6 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
     Extracted so the outer task can manage the ``with_system_activity``
     contextmanager without nesting the entire body twice in a try/finally.
     """
-    from activity.audit import serialize_instance
     from recordings.models import Recording
 
     try:
@@ -673,11 +687,7 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
         final_status = Recording.Status.FAILED if format_error else Recording.Status.READY
         recording.file_path = str(permanent_path)
         recording.status = final_status
-        payload = serialize_instance(recording)
-        combined = hashlib.sha256()
-        combined.update(recording.file_hash.encode("utf-8"))
-        combined.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
-        content_hash = combined.hexdigest()
+        content_hash = recording_content_digest(recording)
 
         # ── Preserve source bytes (mode "failed") + populate processing_error ─
         # Idempotent against the mode-"all" write at task start: if the file
