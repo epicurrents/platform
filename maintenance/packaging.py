@@ -483,6 +483,18 @@ def store(package_file, manifest_bytes: bytes, signature_bytes: bytes, manifest:
     return row
 
 
+# The largest key a bigint column holds; a larger number in upload.json would stop the sync at the write.
+_KEY_MAX = 2**63 - 1
+
+
+def _upload_key(upload: dict) -> int | None:
+    """The uploader key ``upload.json`` names, or ``None`` when it names none a user key column could hold."""
+    value = upload.get("uploaded_by_id")
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 < value <= _KEY_MAX:
+        return None
+    return value
+
+
 def _row_fields(manifest: Manifest, *, uploaded_by_id, uploaded_at, key_id: str, state=None) -> dict:
     """The row of a package; ``key_id`` is the key that verified, blank when none did, never the manifest's claim."""
     from maintenance.models import MaintenancePackage
@@ -770,9 +782,7 @@ def reconcile() -> dict:
         manifest, state, verified_key = examined
         upload = spool.read_json(path / UPLOAD_NAME) or {}
         # Kept whether or not the account still exists: the second-superuser rule compares the key (6c-13).
-        uploaded_by_id = upload.get("uploaded_by_id")
-        if not isinstance(uploaded_by_id, int) or isinstance(uploaded_by_id, bool):
-            uploaded_by_id = None
+        uploaded_by_id = _upload_key(upload)
         uploaded_at = spool.parse_timestamp(upload.get("uploaded_at")) or timezone.now()
         fields = _row_fields(
             manifest, uploaded_by_id=uploaded_by_id, uploaded_at=uploaded_at, key_id=verified_key, state=state
@@ -786,9 +796,8 @@ def reconcile() -> dict:
     for sha256, row in rows.items():
         if row.uploaded_by_id is not None or row.state == MaintenancePackage.State.PRUNED or sha256 not in dirs:
             continue
-        uploaded_by_id = (spool.read_json(dirs[sha256] / UPLOAD_NAME) or {}).get("uploaded_by_id")
-        if isinstance(uploaded_by_id, int) and not isinstance(uploaded_by_id, bool):
-            to_attribute.append((row, uploaded_by_id))
+        if _upload_key(spool.read_json(dirs[sha256] / UPLOAD_NAME) or {}) is not None:
+            to_attribute.append(row)
     if not (to_create or to_prune or to_attribute):
         return counts
     pending = False
@@ -810,9 +819,21 @@ def reconcile() -> dict:
             row.state = MaintenancePackage.State.PRUNED
             row.save(update_fields=["state"])
             counts["pruned"] += 1
-        for row, uploaded_by_id in to_attribute:
-            row.uploaded_by_id = uploaded_by_id
-            row.save(update_fields=["uploaded_by"])
+        for snapshot in to_attribute:
+            # Locked and read again: a remove and re-upload since the snapshot has its own uploader, which stays.
+            with transaction.atomic():
+                row = (
+                    MaintenancePackage.objects.select_for_update()
+                    .filter(pk=snapshot.pk, sha256=snapshot.sha256, uploaded_by__isnull=True)
+                    .exclude(state=MaintenancePackage.State.PRUNED)
+                    .first()
+                )
+                path = package_dir(snapshot.sha256)
+                uploaded_by_id = _upload_key(spool.read_json(path / UPLOAD_NAME) or {}) if row is not None else None
+                if uploaded_by_id is None:
+                    continue
+                row.uploaded_by_id = uploaded_by_id
+                row.save(update_fields=["uploaded_by"])
             counts["attributed"] += 1
     if pending:
         _dispatch_verify()

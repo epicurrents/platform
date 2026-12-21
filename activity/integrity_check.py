@@ -58,24 +58,33 @@ from .models import ObjectChangeLog
 logger = logging.getLogger(__name__)
 
 
-def _user_sequence_behind() -> bool:
-    """Whether the user key sequence has fallen behind a key the trail still holds, so a new account would take it.
+def _user_sequence_check() -> tuple[bool, int]:
+    """Whether the user key sequence has fallen behind a key the trail still holds, and how many errors stopped asking.
 
     The trail keeps a deleted account's key (S-H9). A ``loaddata`` or a restore that moves the sequence back hands that
-    key to the next account, with the deleted account's reads and changes attributed to it.
+    key to the next account, with the deleted account's reads and changes attributed to it. A sequence that cannot be
+    read, such as one the database role may not select from, is a verification error rather than a pass.
     """
+    from django.contrib.auth import get_user_model
+
     from epicurrents.security_log import log_security_event
 
     from .user_keys import highest_kept_user_key, user_key_ceiling
 
-    ceiling = user_key_ceiling()
+    try:
+        ceiling = user_key_ceiling(raise_errors=True)
+    except Exception as exc:
+        log_security_event(
+            "audit.verification_error", content_type=get_user_model()._meta.label_lower, error=type(exc).__name__
+        )
+        return False, 1
     if ceiling is None:
-        return False
+        return False, 0
     highest = highest_kept_user_key()
     if highest <= ceiling:
-        return False
+        return False, 0
     log_security_event("audit.user_sequence_behind", sequence_last=ceiling, highest_kept_key=highest)
-    return True
+    return True, 0
 
 
 def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, Any]:
@@ -92,7 +101,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
 
     chain_summary = _run_chain_phase()
     derived_summary = _run_derived_phase(derived_window_days)
-    sequence_behind = _user_sequence_behind()
+    sequence_behind, sequence_errors = _user_sequence_check()
 
     summary = {
         "chains_checked": chain_summary["chains_checked"],
@@ -103,7 +112,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         "key_missing": chain_summary["key_missing"],
         "unchained_rows_checked": chain_summary["unchained_checked"],
         "unchained_failures": chain_summary["unchained_failed"],
-        "verification_errors": chain_summary["errors"],
+        "verification_errors": chain_summary["errors"] + sequence_errors,
         "unkeyed_floor_set": chain_summary["floor_set"],
         "derived_rows_checked": derived_summary["rows_checked"],
         "derived_mismatches": derived_summary["mismatches"],

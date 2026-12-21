@@ -139,9 +139,16 @@ const workerSlotFree = computed(() => {
     return active.every(job => job.executor === 'host' && job.state === 'awaiting_verification')
 })
 const applicablePackages = computed(() => packages.value.filter(pkg => pkg.applicable && !pkg.needs_other_superuser))
+/** The packages that could be applied but are held from the caller under the second-superuser rule. */
+const heldPackages = computed(() => packages.value.filter(pkg => pkg.applicable && pkg.needs_other_superuser))
 /** Whether the only packages that could be applied are ones the caller uploaded and so may not apply. */
 const onlyOwnUploads = computed(() => {
-    return !applicablePackages.value.length && packages.value.some(pkg => pkg.applicable && pkg.needs_other_superuser)
+    return !applicablePackages.value.length && heldPackages.value.some(pkg => !pkg.uploader_unknown)
+})
+/** Whether the only packages that could be applied have no recorded uploader, so nobody may apply them. */
+const onlyUnattributed = computed(() => {
+    return !applicablePackages.value.length && heldPackages.value.length > 0
+        && heldPackages.value.every(pkg => pkg.uploader_unknown)
 })
 /** The section shows once the host tier is on, and stays for the history once anything was uploaded. */
 const showPackages = computed(() => hostTier.value || packages.value.length > 0)
@@ -744,7 +751,12 @@ onBeforeUnmount(() => {
                                 <span v-if="packageStateHint(pkg.state)" class="operation-description">
                                     {{ packageStateHint(pkg.state) }}
                                 </span>
-                                <span v-if="pkg.applicable && pkg.needs_other_superuser" class="operation-description">
+                                <span v-if="pkg.applicable && pkg.needs_other_superuser && pkg.uploader_unknown"
+                                    class="operation-description"
+                                >
+                                    {{ t('No uploader is recorded for this package. Remove it and upload it again to apply it.', SCOPE) }}
+                                </span>
+                                <span v-else-if="pkg.applicable && pkg.needs_other_superuser" class="operation-description">
                                     {{ t('You uploaded this package. Another superuser applies it.', SCOPE) }}
                                 </span>
                                 <div class="row-badges">
@@ -886,6 +898,9 @@ onBeforeUnmount(() => {
                             {{ t('Version {version} ({hash})', SCOPE, { version: pkg.version, hash: shortHash(pkg.sha256) }) }}
                         </wa-option>
                     </wa-select>
+                    <wa-callout v-else-if="onlyUnattributed" variant="warning">
+                        {{ t('No uploader is recorded for the package that could be applied. Remove it and upload it again to apply it.', SCOPE) }}
+                    </wa-callout>
                     <wa-callout v-else-if="onlyOwnUploads" variant="warning">
                         {{ t('You uploaded the package that could be applied. Another superuser applies it.', SCOPE) }}
                     </wa-callout>
