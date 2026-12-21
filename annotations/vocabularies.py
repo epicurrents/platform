@@ -165,10 +165,9 @@ def refuse_invalid_code_rollback(change: Any, existing_obj: Any) -> str | None:
     registered after the row was written would otherwise let a rollback put back a value no writer can store. The
     state checked is the row as it would stand after the rollback, in the canonical spelling a writer stores.
     """
-    from activity.audit import rollback_target_state, serialize_instance
-    from activity.models import ObjectChangeLog
+    from activity.audit import rollback_deletes, rollback_target_state, serialize_instance
 
-    if change.action == ObjectChangeLog.ACTION_CREATE:
+    if rollback_deletes(change):
         return None
     state = serialize_instance(existing_obj) if existing_obj is not None else {}
     state.update(rollback_target_state(change, existing_obj) or {})

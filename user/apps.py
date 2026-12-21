@@ -25,10 +25,9 @@ def refuse_account_rollback(change, existing_obj) -> str | None:
     (0b-04). A rollback touching privileges, the active flag or the address would skip step-up and the security
     events, and could leave no active superuser. Every other field (names, preferences) rolls back as before.
     """
-    from activity.audit import rollback_changed_fields
-    from activity.models import ObjectChangeLog
+    from activity.audit import rollback_changed_fields, rollback_deletes
 
-    if change.action == ObjectChangeLog.ACTION_CREATE:
+    if rollback_deletes(change):
         return "An account is removed with erase_user or deactivated, never by rolling back its creation."
     if existing_obj is None:
         return "A deleted account is not recreated by rollback."

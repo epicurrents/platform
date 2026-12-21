@@ -458,3 +458,125 @@ def test_a_file_owning_object_is_not_hard_deleted_by_its_creation_rollback(user)
     finally:
         audit._DELETE_BARRIERS.discard("library.tag")
     assert Tag.objects.filter(pk=tag.pk).exists()
+
+
+@pytest.mark.django_db
+class TestRollbackRowsVerify:
+    """A rollback that deletes or recreates a row writes a ROLLBACK row that verifies, and it rolls back in turn."""
+
+    def test_delete_and_recreate_rows_verify_and_undo(self, user, superuser):
+        from library.models import Tag
+
+        with _scope(actor=user):
+            # A null column (parent_id) is what the old recreate payload got wrong.
+            tag = baker.make("library.Tag", author=user, name="t", parent=None)
+        pk = tag.pk
+        rollback_change(user=user, change_id=_rows(tag, action="create").get().pk)
+        delete_row = ObjectChangeLog.objects.get(object_id=str(pk), action="rollback", content_type__model="tag")
+        assert audit.verify_change_hash(delete_row)
+
+        rollback_change(user=superuser, change_id=delete_row.pk)
+        assert Tag.objects.filter(pk=pk).exists()
+        recreate_row = ObjectChangeLog.objects.filter(object_id=str(pk), action="rollback").latest("pk")
+        assert audit.verify_change_hash(recreate_row)
+        assert audit.rollback_deletes(recreate_row)
+        assert audit.verify_chain(recreate_row.content_type).ok
+
+        # Undoing the recreation deletes the row again.
+        rollback_change(user=superuser, change_id=recreate_row.pk)
+        assert not Tag.objects.filter(pk=pk).exists()
+
+    def test_rows_written_in_the_old_shape_verify(self, user):
+        tag = baker.make("library.Tag", author=user, name="t")
+        content_type = ContentType.objects.get_for_model(tag)
+        state = audit.serialize_instance(tag)
+        deleted = audit.create_chained_change_log(
+            content_type=content_type,
+            object_id=str(tag.pk),
+            action=ObjectChangeLog.ACTION_ROLLBACK,
+            performed_by=user,
+            before_state=state,
+            changes=audit.diff_states(state, {}),
+            hash_payload={},
+            timestamp=timezone.now(),
+            activity=None,
+            project="",
+        )
+        recreated = audit.create_chained_change_log(
+            content_type=content_type,
+            object_id=str(tag.pk),
+            action=ObjectChangeLog.ACTION_ROLLBACK,
+            performed_by=user,
+            before_state={},
+            changes=audit.diff_states({}, state),
+            hash_payload=state,
+            timestamp=timezone.now(),
+            activity=None,
+            project="",
+        )
+        assert audit.verify_change_hash(deleted)
+        assert audit.verify_change_hash(recreated)
+        # The old shape is a function of the sealed columns: a changed column still fails.
+        recreated.changes = {**recreated.changes, "name": {"from": None, "to": "forged"}}
+        assert not audit.verify_change_hash(recreated)
+
+    def test_write_grantee_cannot_undo_a_recreation(self, make_user, superuser):
+        owner, grantee = make_user(), make_user()
+        with _scope(actor=owner):
+            tag = baker.make("library.Tag", author=owner, name="t")
+            pk = tag.pk
+            tag.delete()
+        rollback_change(
+            user=superuser,
+            change_id=ObjectChangeLog.objects.get(object_id=str(pk), action="delete", content_type__model="tag").pk,
+        )
+        from library.models import Tag
+
+        _grant_write(owner, grantee, Tag.objects.get(pk=pk))
+        recreate_row = ObjectChangeLog.objects.get(object_id=str(pk), action="rollback", content_type__model="tag")
+        assert not can_rollback_change(grantee, recreate_row)
+        with pytest.raises(PermissionError):
+            rollback_change(user=grantee, change_id=recreate_row.pk)
+
+
+@pytest.mark.django_db
+class TestDanglingPointer:
+    """A pointer row whose target is still deleted is refused, not a 500."""
+
+    def test_pointer_rollback_waits_for_the_parent(self, client, user, superuser):
+        from library.models import Tag
+
+        with _scope(actor=user):
+            parent = baker.make("library.Tag", author=user, name="p")
+            child = baker.make("library.Tag", author=user, name="c", parent=parent)
+            parent_pk = parent.pk
+            parent.delete()
+        pointer_row = _rows(child, action="modify").get()
+        assert not can_rollback_change(user, pointer_row)
+        assert pointer_row.pk not in rollbackable_change_ids(user, [pointer_row])
+        client.force_login(user)
+        response = client.post(ROLLBACK_URL.format(pointer_row.pk))
+        assert response.status_code == 400
+        assert "restore that row first" in response.json()["detail"]
+
+        delete_row = ObjectChangeLog.objects.get(
+            content_type=pointer_row.content_type, object_id=str(parent_pk), action="delete"
+        )
+        rollback_change(user=superuser, change_id=delete_row.pk)
+        assert can_rollback_change(user, pointer_row)
+        rollback_change(user=user, change_id=pointer_row.pk)
+        assert Tag.objects.get(pk=child.pk).parent_id == parent_pk
+
+
+@pytest.mark.django_db
+def test_group_creation_rollback_with_members_is_refused(superuser, make_user):
+    from django.contrib.auth.models import Group
+
+    member = make_user()
+    with _scope(actor=superuser):
+        group = Group.objects.create(name="team")
+    member.groups.add(group)
+    with pytest.raises(RollbackRefused, match="user_groups"):
+        rollback_change(user=superuser, change_id=_rows(group, action="create").get().pk)
+    assert Group.objects.filter(pk=group.pk).exists()
+    assert member.groups.filter(pk=group.pk).exists()
