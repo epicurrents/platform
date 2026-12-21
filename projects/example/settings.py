@@ -37,16 +37,17 @@ EXAMPLE_NOTE_MAX_LENGTH = 2000
 
 
 # ── Example: override a core scalar setting ────────────────────────────────────
-# Keep the recycle bin shorter in this deployment — 7 days instead of the
-# default 30.
-RECORDINGS_TRASH_RETENTION_DAYS = 7
+# A scalar replaces the platform's value. Left commented out: a shorter trash
+# window means the purge deletes a recording and its file for good sooner, so
+# a project sets it only as a decision of its own.
+# RECORDINGS_TRASH_RETENTION_DAYS = 7
 
 
 # ── Example: add a Django web middleware ───────────────────────────────────────
-# List entries are *appended* to the base MIDDLEWARE list, so the ordering
-# below is relative to the end of the stack, not the beginning.  If you need
-# precise placement (e.g. before SessionMiddleware), set the full MIDDLEWARE
-# list here instead — it will replace the base list entirely.
+# List entries are *appended* to the base MIDDLEWARE list, skipping any the
+# base list already has, so a middleware here runs after the platform's. A
+# project cannot remove or reorder a base entry: a full list here is appended
+# as well, not put in the base list's place.
 MIDDLEWARE = [
     # A hypothetical project-specific request logger.
     # "projects.example.http_middleware.ExampleRequestLogger",

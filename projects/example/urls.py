@@ -6,6 +6,18 @@ by the URL loader in ``epicurrents/urls.py``. Full path examples:
     GET  /project/api/v1/notes/{recording_hash}
     PUT  /project/api/v1/notes/{recording_hash}
 
+De-identification
+-----------------
+A grant can carry ``apply_middleware``: its holder is promised a de-identified
+view of the recording. A project endpoint that serves text or identifiers about
+the recording's subject owes that holder the same, so resolve the caller's
+terms with ``get_read_access_result`` rather than the boolean
+``can_read_object``, and withhold what names the subject when the terms carry
+``apply_middleware`` (``get_note`` below), as the platform withholds annotation
+text (``annotations/redaction.py``). Serve no integer primary key, and a
+timestamp to the month for anyone but the recording's author, as the
+recordings API dates ``created_at``.
+
 Structure
 ---------
 Follow the same patterns used in core app APIs:
@@ -32,17 +44,18 @@ configured globally. To add token or API-key auth for project endpoints only,
 pass an ``auth=`` argument to ``NinjaAPI`` or individual ``@api.*`` decorators.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from django.conf import settings
 from django.db import transaction
 from django.urls import path
+from django.utils import timezone
 from ninja import NinjaAPI, Schema
 from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
-from epicurrents.permissions import can_read_object, ensure_can_write_object
+from epicurrents.permissions import can_read_object, can_write_object, get_read_access_result
 from projects.example.models import RecordingNote
 from recordings.lookup import resolve_recording
 from recordings.models import Recording
@@ -52,6 +65,10 @@ api = NinjaAPI(
     version="1",
     # Must be unique across all mounted NinjaAPI instances.
     urls_namespace="example-api-v1",
+    # The interactive docs and the schema list every route and field to an anonymous caller, so they are served only
+    # with DEBUG on, as the platform's own mounts are; the system check epicurrents.E060 refuses a mount without these.
+    docs_url=settings.API_DOCS_URL,
+    openapi_url=settings.API_OPENAPI_URL,
 )
 
 
@@ -138,11 +155,17 @@ def _resolve_recording_or_404(recording_hash: str, user) -> Recording:
 
 
 class NoteOut(Schema):
-    """Response schema for a RecordingNote."""
+    """Response schema for a RecordingNote.
 
+    ``withheld`` says the caller reads the recording de-identified, so ``site_id``, ``notes`` and ``reviewed_at`` are
+    left out. The reviewer is served as ``reviewed`` and ``reviewed_by_me``, never as a user key.
+    """
+
+    withheld: bool
     site_id: str
     notes: str
-    reviewed_by_id: int | None
+    reviewed: bool
+    reviewed_by_me: bool
     reviewed_at: datetime | None
     created_at: datetime
     modified_at: datetime
@@ -151,16 +174,40 @@ class NoteOut(Schema):
 class NoteIn(Schema):
     """Payload for creating or updating a RecordingNote.
 
-    All fields are optional so the same schema can be used for both full
-    creation (PUT) and partial updates. Apply your own validation in the
-    endpoint if any field is required on creation.
+    Every field is optional and an omitted one is left as it is. ``reviewed`` marks the note as reviewed by the
+    caller, now, or clears the mark; the reviewer is never taken from the body, so nobody can record someone else.
     """
 
     site_id: str | None = None
     notes: str | None = None
-    # Pass the user ID of the reviewer, or null to clear.
-    reviewed_by_id: int | None = None
-    reviewed_at: datetime | None = None
+    reviewed: bool | None = None
+
+
+def _month(moment: datetime | None) -> datetime | None:
+    """*moment* as the first of its month in UTC, the precision a non-author is served."""
+    if moment is None:
+        return None
+    return moment.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _note_out(note: RecordingNote, user, *, withheld: bool) -> NoteOut:
+    """*note* as *user* may see it: whole for the recording's author, without the subject's details if *withheld*.
+
+    The author is never withheld from: their own row on the recording may carry ``apply_middleware``, and what the
+    note says about their own recording is theirs.
+    """
+    exact = note.recording.author_id == user.pk or user.is_superuser
+    withheld = withheld and note.recording.author_id != user.pk
+    return NoteOut(
+        withheld=withheld,
+        site_id="" if withheld else note.site_id,
+        notes="" if withheld else note.notes,
+        reviewed=note.reviewed_by_id is not None,
+        reviewed_by_me=note.reviewed_by_id is not None and note.reviewed_by_id == user.pk,
+        reviewed_at=None if withheld else (note.reviewed_at if exact else _month(note.reviewed_at)),
+        created_at=note.created_at if exact else _month(note.created_at),
+        modified_at=note.modified_at if exact else _month(note.modified_at),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -179,11 +226,17 @@ def get_note(request, recording_hash: str):
     Requires read access to the recording (same permission check as the core
     recordings API). Returns 404 if the recording does not exist, the caller
     does not have access, or no note has been created yet.
+
+    The access check returns the caller's terms, not a boolean: a caller whose
+    grant carries ``apply_middleware`` reads the recording de-identified, and
+    the note's site identifier and free text name its subject, so they are
+    withheld from that caller (``withheld`` in the response).
     """
     user = _require_auth(request)
     recording = _resolve_recording_or_404(recording_hash, user)
 
-    if not can_read_object(user, recording):
+    access = get_read_access_result(user, recording)
+    if not access.granted:
         raise HttpError(404, "Recording not found")
 
     try:
@@ -192,7 +245,7 @@ def get_note(request, recording_hash: str):
         raise HttpError(404, "No note exists for this recording.")
 
     log_activity(verb="example.note.read", target=note)
-    return note
+    return _note_out(note, user, withheld=bool(access.apply_middleware))
 
 
 @api.put(
@@ -203,8 +256,12 @@ def get_note(request, recording_hash: str):
 def upsert_note(request, recording_hash: str, payload: NoteIn):
     """Create or replace the project note for *recording_hash*.
 
-    Requires write access to the recording. Uses ``update_or_create`` so the
-    same endpoint handles both the initial creation and subsequent updates.
+    Requires write access to the recording. The same endpoint creates the
+    note and updates it; a field the payload leaves out keeps its value.
+
+    A caller who may not write answers 403 if they may read the recording and
+    404 if they may not, so the answer tells nobody that a recording exists
+    who could not see it anyway.
 
     ``notes`` length is validated against ``EXAMPLE_NOTE_MAX_LENGTH`` (set in
     ``projects/example/settings.py``).
@@ -212,35 +269,41 @@ def upsert_note(request, recording_hash: str, payload: NoteIn):
     user = _require_auth(request)
     recording = _resolve_recording_or_404(recording_hash, user)
 
-    # ensure_can_write_object raises HttpError(403) if the caller lacks access.
-    ensure_can_write_object(user, recording)
+    if not can_write_object(user, recording):
+        if can_read_object(user, recording):
+            raise HttpError(403, "You do not have write access to this recording.")
+        raise HttpError(404, "Recording not found")
 
     # Validate note length using the project-specific setting.
     max_length = getattr(settings, "EXAMPLE_NOTE_MAX_LENGTH", 2000)
-    notes_value = payload.notes or ""
-    if len(notes_value) > max_length:
+    if payload.notes is not None and len(payload.notes) > max_length:
         raise HttpError(
             400,
             f"notes exceeds the maximum allowed length of {max_length} characters.",
         )
 
     with transaction.atomic():
-        note, created = RecordingNote.objects.update_or_create(
-            recording=recording,
-            defaults={
-                "site_id": payload.site_id or "",
-                "notes": notes_value,
-                "reviewed_by_id": payload.reviewed_by_id,
-                "reviewed_at": payload.reviewed_at,
-            },
-        )
+        note, created = RecordingNote.objects.select_for_update().get_or_create(recording=recording)
+        if payload.site_id is not None:
+            note.site_id = payload.site_id
+        if payload.notes is not None:
+            note.notes = payload.notes
+        if payload.reviewed is True:
+            note.reviewed_by = user
+            note.reviewed_at = timezone.now()
+        elif payload.reviewed is False:
+            note.reviewed_by = None
+            note.reviewed_at = None
+        note.save()
         log_activity(
             verb="example.note.update",
             target=note,
             metadata={"created": created},
         )
 
-    return note
+    # A writer reads the recording too, on the terms their grant carries.
+    access = get_read_access_result(user, recording)
+    return _note_out(note, user, withheld=bool(access.apply_middleware))
 
 
 # The platform mounts the active project with ``include("projects.<name>.urls")``

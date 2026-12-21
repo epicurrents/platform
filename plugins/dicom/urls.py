@@ -92,6 +92,8 @@ api = NinjaAPI(
     title="DICOM Plugin API",
     version="1",
     urls_namespace="dicom-api-v1",
+    docs_url=settings.API_DOCS_URL,
+    openapi_url=settings.API_OPENAPI_URL,
 )
 
 

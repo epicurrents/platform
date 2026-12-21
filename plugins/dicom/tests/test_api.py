@@ -958,3 +958,10 @@ class TestDicomAuditTrail:
         activity = Activity.objects.filter(verb="dicom.instance.download").first()
         assert activity is not None
         assert activity.target_object_id == str(inst.pk)
+
+
+@pytest.mark.django_db
+def test_the_plugin_api_serves_no_docs_without_debug(client):
+    """5d-07: the plugin's API served its schema and docs to an anonymous caller in production."""
+    assert client.get("/plugin/dicom/api/v1/openapi.json").status_code != 200
+    assert client.get("/plugin/dicom/api/v1/docs").status_code != 200

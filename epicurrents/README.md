@@ -388,6 +388,8 @@ The endpoints owned by this app:
 
 All other `/api/v1/*` mounts are owned by other apps — see [urls.py](urls.py) for the full list.
 
+Every `NinjaAPI`, a project's and a plugin's included, takes `docs_url=settings.API_DOCS_URL` and `openapi_url=settings.API_OPENAPI_URL`, which are `None` outside `DEBUG`: the schema lists every route and field to an anonymous caller. `manage.py check` refuses a mount that serves either with `DEBUG` off (`epicurrents.E060`, [checks.py](checks.py)); the route-authentication sweep cannot catch one, since Ninja's docs routes are plain URL patterns.
+
 ## System user
 
 [`system_user.py`](system_user.py) exposes `get_system_user()`, which returns the `__system__` account, creating it on first call. The account has `is_active=False` so it can never authenticate; use it as the `author` for Celery-generated or signal-generated objects that have no human author (e.g. annotations parsed from an uploaded EDF file).
@@ -409,7 +411,7 @@ These belong to the platform as a whole; the core app is where they live in code
 
 | Hook | How |
 |---|---|
-| Add models, endpoints, settings, middleware | Standard project structure — see [projects/example/](../projects/example/) for the scaffolded template. |
+| Add models, endpoints, settings, middleware | Standard project structure — see [projects/example/](../projects/example/) for the scaffolded template. An endpoint that serves text or identifiers about a recording's subject resolves the caller's terms with `get_read_access_result` and withholds them under `apply_middleware`, as the template's `get_note` does. |
 | Add a read-permission rule | `register_read_permission_extension(callable)` from your project's `apps.py::ready()`. |
 | Override settings | `projects/<name>/settings.py`. Merge rules in [project_loader.py](project_loader.py). |
 | Add EDF middleware | Subclass `EDFHeaderMiddleware` / `EDFSignalMiddleware` from [federation/middleware.py](../federation/middleware.py), register via `RECORDING_PIPELINES`. See [recordings/README.md](../recordings/README.md). |

@@ -51,3 +51,28 @@ def test_docs_endpoints_are_not_served(client, mount):
     schema = client.get(f"{mount}/openapi.json")
     assert schema.status_code != 200
     assert b'"openapi"' not in _body(schema)
+
+
+class TestDocsMountCheck:
+    """0a-07, 5e-08, 5d-07: a project or plugin API built without the docs settings served its schema in production.
+    The sweep cannot see those routes, so a system check names every mount that does."""
+
+    def test_the_platforms_mounts_pass(self):
+        from epicurrents.checks import check_api_docs_mounts
+
+        assert check_api_docs_mounts(None) == []
+
+    def test_a_mount_that_serves_its_docs_without_debug_is_refused(self, settings):
+        from epicurrents.checks import check_api_docs_mounts
+
+        settings.ROOT_URLCONF = "epicurrents.tests.ungated_docs_urls"
+        errors = check_api_docs_mounts(None)
+        assert {error.id for error in errors} == {"epicurrents.E060"}
+        assert any("Ungated Test API" in error.msg and "openapi.json" in error.msg for error in errors)
+
+    def test_debug_serves_the_docs_on_purpose(self, settings):
+        from epicurrents.checks import check_api_docs_mounts
+
+        settings.ROOT_URLCONF = "epicurrents.tests.ungated_docs_urls"
+        settings.DEBUG = True
+        assert check_api_docs_mounts(None) == []
