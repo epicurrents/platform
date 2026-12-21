@@ -60,12 +60,13 @@ class AccessRightQuerySet(models.QuerySet):
         if group_ids:
             target_filter |= Q(access_target_group_id__in=group_ids)
 
-        return (
+        return self._stands_for(
+            content_type,
             self.active()
             .filter(content_type=content_type, object_id=str(object_id))
             .filter(target_filter)
-            .filter(**{permission_field: True})
-            .exists()
+            .filter(**{permission_field: True}),
+            permission_field,
         )
 
     def has_permission_for_token(self, token: str, content_type, object_id, permission_field: str) -> bool:
@@ -74,16 +75,25 @@ class AccessRightQuerySet(models.QuerySet):
         if not token:
             return False
 
-        return (
-            self.active()
-            .filter(
+        return self._stands_for(
+            content_type,
+            self.active().filter(
                 content_type=content_type,
                 object_id=str(object_id),
                 public_share_token=token,
                 **{permission_field: True},
-            )
-            .exists()
+            ),
+            permission_field,
         )
+
+    @staticmethod
+    def _stands_for(content_type, rows, permission_field: str) -> bool:
+        """Whether one of *rows* stands and conveys *permission_field* now (``epicurrents.permissions.settle_rows``):
+        a row given by a delegate who may no longer share the object conveys nothing."""
+        from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+        effects = settle_rows(content_type, list(rows.values(*ROW_FIELDS)))
+        return any(getattr(effect, permission_field) for effect in effects.values())
 
 
 class AccessRight(models.Model):

@@ -29,6 +29,12 @@ surface an object its model's gate hides. Recordings register a gate
 that hides FAILED recordings from everyone but the author and hides
 trashed recordings from every caller.
 
+A row conveys only while it stands: one given by anyone but the object's
+author or a superuser lasts only while its giver may still share the object,
+and conveys no more than the giver holds now (:func:`settle_rows`). Every
+resolver here, and every other place that reads rows to decide access,
+settles them first.
+
 Below them sits a narrower restrictive rule, terms refusals registered via
 :func:`register_terms_refusal`: once a grant is found, an object its model
 declares unable to honour ``apply_middleware`` is denied to a caller whose
@@ -49,7 +55,7 @@ from typing import Any
 
 from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
-from django.db.models import F, Q
+from django.db.models import Q
 from django.utils import timezone
 from ninja.errors import HttpError
 
@@ -464,7 +470,7 @@ def get_federated_access_terms(peer, remote_user_id: str, content_type, object_i
     if permission_model is None or peer is None or not wanted:
         return {}
 
-    rows = (
+    rows = list(
         permission_model.objects.filter(
             content_type=content_type,
             object_id__in=sorted(wanted),
@@ -474,19 +480,37 @@ def get_federated_access_terms(peer, remote_user_id: str, content_type, object_i
         )
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
         .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
-        # The per-object query's own ordering, so the first row per object is the one it picks: the
-        # exact-user row before the peer-wide wildcard. Stated rather than left to the database, whose
-        # natural order happens to agree on some backends and would hide a regression there.
-        .order_by("-remote_user_id")
-        .values_list("object_id", "apply_middleware")
+        .values(*ROW_FIELDS, "remote_user_id")
     )
+    # The per-object check's own pick on the same effects: the exact-user row before the peer-wide wildcard, among
+    # the rows that stand.
+    effects = settle_rows(content_type, rows)
+    rows_of: dict[str, list[dict]] = {}
+    for row in rows:
+        rows_of.setdefault(str(row["object_id"]), []).append(row)
     terms: dict = {}
-    for object_id, apply_middleware in rows:
-        terms.setdefault(object_id, ReadAccessTerms(granted=True, apply_middleware=apply_middleware))
+    for object_id, object_rows in rows_of.items():
+        ranked = _rank_federated_rows(object_rows, effects)
+        if ranked is not None:
+            terms[object_id] = ReadAccessTerms(granted=True, apply_middleware=ranked)
     for object_id, object_terms in get_federated_visible_terms(peer, remote_user_id, content_type).items():
         if object_id in wanted and object_id not in terms:
             terms[object_id] = object_terms
     return terms
+
+
+def _rank_federated_rows(rows: list[dict], effects: dict) -> bool | None:
+    """The ``apply_middleware`` of the federated row the resolver picks among one object's *rows*, or ``None`` when none
+    stands: the exact-user row before the peer-wide wildcard."""
+    best = None
+    for row in rows:
+        effect = effects.get(row["pk"])
+        if effect is None or not effect.can_read:
+            continue
+        rank = (row["remote_user_id"] == "", not effect.apply_middleware)
+        if best is None or rank < best:
+            best = rank
+    return None if best is None else not best[1]
 
 
 def _federated_media_filter(content_type: Any) -> dict:
@@ -501,6 +525,303 @@ def _resolve_read_permission_model():
         return apps.get_model(READ_PERMISSION_MODEL_APP_LABEL, READ_PERMISSION_MODEL_NAME)
     except LookupError:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Standing rows
+# ---------------------------------------------------------------------------
+#
+# A row is the decision of whoever gave it. One given by the object's author or a
+# superuser stands for as long as it is active. One given by a delegate, an account
+# that may share the object only through rows of its own, stands only while those
+# rows let the delegate share it: an active, standing ``can_share`` row and an
+# active, standing ``can_read`` row reaching them, by user or group. A row that
+# does not stand conveys nothing, so revoking a delegate's right, or the right of
+# whoever delegated to them, ends what they gave, at the next request. What a
+# standing delegated row conveys is capped by its giver now: its read is served
+# de-identified where the giver reads the object de-identified, and its write
+# holds only while the giver holds a standing write. A dataset membership follows
+# the same rule (``epicurrents.granting.standing_delegations``).
+
+# The row fields the standing computation reads, as ``values()`` names them.
+ROW_FIELDS = (
+    "pk",
+    "object_id",
+    "access_giver_id",
+    "access_giver__is_superuser",
+    "access_target_id",
+    "access_target_group_id",
+    "can_read",
+    "can_write",
+    "can_share",
+    "apply_middleware",
+)
+
+
+@dataclass(frozen=True)
+class RowEffect:
+    """What one standing ``AccessRight`` row conveys now.
+
+    ``can_read`` and ``can_share`` are the row's own flags. ``can_write`` is the row's flag held at ``False`` where its
+    giver no longer holds a standing write. ``apply_middleware`` is the row's flag held at ``True`` where its giver
+    reads the object de-identified. A row given by the object's author or a superuser conveys its own flags.
+    """
+
+    can_read: bool
+    can_write: bool
+    can_share: bool
+    apply_middleware: bool
+
+
+def _own_effect(row: dict) -> RowEffect:
+    """The effect of a row whose giver is unrestricted on its object: the row's own flags."""
+    return RowEffect(
+        can_read=bool(row["can_read"]),
+        can_write=bool(row["can_write"]),
+        can_share=bool(row["can_share"]),
+        apply_middleware=bool(row["apply_middleware"]),
+    )
+
+
+def _authored(content_type: Any) -> bool:
+    """Whether *content_type*'s model names its author in an ``author_id`` field, which the delegation rule needs.
+
+    A model with no such field has no author to tell a delegate from, so :func:`settle_rows` and
+    :func:`standing_row_effects` let each of its rows convey its own flags, as every row did before the rule.
+    """
+    model = content_type.model_class()
+    return model is not None and any(field.attname == "author_id" for field in model._meta.concrete_fields)
+
+
+def object_authors(content_type: Any, object_ids) -> dict[str, Any]:
+    """The ``author_id`` of each of *object_ids* of *content_type*, keyed by id as text.
+
+    Empty for a model with no ``author_id`` field; an id the model's key cannot take is left out. One query.
+    """
+    model = content_type.model_class()
+    if model is None or not any(field.attname == "author_id" for field in model._meta.concrete_fields):
+        return {}
+    keys = {str(object_id) for object_id in object_ids}
+    if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
+        keys = {key for key in keys if key.isdigit()}
+    if not keys:
+        return {}
+    return {
+        str(pk): author_id
+        for pk, author_id in model._base_manager.filter(pk__in=keys).values_list("pk", "author_id")
+        if author_id is not None
+    }
+
+
+def _authors_of(obj: Any) -> dict[str, Any]:
+    """The author map of one loaded object for :func:`settle_rows`: empty when its model has no author field."""
+    if not any(field.attname == "author_id" for field in obj._meta.concrete_fields):
+        return {}
+    if "author_id" in obj.get_deferred_fields():
+        # Loading it here would cost a query per object; settle_rows reads the missing authors in one.
+        return {}
+    author_id = getattr(obj, "author_id", None)
+    return {str(obj.pk): author_id} if author_id is not None else {}
+
+
+def _given_unrestricted(row: dict, authors: dict[str, Any]) -> bool:
+    """Whether *row*'s giver is unrestricted on its object: a superuser or the object's author."""
+    if row["access_giver__is_superuser"]:
+        return True
+    giver_id = row["access_giver_id"]
+    return giver_id is not None and authors.get(str(row["object_id"])) == giver_id
+
+
+def settle_rows(content_type: Any, rows, authors: dict[str, Any] | None = None) -> dict[int, RowEffect]:
+    """The effect of each of *rows* that stands, keyed by row id; a row that does not stand is absent.
+
+    *rows* are active rows on objects of *content_type*, as dicts carrying :data:`ROW_FIELDS`, typically the rows a
+    resolver found for one caller. A row given by the object's author or a superuser conveys its own flags with no
+    further query. The others are decided by :func:`standing_row_effects` over every active row of their objects, so a
+    caller whose rows all come from the author pays nothing for the rule. *authors* maps object id to author id where
+    the caller has the objects loaded; the authors of objects it leaves out are read in one query when a row needs
+    them, so a caller that passes none pays that query. On a model with no ``author_id`` field every row conveys its
+    own flags (:func:`_authored`).
+    """
+    rows = list(rows)
+    if not rows:
+        return {}
+    if not _authored(content_type):
+        return {row["pk"]: _own_effect(row) for row in rows}
+    # Read the authors the map does not hold: a partial map would take an author's own grants for a delegate's.
+    authors = dict(authors or {})
+    needing = {
+        str(row["object_id"])
+        for row in rows
+        if not row["access_giver__is_superuser"] and str(row["object_id"]) not in authors
+    }
+    if needing:
+        authors.update(object_authors(content_type, needing))
+    effects: dict[int, RowEffect] = {}
+    delegated: set[str] = set()
+    for row in rows:
+        if _given_unrestricted(row, authors):
+            effects[row["pk"]] = _own_effect(row)
+        else:
+            delegated.add(str(row["object_id"]))
+    if delegated:
+        standing = standing_row_effects(content_type, delegated, authors=authors)
+        for row in rows:
+            if row["pk"] not in effects and row["pk"] in standing:
+                effects[row["pk"]] = standing[row["pk"]]
+    return effects
+
+
+def standing_row_effects(content_type: Any, object_ids, authors: dict[str, Any] | None = None) -> dict[int, RowEffect]:
+    """Every active row on *object_ids* of *content_type* that stands now, with what it conveys, keyed by row id.
+
+    A row stands when its giver is the object's author or a superuser, or when the giver is reached by a standing
+    ``can_share`` row and a standing ``can_read`` row on the same object, their own or a group's. The least set closed
+    under that rule is taken, so a chain of delegations stands only back to an unrestricted giver, and two delegates
+    who granted each other keep nothing once the rows that reached them from outside are gone. A standing delegated
+    row's write needs a standing write reaching its giver, by the same least closure, and its terms are held
+    de-identified where its giver reads the object de-identified: their own user row's effect where they have one,
+    else de-identified where any group read row reaching them is, as the read resolver ranks rows.
+
+    Three queries whatever the number of objects: the rows, the authors (unless *authors* is given) and the givers'
+    groups. Expired rows count for nothing.
+    """
+    permission_model = _resolve_read_permission_model()
+    keys = {str(object_id) for object_id in object_ids}
+    if permission_model is None or not keys:
+        return {}
+    rows = list(
+        permission_model.objects.active()
+        .filter(content_type=content_type, object_id__in=sorted(keys))
+        .values(*ROW_FIELDS)
+    )
+    if not rows:
+        return {}
+    if not _authored(content_type):
+        return {row["pk"]: _own_effect(row) for row in rows}
+    if authors is None:
+        authors = object_authors(content_type, keys)
+
+    from django.contrib.auth import get_user_model
+
+    givers = {row["access_giver_id"] for row in rows if not _given_unrestricted(row, authors)}
+    members_of: dict[int, set[int]] = {}
+    if givers:
+        through = get_user_model().groups.through
+        for user_id, group_id in through.objects.filter(user_id__in=givers).values_list("user_id", "group_id"):
+            members_of.setdefault(group_id, set()).add(user_id)
+
+    by_object: dict[str, list[dict]] = {}
+    for row in rows:
+        by_object.setdefault(str(row["object_id"]), []).append(row)
+    effects: dict[int, RowEffect] = {}
+    for object_rows in by_object.values():
+        effects.update(_settle_object(object_rows, authors, members_of))
+    return effects
+
+
+def _settle_object(rows: list[dict], authors: dict[str, Any], members_of: dict[int, set[int]]) -> dict[int, RowEffect]:
+    """The standing rows among *rows*, all on one object, with their effects: the closure :func:`standing_row_effects`
+    describes."""
+
+    def reached(row: dict) -> set:
+        """The givers *row* reaches: its target user, or the givers in its target group."""
+        if row["access_target_id"] is not None:
+            return {row["access_target_id"]}
+        if row["access_target_group_id"] is not None:
+            return members_of.get(row["access_target_group_id"], set())
+        return set()
+
+    standing: dict[int, dict] = {}
+    pending: list[dict] = []
+    for row in rows:
+        if _given_unrestricted(row, authors):
+            standing[row["pk"]] = row
+        else:
+            pending.append(row)
+
+    # Whether a standing share row and a standing read row reach each giver.
+    shares: set = set()
+    reads: set = set()
+
+    def credit(row: dict) -> None:
+        for giver in reached(row):
+            if row["can_share"]:
+                shares.add(giver)
+            if row["can_read"]:
+                reads.add(giver)
+
+    for row in standing.values():
+        credit(row)
+    progress = True
+    while progress and pending:
+        progress = False
+        for row in list(pending):
+            giver = row["access_giver_id"]
+            if giver in shares and giver in reads:
+                standing[row["pk"]] = row
+                pending.remove(row)
+                credit(row)
+                progress = True
+
+    delegated = [row for row in standing.values() if not _given_unrestricted(row, authors)]
+    if not delegated:
+        return {pk: _own_effect(row) for pk, row in standing.items()}
+
+    # The read rows reaching each giver of a delegated row: their own user row, then the group rows.
+    own_read: dict[Any, int] = {}
+    group_reads: dict[Any, list[int]] = {}
+    delegate_ids = {row["access_giver_id"] for row in delegated}
+    for pk, row in standing.items():
+        if not row["can_read"]:
+            continue
+        if row["access_target_id"] is not None:
+            if row["access_target_id"] in delegate_ids:
+                own_read[row["access_target_id"]] = pk
+        else:
+            for giver in reached(row) & delegate_ids:
+                group_reads.setdefault(giver, []).append(pk)
+
+    # De-identified terms only spread along the delegations, so the flags only turn on; the loop ends.
+    withheld = {pk: bool(row["apply_middleware"]) for pk, row in standing.items()}
+
+    def reads_deidentified(giver: Any) -> bool:
+        if giver in own_read:
+            return withheld[own_read[giver]]
+        return any(withheld[pk] for pk in group_reads.get(giver, ()))
+
+    changed = True
+    while changed:
+        changed = False
+        for row in delegated:
+            if not withheld[row["pk"]] and reads_deidentified(row["access_giver_id"]):
+                withheld[row["pk"]] = True
+                changed = True
+
+    # Write is conveyed back to an unrestricted giver only, by the same least closure as standing.
+    writes = {pk: bool(row["can_write"]) for pk, row in standing.items() if _given_unrestricted(row, authors)}
+    writers: set = set()
+    for pk, writes_now in writes.items():
+        if writes_now:
+            writers |= reached(standing[pk])
+    changed = True
+    while changed:
+        changed = False
+        for row in delegated:
+            if row["can_write"] and not writes.get(row["pk"]) and row["access_giver_id"] in writers:
+                writes[row["pk"]] = True
+                writers |= reached(row)
+                changed = True
+
+    return {
+        pk: RowEffect(
+            can_read=bool(row["can_read"]),
+            can_write=writes.get(pk, False),
+            can_share=bool(row["can_share"]),
+            apply_middleware=withheld[pk],
+        )
+        for pk, row in standing.items()
+    }
 
 
 def can_modify_object(user: Any, obj: Any, author_field: str = "author") -> bool:
@@ -533,8 +854,9 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
     1. Superuser → granted raw.
     2. Read-visibility gates for the object's model — a gate that hides the
        object ends resolution with a denial before any grant is consulted.
-    3. Direct ``AccessRight`` query (user, group, or share-token target).
-       Returns metadata from the first matching row.
+    3. Direct ``AccessRight`` query (user, group, or share-token target),
+       among the rows that stand (:func:`settle_rows`). Returns the terms of
+       the row ranked first, capped by its giver's.
     4. Registered extension checkers (e.g. Dataset membership).
        Extensions are only consulted when no direct ``AccessRight`` matched.
        One that returns ``ReadAccessTerms`` carries the terms of the row it
@@ -598,16 +920,14 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
             # (apply_middleware=True) wins, so within that tier an ambiguous
             # overlap never serves raw bytes a stricter grant would have
             # sanitized.
-            right = (
-                base_qs.filter(target_filter)
-                .order_by(F("access_target_id").asc(nulls_last=True), "-apply_middleware")
-                .only("apply_middleware")
-                .first()
-            )
-            if right is not None:
-                return _refused_under_terms(
-                    user, obj, ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware)
-                )
+            #
+            # Only a row that stands takes part (settle_rows): one whose giver may no longer share the object conveys
+            # nothing, and its terms are the capped ones, so the rank is taken on what each row conveys now.
+            rows = list(base_qs.filter(target_filter).values(*ROW_FIELDS))
+            effects = settle_rows(content_type, rows, authors=_authors_of(obj))
+            ranked = _rank_read_rows(rows, effects)
+            if ranked is not None:
+                return _refused_under_terms(user, obj, ReadAccessTerms(granted=True, apply_middleware=ranked))
 
     # Extension fallback — only reached when no direct AccessRight matched.
     # Extensions may return either a plain bool or a ReadAccessTerms. A bool True
@@ -623,8 +943,23 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
     return ReadAccessTerms(granted=False)
 
 
+def _rank_read_rows(rows: list[dict], effects: dict[int, RowEffect]) -> bool | None:
+    """The ``apply_middleware`` of the row the read resolver picks among one object's *rows*, or ``None`` when none of
+    them stands and reads: the caller's own user row first, then the de-identifying terms, ranked on the effects."""
+    best = None
+    for row in rows:
+        effect = effects.get(row["pk"])
+        if effect is None or not effect.can_read:
+            continue
+        target = row["access_target_id"]
+        rank = (target is None, target or 0, not effect.apply_middleware)
+        if best is None or rank < best:
+            best = rank
+    return None if best is None else not best[2]
+
+
 def get_direct_read_terms(
-    user: Any, content_type: Any, object_ids, share_token: str | None = None
+    user: Any, content_type: Any, object_ids, share_token: str | None = None, authors: dict[str, Any] | None = None
 ) -> dict[str, ReadAccessTerms]:
     """The terms of the direct ``AccessRight`` row this caller reads each of *object_ids* by, keyed by object id.
 
@@ -632,16 +967,24 @@ def get_direct_read_terms(
     answer without a query per row: the same targets (the user, their groups, a presented share token), the same
     expiry rule and the same ranking, the caller's own row first and the de-identifying row among the rest. An object
     with no direct row is absent, which is where the per-object check goes on to extensions. Gates, extensions and
-    terms refusals are not consulted, and a superuser gets what their rows say rather than the fast path.
+    terms refusals are not consulted, and a superuser gets what their rows say rather than the fast path. Only rows
+    that stand count, on their capped terms (:func:`settle_rows`); *authors*, the author id of each object where the
+    caller has them, saves the query that reads them.
     """
     keys = [str(object_id) for object_id in object_ids]
     if not keys:
         return {}
-    return _direct_read_terms(_read_caller(user, share_token), content_type, keys)
+    return _direct_read_terms(_read_caller(user, share_token), content_type, keys, authors=authors)
 
 
-def _direct_read_terms(caller: ReadCaller, content_type: Any, keys: list) -> dict[str, ReadAccessTerms]:
-    """The direct-row terms of *caller* on the objects of *content_type* named by *keys*, in one query."""
+def _direct_read_terms(
+    caller: ReadCaller, content_type: Any, keys: list, authors: dict[str, Any] | None = None
+) -> dict[str, ReadAccessTerms]:
+    """The direct-row terms of *caller* on the objects of *content_type* named by *keys*.
+
+    One query for the rows, then :func:`settle_rows` on them, which asks nothing more where every row comes from the
+    object's author or a superuser. *authors* maps object id to author id where the caller has the objects loaded.
+    """
     permission_model = _resolve_read_permission_model()
     if permission_model is None or not keys:
         return {}
@@ -656,17 +999,22 @@ def _direct_read_terms(caller: ReadCaller, content_type: Any, keys: list) -> dic
     # An empty filter would match every readable row, as in the per-object resolver.
     if not target_filter:
         return {}
-    rows = (
+    rows = list(
         permission_model.objects.filter(content_type=content_type, object_id__in=keys, can_read=True)
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
         .filter(target_filter)
-        .order_by(F("access_target_id").asc(nulls_last=True), "-apply_middleware")
-        .values_list("object_id", "apply_middleware")
+        .values(*ROW_FIELDS)
     )
+    effects = settle_rows(content_type, rows, authors=authors)
+    rows_of: dict[str, list[dict]] = {}
+    for row in rows:
+        rows_of.setdefault(str(row["object_id"]), []).append(row)
     found: dict[str, ReadAccessTerms] = {}
-    for object_id, apply_middleware in rows:
-        # The first row of an object in this order is the one the per-object check takes.
-        found.setdefault(object_id, ReadAccessTerms(granted=True, apply_middleware=apply_middleware))
+    for object_id, object_rows in rows_of.items():
+        # The row the per-object check takes, ranked the same way on the same effects.
+        ranked = _rank_read_rows(object_rows, effects)
+        if ranked is not None:
+            found[object_id] = ReadAccessTerms(granted=True, apply_middleware=ranked)
     return found
 
 
@@ -730,7 +1078,10 @@ def get_read_access_results(user: Any, objects, share_token: str | None = None) 
             results[key] = terms
 
     content_type = ContentType.objects.get_for_model(next(iter(pending.values())), for_concrete_model=False)
-    for key, terms in _direct_read_terms(caller, content_type, list(pending)).items():
+    authors: dict[str, Any] = {}
+    for key, obj in pending.items():
+        authors.update(_authors_of(obj))
+    for key, terms in _direct_read_terms(caller, content_type, list(pending), authors=authors).items():
         decide(key, terms)
 
     # An object a direct row grants never reaches an extension, including one whose terms were then refused, and
@@ -834,7 +1185,8 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
     ``granted=False`` when no matching row exists.  Expired grants are excluded.
 
     Unlike :func:`get_read_access_result`, there is no superuser or author
-    fast-path: federated peers are always governed by explicit grants.
+    fast-path: federated peers are always governed by explicit grants. Only a
+    row that stands counts (:func:`settle_rows`), on its capped terms.
     Read-visibility gates apply here too, consulted with ``user=None``, and so
     do terms refusals, applied to the grant found. A row on an object of a
     model registered with :func:`register_federated_media_model` counts only
@@ -856,7 +1208,7 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
     content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
     now = timezone.now()
 
-    right = (
+    rows = list(
         permission_model.objects.filter(
             content_type=content_type,
             object_id=str(object_pk),
@@ -866,19 +1218,17 @@ def get_federated_read_access_result(peer, remote_user_id: str, obj) -> ReadAcce
         )
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
         .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
-        # A wildcard row (remote_user_id="") and an exact-user row may both
-        # match; uniqueness guarantees at most one of each. Descending order
-        # puts the exact row first, so the specific grant's terms win over the
-        # peer-wide default.
-        .order_by("-remote_user_id")
-        .only("apply_middleware")
-        .first()
+        .values(*ROW_FIELDS, "remote_user_id")
     )
+    # A wildcard row (remote_user_id="") and an exact-user row may both match; uniqueness guarantees at most one of
+    # each. The exact row wins over the peer-wide default when it stands; a row whose giver may no longer share the
+    # object conveys nothing (settle_rows), and its terms are the capped ones.
+    right = _rank_federated_rows(rows, settle_rows(content_type, rows, authors=_authors_of(obj)))
 
     if right is not None:
         # A peer has no local identity, so the terms refusals see no author: an object that cannot honour
         # apply_middleware is refused to a peer whose grant carries it.
-        return _refused_under_terms(None, obj, ReadAccessTerms(granted=True, apply_middleware=right.apply_middleware))
+        return _refused_under_terms(None, obj, ReadAccessTerms(granted=True, apply_middleware=right))
 
     # Extensions last, and only on a miss, mirroring the local resolver: a direct
     # row is the sharer's specific decision about this object and outranks anything
@@ -917,7 +1267,9 @@ def can_write_object(user: Any, obj: Any) -> bool:
 
     Grants access to superusers and the object author (via can_modify_object),
     and also to any user or group that holds an active (non-expired) can_write
-    AccessRight for the object.
+    AccessRight for the object that stands (:func:`settle_rows`): one given by
+    a delegate conveys write only while the delegate may still share the
+    object and holds a standing write on it.
     """
 
     if can_modify_object(user=user, obj=obj):
@@ -947,7 +1299,7 @@ def can_write_object(user: Any, obj: Any) -> bool:
     if group_ids:
         target_filter |= Q(access_target_group_id__in=group_ids)
 
-    return (
+    rows = list(
         manager.filter(
             content_type=content_type,
             object_id=str(object_pk),
@@ -955,8 +1307,10 @@ def can_write_object(user: Any, obj: Any) -> bool:
         )
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
         .filter(target_filter)
-        .exists()
+        .values(*ROW_FIELDS)
     )
+    # A write row given by a delegate holds only while the delegate may still share the object and write it.
+    return any(effect.can_write for effect in settle_rows(content_type, rows, authors=_authors_of(obj)).values())
 
 
 def can_annotate_object(

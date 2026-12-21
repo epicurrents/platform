@@ -49,7 +49,7 @@ def lapsed_memberships() -> list[dict]:
 def superuser_conveyed_memberships() -> list[dict]:
     """Every membership of a live dataset that conveys only because its adder is a superuser, as a row of the report.
 
-    The adder is not the member's author and holds no ``can_share`` and ``can_read`` rows on it: their superuser
+    The adder is not the member's author and holds no standing ``can_share`` and ``can_read`` rows on it: their superuser
     status alone shares it. The upgrade credited every existing member to its dataset's author, so a dataset a
     superuser authored conveys whatever anyone put in it before, including a member its real adder could only read.
     These are the memberships to check by hand, and the ones that lapse when the adder stops being a superuser.
@@ -61,9 +61,68 @@ def superuser_conveyed_memberships() -> list[dict]:
         DatasetItem.objects.filter(dataset__deleted_at__isnull=True, added_by__isnull=False)
         .filter(conditions["superuser"])
         .exclude(conditions["author"])
-        .exclude(conditions["rows"])
     )
+    # Rows count only where they stand; settled per member type, as the resolver does.
+    standing = _standing_without_superuser(memberships.filter(conditions["held"]))
+    memberships = memberships.exclude(pk__in=standing) if standing else memberships
     return _report_rows(memberships, "superuser_only")
+
+
+def _standing_without_superuser(memberships) -> list[int]:
+    """The ids of *memberships* whose adder holds standing ``can_share`` and ``can_read`` rows on the member, so that
+    it would convey without the adder being a superuser.
+
+    Per member type, one query for the rows on every member that target an adder or a group of one, one for the
+    adders' groups, and the settling's own: a fixed number whatever the number of memberships.
+    """
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+    by_type: dict[int, list[tuple[int, str, int]]] = {}
+    for pk, content_type_id, object_id, adder in memberships.values_list(
+        "pk", "content_type_id", "object_id", "added_by_id"
+    ):
+        by_type.setdefault(content_type_id, []).append((pk, str(object_id), adder))
+    if not by_type:
+        return []
+    adders = {adder for found in by_type.values() for _, _, adder in found}
+    groups_of: dict[int, set[int]] = {}
+    for user_id, group_id in (
+        get_user_model().groups.through.objects.filter(user_id__in=adders).values_list("user_id", "group_id")
+    ):
+        groups_of.setdefault(group_id, set()).add(user_id)
+    standing: list[int] = []
+    for content_type_id, found in by_type.items():
+        member_ct = ContentType.objects.get_for_id(content_type_id)
+        targets = Q(access_target_id__in=adders)
+        if groups_of:
+            targets |= Q(access_target_group_id__in=list(groups_of))
+        rows = list(
+            AccessRight.objects.active()
+            .filter(content_type=member_ct, object_id__in={object_id for _, object_id, _ in found})
+            .filter(targets)
+            .values(*ROW_FIELDS)
+        )
+        effects = settle_rows(member_ct, rows)
+        shares: set[tuple[str, int]] = set()
+        reads: set[tuple[str, int]] = set()
+        for row in rows:
+            effect = effects.get(row["pk"])
+            if effect is None:
+                continue
+            target, group = row["access_target_id"], row["access_target_group_id"]
+            for adder in {target} if target in adders else groups_of.get(group, set()):
+                pair = (str(row["object_id"]), adder)
+                if effect.can_share:
+                    shares.add(pair)
+                if effect.can_read:
+                    reads.add(pair)
+        both = shares & reads
+        standing.extend(pk for pk, object_id, adder in found if (object_id, adder) in both)
+    return standing
 
 
 def _report_rows(memberships, reason: str) -> list[dict]:

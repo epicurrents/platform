@@ -9,8 +9,9 @@ federation surface no longer writes are listed whoever gave them. A row is liste
     The giver's own rows no longer cover it: ``can_read``, ``can_write``, ``apply_middleware`` (raw given by a
     de-identified giver, finding S-H6) or ``expires_at`` (it outlives the rows it rests on).
 ``giver_may_not_share``
-    The giver no longer holds an active ``can_share`` row on the object. The row was within the cap when given and
-    stays live after the giver's own right is revoked; the object's author may revoke it.
+    The giver no longer holds a standing ``can_share`` row on the object. The row conveys nothing while that holds
+    (``epicurrents.permissions.settle_rows``) and comes back if the giver is given the right again; the object's
+    author may revoke it for good.
 ``federated_write_or_share``
     A federated row carrying ``can_write`` or ``can_share``, which no route honours and none writes any more.
 ``untrusted_peer``

@@ -177,12 +177,13 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
         withheld = item_type.withheld_under_middleware(item_type.model.objects.filter(pk__in=member_pks))
         if signed_in:
             withheld = withheld.exclude(author_id=user.pk)
-        withheld_keys = [str(pk) for pk in withheld.values_list("pk", flat=True)]
+        authors = {str(pk): author_id for pk, author_id in withheld.values_list("pk", "author_id")}
+        withheld_keys = list(authors)
         if not withheld_keys:
             continue
         # One query for the caller's direct rows on the withheld members, ranked as the per-object check ranks them.
         token = share_token if item_type.serves_share_tokens else None
-        direct = get_direct_read_terms(user, ct, withheld_keys, share_token=token)
+        direct = get_direct_read_terms(user, ct, withheld_keys, share_token=token, authors=authors)
         # Without a direct row a member is read on the dataset's terms held at its adder's: de-identified where the
         # adder reads it so, and refused where the membership no longer conveys at all.
         floors = membership_floors(dataset, ct, withheld_keys)
