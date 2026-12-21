@@ -199,8 +199,9 @@ def _log_pointer_changes(instance, *, performed_by, activity, project) -> None:
     without this a rollback of the delete restored the parent and left its children's pointers null. Each row is
     recorded as it will stand after the delete, and its own rollback puts the pointer back.
     """
-    for relation in instance._meta.related_objects:
-        if relation.many_to_many:
+    # Hidden relations (``related_name="+"``) included, as Django's collector applies their on_delete too.
+    for relation in instance._meta.get_fields(include_hidden=True):
+        if not (relation.auto_created and not relation.concrete and (relation.one_to_many or relation.one_to_one)):
             continue
         value = _pointer_value(relation.field, relation.on_delete)
         if value is _NO_POINTER_UPDATE or not _track_sender(relation.related_model):

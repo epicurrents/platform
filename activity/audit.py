@@ -1813,8 +1813,8 @@ def _creation_rollback_collector(existing_obj):
     collector.collect([existing_obj])
     reached = {model for model, instances in collector.data.items() if instances}
     reached |= {queryset.model for queryset in collector.fast_deletes if queryset.exists()}
-    root = existing_obj.__class__
-    barriers = sorted(model._meta.label_lower for model in reached if model is not root and _is_delete_barrier(model))
+    # The object itself counts: it is not soft-deletable here, so one holding a file would orphan it as a cascade does.
+    barriers = sorted(model._meta.label_lower for model in reached if _is_delete_barrier(model))
     if barriers:
         raise RollbackRefused(
             "Rolling back this creation would delete "

@@ -443,3 +443,18 @@ class TestDedicatedGroupGuard:
         finally:
             dedicated_groups._RESOLVERS.pop("test_owner", None)
         assert not AccessRight.objects.filter(pk=grant_pk).exists()
+
+
+@pytest.mark.django_db
+def test_a_file_owning_object_is_not_hard_deleted_by_its_creation_rollback(user):
+    from library.models import Tag
+
+    with _scope(actor=user):
+        tag = baker.make("library.Tag", author=user, name="t")
+    audit.register_rollback_delete_barrier("library.tag")
+    try:
+        with pytest.raises(RollbackRefused, match="library.tag"):
+            rollback_change(user=user, change_id=_rows(tag, action="create").get().pk)
+    finally:
+        audit._DELETE_BARRIERS.discard("library.tag")
+    assert Tag.objects.filter(pk=tag.pk).exists()
