@@ -21,7 +21,7 @@ from pathlib import Path
 from celery import shared_task
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
-from django.db import DatabaseError, transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -877,8 +877,8 @@ def purge_deleted_recordings():
 def _delete_purged_row(recording) -> bool:
     """Delete one purged recording's row; on a database refusal log it and return False.
 
-    One row the database will not delete must not stop the run: before this, the first one ended the task, so every
-    recording after it, and the orphan reaper, waited for a fix. The refusal seen in practice is a foreign key from a
+    One row the database will not delete must not stop the run, or every recording after it, and the orphan reaper,
+    would wait for a fix. The refusal seen in practice is a foreign key from a
     table Django no longer knows, left by a deactivated project or a disabled plugin (review finding 5e-01), which
     PostgreSQL checks when ``delete()`` commits its own transaction; the run has no enclosing one. The file is
     already unlinked by then, so the row stays behind a missing file, the half-state the contract warns of, and is
@@ -886,12 +886,16 @@ def _delete_purged_row(recording) -> bool:
     """
     try:
         recording.delete()
-    except DatabaseError as exc:
+    except IntegrityError as exc:
+        # The constraint's name, not the message: a refusal's text can carry row values. Any other database error
+        # (a lost connection, a lock timeout) ends the run as before, rather than unlinking more files whose rows
+        # then cannot be deleted.
+        diag = getattr(exc.__cause__, "diag", None)
         logger.error(
-            "Could not delete purged recording %d: %s: %s — row left in place.",
+            "Could not delete purged recording %d: %s (constraint %s) — row left in place.",
             recording.pk,
             type(exc).__name__,
-            exc,
+            getattr(diag, "constraint_name", None),
         )
         return False
     return True

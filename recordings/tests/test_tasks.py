@@ -844,7 +844,7 @@ class TestPurgeDeletedRecordingsContract:
     def test_a_row_the_database_refuses_does_not_stop_the_run(self, user, tmp_path, monkeypatch):
         """A delete the database refuses, as a foreign key from a deactivated project's archived table does
         (review finding 5e-01), is counted and skipped: the next trashed recording and the orphan reaper still
-        run. Before, the first refusal ended the task on every nightly run."""
+        run."""
         from django.db import IntegrityError
 
         def make(n, **kwargs):

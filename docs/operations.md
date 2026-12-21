@@ -190,7 +190,7 @@ background-task state is covered in [docs/debugging.md](debugging.md).
 scripts/manage.sh <command> [args...]
 ```
 
-Always runs inside the Docker container so it targets PostgreSQL, through the compose files of the stack `.env` describes: the production overlays (and the proxy and anchoring overlays where `.env` turns them on), unless `.env` says `DJANGO_MODE=development`. `scripts/logs.sh`, `backup.sh` and `restore.sh` choose their files the same way. A bare `docker compose run` without the overlays runs a deployment's command under development settings against the production database, with the checkout's code and no boot guards. See [docs/management-commands.md](management-commands.md) for the full index.
+Always runs inside the Docker container so it targets PostgreSQL, through the compose files of the stack `.env` describes: the production overlays (and the proxy and anchoring overlays where `.env` turns them on), unless `.env` says `DJANGO_MODE=development`. [scripts/logs.sh](../scripts/logs.sh), [backup.sh](../scripts/backup.sh) and [restore.sh](../scripts/restore.sh) choose their files the same way. A bare `docker compose run` without the overlays runs a deployment's command under development settings against the production database, with the checkout's code and no boot guards. See [docs/management-commands.md](management-commands.md) for the full index.
 
 ### Open a Django shell
 

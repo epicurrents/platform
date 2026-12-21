@@ -435,8 +435,8 @@ class TestWhoSourcesTheHelper:
 
 
 class TestOperatorScriptsDriveTheDeployedStack:
-    """manage.sh, logs.sh and backup.sh run on a deployment through its overlays (review finding B-05, confirmed
-    on a production host: ``scripts/manage.sh migrate`` ran in development mode against the production database)."""
+    """manage.sh, logs.sh and backup.sh run on a deployment through its overlays (review finding B-05): a command run through the base file alone reaches the production database in development
+    mode."""
 
     @pytest.mark.parametrize(
         ("script", "args", "call"),

@@ -262,7 +262,7 @@ Project plugins extend the settings via `projects/<name>/settings.py`. The merge
 
 ## Project loader
 
-The project layer is designed for one active project per deployment. Switching projects exists to support development and onboarding new deployments — it is not intended as a runtime operation in production. Each switch stops the application services, renames live tables, runs migrations, and rebuilds the frontend; none of that is production-friendly.
+The project layer is designed for one active project per deployment. Switching projects is a development feature and is refused in production; see [project switching](#project-switching). Each switch stops the application services, renames live tables, runs migrations, and rebuilds the frontend; none of that is production-friendly.
 
 [`project_loader.py`](project_loader.py) is what makes the project-plugin system work. It exposes:
 

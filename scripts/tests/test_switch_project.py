@@ -245,7 +245,7 @@ class TestSwitchProjectOrder:
 
 
 class TestSwitchProjectRefusesProduction:
-    """A deployment keeps one project (review finding 5e-01, ruled 2026-12-19)."""
+    """A deployment keeps one project (review finding 5e-01)."""
 
     @pytest.mark.parametrize("env", ["", "DJANGO_MODE=production\n", "DJANGO_MODE=\n"])
     def test_a_production_stack_is_refused_before_anything_runs(self, fakebin, tmp_path, env):

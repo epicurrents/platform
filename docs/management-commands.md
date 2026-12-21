@@ -43,7 +43,7 @@ Full detail: [epicurrents/README.md](../epicurrents/README.md#management-command
 
 ## Project lifecycle
 
-Commands for activating, switching, or removing project plugins. **Stop the application services first** — the helper script [`scripts/switch_project.sh`](../scripts/switch_project.sh) automates the full switch sequence.
+Commands for activating, switching, or removing project plugins. Under production settings a project switch is refused unless `--allow-production` is passed; see [epicurrents/README.md → Project switching](../epicurrents/README.md#project-switching). **Stop the application services first** — the helper script [`scripts/switch_project.sh`](../scripts/switch_project.sh) automates the full switch sequence.
 
 | Command | What it does | Example |
 |---|---|---|

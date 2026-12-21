@@ -271,7 +271,7 @@ The mock dev server (defined in `frontend/mocks.ts`) provides an in-memory API w
 
 ### 5. Run a real backend in Docker alongside frontend dev
 
-If you want the frontend dev server to talk to a real backend, leave `VITE_BACKEND_URL` set to a URL like `http://localhost:8000`. Set `DJANGO_MODE=development` in the platform's `.env` (`.env.example` ships `production`): plain `docker compose` runs the development stack either way, but the operator scripts (`scripts/manage.sh`, `logs.sh`, `backup.sh`, `restore.sh`, the plugin and project scripts) read the value to choose between the base file and the production overlays, and treat anything but `development` as a deployment. Start the stack in another terminal:
+If you want the frontend dev server to talk to a real backend, leave `VITE_BACKEND_URL` set to a URL like `http://localhost:8000`. Set `DJANGO_MODE=development` in the platform's `.env` (`.env.example` ships `production`): plain `docker compose` runs the development stack either way, but the operator scripts ([manage.sh](../scripts/manage.sh), [logs.sh](../scripts/logs.sh), [backup.sh](../scripts/backup.sh), [restore.sh](../scripts/restore.sh), the plugin and project scripts) read the value to choose between the base file and the production overlays, and treat anything but `development` as a deployment. Start the stack in another terminal:
 
 ```bash
 docker compose up -d
@@ -543,7 +543,7 @@ scripts/manage.sh migrate
 scripts/manage.sh rollback_change 42 --user-id 1
 ```
 
-It's a thin wrapper around `docker compose run --rm web python manage.py`. **Always run management commands inside the Docker container, not on the host** — the host's SQLite database and the container's PostgreSQL are different, and running commands on the host can corrupt the Docker stack's state.
+It runs `python manage.py` in the web container, through the compose files of the stack `.env` describes (the production overlays unless `.env` says `DJANGO_MODE=development`). **Always run management commands inside the Docker container, not on the host** — the host's SQLite database and the container's PostgreSQL are different, and running commands on the host can corrupt the Docker stack's state.
 
 **I changed some code, what do I need to restart?**
 - **Python file** (a view, a task) → `scripts/apply-changes.sh` or `docker compose restart web celery celery-beat`.
