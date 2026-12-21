@@ -94,7 +94,7 @@ This was implicit until the 2026-08-26 GDPR audit found the one call site that b
 
 ## Bulk ORM operations bypass the audit signal
 
-`QuerySet.update()`, `bulk_create()`, and `QuerySet.delete()` (in particular `Model.objects.filter(...).delete()` inside non-API contexts) do **not** fire the `post_save` / `pre_delete` signals the audit trail listens to. A `with_system_activity` scope alone is not enough — the explicit recorders in [activity/audit.py](../../activity/audit.py) (`record_create_change`, `record_modify_change`, `record_delete_change`) must additionally be called for every affected row, inside the scope:
+`QuerySet.update()`, `bulk_create()`, and `QuerySet.delete()` (in particular `Model.objects.filter(...).delete()` inside non-API contexts) do **not** fire the `post_save` / `pre_delete` signals the audit trail listens to. The `SET_NULL`, `SET_DEFAULT` and `SET()` updates of an audited delete are the exception the signals cover: the deleted row's `pre_delete` records each row it repoints. A `with_system_activity` scope alone is not enough — the explicit recorders in [activity/audit.py](../../activity/audit.py) (`record_create_change`, `record_modify_change`, `record_delete_change`) must additionally be called for every affected row, inside the scope:
 
 ```python
 with with_system_activity("recordings.purge", interface=Activity.Interface.CELERY):
@@ -110,6 +110,8 @@ Canonical pattern: [activity/erasure.py](../../activity/erasure.py); a project's
 ## Rollback respects the rules endpoints enforce
 
 The activity rollback restores a row's recorded state directly, so it passes by every rule an endpoint checks before writing that row — a pool's lock, a release, a dedicated group. A model whose writes carry such a rule registers a guard with `activity.audit.register_rollback_guard(model_label, fn)` from its `AppConfig.ready()`, returning a reason to refuse or `None`; the single-change, bulk and listing paths all consult it through `rollback_refusal`. The pool, release and submission models are guarded in [library/rollback_guards.py](../../library/rollback_guards.py). Apply when adding an endpoint-enforced invariant to a tracked model; see [activity/README.md](../../activity/README.md).
+
+A guard decides on what the rollback writes, `rollback_target_state(change, existing_obj)`, since a rollback restores the fields its entry changed rather than the whole snapshot; a field an endpoint gates (step-up, a pipeline's state, a key exchange) takes `field_change_guard(fields, reason)`. An append-only log is kept out of the change log (`EXCLUDED_LABELS` in [activity/signals.py](../../activity/signals.py)) and refuses every rollback. A model holding a path to a file in a plain field registers `register_rollback_delete_barrier(label)`, so a creation rollback whose cascade reaches it is refused instead of orphaning the file; soft-deletable models and `FileField` models are barriers without registering. Trashing and untrashing by rollback are the author's and a superuser's only, whatever the model.
 
 ## Models linking to a user must be classified for subject export
 

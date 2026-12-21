@@ -156,3 +156,29 @@ def canonical_value(vocabulary: Vocabulary, value: str) -> str:
     if vocabulary.canonicalise is None:
         return value
     return vocabulary.canonicalise(value)
+
+
+def refuse_invalid_code_rollback(change: Any, existing_obj: Any) -> str | None:
+    """Rollback guard for ``annotations.code``: refuse to restore a code the code endpoints would refuse now (5c-04).
+
+    Validation runs on the API write only, so an allow-list narrowed since, a moved schema pin or a vocabulary
+    registered after the row was written would otherwise let a rollback put back a value no writer can store. The
+    state checked is the row as it would stand after the rollback, in the canonical spelling a writer stores.
+    """
+    from activity.audit import rollback_target_state, serialize_instance
+    from activity.models import ObjectChangeLog
+
+    if change.action == ObjectChangeLog.ACTION_CREATE:
+        return None
+    state = serialize_instance(existing_obj) if existing_obj is not None else {}
+    state.update(rollback_target_state(change, existing_obj) or {})
+    standard, value = state.get("standard"), state.get("value")
+    if not isinstance(standard, str) or not isinstance(value, str):
+        return "The code this rollback would restore is incomplete."
+    try:
+        stored = validate_code(standard, value, state.get("meta"))
+    except ValueError as error:
+        return f"The code this rollback would restore is refused by its vocabulary: {error}"
+    if stored != value:
+        return "The code this rollback would restore is not in its vocabulary's stored spelling."
+    return None

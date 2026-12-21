@@ -40,13 +40,11 @@ _POOL_DEFAULTS = {
 }
 
 
-def _restored_state(change) -> dict | None:
-    """The state a rollback of *change* would write, or ``None`` for a creation rollback, which deletes."""
-    from activity.models import ObjectChangeLog
+def _restored_state(change, existing_obj: Any) -> dict | None:
+    """The fields a rollback of *change* would write, or ``None`` for a creation rollback, which deletes."""
+    from activity.audit import rollback_target_state
 
-    if change.action == ObjectChangeLog.ACTION_CREATE:
-        return None
-    return change.before_state or {}
+    return rollback_target_state(change, existing_obj)
 
 
 def dataset_guard(change, existing_obj: Any) -> str | None:
@@ -55,7 +53,7 @@ def dataset_guard(change, existing_obj: Any) -> str | None:
     """
     from library.pools import is_pool
 
-    state = _restored_state(change)
+    state = _restored_state(change, existing_obj)
     if state is None:
         if existing_obj is not None and is_pool(existing_obj):
             return "A submission pool is not removed by rolling back its creation; dissolve or purge it."
@@ -94,7 +92,7 @@ def dataset_item_guard_batch(entries: list) -> dict:
 
 def _membership_dataset_ids(change, existing_obj: Any) -> set[str]:
     """The datasets a membership rollback would touch, as text: the one it restores into and the one the row is in."""
-    state = _restored_state(change) or {}
+    state = _restored_state(change, existing_obj) or {}
     return {str(key) for key in (state.get("dataset_id"), getattr(existing_obj, "dataset_id", None)) if key is not None}
 
 
@@ -111,7 +109,7 @@ def _membership_refusal(change, existing_obj: Any, datasets: dict) -> str | None
     """The membership rule, with *datasets* the loaded datasets by primary key as text."""
     from library.pools import is_pool
 
-    state = _restored_state(change) or {}
+    state = _restored_state(change, existing_obj) or {}
     for dataset_id in _membership_dataset_ids(change, existing_obj):
         dataset = datasets.get(dataset_id)
         if dataset is not None and (dataset.release_gated or is_pool(dataset)):
@@ -165,7 +163,7 @@ def _adder_refusal(change, existing_obj: Any, state: dict) -> str | None:
 
 def dataset_meta_guard(change, existing_obj: Any) -> str | None:
     """Refuse a dataset metadata rollback that would change the subject schema."""
-    state = _restored_state(change)
+    state = _restored_state(change, existing_obj)
     current = getattr(existing_obj, "subject_schema", None) or []
     restored = [] if state is None else state.get("subject_schema", current) or []
     if restored != current:

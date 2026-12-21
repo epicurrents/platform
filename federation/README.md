@@ -183,8 +183,10 @@ One row per inbound federation request that reached the access-decision stage �
 
 **Operational policy** (enforced by convention, not by DB constraints):
 
-- **Append-only.** Application code never updates or deletes rows. The retention pruning job is the only intentional deletion path.
-- **Retention.** The deployment's regulatory minimum — for HIPAA-style deployments, at least 6 years. Lower thresholds are configuration choices, not code choices.
+- **Append-only.** Application code never updates or deletes rows. The retention pruning job is the only intentional deletion path. The table is kept out of the activity change log (`EXCLUDED_LABELS` in [activity/signals.py](../activity/signals.py)), and a rollback guard refuses every rollback of a copy written before that (3a-04).
+- **Retention.** The deployment's regulatory minimum — for HIPAA-style deployments, at least 6 years. Lower thresholds are configuration choices, not code choices. `prune_federation_audit_log` also scrubs `peer_url`, `remote_user_id` and `target_object_id` from the change-log copies older than the window, tombstoned and sealed with `scrub_rows` under the reason `federation_audit_retention`, so the prune stays the storage limit for `remote_user_id` on rows tracked before the exclusion. The scrub needs no operator step: the first run after upgrading reaches every old copy.
+
+A peer's `public_key`, `public_key_next` and `is_trusted` are not changed by rollback; the key fetch and the superuser's trust step set them.
 - **Export.** Until a dedicated management command lands (see [Future enhancements](#future-enhancements)), query via the Django shell or admin.
 
 **Scope choices worth knowing:**

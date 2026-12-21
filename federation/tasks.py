@@ -35,10 +35,45 @@ def prune_federation_audit_log():
 
     cutoff = timezone.now() - timedelta(days=retention_days)
     pruned, _ = FederationAuditLog.objects.filter(created_at__lt=cutoff).delete()
+    scrubbed = _scrub_change_log_copies(cutoff)
     logger.info(
-        "prune_federation_audit_log: pruned=%d cutoff=%s retention_days=%d",
+        "prune_federation_audit_log: pruned=%d scrubbed=%d cutoff=%s retention_days=%d",
         pruned,
+        scrubbed,
         cutoff.isoformat(),
         retention_days,
     )
-    return {"pruned": pruned, "disabled": False}
+    return {"pruned": pruned, "scrubbed": scrubbed, "disabled": False}
+
+
+# The fields of a copy that name the peer, the remote user and what they read.
+_COPY_FIELDS = frozenset({"peer_url", "remote_user_id", "target_object_id"})
+
+
+def _scrub_change_log_copies(cutoff) -> int:
+    """Scrub the change-log copies of audit rows written before *cutoff*, and return how many rows were scrubbed.
+
+    The log is no longer change-tracked (``activity.signals.EXCLUDED_LABELS``), but rows written before that were
+    copied into the change log, where the prune did not reach them (3a-04). Each run scrubs the copies past the
+    retention window, so the prune is again the storage limit for ``remote_user_id``. The copies are tombstoned and
+    sealed, not deleted, so the chain keeps verifying.
+    """
+    from django.contrib.contenttypes.models import ContentType
+
+    from activity.erasure import RowScrub, scrub_rows
+    from activity.models import ObjectChangeLog
+    from federation.models import FederationAuditLog
+
+    content_type = ContentType.objects.get_for_model(FederationAuditLog, for_concrete_model=False)
+    object_ids = list(
+        ObjectChangeLog.objects.filter(content_type=content_type, created_at__lt=cutoff, erased_at__isnull=True)
+        .exclude(action=ObjectChangeLog.ACTION_ERASE)
+        .values_list("object_id", flat=True)
+        .distinct()
+    )
+    if not object_ids:
+        return 0
+    summary = scrub_rows(
+        [RowScrub("federation.federationauditlog", object_ids, _COPY_FIELDS)], reason="federation_audit_retention"
+    )
+    return sum(summary.values())

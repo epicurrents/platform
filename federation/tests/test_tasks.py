@@ -29,7 +29,7 @@ class TestPruneFederationAuditLog:
         recent = _log_row(days_old=10)
         with override_settings(FEDERATION_AUDIT_RETENTION_DAYS=365):
             result = prune_federation_audit_log()
-        assert result == {"pruned": 1, "disabled": False}
+        assert result == {"pruned": 1, "scrubbed": 0, "disabled": False}
         assert not FederationAuditLog.objects.filter(pk=old.pk).exists()
         assert FederationAuditLog.objects.filter(pk=recent.pk).exists()
 

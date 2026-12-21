@@ -13,6 +13,7 @@ end-to-end coverage path).
 
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.sessions.models import Session
+from django.db import models
 from django.db.models.signals import post_save, pre_delete, pre_save
 from django.dispatch import receiver
 from django.utils import timezone
@@ -38,11 +39,21 @@ from .request_context import (
 # verb. Contract test: activity/tests/test_erasure.py::TestSessionExclusion.
 EXCLUDED_MODELS = {Activity, ObjectChangeLog, Session}
 
+# Append-only logs of their own, named by label so this module imports no other app. A copy in the change log would
+# outlive the log's retention (``prune_federation_audit_log``) and give rollback a way to delete or rewrite an entry
+# of a log no endpoint edits (3a-04). Contract test: activity/tests/test_rollback_hardening.py.
+EXCLUDED_LABELS = {"federation.federationauditlog", "compute.pipelinerunaudit"}
+
 
 def _track_sender(sender) -> bool:
     """Return True when sender should be audited for destructive changes."""
 
-    return is_audited_context() and not is_change_logging_suppressed() and sender not in EXCLUDED_MODELS
+    return (
+        is_audited_context()
+        and not is_change_logging_suppressed()
+        and sender not in EXCLUDED_MODELS
+        and sender._meta.label_lower not in EXCLUDED_LABELS
+    )
 
 
 @receiver(pre_save)
@@ -139,11 +150,17 @@ def log_delete_change(sender, instance, **kwargs):
     if not _track_sender(sender):
         return
 
-    before_state = serialize_instance(instance)
-    content_type = ContentType.objects.get_for_model(instance, for_concrete_model=False)
     performed_by = get_current_user()
     current_act = get_current_activity()
     now = timezone.now()
+    project = current_act.project if current_act is not None else ""
+    _log_pointer_changes(instance, performed_by=performed_by, activity=current_act, project=project)
+    # A rollback deleting the object it rolls back records that delete in its own ROLLBACK row.
+    if getattr(instance, "_audit_recorded_by_rollback", False):
+        return
+
+    before_state = serialize_instance(instance)
+    content_type = ContentType.objects.get_for_model(instance, for_concrete_model=False)
     create_chained_change_log(
         content_type=content_type,
         object_id=str(instance.pk),
@@ -154,5 +171,58 @@ def log_delete_change(sender, instance, **kwargs):
         hash_payload={},
         timestamp=now,
         activity=current_act,
-        project=current_act.project if current_act is not None else "",
+        project=project,
     )
+
+
+_NO_POINTER_UPDATE = object()
+
+
+def _pointer_value(field, on_delete):
+    """The value a delete writes into *field* of a row pointing at the deleted one, or ``_NO_POINTER_UPDATE``."""
+    if on_delete is models.SET_NULL or on_delete is getattr(models, "DB_SET_NULL", None):
+        return None
+    if on_delete is models.SET_DEFAULT or on_delete is getattr(models, "DB_SET_DEFAULT", None):
+        return field.get_default()
+    deconstruct = getattr(on_delete, "deconstruct", None)
+    if deconstruct is not None:
+        path, args, _kwargs = deconstruct()
+        if path == "django.db.models.SET":
+            return args[0]() if callable(args[0]) else args[0]
+    return _NO_POINTER_UPDATE
+
+
+def _log_pointer_changes(instance, *, performed_by, activity, project) -> None:
+    """Write a MODIFY row for each tracked row whose foreign key the delete of *instance* repoints (0b-06).
+
+    Django applies ``SET_NULL``, ``SET_DEFAULT`` and ``SET()`` as a field update that fires no save signal, so
+    without this a rollback of the delete restored the parent and left its children's pointers null. Each row is
+    recorded as it will stand after the delete, and its own rollback puts the pointer back.
+    """
+    for relation in instance._meta.related_objects:
+        if relation.many_to_many:
+            continue
+        value = _pointer_value(relation.field, relation.on_delete)
+        if value is _NO_POINTER_UPDATE or not _track_sender(relation.related_model):
+            continue
+        children = relation.related_model._base_manager.filter(**{relation.field.name: instance})
+        for child in children.iterator():
+            before_state = serialize_instance(child)
+            field = relation.field
+            setattr(child, field.name if isinstance(value, models.Model) else field.attname, value)
+            after_state = serialize_instance(child)
+            changes = diff_states(before_state, after_state)
+            if not changes:
+                continue
+            create_chained_change_log(
+                content_type=ContentType.objects.get_for_model(child, for_concrete_model=False),
+                object_id=str(child.pk),
+                action=ObjectChangeLog.ACTION_MODIFY,
+                performed_by=performed_by,
+                before_state=before_state,
+                changes=changes,
+                hash_payload=after_state,
+                timestamp=timezone.now(),
+                activity=activity,
+                project=project,
+            )

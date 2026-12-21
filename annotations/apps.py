@@ -18,3 +18,8 @@ class AnnotationsConfig(AppConfig):
         from annotations.core_vocabularies import register_core_vocabularies
 
         register_core_vocabularies()
+
+        from activity.audit import register_rollback_guard
+        from annotations.vocabularies import refuse_invalid_code_rollback
+
+        register_rollback_guard("annotations.code", refuse_invalid_code_rollback)

@@ -72,6 +72,20 @@ class RecordingsConfig(AppConfig):
         # cannot complete is of a hard-deleted row, whose managed file every
         # deletion path has already unlinked.
         register_masked_fields("recordings.recording", {"file_path", "pending_scoring"}, withhold=True)
+        # Status and ingest time are the pipeline's: a rollback restoring PROCESSING over FAILED would lift the hiding
+        # rule for good, and nothing later settles the row (2b-06). Spooled and imported files are rows a creation
+        # rollback's cascade would orphan on disk.
+        from activity.audit import field_change_guard, register_rollback_delete_barrier, register_rollback_guard
+
+        register_rollback_guard(
+            "recordings.recording",
+            field_change_guard(
+                ("status", "ingested_at"),
+                "A recording's processing status is set by its pipeline, never by rollback.",
+            ),
+        )
+        register_rollback_delete_barrier("recordings.importjobfile")
+        register_rollback_delete_barrier("recordings.submissionfile")
         # The bulk-import rows carry the same class of data under different
         # names. `relative_path` is the source filename inside the import tree —
         # `original_name` before a Recording exists — and `source_path` is the

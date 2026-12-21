@@ -1575,7 +1575,7 @@ def can_rollback_change(user, change: ObjectChangeLog, existing_obj=None) -> boo
         existing_obj = _live_object(change)
     if not _may_rollback_by_access(user, change, existing_obj):
         return False
-    return rollback_refusal(change, existing_obj) is None
+    return rollback_refusal(change, existing_obj) is None and _trash_refusal(user, change, existing_obj) is None
 
 
 def _live_object(change: ObjectChangeLog):
@@ -1656,7 +1656,9 @@ def rollbackable_change_ids(user, changes) -> set:
         if by_access:
             allowed.append((change, existing_obj))
     unsealed = {change.pk for change, _obj in allowed if unsealed_state_refusal(change)}
-    return {change.pk for change, _obj in allowed} - unsealed - _refused_change_ids(allowed, guards)
+    # Asked for each entry: only an entry that would trash or untrash its object costs the author check.
+    trash = {change.pk for change, obj in allowed if _trash_refusal(user, change, obj)}
+    return {change.pk for change, _obj in allowed} - unsealed - trash - _refused_change_ids(allowed, guards)
 
 
 def _refused_change_ids(entries: list, guards: dict) -> set:
@@ -1722,50 +1724,168 @@ def _may_rollback_by_access(user, change: ObjectChangeLog, existing_obj=None) ->
     return _has_write_access_for_ref(user=user, change=change)
 
 
-def _restore_object_state(model_class, state: dict, *, object_pk, suppress_auto_change_log: bool = False):
-    """Restore persisted object state into the primary database table.
+def rollback_target_state(change: ObjectChangeLog, existing_obj=None) -> dict | None:
+    """The fields a rollback of *change* writes and the value it writes to each, or ``None`` for a creation rollback.
+
+    A rollback restores the diff, not the snapshot (0b-10): for a MODIFY or ROLLBACK entry on a live row only the
+    fields the entry changed are written back, so rolling back an old entry leaves every later change to other fields
+    standing, a later trash or untrash included. A row that is gone is recreated from the whole snapshot. An entry
+    with no recorded changes, which no writer in the tree produces, falls back to the whole snapshot. A guard decides
+    on this, not on ``before_state``, so it refuses what the rollback would write and nothing else.
+    """
+    if change.action == ObjectChangeLog.ACTION_CREATE:
+        return None
+    state = change.before_state or {}
+    if existing_obj is None or change.action not in (ObjectChangeLog.ACTION_MODIFY, ObjectChangeLog.ACTION_ROLLBACK):
+        return dict(state)
+    if not change.changes:
+        return dict(state)
+    return {key: state[key] for key in change.changes if key in state}
+
+
+def rollback_changed_fields(change: ObjectChangeLog, existing_obj, fields) -> set[str]:
+    """Which of *fields* (serialized attnames) a rollback of *change* would set to another value than they hold now.
+
+    The value now is the live row's, or the model's default when the row is gone and the rollback would recreate it.
+    A creation rollback changes no field; it deletes the row, which a guard refuses on its own terms.
+    """
+    target = rollback_target_state(change, existing_obj)
+    named = [field for field in fields if field in (target or {})]
+    if not named:
+        return set()
+    current = _current_state(change, existing_obj)
+    return {field for field in named if target[field] != current.get(field)}
+
+
+def field_change_guard(fields, reason: str):
+    """A rollback guard refusing, with *reason*, every rollback that would change one of *fields* (attnames).
+
+    For a field an endpoint gates behind a rule the trail cannot replay (step-up, a pipeline's own state, a key
+    exchange). A creation rollback changes no field and is left to the model's other guards.
+    """
+    fields = tuple(fields)
+
+    def guard(change: ObjectChangeLog, existing_obj) -> str | None:
+        return reason if rollback_changed_fields(change, existing_obj, fields) else None
+
+    return guard
+
+
+def _current_state(change: ObjectChangeLog, existing_obj) -> dict:
+    """The live row's serialized state, or a fresh instance's when the row is gone."""
+    if existing_obj is not None:
+        return serialize_instance(existing_obj)
+    model_class = change.content_type.model_class()
+    return serialize_instance(model_class()) if model_class is not None else {}
+
+
+# Model labels whose rows a creation rollback may not delete by cascade; see register_rollback_delete_barrier.
+_DELETE_BARRIERS: set[str] = set()
+
+
+def register_rollback_delete_barrier(model_label: str) -> None:
+    """Refuse a creation rollback whose delete would cascade to a row of *model_label*.
+
+    A foreign-key cascade deletes rows and never their files, and it skips a model's trash and retention, so a
+    rollback reaching a row that owns a file on disk would leave the file with no row, no purge and no erasure path
+    (0b-04). Soft-deletable models (a ``deleted_at`` field) and models with a ``FileField`` are barriers without
+    registering; an app registers a model that holds a path to a file in a plain field from ``AppConfig.ready()``.
+    """
+    _DELETE_BARRIERS.add(model_label.lower())
+
+
+def _is_delete_barrier(model) -> bool:
+    """True when a creation rollback may not delete a row of *model* by cascade."""
+    if model._meta.label_lower in _DELETE_BARRIERS:
+        return True
+    for field in model._meta.concrete_fields:
+        if field.attname == "deleted_at" or isinstance(field, models.FileField):
+            return True
+    return False
+
+
+def _creation_rollback_collector(existing_obj):
+    """Collect what deleting *existing_obj* would delete, and refuse when the cascade reaches a barrier model."""
+    from django.db import router
+    from django.db.models.deletion import Collector
+
+    collector = Collector(using=router.db_for_write(existing_obj.__class__, instance=existing_obj))
+    collector.collect([existing_obj])
+    reached = {model for model, instances in collector.data.items() if instances}
+    reached |= {queryset.model for queryset in collector.fast_deletes if queryset.exists()}
+    root = existing_obj.__class__
+    barriers = sorted(model._meta.label_lower for model in reached if model is not root and _is_delete_barrier(model))
+    if barriers:
+        raise RollbackRefused(
+            "Rolling back this creation would delete "
+            + ", ".join(barriers)
+            + " rows by cascade, past their trash and purge; delete the object through its own endpoint."
+        )
+    return collector
+
+
+def _trash_refusal(user, change: ObjectChangeLog, existing_obj) -> str | None:
+    """Refuse a rollback that trashes or untrashes an object for anyone but its author and superusers.
+
+    Trashing is the author's (decisions.md, 2a-14), and the purge that follows is a recording subject's erasure path,
+    so a write grantee rolling back the author's trash would hold the object out of the purge for as long as they
+    watched for it (6c-05).
+    """
+    from epicurrents.permissions import can_modify_object
+
+    if user is not None and getattr(user, "is_superuser", False):
+        return None
+    if not rollback_changed_fields(change, existing_obj, ("deleted_at",)):
+        return None
+    if existing_obj is not None and can_modify_object(user=user, obj=existing_obj):
+        return None
+    return "Only the author or a superuser trashes or restores an object; a rollback cannot do it for them."
+
+
+def _restore_object_state(model_class, state: dict, *, object_pk, existing_obj=None):
+    """Write *state*, the fields :func:`rollback_target_state` names, into the row *object_pk*.
 
     The target is *object_pk*, the change row's ``object_id``, which is what the
     caller's permission was checked against. A snapshot naming another primary
     key is refused: through v3 the snapshot was outside the hash, and an edited
     DELETE row could point a superuser's restore at a different live row (0b-01).
 
+    A live row is saved with only the restored fields, so a field the entry did not touch keeps its value. A row
+    that is gone is recreated from *state*.
+
     Masked credential sentinels (see ``register_masked_fields``) are skipped —
     the audit trail deliberately never stored the real value, so restoring
     the sentinel would clobber a live secret with an opaque digest string.
     The field keeps whatever value the live row (or the model default) has.
+
+    The caller suppresses the change-log signals: the ROLLBACK row records the write.
     """
 
     pk_field = model_class._meta.pk.attname
     if pk_field in state and str(state[pk_field]) != str(object_pk):
         raise RollbackRefused("The change log entry's state names another object; refusing to restore it.")
-    instance = model_class._default_manager.filter(pk=object_pk).first()
+    instance = existing_obj
     if instance is None:
         instance = model_class()
         setattr(instance, pk_field, model_class._meta.pk.to_python(object_pk))
 
     concrete_fields_by_name = {field.attname: field for field in model_class._meta.concrete_fields}
+    written = []
     for key, value in state.items():
         field = concrete_fields_by_name.get(key)
-        if field is None:
+        if field is None or field.primary_key:
             continue
         if isinstance(field, models.BinaryField):
             continue
         if isinstance(value, str) and value.startswith(MASK_PREFIX):
             continue
         setattr(instance, key, value)
+        written.append(key)
 
-    token = None
-    if suppress_auto_change_log:
-        token = set_change_logging_suppressed(True)
-
-    try:
-        with transaction.atomic():
-            instance.save()
-    finally:
-        if token is not None:
-            reset_change_logging_suppressed(token)
-
+    if existing_obj is None:
+        instance.save(force_insert=True)
+    elif written:
+        instance.save(update_fields=written)
     return instance
 
 
@@ -1786,6 +1906,7 @@ def _create_rollback_activity(*, user, change: ObjectChangeLog):
         target_object_id=change.object_id,
         target_identifier=f"{change.content_type.app_label}.{change.content_type.model}:{change.object_id}",
         metadata={"source_change_id": change.pk},
+        project=change.project,
     )
 
 
@@ -1798,11 +1919,24 @@ def rollback_change(*, user, change_id: int):
     (rather than a restored instance). The rollback is itself logged as
     ACTION_ROLLBACK with ``before_state`` capturing the deleted object's
     fields, so the deletion can be undone by rolling back the rollback
-    entry.
+    entry. A hard delete is refused when its cascade would reach a row that
+    owns a file (:func:`register_rollback_delete_barrier`), and every row the
+    cascade deletes or repoints is recorded under the rollback's activity
+    (0b-04): logging is suppressed for the object itself only.
 
-    For all other actions the object is restored to its pre-change state and
-    the restored instance is returned.
+    For all other actions the fields :func:`rollback_target_state` names are
+    restored and the restored instance is returned. An entry whose object was
+    deleted recreates it; a DELETE entry whose object exists again is refused.
+
+    Everything happens in one transaction (0b-08): the restore, the rollback
+    ``Activity`` and the chained ROLLBACK row are written together or not at all.
     """
+    from .request_context import (
+        current_activity,
+        current_is_audited_context,
+        current_user,
+    )
+
     change = ObjectChangeLog.objects.select_related("content_type").get(pk=change_id)
     if change.action == ObjectChangeLog.ACTION_ERASE:
         raise ValueError("Erasure records cannot be rolled back — they carry no object state.")
@@ -1815,81 +1949,112 @@ def rollback_change(*, user, change_id: int):
     if model_class is None:
         raise ValueError("Target model for change log no longer exists")
 
-    existing_obj = model_class._default_manager.filter(pk=change.object_id).first()
-    if not _may_rollback_by_access(user, change, existing_obj):
-        raise PermissionError("You do not have permission to rollback this object state")
-    refusal = rollback_refusal(change, existing_obj)
-    if refusal:
-        raise RollbackRefused(refusal)
+    with transaction.atomic():
+        existing_obj = model_class._default_manager.select_for_update().filter(pk=change.object_id).first()
+        if not _may_rollback_by_access(user, change, existing_obj):
+            raise PermissionError("You do not have permission to rollback this object state")
+        refusal = rollback_refusal(change, existing_obj) or _trash_refusal(user, change, existing_obj)
+        if refusal:
+            raise RollbackRefused(refusal)
 
-    # Refuse to apply before_state from a row whose integrity hash no longer
-    # matches its contents. A tampered row that silently rolls back would
-    # restore the attacker's chosen state; refusing here turns that into a
-    # visible, alertable failure.
-    if not verify_change_hash(change):
-        from epicurrents.security_log import log_security_event
+        # Refuse to apply before_state from a row whose integrity hash no longer
+        # matches its contents. A tampered row that silently rolls back would
+        # restore the attacker's chosen state; refusing here turns that into a
+        # visible, alertable failure.
+        if not verify_change_hash(change):
+            from epicurrents.security_log import log_security_event
 
-        log_security_event(
-            "audit.hash_verification_failed",
-            change_id=change.pk,
-            content_type=f"{change.content_type.app_label}.{change.content_type.model}",
-            object_id=change.object_id,
-            action=change.action,
-            actor_id=getattr(user, "pk", None),
-        )
-        raise ChangeHashMismatch(f"Integrity hash mismatch on change log entry {change.pk}; refusing to rollback.")
+            log_security_event(
+                "audit.hash_verification_failed",
+                change_id=change.pk,
+                content_type=f"{change.content_type.app_label}.{change.content_type.model}",
+                object_id=change.object_id,
+                action=change.action,
+                actor_id=getattr(user, "pk", None),
+            )
+            raise ChangeHashMismatch(f"Integrity hash mismatch on change log entry {change.pk}; refusing to rollback.")
 
-    # Capture state before we apply the rollback — this is stored on the
-    # ACTION_ROLLBACK log entry so the rollback itself is undoable.
-    rollback_before_state = serialize_instance(existing_obj) if existing_obj is not None else {}
-
-    if change.action == ObjectChangeLog.ACTION_CREATE:
-        # Rolling back a create = deleting the object. This is destructive:
-        # the ACTION_ROLLBACK entry records the deleted state so it can be
-        # re-created by rolling back the rollback entry.
-        if existing_obj is None:
+        if change.action == ObjectChangeLog.ACTION_CREATE and existing_obj is None:
             raise ValueError("Created object no longer exists; the creation cannot be rolled back.")
-        token = set_change_logging_suppressed(True)
+        pk_field = model_class._meta.pk.attname
+        recorded_pk = (change.before_state or {}).get(pk_field)
+        # Checked on the whole snapshot, though only the diff is written: a snapshot naming another row is an edited
+        # entry (0b-01).
+        if (
+            change.action != ObjectChangeLog.ACTION_CREATE
+            and recorded_pk is not None
+            and str(recorded_pk) != str(change.object_id)
+        ):
+            raise RollbackRefused("The change log entry's state names another object; refusing to restore it.")
+        if change.action == ObjectChangeLog.ACTION_DELETE and existing_obj is not None:
+            raise ValueError("The deleted object exists again; roll back the entry that recreated it instead.")
+        soft = change.action == ObjectChangeLog.ACTION_CREATE and hasattr(existing_obj, "deleted_at")
+        collector = None
+        if change.action == ObjectChangeLog.ACTION_CREATE and not soft:
+            collector = _creation_rollback_collector(existing_obj)
+
+        # Capture state before we apply the rollback — this is stored on the
+        # ACTION_ROLLBACK log entry so the rollback itself is undoable.
+        rollback_before_state = serialize_instance(existing_obj) if existing_obj is not None else {}
+        rollback_activity = _create_rollback_activity(user=user, change=change)
+
+        # The rollback's own write is recorded by the ROLLBACK row below, so the signals stay quiet for it. Every
+        # other row it touches, a cascade's deletes and repointed foreign keys, is recorded by the signals under the
+        # rollback's activity and user, in an audited scope whatever the caller's.
+        context = (
+            current_user.set(user if user and getattr(user, "is_authenticated", False) else None),
+            current_activity.set(rollback_activity),
+            current_is_audited_context.set(True),
+        )
         try:
-            with transaction.atomic():
-                if hasattr(existing_obj, "deleted_at"):
+            if change.action == ObjectChangeLog.ACTION_CREATE:
+                if soft:
                     # Soft-deletable models go through their own trash /
                     # retention pipeline instead of being hard-deleted —
                     # a rollback must not bypass the purge window that
                     # the normal delete endpoints enforce.
-                    existing_obj.deleted_at = timezone.now()
-                    existing_obj.save(update_fields=["deleted_at"])
+                    token = set_change_logging_suppressed(True)
+                    try:
+                        existing_obj.deleted_at = timezone.now()
+                        existing_obj.save(update_fields=["deleted_at"])
+                    finally:
+                        reset_change_logging_suppressed(token)
+                    restored_state = serialize_instance(existing_obj)
                 else:
-                    existing_obj.delete()
+                    existing_obj._audit_recorded_by_rollback = True
+                    collector.delete()
+                    restored_state = {}
+                restored = None
+            else:
+                token = set_change_logging_suppressed(True)
+                try:
+                    restored = _restore_object_state(
+                        model_class=model_class,
+                        state=rollback_target_state(change, existing_obj),
+                        object_pk=change.object_id,
+                        existing_obj=existing_obj,
+                    )
+                finally:
+                    reset_change_logging_suppressed(token)
+                restored_state = serialize_instance(restored)
         finally:
-            reset_change_logging_suppressed(token)
-        restored = None
-        restored_state = serialize_instance(existing_obj) if hasattr(existing_obj, "deleted_at") else {}
-    else:
-        restored = _restore_object_state(
-            model_class=model_class,
-            state=change.before_state,
-            object_pk=change.object_id,
-            suppress_auto_change_log=True,
+            current_is_audited_context.reset(context[2])
+            current_activity.reset(context[1])
+            current_user.reset(context[0])
+
+        performed_by = user if user and getattr(user, "is_authenticated", False) else None
+        create_chained_change_log(
+            content_type=change.content_type,
+            object_id=change.object_id,
+            action=ObjectChangeLog.ACTION_ROLLBACK,
+            performed_by=performed_by,
+            before_state=rollback_before_state,
+            changes=diff_states(rollback_before_state, restored_state),
+            hash_payload=restored_state,
+            timestamp=timezone.now(),
+            activity=rollback_activity,
+            project=change.project,  # inherit project scope from the original change
         )
-        restored_state = serialize_instance(restored)
-
-    rollback_activity = _create_rollback_activity(user=user, change=change)
-    performed_by = user if user and getattr(user, "is_authenticated", False) else None
-    now = timezone.now()
-
-    create_chained_change_log(
-        content_type=change.content_type,
-        object_id=change.object_id,
-        action=ObjectChangeLog.ACTION_ROLLBACK,
-        performed_by=performed_by,
-        before_state=rollback_before_state,
-        changes=diff_states(rollback_before_state, restored_state),
-        hash_payload=restored_state,
-        timestamp=now,
-        activity=rollback_activity,
-        project=change.project,  # inherit project scope from the original change
-    )
 
     return restored
 
