@@ -169,6 +169,11 @@ def _scrub_row(
         erased_at=row.erased_at.isoformat(),
         algorithm=algorithm,
         hash_key_version=key_version,
+        performed_by_id=row.performed_by_id,
+        timestamp=row.created_at.isoformat(),
+        activity_id=row.activity_id,
+        project=row.project,
+        extra_payload=row.extra_payload,
     )
     row.save(
         update_fields=[

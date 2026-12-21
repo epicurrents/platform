@@ -390,6 +390,18 @@ Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use
 
 Run it again after three other events. A database restore to a point before the first run brings the old values back. The command sees only the registrations of the project and plugins that are active, so a plugin disabled at the time keeps its rows until it is enabled and the command runs. A downstream project that moves a registration to `withhold=True` needs a run to clear what its rows held before.
 
+### Audit hash floor
+
+A change row hashed under the unkeyed `v1` algorithm, or sealed under it after an erasure, verifies against a SHA-256 anyone can compute, so a database writer could rewrite it with every check passing. `ACTIVITY_HASH_UNKEYED_THROUGH` names the highest row id that may still be unkeyed; past it such a row fails verification ([activity/README.md → Threat model](../activity/README.md#threat-model)). Set it once after upgrading, before anyone could have written to the database unobserved, since the command trusts the rows as they stand:
+
+```bash
+docker compose run --rm web python manage.py audit_unkeyed_floor
+# prints e.g. ACTIVITY_HASH_UNKEYED_THROUGH=0; add that line to .env, then
+docker compose up -d
+```
+
+A deployment that had `ACTIVITY_HASH_KEY_V1` from its first row prints `0`. Until the line is set, `manage.py check` warns `activity.W001` and each integrity-check run logs a warning. Leave it unchanged afterwards: no release writes an unkeyed row while a key is configured, so the value never needs to rise.
+
 ### Bound the workers
 
 `CELERY_MEM_LIMIT` and `CELERY_CPUS` cap the worker container; `CELERY_CONCURRENCY` sets how many jobs run inside it. The two caps default to unset, which compose emits as no limit, and production warns at boot while the memory limit is unset. Setting `CELERY_MEM_LIMIT=0` is how you record a deliberate decision to run unbounded; it silences the warning without applying a cap. The pool size does carry a default of 2, because celery's own default is the host's CPU count, which sizes the container's peak by the host rather than by the workload.

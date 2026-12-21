@@ -9,9 +9,12 @@ shell when investigating a suspected tamper.
 Two layers of checks:
 
 1. **Per-content_type chain verification.** Walks every shard that has
-   v3 rows and calls ``verify_chain``. Detects content-hash tampering,
+   any row and calls ``verify_chain``, then verifies each row outside the
+   chain (v1 and v2) on its own. Detects content-hash tampering,
    chain-link breaks, missing ``sequence_no`` values (gaps), and
-   genesis-sentinel mismatches.
+   genesis-sentinel mismatches. A shard rewritten as unkeyed rows used to
+   leave this phase entirely, because only shards with v3 rows were walked
+   (0b-02); with ``ACTIVITY_HASH_UNKEYED_THROUGH`` set, such rows fail.
 
 2. **Per-row derived-state recompute.** Walks recent rows that carry a
    non-empty ``extra_payload`` and runs ``verify_derived_state`` on
@@ -27,15 +30,15 @@ single INFO summary line.
 
 Limitations:
 
-- v1 / v2 legacy rows are not walked by this check. They are
-  individually verifiable via ``verify_change_hash`` and any tamper is
-  detected when the rollback path touches them. A future sweep over
-  legacy rows could be added if forensic completeness becomes
-  mandatory.
+- An unkeyed (v1) row at or below ``ACTIVITY_HASH_UNKEYED_THROUGH``, or
+  every such row when the floor is unset, verifies against a hash anyone
+  can compute. The run logs a warning while the floor is unset.
 - A missing HMAC key for the row's ``hash_key_version`` raises
   ``ActivityHashKeyMissing`` inside the verification path; the check
   catches it per content_type, emits an event, and continues with the
   next shard so a single missing key does not silently skip the rest.
+  Any other error in one shard is reported as ``audit.verification_error``
+  for that shard and the walk goes on.
 """
 
 import logging
@@ -48,7 +51,7 @@ from django.utils import timezone
 
 from epicurrents.security_log import log_security_event
 
-from .audit import ActivityHashKeyMissing, verify_chain
+from .audit import ActivityHashKeyMissing, unkeyed_floor, verify_chain, verify_unchained
 from .derived_state import verify_derived_state
 from .models import ObjectChangeLog
 
@@ -77,6 +80,10 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         "chain_gaps": chain_summary["gaps"],
         "genesis_invalid": chain_summary["genesis_invalid"],
         "key_missing": chain_summary["key_missing"],
+        "unchained_rows_checked": chain_summary["unchained_checked"],
+        "unchained_failures": chain_summary["unchained_failed"],
+        "verification_errors": chain_summary["errors"],
+        "unkeyed_floor_set": chain_summary["floor_set"],
         "derived_rows_checked": derived_summary["rows_checked"],
         "derived_mismatches": derived_summary["mismatches"],
         "derived_no_digester": derived_summary["no_digester"],
@@ -86,8 +93,15 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         + len(summary["chain_gaps"])
         + summary["genesis_invalid"]
         + summary["key_missing"]
+        + summary["unchained_failures"]
+        + summary["verification_errors"]
         + summary["derived_mismatches"]
     )
+    if not summary["unkeyed_floor_set"]:
+        logger.warning(
+            "verify_audit_integrity: ACTIVITY_HASH_UNKEYED_THROUGH is not set; an unkeyed audit row verifies "
+            "against a hash anyone can compute. Run `manage.py audit_unkeyed_floor`."
+        )
     if anomaly_count == 0:
         logger.info(
             "verify_audit_integrity: clean chains=%d chain_rows=%d derived_rows=%d (window_days=%d)",
@@ -99,14 +113,16 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
     else:
         logger.warning(
             "verify_audit_integrity: anomalies=%d chains=%d chain_breaks=%d "
-            "gaps=%d genesis_invalid=%d key_missing=%d "
-            "derived_mismatches=%d (window_days=%d)",
+            "gaps=%d genesis_invalid=%d key_missing=%d unchained_failures=%d "
+            "verification_errors=%d derived_mismatches=%d (window_days=%d)",
             anomaly_count,
             summary["chains_checked"],
             summary["chain_breaks"],
             len(summary["chain_gaps"]),
             summary["genesis_invalid"],
             summary["key_missing"],
+            summary["unchained_failures"],
+            summary["verification_errors"],
             summary["derived_mismatches"],
             derived_window_days,
         )
@@ -114,41 +130,45 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
 
 
 def _run_chain_phase() -> dict[str, Any]:
-    """Walk every v3 shard's chain. Emit one event per anomaly class."""
+    """Walk every shard that has a row: its chain, then its rows outside the chain. One event per anomaly class."""
 
-    shard_ct_ids = list(
-        ObjectChangeLog.objects.filter(hash_algorithm="v3").values_list("content_type_id", flat=True).distinct()
-    )
+    shard_ct_ids = sorted(ObjectChangeLog.objects.values_list("content_type_id", flat=True).distinct())
     chains_checked = 0
     rows_checked = 0
     breaks = 0
     gaps: list[int] = []
     genesis_invalid = 0
     key_missing = 0
+    unchained_checked = 0
+    unchained_failed = 0
+    errors = 0
 
     for ct_id in shard_ct_ids:
         try:
             ct = ContentType.objects.get_for_id(ct_id)
         except ContentType.DoesNotExist:
             continue
+        label = f"{ct.app_label}.{ct.model}"
         try:
             result = verify_chain(ct)
+            checked, failed = verify_unchained(ct)
         except ActivityHashKeyMissing as exc:
             key_missing += 1
-            log_security_event(
-                "audit.hash_key_missing",
-                content_type=f"{ct.app_label}.{ct.model}",
-                reason=str(exc),
-            )
+            log_security_event("audit.hash_key_missing", content_type=label, reason=str(exc))
+            continue
+        except Exception as exc:  # one shard must not end the walk for the others
+            errors += 1
+            log_security_event("audit.verification_error", content_type=label, error=type(exc).__name__)
             continue
         chains_checked += 1
         rows_checked += result.rows_checked
+        unchained_checked += checked
 
         if result.first_break_sequence_no is not None:
             breaks += 1 + result.downstream_break_count
             log_security_event(
                 "audit.chain_break",
-                content_type=f"{ct.app_label}.{ct.model}",
+                content_type=label,
                 first_break_sequence_no=result.first_break_sequence_no,
                 downstream_break_count=result.downstream_break_count,
             )
@@ -156,15 +176,15 @@ def _run_chain_phase() -> dict[str, Any]:
             gaps.extend(result.gap_sequence_nos)
             log_security_event(
                 "audit.chain_gap",
-                content_type=f"{ct.app_label}.{ct.model}",
+                content_type=label,
                 missing_sequence_nos=result.gap_sequence_nos,
             )
         if not result.genesis_ok:
             genesis_invalid += 1
-            log_security_event(
-                "audit.genesis_invalid",
-                content_type=f"{ct.app_label}.{ct.model}",
-            )
+            log_security_event("audit.genesis_invalid", content_type=label)
+        if failed:
+            unchained_failed += failed
+            log_security_event("audit.unchained_row_invalid", content_type=label, failed_count=failed)
 
     return {
         "chains_checked": chains_checked,
@@ -173,6 +193,10 @@ def _run_chain_phase() -> dict[str, Any]:
         "gaps": gaps,
         "genesis_invalid": genesis_invalid,
         "key_missing": key_missing,
+        "unchained_checked": unchained_checked,
+        "unchained_failed": unchained_failed,
+        "errors": errors,
+        "floor_set": unkeyed_floor() is not None or not getattr(settings, "ACTIVITY_HASH_KEYS", {}),
     }
 
 

@@ -166,3 +166,40 @@ def check_subject_pii_registrations(app_configs, **kwargs):
             )
 
     return errors
+
+
+#: The shortest audit-trail HMAC key accepted. A key is the only part of the hash an attacker does not have (0b-12).
+MIN_HASH_KEY_BYTES = 32
+
+
+@register(Tags.security)
+def check_activity_hash_keys(app_configs, **kwargs):
+    """Report a short current audit-trail key (W002) and a keyed deployment with no unkeyed-row floor (W001)."""
+    from django.conf import settings
+    from django.core.checks import Warning as CheckWarning
+
+    messages = []
+    keys = getattr(settings, "ACTIVITY_HASH_KEYS", {}) or {}
+    current = getattr(settings, "ACTIVITY_HASH_KEY_CURRENT", None)
+    # The current key only: an older one stays to verify the rows it signed and writes nothing new.
+    if current in keys and len(keys[current]) < MIN_HASH_KEY_BYTES:
+        # A warning, not an error: an error would stop rotate_activity_hash_key, the command that fixes it. The
+        # production boot guard refuses to start the web tier with it.
+        messages.append(
+            CheckWarning(
+                f"ACTIVITY_HASH_KEY_V{current} decodes to {len(keys[current])} bytes; it must be at least "
+                f"{MIN_HASH_KEY_BYTES}.",
+                hint="Generate a new key, stage it as the next version and run rotate_activity_hash_key.",
+                id="activity.W002",
+            )
+        )
+    if keys and getattr(settings, "ACTIVITY_HASH_UNKEYED_THROUGH", None) is None:
+        messages.append(
+            CheckWarning(
+                "ACTIVITY_HASH_UNKEYED_THROUGH is not set, so any audit row may carry the unkeyed v1 hash, which a "
+                "database writer can compute without the key.",
+                hint="Run `manage.py audit_unkeyed_floor` and set the value it prints in .env.",
+                id="activity.W001",
+            )
+        )
+    return messages

@@ -34,6 +34,8 @@ class Command(BaseCommand):
             + len(summary["chain_gaps"])
             + summary["genesis_invalid"]
             + summary["key_missing"]
+            + summary["unchained_failures"]
+            + summary["verification_errors"]
             + summary["derived_mismatches"]
         )
         if anomalies:

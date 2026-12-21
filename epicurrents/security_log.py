@@ -151,6 +151,13 @@ Event types in current use:
   ``audit.hash_verification_failed``: that one means the row's hash
   didn't recompute; this one means the key needed to recompute was
   unavailable. Fields: ``content_type``, ``reason``.
+- ``audit.unchained_row_invalid`` — periodic check verified the rows of a
+  shard that sit outside its chain (v1, v2) and some did not recompute, or
+  carry the unkeyed v1 hash past ``ACTIVITY_HASH_UNKEYED_THROUGH``. Fields:
+  ``content_type``, ``failed_count``.
+- ``audit.verification_error`` — verifying one shard raised an error other
+  than a missing key; the check reports it and walks the other shards.
+  Fields: ``content_type``, ``error`` (the exception's class name).
 - ``audit.derived_state_mismatch`` — periodic check recomputed a
   derived-row digest (e.g. ``signal_info_digest`` for a ``Recording``)
   and the result diverged from the value stored in

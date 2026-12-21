@@ -8,7 +8,9 @@ the legacy SHA-256 fingerprint kept for already-written rows;
 ``_compute_audit_hash_v2`` is HMAC-SHA256 against a server-side key from
 ``settings.ACTIVITY_HASH_KEYS[hash_key_version]``;
 ``_compute_audit_hash_v3`` adds a per-content_type chain pointer
-(``prev_hash``) into the HMAC payload. ``create_chained_change_log`` is
+(``prev_hash``) into the HMAC payload; ``_compute_audit_hash_v4`` also
+seals the state a rollback restores (``before_state`` and ``changes``),
+``activity_id`` and ``project`` (0b-01). ``create_chained_change_log`` is
 the single write entry point — every signal handler and explicit
 recorder calls it. ``compute_erased_hash`` is the subject-erasure
 counterpart: it re-seals a scrubbed row's payload while the original
@@ -23,7 +25,9 @@ before modifying; the contract tests are
 ``activity/tests/test_audit.py`` (``TestComputeAuditHash``,
 ``TestHashTamperDetection``, ``TestVerifyChangeHash``,
 ``TestChainWrites``, ``TestChainVerification``) and
-``activity/tests/test_erasure.py`` for the erasure tombstones.
+``activity/tests/test_erasure.py`` for the erasure tombstones, and
+``activity/tests/test_audit_v4.py`` for v4, the v3 erased seal and the
+unkeyed-row floor.
 
 ``rollbackable_change_ids`` is the batch form of ``can_rollback_change``
 that the change listing decides a page by. The two answer alike for every
@@ -210,6 +214,10 @@ def compute_audit_hash(
     hash_key_version: int | None = None,
     prev_hash: str | None = None,
     extra_payload: dict | None = None,
+    before_state: dict | None = None,
+    changes: dict | None = None,
+    activity_id: int | None = None,
+    project: str = "",
 ) -> str:
     """Versioned audit-hash dispatcher — the single entry point for computing
     ``ObjectChangeLog`` row integrity hashes.
@@ -223,6 +231,12 @@ def compute_audit_hash(
     - ``"v3"`` — v2 plus a per-content_type chain pointer. ``prev_hash``
       mixes into the payload; tampering with row N invalidates row N+1
       because N+1's hash was computed against N's now-stale value.
+    - ``"v4"`` — v3 plus the row's ``before_state``, ``changes``,
+      ``activity_id`` and ``project``. Through v3 these were outside the
+      hash, so a database writer could rewrite a DELETE row's snapshot or a
+      MODIFY row's "from" values, which are exactly what a rollback
+      restores, and both checks still passed (0b-01). ``before_state``,
+      ``changes``, ``activity_id`` and ``project`` are ignored by v1 to v3.
 
     ``extra_payload`` carries caller-supplied derived-state digests that are
     mixed into the payload only when non-empty. Empty / ``None`` produces
@@ -278,6 +292,28 @@ def compute_audit_hash(
             prev_hash=prev_hash,
             extra_payload=extra_payload,
         )
+    if algorithm == "v4":
+        if hash_key_version is None:
+            raise ValueError("hash_key_version is required for algorithm='v4' (the v4 algorithm is HMAC-keyed).")
+        if prev_hash is None:
+            raise ValueError(
+                "prev_hash is required for algorithm='v4' (the v4 algorithm chains each row to the previous one)."
+            )
+        return _compute_audit_hash_v4(
+            after_state,
+            performed_by_id=performed_by_id,
+            content_type_id=content_type_id,
+            object_id=object_id,
+            action=action,
+            timestamp=timestamp,
+            hash_key_version=hash_key_version,
+            prev_hash=prev_hash,
+            extra_payload=extra_payload,
+            before_state=before_state,
+            changes=changes,
+            activity_id=activity_id,
+            project=project,
+        )
     raise ValueError(f"Unknown audit-hash algorithm: {algorithm!r}")
 
 
@@ -313,8 +349,8 @@ def current_write_hash_version() -> tuple[str, int | None]:
     """Return ``(algorithm, hash_key_version)`` for new audit-trail rows.
 
     Reads ``settings.ACTIVITY_HASH_KEYS`` and ``ACTIVITY_HASH_KEY_CURRENT``.
-    When a current key is present, returns ``("v3", current_version)`` —
-    HMAC + per-content_type chain. When no keys are configured (dev mode
+    When a current key is present, returns ``("v4", current_version)`` —
+    HMAC + per-content_type chain over the whole row. When no keys are configured (dev mode
     without ``init_env``, or production misconfig — the ``apps.py`` boot
     guard catches the latter), falls back to ``("v1", None)`` so the audit
     trail keeps recording rather than blocking writes.
@@ -330,7 +366,11 @@ def current_write_hash_version() -> tuple[str, int | None]:
     current = getattr(settings, "ACTIVITY_HASH_KEY_CURRENT", None)
     if not keys or current is None or current not in keys:
         return "v1", None
-    return "v3", current
+    return "v4", current
+
+
+#: Algorithms whose rows carry ``prev_hash`` and ``sequence_no``.
+CHAINED_ALGORITHMS = frozenset({"v3", "v4"})
 
 
 def _compute_audit_hash_v1(
@@ -449,19 +489,66 @@ def _compute_audit_hash_v3(
     return hmac.new(key, encoded, hashlib.sha256).hexdigest()[:32]
 
 
+def _compute_audit_hash_v4(
+    after_state: dict,
+    *,
+    performed_by_id,
+    content_type_id,
+    object_id: str,
+    action: str,
+    timestamp: str,
+    hash_key_version: int,
+    prev_hash: str,
+    extra_payload: dict | None,
+    before_state: dict | None,
+    changes: dict | None,
+    activity_id: int | None,
+    project: str,
+) -> str:
+    """v4 algorithm: HMAC over the whole row, chained as v3 is.
+
+    Adds what v3 left outside the hash: ``before_state`` (a DELETE row's whole
+    snapshot, a MODIFY row's prior values), ``changes`` with its "from" values,
+    ``activity_id`` and ``project``. Those are what a rollback restores and what
+    attributes a change to a request, so a writer without the key can no longer
+    rewrite them (0b-01). ``extra_payload`` is always present, as ``{}`` when
+    empty, and the payload names its version so it can never equal another
+    version's bytes.
+    """
+    key = _load_activity_hash_key(hash_key_version)
+    payload = {
+        "v": 4,
+        "after_state": _json_safe(after_state),
+        "before_state": _json_safe(before_state or {}),
+        "changes": _json_safe(changes or {}),
+        "performed_by_id": performed_by_id,
+        "content_type_id": content_type_id,
+        "object_id": object_id,
+        "action": action,
+        "timestamp": timestamp,
+        "prev_hash": prev_hash,
+        "activity_id": activity_id,
+        "project": project or "",
+        "extra_payload": _json_safe(extra_payload or {}),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hmac.new(key, encoded, hashlib.sha256).hexdigest()[:32]
+
+
 def current_erased_hash_version() -> tuple[str, int | None]:
     """Return ``(algorithm, hash_key_version)`` for sealing erased rows.
 
     The erased hash has no chain semantics of its own (the original
     ``after_hash`` keeps the row's chain position), so the version space is
-    ``"v1"`` (unkeyed SHA-256) or ``"v2"`` (HMAC-SHA256). Follows the
-    deployment's current write configuration: a keyed deployment seals
-    erasures under HMAC, an unkeyed one falls back to the fingerprint.
+    ``"v1"`` (unkeyed SHA-256), ``"v2"`` (HMAC-SHA256) or ``"v3"`` (HMAC over
+    the scrubbed payload and every other field the original hash covered).
+    Follows the deployment's current write configuration: a keyed deployment
+    seals erasures under v3, an unkeyed one falls back to the fingerprint.
     """
     algorithm, key_version = current_write_hash_version()
     if algorithm == "v1":
         return "v1", None
-    return "v2", key_version
+    return "v3", key_version
 
 
 def compute_erased_hash(
@@ -475,6 +562,11 @@ def compute_erased_hash(
     erased_at: str,
     algorithm: str,
     hash_key_version: int | None,
+    performed_by_id=None,
+    timestamp: str | None = None,
+    activity_id: int | None = None,
+    project: str = "",
+    extra_payload: dict | None = None,
 ) -> str:
     """Seal an erased row's scrubbed payload.
 
@@ -484,6 +576,12 @@ def compute_erased_hash(
     fails verification. ``erased_at`` must be the ISO timestamp stored on
     the row. Verification recomputes under the stored
     ``erased_hash_algorithm`` / ``erased_hash_key_version``.
+
+    Once a row is erased its ``after_hash`` is never recomputed, so through v2
+    the seal was all that protected it, and it left out ``performed_by_id``,
+    ``created_at``, ``activity_id``, ``project`` and ``extra_payload``: on an
+    erased row those could be edited with no cryptography at all (0b-02). v3
+    seals them too; *timestamp* is the row's ``created_at`` in ISO form.
     """
     payload = {
         "before_state": _json_safe(before_state),
@@ -494,12 +592,22 @@ def compute_erased_hash(
         "action": action,
         "erased_at": erased_at,
     }
+    if algorithm == "v3":
+        payload = {
+            **payload,
+            "v": 3,
+            "performed_by_id": performed_by_id,
+            "timestamp": timestamp,
+            "activity_id": activity_id,
+            "project": project or "",
+            "extra_payload": _json_safe(extra_payload or {}),
+        }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     if algorithm == "v1":
         return hashlib.sha256(encoded).hexdigest()[:32]
-    if algorithm == "v2":
+    if algorithm in ("v2", "v3"):
         if hash_key_version is None:
-            raise ValueError("hash_key_version is required for erased-hash algorithm='v2'.")
+            raise ValueError(f"hash_key_version is required for erased-hash algorithm={algorithm!r}.")
         key = _load_activity_hash_key(hash_key_version)
         return hmac.new(key, encoded, hashlib.sha256).hexdigest()[:32]
     raise ValueError(f"Unknown erased-hash algorithm: {algorithm!r}")
@@ -613,6 +721,31 @@ def hash_payload_state(action: str, before_state: dict | None, changes: dict | N
     return after
 
 
+def unkeyed_floor() -> int | None:
+    """The highest change-log id an unkeyed (v1) hash or seal may carry, or None when no floor is set.
+
+    A v1 hash or erased seal is a bare SHA-256, which anyone who has read the code can compute over any payload. A
+    database writer could therefore rewrite a whole shard as v1 rows, or reseal any row as erased under v1, and every
+    check passed (0b-02). ``ACTIVITY_HASH_UNKEYED_THROUGH`` pins the cutover from outside the database: rows with a
+    larger id must be keyed. ``0`` accepts no unkeyed row at all, which is right for any deployment that had a key
+    from its first row; ``manage.py audit_unkeyed_floor`` prints the value for one that did not. Unset keeps the
+    behaviour from before the setting existed and is reported by system check ``activity.W001``. The floor applies
+    only while a key is configured, since without one every new row is v1.
+    """
+    from django.conf import settings
+
+    if not getattr(settings, "ACTIVITY_HASH_KEYS", {}):
+        return None
+    return getattr(settings, "ACTIVITY_HASH_UNKEYED_THROUGH", None)
+
+
+def _unkeyed_refused(change, algorithm: str) -> bool:
+    if algorithm != "v1":
+        return False
+    floor = unkeyed_floor()
+    return floor is not None and (change.pk is None or change.pk > floor)
+
+
 def verify_change_hash(change) -> bool:
     """Recompute the integrity hash for *change* and compare to the stored value.
 
@@ -635,8 +768,22 @@ def verify_change_hash(change) -> bool:
     scrubbed content, so post-erasure tampering is still detectable. The
     ``after_hash`` itself stays authoritative for chain-link checks in
     ``verify_chain``.
+
+    A row or seal under an unknown algorithm, or an unkeyed one past
+    :func:`unkeyed_floor`, does not verify. It used to raise ``ValueError``,
+    which stopped the integrity check for every shard after it and made each
+    listing page that held the row answer 500.
     """
+    try:
+        return _verify_change_hash(change)
+    except ValueError:
+        return False
+
+
+def _verify_change_hash(change) -> bool:
     if change.erased_at is not None:
+        if _unkeyed_refused(change, change.erased_hash_algorithm):
+            return False
         expected = compute_erased_hash(
             before_state=change.before_state,
             changes=change.changes,
@@ -647,8 +794,15 @@ def verify_change_hash(change) -> bool:
             erased_at=change.erased_at.isoformat(),
             algorithm=change.erased_hash_algorithm,
             hash_key_version=change.erased_hash_key_version,
+            performed_by_id=change.performed_by_id,
+            timestamp=change.created_at.isoformat(),
+            activity_id=change.activity_id,
+            project=change.project,
+            extra_payload=change.extra_payload,
         )
-        return expected == change.erased_hash
+        return hmac.compare_digest(expected, change.erased_hash or "")
+    if _unkeyed_refused(change, change.hash_algorithm):
+        return False
     expected = compute_audit_hash(
         hash_payload_state(change.action, change.before_state, change.changes),
         performed_by_id=change.performed_by_id,
@@ -658,10 +812,14 @@ def verify_change_hash(change) -> bool:
         timestamp=change.created_at.isoformat(),
         algorithm=change.hash_algorithm,
         hash_key_version=change.hash_key_version,
-        prev_hash=change.prev_hash if change.hash_algorithm == "v3" else None,
+        prev_hash=change.prev_hash if change.hash_algorithm in CHAINED_ALGORITHMS else None,
         extra_payload=change.extra_payload or None,
+        before_state=change.before_state,
+        changes=change.changes,
+        activity_id=change.activity_id,
+        project=change.project,
     )
-    return expected == change.after_hash
+    return hmac.compare_digest(expected, change.after_hash or "")
 
 
 class ChainVerificationResult:
@@ -725,7 +883,7 @@ class ChainVerificationResult:
 
 
 def verify_chain(content_type) -> ChainVerificationResult:
-    """Walk the chained (v3) rows for *content_type* in ``sequence_no``
+    """Walk the chained (v3 and v4) rows for *content_type* in ``sequence_no``
     order and report on chain integrity.
 
     Pre-chain rows (``sequence_no IS NULL``) are excluded — they verify
@@ -737,32 +895,17 @@ def verify_chain(content_type) -> ChainVerificationResult:
     distinguishes "one tampered row in an otherwise healthy chain" from
     "retroactive end-to-end rewrite." The caller (typically the periodic
     integrity-check task) decides what to do with each finding.
+
+    Rows are streamed in chunks, so memory does not grow with the shard (0b-17).
     """
-    rows = list(
+    rows = (
         ObjectChangeLog.objects.filter(
             content_type=content_type,
             sequence_no__isnull=False,
-        ).order_by("sequence_no")
-    )
-
-    if not rows:
-        return ChainVerificationResult(
-            content_type_id=content_type.pk,
-            rows_checked=0,
-            first_break_sequence_no=None,
-            downstream_break_count=0,
-            gap_sequence_nos=[],
-            genesis_ok=True,
         )
-
-    # Genesis: the first row's prev_hash must be the per-shard sentinel.
-    genesis_ok = rows[0].prev_hash == genesis_sentinel(content_type.pk)
-
-    # Gap detection: enumerate missing sequence_no values within the
-    # observed range.
-    observed_seq = {row.sequence_no for row in rows}
-    expected_seq = set(range(rows[0].sequence_no, rows[-1].sequence_no + 1))
-    gaps = sorted(expected_seq - observed_seq)
+        .order_by("sequence_no")
+        .iterator(chunk_size=_CHAIN_CHUNK)
+    )
 
     # Two break classes:
     # - Content: the row's own ``after_hash`` does not recompute to the
@@ -772,28 +915,58 @@ def verify_chain(content_type) -> ChainVerificationResult:
     #   single-row check" attack — the attacker would have to also
     #   recompute every subsequent row's hash to keep the links intact,
     #   which forces full-tail rewriting.
+    rows_checked = 0
+    genesis_ok = True
+    gaps: list[int] = []
     first_break = None
     additional_breaks = 0
-    prev_row = None
+    prev_seq = None
+    prev_after_hash = None
     for row in rows:
+        if rows_checked == 0:
+            # Genesis: the first row's prev_hash must be the per-shard sentinel.
+            genesis_ok = row.prev_hash == genesis_sentinel(content_type.pk)
+        elif row.sequence_no > prev_seq + 1:
+            # Gap: missing sequence_no values within the observed range.
+            gaps.extend(range(prev_seq + 1, row.sequence_no))
+        rows_checked += 1
         broken = not verify_change_hash(row)
-        if prev_row is not None and row.prev_hash != prev_row.after_hash:
+        if prev_after_hash is not None and row.prev_hash != prev_after_hash:
             broken = True
         if broken:
             if first_break is None:
                 first_break = row.sequence_no
             else:
                 additional_breaks += 1
-        prev_row = row
+        prev_seq = row.sequence_no
+        prev_after_hash = row.after_hash
 
     return ChainVerificationResult(
         content_type_id=content_type.pk,
-        rows_checked=len(rows),
+        rows_checked=rows_checked,
         first_break_sequence_no=first_break,
         downstream_break_count=additional_breaks,
         gap_sequence_nos=gaps,
         genesis_ok=genesis_ok,
     )
+
+
+def verify_unchained(content_type) -> tuple[int, int]:
+    """Verify each row of *content_type* outside the chain (``sequence_no IS NULL``); ``(checked, failed)``.
+
+    These are rows written before a key existed (v1) or under v2, which the chain walk skips. A whole shard
+    rewritten as such rows leaves the chain walk with nothing to check, so the integrity check verifies them here.
+    """
+    checked = failed = 0
+    rows = ObjectChangeLog.objects.filter(content_type=content_type, sequence_no__isnull=True).order_by("pk")
+    for row in rows.iterator(chunk_size=_CHAIN_CHUNK):
+        checked += 1
+        if not verify_change_hash(row):
+            failed += 1
+    return checked, failed
+
+
+_CHAIN_CHUNK = 2000
 
 
 def diff_states(before_state: dict, after_state: dict) -> dict:
@@ -958,8 +1131,8 @@ def create_chained_change_log(
     project: str = "",
     extra_payload: dict | None = None,
 ):
-    """Create an ``ObjectChangeLog`` row, chaining it under v3 when a key is
-    configured and writing standalone (v1/v2) otherwise.
+    """Create an ``ObjectChangeLog`` row, chaining it under v4 when a key is
+    configured and writing standalone (v1) otherwise.
 
     Single source of truth for ``ObjectChangeLog`` writes from production
     code — every signal handler and explicit recorder funnels through here
@@ -991,7 +1164,8 @@ def create_chained_change_log(
     algorithm, key_version = current_write_hash_version()
     stored_extra = dict(extra_payload) if extra_payload else {}
 
-    if algorithm != "v3":
+    activity_id = getattr(activity, "pk", None)
+    if algorithm not in CHAINED_ALGORITHMS:
         return ObjectChangeLog.objects.create(
             activity=activity,
             project=project,
@@ -1014,6 +1188,10 @@ def create_chained_change_log(
                 algorithm=algorithm,
                 hash_key_version=key_version,
                 extra_payload=extra_payload or None,
+                before_state=before_state,
+                changes=changes,
+                activity_id=activity_id,
+                project=project,
             ),
             created_at=timestamp,
         )
@@ -1056,6 +1234,10 @@ def create_chained_change_log(
                 hash_key_version=key_version,
                 prev_hash=prev_hash,
                 extra_payload=extra_payload or None,
+                before_state=before_state,
+                changes=changes,
+                activity_id=activity_id,
+                project=project,
             ),
             created_at=timestamp,
         )
@@ -1392,8 +1574,13 @@ def _may_rollback_by_access(user, change: ObjectChangeLog, existing_obj=None) ->
     return _has_write_access_for_ref(user=user, change=change)
 
 
-def _restore_object_state(model_class, state: dict, *, suppress_auto_change_log: bool = False):
+def _restore_object_state(model_class, state: dict, *, object_pk, suppress_auto_change_log: bool = False):
     """Restore persisted object state into the primary database table.
+
+    The target is *object_pk*, the change row's ``object_id``, which is what the
+    caller's permission was checked against. A snapshot naming another primary
+    key is refused: through v3 the snapshot was outside the hash, and an edited
+    DELETE row could point a superuser's restore at a different live row (0b-01).
 
     Masked credential sentinels (see ``register_masked_fields``) are skipped —
     the audit trail deliberately never stored the real value, so restoring
@@ -1402,10 +1589,12 @@ def _restore_object_state(model_class, state: dict, *, suppress_auto_change_log:
     """
 
     pk_field = model_class._meta.pk.attname
-    object_pk = state.get(pk_field)
+    if pk_field in state and str(state[pk_field]) != str(object_pk):
+        raise RollbackRefused("The change log entry's state names another object; refusing to restore it.")
     instance = model_class._default_manager.filter(pk=object_pk).first()
     if instance is None:
         instance = model_class()
+        setattr(instance, pk_field, model_class._meta.pk.to_python(object_pk))
 
     concrete_fields_by_name = {field.attname: field for field in model_class._meta.concrete_fields}
     for key, value in state.items():
@@ -1532,6 +1721,7 @@ def rollback_change(*, user, change_id: int):
         restored = _restore_object_state(
             model_class=model_class,
             state=change.before_state,
+            object_pk=change.object_id,
             suppress_auto_change_log=True,
         )
         restored_state = serialize_instance(restored)
