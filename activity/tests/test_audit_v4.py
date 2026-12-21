@@ -107,6 +107,7 @@ class TestV4CoversWhatRollbackRestores:
             hash_algorithm="v3",
             hash_key_version=1,
             prev_hash="p" * 32,
+            sequence_no=1,
             after_hash=compute_audit_hash(
                 state,
                 performed_by_id=user.pk,
@@ -395,3 +396,193 @@ class TestKeyLength:
             apps.get_app_config("epicurrents")._guard_activity_hash_key()
         settings.ACTIVITY_HASH_KEYS = {1: b"k" * 32}
         apps.get_app_config("epicurrents")._guard_activity_hash_key()
+
+
+def _v3_copy(row, **state):
+    """Rewrite *row* in place as a valid v3 row (keyed, chained) carrying *state*, as rows before this release were."""
+    before = {**row.before_state, **state}
+    after_hash = compute_audit_hash(
+        hash_payload_state(row.action, before, row.changes),
+        performed_by_id=row.performed_by_id,
+        content_type_id=row.content_type_id,
+        object_id=row.object_id,
+        action=row.action,
+        timestamp=row.created_at.isoformat(),
+        algorithm="v3",
+        hash_key_version=row.hash_key_version,
+        prev_hash=row.prev_hash,
+    )
+    ObjectChangeLog.objects.filter(pk=row.pk).update(before_state=before, hash_algorithm="v3", after_hash=after_hash)
+    row.refresh_from_db()
+    return row
+
+
+@pytest.mark.django_db
+class TestOlderRowsRollBackOnlyOnceSealed:
+    @pytest.fixture(autouse=True)
+    def _floor_set(self, settings):
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
+
+    def _v3_delete(self, user):
+        with _scope(actor=user):
+            tag = baker.make("library.Tag", author=user, name="genuine")
+            tag_pk = tag.pk
+            tag.delete()
+        row = ObjectChangeLog.objects.get(content_type__model="tag", object_id=str(tag_pk), action="delete")
+        return _v3_copy(row)
+
+    def test_an_unsealed_v3_row_is_refused_and_not_offered(self, user, superuser):
+        from activity.audit import can_rollback_change, rollbackable_change_ids
+
+        row = self._v3_delete(user)
+        assert verify_change_hash(row)
+        assert not can_rollback_change(superuser, row)
+        assert row.pk not in rollbackable_change_ids(superuser, [row])
+        with pytest.raises(RollbackRefused):
+            rollback_change(user=superuser, change_id=row.pk)
+
+    def test_a_sealed_v3_row_rolls_back_and_a_later_rewrite_fails(self, user, superuser):
+        row = self._v3_delete(user)
+        call_command("seal_audit_history")
+        row.refresh_from_db()
+        assert row.legacy_seal
+        assert verify_change_hash(row)
+
+        ObjectChangeLog.objects.filter(pk=row.pk).update(before_state={**row.before_state, "name": "forged"})
+        forged = ObjectChangeLog.objects.get(pk=row.pk)
+        assert not verify_change_hash(forged)
+        with pytest.raises(ChangeHashMismatch):
+            rollback_change(user=superuser, change_id=row.pk)
+
+        ObjectChangeLog.objects.filter(pk=row.pk).update(before_state=row.before_state)
+        restored = rollback_change(user=superuser, change_id=row.pk)
+        assert restored.name == "genuine"
+
+    def test_a_row_that_fails_is_not_sealed(self, user):
+        row = self._v3_delete(user)
+        ObjectChangeLog.objects.filter(pk=row.pk).update(performed_by=None)
+        call_command("seal_audit_history")
+        row.refresh_from_db()
+        assert row.legacy_seal == ""
+
+    def test_a_v1_row_below_the_floor_is_refused_until_sealed(self, user, superuser, settings):
+        tag = baker.make("library.Tag", author=user, name="live")
+        ct = ContentType.objects.get(app_label="library", model="tag")
+        now = timezone.now()
+        state = {"id": tag.pk, "name": "forged", "author_id": user.pk}
+        changes = {"name": {"from": "forged", "to": "live"}}
+        row = ObjectChangeLog.objects.create(
+            content_type=ct,
+            object_id=str(tag.pk),
+            action="modify",
+            performed_by=user,
+            before_state=state,
+            changes=changes,
+            hash_algorithm="v1",
+            after_hash=compute_audit_hash(
+                hash_payload_state("modify", state, changes),
+                performed_by_id=user.pk,
+                content_type_id=ct.pk,
+                object_id=str(tag.pk),
+                action="modify",
+                timestamp=now.isoformat(),
+                algorithm="v1",
+            ),
+            created_at=now,
+        )
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        assert verify_change_hash(row)
+        with pytest.raises(RollbackRefused):
+            rollback_change(user=superuser, change_id=row.pk)
+        tag.refresh_from_db()
+        assert tag.name == "live"
+
+    def test_without_a_floor_an_unsealed_v3_row_still_rolls_back(self, user, superuser, settings):
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        row = self._v3_delete(user)
+        assert rollback_change(user=superuser, change_id=row.pk).name == "genuine"
+
+    def test_without_a_key_v1_rows_still_roll_back(self, user, settings):
+        settings.ACTIVITY_HASH_KEYS = {}
+        tag = _tag_rows(user, "a", "b")
+        row = _rows(tag).get(action="modify")
+        assert row.hash_algorithm == "v1"
+        assert rollback_change(user=user, change_id=row.pk).name == "a"
+
+
+@pytest.mark.django_db
+class TestErasureDoesNotLaunderATamperedRow:
+    def test_a_rewritten_row_is_scrubbed_but_left_unsealed(self, user, make_user, caplog):
+        tag = _tag_rows(user, "a", "b")
+        row = _rows(tag).get(action="modify")
+        ObjectChangeLog.objects.filter(pk=row.pk).update(performed_by=make_user())
+        with caplog.at_level("WARNING", logger="epicurrents.security"):
+            scrub_rows([RowScrub("library.tag", [str(tag.pk)], ["name"])], reason="test_scrub")
+        row.refresh_from_db()
+        assert row.erased_at is not None
+        assert row.before_state.get("name") == "<erased>"
+        assert row.erased_hash == ""
+        assert not verify_change_hash(row)
+        assert any(getattr(r, "security_event_type", None) == "audit.hash_verification_failed" for r in caplog.records)
+
+    def test_erasing_an_account_seals_the_rows_it_performed(self, make_user):
+        from activity.erasure import erase_subject
+
+        subject = make_user()
+        with _scope(actor=subject):
+            subject.first_name = "Renamed"
+            subject.save()
+        pk = subject.pk
+        subject.delete()
+        erase_subject(pk)
+        rows = ObjectChangeLog.objects.filter(content_type__model="user", object_id=str(pk), erased_at__isnull=False)
+        assert rows.exists()
+        assert all(row.erased_hash and verify_change_hash(row) for row in rows)
+
+
+@pytest.mark.django_db
+class TestMoreTamperShapes:
+    @pytest.mark.parametrize(
+        "field,value", [("changes", [1]), ("changes", {"name": "x"}), ("before_state", 5), ("before_state", [1, 2])]
+    )
+    def test_a_malformed_state_column_fails_without_raising(self, user, field, value):
+        tag = _tag_rows(user, "a", "b")
+        row = _rows(tag).get(action="modify")
+        ObjectChangeLog.objects.filter(pk=row.pk).update(**{field: value})
+        row.refresh_from_db()
+        assert verify_change_hash(row) is False
+        summary = run_integrity_check(derived_window_days=0)
+        assert summary["verification_errors"] == 0
+        assert summary["chain_breaks"] >= 1
+
+    def test_a_chained_row_outside_its_chain_fails(self, user):
+        tag = _tag_rows(user, "a", "b")
+        tail = _rows(tag).last()
+        ObjectChangeLog.objects.filter(pk=tail.pk).update(sequence_no=None)
+        tail.refresh_from_db()
+        assert not verify_change_hash(tail)
+        assert run_integrity_check(derived_window_days=0)["unchained_failures"] >= 1
+
+    def test_a_missing_key_on_one_row_does_not_hide_the_shard(self, user):
+        tag = _tag_rows(user, "a", "b", "c")
+        rows = list(_rows(tag))
+        ObjectChangeLog.objects.filter(pk=rows[0].pk).update(hash_key_version=999)
+        ObjectChangeLog.objects.filter(pk=rows[2].pk).update(before_state={"name": "forged"})
+        result = verify_chain(rows[0].content_type)
+        assert result.key_missing_rows == 1
+        assert result.rows_checked == 3
+        summary = run_integrity_check(derived_window_days=0)
+        assert summary["key_missing"] == 1
+        assert summary["chains_checked"] >= 1
+        assert summary["chain_breaks"] >= 2
+
+
+@pytest.mark.django_db
+class TestNumbersSurviveAJsonbRoundTrip:
+    def test_integral_and_negative_zero_floats_hash_as_jsonb_returns_them(self):
+        from activity.audit import _canonical_numbers
+
+        written = {"a": 1e16, "b": -0.0, "c": [1.23e17, 2.0], "d": 0.5, "e": True}
+        read_back = {"a": 10000000000000000, "b": 0.0, "c": [123000000000000000, 2], "d": 0.5, "e": True}
+        assert _canonical_numbers(written) == _canonical_numbers(read_back)
+        assert _canonical_numbers(written)["e"] is True

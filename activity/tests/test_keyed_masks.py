@@ -19,6 +19,8 @@ from activity.audit import (
     MASK_PREFIX,
     WITHHELD_SENTINEL,
     _mask_value,
+    compute_audit_hash,
+    hash_payload_state,
     register_masked_fields,
     verify_change_hash,
 )
@@ -119,11 +121,27 @@ class TestRekeyScrubsTheTrail:
             recording.display_name = "renamed"
             recording.save()
         legacy = f"{MASK_PREFIX}{hashlib.sha256(b'scan.edf').hexdigest()[:12]}>"
-        rows = list(ObjectChangeLog.objects.filter(object_id=str(recording.pk)))
+        rows = list(ObjectChangeLog.objects.filter(object_id=str(recording.pk)).order_by("pk"))
+        prev_hash = rows[0].prev_hash
         for row in rows:
+            # Rewritten as the v3 row an older release wrote, so the rows verify as genuine history does.
             if "original_name" in row.before_state:
                 row.before_state["original_name"] = legacy
-            ObjectChangeLog.objects.filter(pk=row.pk).update(before_state=row.before_state)
+            after_hash = compute_audit_hash(
+                hash_payload_state(row.action, row.before_state, row.changes),
+                performed_by_id=row.performed_by_id,
+                content_type_id=row.content_type_id,
+                object_id=row.object_id,
+                action=row.action,
+                timestamp=row.created_at.isoformat(),
+                algorithm="v3",
+                hash_key_version=row.hash_key_version,
+                prev_hash=prev_hash,
+            )
+            ObjectChangeLog.objects.filter(pk=row.pk).update(
+                before_state=row.before_state, hash_algorithm="v3", prev_hash=prev_hash, after_hash=after_hash
+            )
+            prev_hash = after_hash
         return recording, legacy
 
     def test_scrubs_legacy_masks_and_seals_the_rows(self, user):

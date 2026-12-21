@@ -42,6 +42,7 @@ split `audit.py` into focused submodules*.
 import hashlib
 import hmac
 import json
+import math
 from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
@@ -101,6 +102,28 @@ _MASKED_FIELDS: dict[str, frozenset[str]] = {}
 # data goes here: a digest, keyed or not, still links every row that holds the
 # same value, and anyone holding the digest key can test a guess against it.
 _WITHHELD_FIELDS: dict[str, frozenset[str]] = {}
+
+
+def _canonical_numbers(value):
+    """*value* with every integral float written as an int and ``-0.0`` as ``0``, recursively.
+
+    PostgreSQL's ``jsonb`` keeps a number's value, not its spelling: it hands back ``1e16`` as ``10000000000000000`` and
+    ``-0.0`` as ``0.0``, so a hash over the state as written would not match the same state read back, and the row
+    would read as tampered for good. The v4 hash and the v3 erased seal are computed over this form, which both
+    sides of a round trip share.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return value
+        return int(value) if value.is_integer() else value
+    if isinstance(value, dict):
+        return {key: _canonical_numbers(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_canonical_numbers(item) for item in value]
+    return value
+
 
 MASK_PREFIX = "<masked:"
 WITHHELD_SENTINEL = f"{MASK_PREFIX}withheld>"
@@ -531,8 +554,8 @@ def _compute_audit_hash_v4(
         "project": project or "",
         "extra_payload": _json_safe(extra_payload or {}),
     }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-    return hmac.new(key, encoded, hashlib.sha256).hexdigest()[:32]
+    encoded = json.dumps(_canonical_numbers(payload), sort_keys=True, separators=(",", ":"), default=str)
+    return hmac.new(key, encoded.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
 
 def current_erased_hash_version() -> tuple[str, int | None]:
@@ -602,6 +625,7 @@ def compute_erased_hash(
             "project": project or "",
             "extra_payload": _json_safe(extra_payload or {}),
         }
+        payload = _canonical_numbers(payload)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     if algorithm == "v1":
         return hashlib.sha256(encoded).hexdigest()[:32]
@@ -721,6 +745,61 @@ def hash_payload_state(action: str, before_state: dict | None, changes: dict | N
     return after
 
 
+#: Algorithms whose hash covers the state a rollback restores.
+STATE_SEALING_ALGORITHMS = frozenset({"v4"})
+
+
+def compute_legacy_seal(change, *, hash_key_version: int) -> str:
+    """A keyed seal over a row written before v4, as the database holds it now.
+
+    Covers every column a v4 hash covers plus the row's own id and its original hash fields, so the seal cannot be
+    lifted onto another row and the row cannot be relabelled. ``seal_audit_history`` writes it once at upgrade; it
+    trusts the rows as they stand then, as the unkeyed floor does.
+    """
+    key = _load_activity_hash_key(hash_key_version)
+    payload = {
+        "v": "legacy-1",
+        "id": change.pk,
+        "content_type_id": change.content_type_id,
+        "object_id": change.object_id,
+        "action": change.action,
+        "performed_by_id": change.performed_by_id,
+        "timestamp": change.created_at.isoformat(),
+        "before_state": _json_safe(change.before_state or {}),
+        "changes": _json_safe(change.changes or {}),
+        "activity_id": change.activity_id,
+        "project": change.project or "",
+        "extra_payload": _json_safe(change.extra_payload or {}),
+        "after_hash": change.after_hash,
+        "hash_algorithm": change.hash_algorithm,
+        "hash_key_version": change.hash_key_version,
+        "prev_hash": change.prev_hash,
+        "sequence_no": change.sequence_no,
+    }
+    encoded = json.dumps(_canonical_numbers(payload), sort_keys=True, separators=(",", ":"), default=str)
+    return hmac.new(key, encoded.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def unsealed_state_refusal(change) -> str | None:
+    """Why *change* may not be rolled back for want of a keyed seal over its state, or ``None``.
+
+    Once the unkeyed floor is set (see `unkeyed_floor`), a row rolls back only if a keyed hash covers what the
+    rollback applies: a v4 row, or an older one ``seal_audit_history`` sealed. Through v3 the restored state was
+    outside the hash, and v1 needs no key, so an unsealed older row, or one a database writer inserted, would restore
+    whatever the writer chose. The refusal follows the floor rather than the key alone because setting the floor is
+    the step that closes the history: an upgraded deployment seals its history and then sets the floor, and
+    ``init_env`` writes ``0`` for a new one. Without a floor, or without a key, older rows keep rolling back as before.
+    """
+    if unkeyed_floor() is None:
+        return None
+    if change.hash_algorithm in STATE_SEALING_ALGORITHMS or change.legacy_seal:
+        return None
+    return (
+        "This change log entry predates the sealed audit hash and was never sealed, so what it would restore is not "
+        "protected. Run `manage.py seal_audit_history` once to seal the history as it stands."
+    )
+
+
 def unkeyed_floor() -> int | None:
     """The highest change-log id an unkeyed (v1) hash or seal may carry, or None when no floor is set.
 
@@ -776,7 +855,9 @@ def verify_change_hash(change) -> bool:
     """
     try:
         return _verify_change_hash(change)
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
+        # A malformed algorithm name, or a state column that is not the dict or diff it must be: tampering, which
+        # must read as a failed row rather than an error that stops a listing or a shard walk.
         return False
 
 
@@ -786,6 +867,9 @@ def _same_hash(expected: str, stored) -> bool:
 
 
 def _verify_change_hash(change) -> bool:
+    if change.hash_algorithm in CHAINED_ALGORITHMS and change.sequence_no is None:
+        # Written with a chain position by construction; without one it was copied or cut out of its chain.
+        return False
     if change.erased_at is not None:
         if _unkeyed_refused(change, change.erased_hash_algorithm):
             return False
@@ -807,6 +891,10 @@ def _verify_change_hash(change) -> bool:
         )
         return _same_hash(expected, change.erased_hash)
     if _unkeyed_refused(change, change.hash_algorithm):
+        return False
+    if change.legacy_seal and not _same_hash(
+        compute_legacy_seal(change, hash_key_version=change.legacy_seal_key_version), change.legacy_seal
+    ):
         return False
     expected = compute_audit_hash(
         hash_payload_state(change.action, change.before_state, change.changes),
@@ -847,6 +935,8 @@ class ChainVerificationResult:
       the first row and the last row in the chain. A non-empty list means
       rows were deleted; the chain itself may still verify for the rows
       that remain.
+    - ``key_missing_rows`` — rows whose ``hash_key_version`` names a key that
+      is not configured. Each is also counted as a break, and the walk goes on.
     - ``genesis_ok`` — ``True`` when the first row's ``prev_hash`` matches
       ``genesis_sentinel(content_type_id)``. A False here means either the
       chain was lifted from another shard or the first row's prev_hash was
@@ -864,7 +954,9 @@ class ChainVerificationResult:
         downstream_break_count: int,
         gap_sequence_nos: list[int],
         genesis_ok: bool,
+        key_missing_rows: int = 0,
     ):
+        self.key_missing_rows = key_missing_rows
         self.content_type_id = content_type_id
         self.rows_checked = rows_checked
         self.first_break_sequence_no = first_break_sequence_no
@@ -921,6 +1013,7 @@ def verify_chain(content_type) -> ChainVerificationResult:
     #   recompute every subsequent row's hash to keep the links intact,
     #   which forces full-tail rewriting.
     rows_checked = 0
+    key_missing_rows = 0
     genesis_ok = True
     gaps: list[int] = []
     first_break = None
@@ -935,7 +1028,12 @@ def verify_chain(content_type) -> ChainVerificationResult:
             # Gap: missing sequence_no values within the observed range.
             gaps.extend(range(prev_seq + 1, row.sequence_no))
         rows_checked += 1
-        broken = not verify_change_hash(row)
+        try:
+            broken = not verify_change_hash(row)
+        except ActivityHashKeyMissing:
+            # Counted against the row, so one row naming an absent key version cannot hide the rest of the shard.
+            broken = True
+            key_missing_rows += 1
         if prev_after_hash is not None and row.prev_hash != prev_after_hash:
             broken = True
         if broken:
@@ -953,6 +1051,7 @@ def verify_chain(content_type) -> ChainVerificationResult:
         downstream_break_count=additional_breaks,
         gap_sequence_nos=gaps,
         genesis_ok=genesis_ok,
+        key_missing_rows=key_missing_rows,
     )
 
 
@@ -966,7 +1065,15 @@ def verify_unchained(content_type) -> tuple[int, int]:
     rows = ObjectChangeLog.objects.filter(content_type=content_type, sequence_no__isnull=True).order_by("pk")
     for row in rows.iterator(chunk_size=_CHAIN_CHUNK):
         checked += 1
-        if not verify_change_hash(row):
+        # A chained algorithm is always written with a position; one without has been copied or cut out of its
+        # chain, which the chain walk would otherwise never see because ``sequence_no`` is in no hash.
+        if row.hash_algorithm in CHAINED_ALGORITHMS:
+            failed += 1
+            continue
+        try:
+            if not verify_change_hash(row):
+                failed += 1
+        except ActivityHashKeyMissing:
             failed += 1
     return checked, failed
 
@@ -1400,6 +1507,9 @@ def rollback_refusal(change: ObjectChangeLog, existing_obj=None) -> str | None:
     ``existing_obj`` is fetched when not supplied, so a pre-flight check and the execution path
     decide on the same row.
     """
+    unsealed = unsealed_state_refusal(change)
+    if unsealed:
+        return unsealed
     guards = _guards_for(change)
     if not guards:
         return None
@@ -1513,7 +1623,8 @@ def rollbackable_change_ids(user, changes) -> set:
         )
         if by_access:
             allowed.append((change, existing_obj))
-    return {change.pk for change, _obj in allowed} - _refused_change_ids(allowed, guards)
+    unsealed = {change.pk for change, _obj in allowed if unsealed_state_refusal(change)}
+    return {change.pk for change, _obj in allowed} - unsealed - _refused_change_ids(allowed, guards)
 
 
 def _refused_change_ids(entries: list, guards: dict) -> set:

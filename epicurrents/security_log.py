@@ -132,7 +132,9 @@ Event types in current use:
   ``after_hash`` does not match a fresh recompute of its contents. Emitted
   from the rollback path when refusing to restore a tampered (or corrupted)
   row. ``change_id``, ``content_type``, ``object_id``, ``action``, and
-  ``actor_id`` fields carry the locator.
+  ``actor_id`` fields carry the locator. Also emitted by an erasure that
+  scrubbed a row which no longer verified: the row is scrubbed but left
+  unsealed, so it keeps failing (``reason="scrubbed_unsealed"``).
 - ``audit.chain_break`` — periodic ``verify_audit_integrity`` walked a
   per-content_type chain and found a row whose ``after_hash`` no longer
   recomputes (or whose ``prev_hash`` does not match the previous row's

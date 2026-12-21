@@ -117,8 +117,36 @@ def registered_subject_pii() -> dict[str, SubjectPiiSpec]:
     return dict(_SUBJECT_PII)
 
 
+def _verified_before_scrub(row: ObjectChangeLog, performer_candidates) -> bool:
+    """Whether *row* verifies as it stands, before a scrub seals it.
+
+    A row whose performer was deleted reads ``performed_by_id`` as ``None`` and no longer verifies (S-H9);
+    *performer_candidates* are the ids it may have held, such as the account being erased, tried in turn.
+    """
+    from activity.audit import ActivityHashKeyMissing, verify_change_hash
+
+    try:
+        if verify_change_hash(row):
+            return True
+        if row.performed_by_id is None:
+            for candidate in performer_candidates:
+                row.performed_by_id = candidate
+                try:
+                    if verify_change_hash(row):
+                        return True
+                finally:
+                    row.performed_by_id = None
+    except ActivityHashKeyMissing:
+        return False
+    return False
+
+
 def _scrub_row(
-    row: ObjectChangeLog, pii_fields: frozenset[str], *, keep: Callable[[object], bool] | None = None
+    row: ObjectChangeLog,
+    pii_fields: frozenset[str],
+    *,
+    keep: Callable[[object], bool] | None = None,
+    performer_candidates=(),
 ) -> bool:
     """Tombstone one change-log row: scrub PII fields and re-seal.
 
@@ -127,7 +155,14 @@ def _scrub_row(
     not churn the seal. A value *keep* accepts is left in place, and a change
     whose two sides it accepts likewise; a row holding only such values is not
     touched at all.
+
+    The row is verified before it is sealed. A seal is a keyed statement that
+    the row was intact, so sealing a row a writer had already rewritten would
+    launder the rewrite. A row that fails is still scrubbed, since the personal
+    data must go either way, but is left unsealed: it keeps failing
+    verification, and ``audit.hash_verification_failed`` names it.
     """
+    verified = _verified_before_scrub(row, performer_candidates)
     mutated = False
     for field in pii_fields:
         if (
@@ -157,6 +192,31 @@ def _scrub_row(
 
     algorithm, key_version = current_erased_hash_version()
     row.erased_at = timezone.now()
+    if not verified:
+        from epicurrents.security_log import log_security_event
+
+        log_security_event(
+            "audit.hash_verification_failed",
+            change_id=row.pk,
+            content_type=f"{row.content_type.app_label}.{row.content_type.model}",
+            object_id=row.object_id,
+            action=row.action,
+            reason="scrubbed_unsealed",
+        )
+        row.erased_hash = ""
+        row.erased_hash_algorithm = ""
+        row.erased_hash_key_version = None
+        row.save(
+            update_fields=[
+                "before_state",
+                "changes",
+                "erased_at",
+                "erased_hash",
+                "erased_hash_algorithm",
+                "erased_hash_key_version",
+            ]
+        )
+        return True
     row.erased_hash_algorithm = algorithm
     row.erased_hash_key_version = key_version
     row.erased_hash = compute_erased_hash(
@@ -236,7 +296,7 @@ def erase_subject(user_pk, *, erased_by=None) -> dict:
 
             scrubbed = 0
             for row in rows.iterator():
-                if _scrub_row(row, spec.pii_fields):
+                if _scrub_row(row, spec.pii_fields, performer_candidates=(user_pk,)):
                     scrubbed += 1
             summary[spec.model_label] = scrubbed
 
@@ -325,9 +385,9 @@ def scrub_rows(
     """Scrub the named fields from every change-log row of the named objects, and record the run.
 
     Each row is tombstoned and sealed as ``erase_subject`` does it, so the chain keeps verifying
-    and later tampering is detected. Delete and rollback rows are selected with the rest, which
-    is what lets a caller delete objects and scrub their trail in one transaction: a delete
-    record's state is outside its seal until the scrub seals it.
+    and later tampering is detected; a row that does not verify before the scrub is scrubbed and
+    left unsealed (see ``_scrub_row``). Delete and rollback rows are selected with the rest, which
+    is what lets a caller delete objects and scrub their trail in one transaction.
 
     The run appends one chained ``ACTION_ERASE`` row on each shard it scrubbed, all under one
     random run id as their object id. The record carries the row count and the field names per

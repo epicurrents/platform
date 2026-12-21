@@ -162,6 +162,13 @@ def _run_chain_phase() -> dict[str, Any]:
             continue
         chains_checked += 1
         rows_checked += result.rows_checked
+        if result.key_missing_rows:
+            key_missing += 1
+            log_security_event(
+                "audit.hash_key_missing",
+                content_type=label,
+                reason=f"{result.key_missing_rows} row(s) name a key version that is not configured",
+            )
         unchained_checked += checked
 
         if result.first_break_sequence_no is not None:

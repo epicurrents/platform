@@ -392,13 +392,17 @@ Run it again after three other events. A database restore to a point before the 
 
 ### Audit hash floor
 
-A change row hashed under the unkeyed `v1` algorithm, or sealed under it after an erasure, verifies against a SHA-256 anyone can compute, so a database writer could rewrite it with every check passing. `ACTIVITY_HASH_UNKEYED_THROUGH` names the highest row id that may still be unkeyed; past it such a row fails verification ([activity/README.md → Threat model](../activity/README.md#threat-model)). Set it once after upgrading, before anyone could have written to the database unobserved, since the command trusts the rows as they stand:
+A change row hashed under the unkeyed `v1` algorithm, or sealed under it after an erasure, verifies against a SHA-256 anyone can compute, so a database writer could rewrite it with every check passing. `ACTIVITY_HASH_UNKEYED_THROUGH` names the highest row id that may still be unkeyed; past it such a row fails verification ([activity/README.md → Threat model](../activity/README.md#threat-model)). Rows written before this release also keep the state a rollback restores outside any keyed hash. Seal them, then set the floor, once after upgrading and before anyone could have written to the database unobserved, since both commands trust the rows as they stand:
 
 ```bash
+docker compose run --rm web python manage.py seal_audit_history --dry-run
+docker compose run --rm web python manage.py seal_audit_history
 docker compose run --rm web python manage.py audit_unkeyed_floor
 # prints e.g. ACTIVITY_HASH_UNKEYED_THROUGH=0; add that line to .env, then
 docker compose up -d
 ```
+
+Once the floor is set, a row written before this release rolls back only if `seal_audit_history` sealed it. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal.
 
 A deployment that had `ACTIVITY_HASH_KEY_V1` from its first row prints `0`. Until the line is set, `manage.py check` warns `activity.W001` and each integrity-check run logs a warning. Leave it unchanged afterwards: no release writes an unkeyed row while a key is configured, so the value never needs to rise.
 
