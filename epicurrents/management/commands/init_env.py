@@ -152,6 +152,8 @@ def _random_hmac_key() -> str:
 # Every entry is wrapped so no generated value can carry a character that means
 # something in a .env file — see _env_file_safe for what each of the two costs a
 # deployment when it slips through.
+_UNKEYED_FLOOR = "ACTIVITY_HASH_UNKEYED_THROUGH"
+
 _KEY_REPLACEMENTS: dict[str, callable] = {
     "SECRET_KEY": _env_file_safe(get_random_secret_key),
     "BORG_PASSPHRASE": _env_file_safe(_random_passphrase),
@@ -162,9 +164,17 @@ _KEY_REPLACEMENTS: dict[str, callable] = {
     # The dicom plugin's UID-replacement key. Generated on every deployment so
     # enabling the plugin later needs no edit; unused until it is enabled.
     "DICOM_UID_KEY": _env_file_safe(_random_hmac_key),
+    # The highest audit row id that may be unkeyed. A deployment init_env creates has ACTIVITY_HASH_KEY_V1 before
+    # its first row, so none may be. Filled only when .env is created (see _FRESH_ONLY): an existing deployment may
+    # hold unkeyed rows and sets it from audit_unkeyed_floor.
+    _UNKEYED_FLOOR: lambda: "0",
     # The keyed-digest key (epicurrents.digests).
     "DIGEST_KEY": _env_file_safe(_random_hmac_key),
 }
+
+# Values right for a new deployment only. Writing them into an existing .env, --force included, would assert something
+# about history init_env cannot see.
+_FRESH_ONLY = frozenset({_UNKEYED_FLOOR})
 
 _VAPID_PUBLIC_KEY = "WEBPUSH_VAPID_PUBLIC_KEY"
 _VAPID_PRIVATE_KEY = "WEBPUSH_VAPID_PRIVATE_KEY"
@@ -274,7 +284,7 @@ class Command(BaseCommand):
             indent = line[: len(line) - len(line.lstrip())]
 
             # Leave the line untouched if the value is already customised.
-            if not _needs_fill(key, value):
+            if not _needs_fill(key, value) or (key in _FRESH_ONLY and source_path == output_path):
                 out_lines.append(line)
                 continue
 

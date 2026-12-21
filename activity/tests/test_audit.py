@@ -185,11 +185,11 @@ class TestComputeAuditHash:
         the corresponding (algorithm, version) pair. Signal handlers use
         this to write into the new hash_algorithm / hash_key_version row
         fields without each callsite reaching into settings itself. With a
-        key configured the algorithm is v3 (HMAC + chain); the unkeyed
+        key configured the algorithm is v4 (HMAC + chain over the whole row); the unkeyed
         fallback returns v1 / None."""
         settings.ACTIVITY_HASH_KEYS = {1: b"k" * 32, 2: b"q" * 32}
         settings.ACTIVITY_HASH_KEY_CURRENT = 2
-        assert current_write_hash_version() == ("v3", 2)
+        assert current_write_hash_version() == ("v4", 2)
 
     def test_current_write_hash_version_falls_back_to_v1_without_keys(self, settings):
         """No keys configured (dev mode without init_env, or production
@@ -790,7 +790,7 @@ class TestChainWrites:
             hash_payload={"x": 1},
             timestamp=timezone.now(),
         )
-        assert row.hash_algorithm == "v3"
+        assert row.hash_algorithm == "v4"
         assert row.sequence_no == 1
         assert row.prev_hash == genesis_sentinel(ct.pk)
 
@@ -972,9 +972,13 @@ class TestChainVerification:
             object_id=target.object_id,
             action=target.action,
             timestamp=target.created_at.isoformat(),
-            algorithm="v3",
+            algorithm=target.hash_algorithm,
             hash_key_version=1,
             prev_hash=target.prev_hash,
+            before_state=target.before_state,
+            changes=target.changes,
+            activity_id=target.activity_id,
+            project=target.project,
         )
         target.save(update_fields=["before_state", "after_hash"])
 

@@ -132,7 +132,9 @@ Event types in current use:
   ``after_hash`` does not match a fresh recompute of its contents. Emitted
   from the rollback path when refusing to restore a tampered (or corrupted)
   row. ``change_id``, ``content_type``, ``object_id``, ``action``, and
-  ``actor_id`` fields carry the locator.
+  ``actor_id`` fields carry the locator. Also emitted by an erasure that
+  scrubbed a row which no longer verified: the row is scrubbed but left
+  unsealed, so it keeps failing (``reason="scrubbed_unsealed"``).
 - ``audit.chain_break`` — periodic ``verify_audit_integrity`` walked a
   per-content_type chain and found a row whose ``after_hash`` no longer
   recomputes (or whose ``prev_hash`` does not match the previous row's
@@ -151,6 +153,13 @@ Event types in current use:
   ``audit.hash_verification_failed``: that one means the row's hash
   didn't recompute; this one means the key needed to recompute was
   unavailable. Fields: ``content_type``, ``reason``.
+- ``audit.unchained_row_invalid`` — periodic check verified the rows of a
+  shard that sit outside its chain (v1, v2) and some did not recompute, or
+  carry the unkeyed v1 hash past ``ACTIVITY_HASH_UNKEYED_THROUGH``. Fields:
+  ``content_type``, ``failed_count``.
+- ``audit.verification_error`` — verifying one shard raised an error other
+  than a missing key; the check reports it and walks the other shards.
+  Fields: ``content_type``, ``error`` (the exception's class name).
 - ``audit.derived_state_mismatch`` — periodic check recomputed a
   derived-row digest (e.g. ``signal_info_digest`` for a ``Recording``)
   and the result diverged from the value stored in

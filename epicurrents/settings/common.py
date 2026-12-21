@@ -552,6 +552,14 @@ def _discover_activity_hash_keys() -> dict[int, bytes]:
 ACTIVITY_HASH_KEYS: dict[int, bytes] = _discover_activity_hash_keys()
 ACTIVITY_HASH_KEY_CURRENT: int = config("ACTIVITY_HASH_KEY_CURRENT", default=1, cast=int)
 
+# The highest change-log id that may carry an unkeyed (v1) hash or erased seal. Rows past it must be keyed, so a
+# database writer cannot rewrite them as v1, which needs no key (0b-02). 0 for a deployment keyed from its first row;
+# `manage.py audit_unkeyed_floor` prints the value otherwise. Empty leaves every v1 row accepted, as before, and
+# system check activity.W001 reports it. See activity/README.md.
+ACTIVITY_HASH_UNKEYED_THROUGH: int | None = config(
+    "ACTIVITY_HASH_UNKEYED_THROUGH", default="", cast=lambda value: int(value) if str(value).strip() else None
+)
+
 # Keyed-digest key: base64url, at least 32 bytes. Every digest the platform keeps or serves of
 # protected content (withheld annotation text, audit masks, searched names, a new recording's
 # content_hash) is an HMAC under it, so none of them is an offline oracle. Empty falls back to a

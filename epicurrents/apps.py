@@ -720,3 +720,15 @@ class EpicurrentsConfig(AppConfig):
                 "encoded 32-byte secret. Losing this key means no past "
                 "audit row will verify — back it up alongside BORG_PASSPHRASE."
             )
+        from activity.checks import MIN_HASH_KEY_BYTES
+
+        # The current key only: an older one stays in .env to verify the rows it signed, and refusing it would
+        # leave a deployment that already rotated away from a short key unable to start. The rotation command is
+        # what fixes a short current key, so it must still run.
+        if len(keys[current]) < MIN_HASH_KEY_BYTES and "rotate_activity_hash_key" not in sys.argv:
+            raise ImproperlyConfigured(
+                f"ACTIVITY_HASH_KEY_V{current} is shorter than {MIN_HASH_KEY_BYTES} bytes while "
+                "DJANGO_MODE=production. A short key can be found by search, and every row it signs can then be "
+                "forged. Stage a new 32-byte key as the next version and run rotate_activity_hash_key; keep the "
+                "old one only for verifying the rows it signed."
+            )

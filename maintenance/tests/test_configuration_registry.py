@@ -57,6 +57,8 @@ SHELL_ONLY = {
     # invalidates whatever the new one signed.
     "ACTIVITY_HASH_KEY_V1",
     "ACTIVITY_HASH_KEY_CURRENT",
+    # A floor lowered from the web tier would let a database writer forge rows again.
+    "ACTIVITY_HASH_UNKEYED_THROUGH",
     "DICOM_UID_KEY",
     "DIGEST_KEY",
     "WEBPUSH_VAPID_PUBLIC_KEY",

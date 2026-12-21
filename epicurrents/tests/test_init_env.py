@@ -20,6 +20,7 @@ DJANGO_MODE=production
 SECRET_KEY=change-me
 BORG_PASSPHRASE=
 ACTIVITY_HASH_KEY_V1=
+ACTIVITY_HASH_UNKEYED_THROUGH=
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=
 REDIS_PASSWORD=
@@ -72,6 +73,18 @@ class TestInitEnvFreshCreate:
         # Every key from .env.example is present.
         assert "SECRET_KEY" in env.read_text()
         assert "ADMIN_PASSWORD" in env.read_text()
+
+    def test_a_new_deployment_accepts_no_unkeyed_audit_row(self, env_dir):
+        _write_example(env_dir)
+        call_command("init_env")
+        assert _parse((env_dir / ".env").read_text())["ACTIVITY_HASH_UNKEYED_THROUGH"] == "0"
+
+    def test_an_existing_env_keeps_its_unkeyed_floor_unset(self, env_dir):
+        _write_example(env_dir)
+        (env_dir / ".env").write_text("SECRET_KEY=kept\nACTIVITY_HASH_UNKEYED_THROUGH=\n")
+        call_command("init_env")
+        call_command("init_env", "--force")
+        assert _parse((env_dir / ".env").read_text())["ACTIVITY_HASH_UNKEYED_THROUGH"] == ""
 
     def test_fills_single_value_secrets(self, env_dir):
         _write_example(env_dir)

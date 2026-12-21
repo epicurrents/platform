@@ -195,6 +195,12 @@ class ObjectChangeLog(models.Model):
     erased_hash_algorithm = models.CharField(max_length=8, blank=True, default="")
     erased_hash_key_version = models.IntegerField(null=True, blank=True)
 
+    # A keyed seal over a row written before v4, made once at upgrade by `seal_audit_history`. Through v3 a row's
+    # hash left out the state a rollback restores, and a v1 hash needs no key, so such a row is rolled back only
+    # with this seal, which covers the whole row as the database held it when it was sealed. Empty on v4 rows.
+    legacy_seal = models.CharField(max_length=32, blank=True, default="")
+    legacy_seal_key_version = models.IntegerField(null=True, blank=True)
+
     # Not auto_now_add: the same timestamp must be fed into compute_audit_hash,
     # so the writer captures `now` once and uses it for both fields.
     created_at = models.DateTimeField()
