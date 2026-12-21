@@ -53,14 +53,26 @@ SHELL_ONLY = {
     "BACKUP_KEEP_MONTHLY",
     "BACKUP_REMOTE_COMPACTION_DAYS",
     "BACKUP_SNAPSHOT_MAX_AGE_DAYS",
-    # Keys and key material: generated once, and a rollback to the previous one
-    # invalidates whatever the new one signed.
-    "ACTIVITY_HASH_KEY_V1",
-    "ACTIVITY_HASH_KEY_CURRENT",
-    # A floor lowered from the web tier would let a database writer forge rows again.
-    "ACTIVITY_HASH_UNKEYED_THROUGH",
-    "DICOM_UID_KEY",
-    "DIGEST_KEY",
+    # Login and mail (review finding 3b-02, ruled 2026-12-19): whoever sets them
+    # decides who signs in and where password-reset links go, so a compromised
+    # web tier must not be able to request a change through the spool.
+    "OIDC_ENABLED",
+    "OIDC_ENTRA_TENANT_ID",
+    "OIDC_ENTRA_CLIENT_ID",
+    "OIDC_ENTRA_CLIENT_SECRET",
+    "OIDC_ENTRA_ALLOWED_DOMAINS",
+    "OIDC_REDIRECT_URI",
+    "OIDC_AUTO_CREATE_USERS",
+    "OIDC_LINK_BY_VERIFIED_EMAIL",
+    "EMAIL_BACKEND",
+    "EMAIL_HOST",
+    "EMAIL_PORT",
+    "EMAIL_USE_TLS",
+    "EMAIL_USE_SSL",
+    "EMAIL_HOST_USER",
+    "EMAIL_HOST_PASSWORD",
+    "EMAIL_FROM",
+    "EMAIL_TIMEOUT",
     "WEBPUSH_VAPID_PUBLIC_KEY",
     "WEBPUSH_VAPID_SUBJECT",
     # Transport security and the proxy relationship: a wrong value can make the
@@ -154,11 +166,21 @@ class TestSettingsFile:
             "TS_HOSTNAME",
             "REMOTE_MAINTENANCE_ENABLED",
             "REMOTE_UPDATE_ENABLED",
+            "ACTIVITY_HASH_KEY_V1",
+            "ACTIVITY_HASH_KEY_CURRENT",
+            "ACTIVITY_HASH_UNKEYED_THROUGH",
+            "DIGEST_KEY",
+            "DICOM_UID_KEY",
         ],
     )
     def test_a_key_no_change_may_write_is_refused(self, tmp_path, key):
         with pytest.raises(configuration.InvalidSettings, match="no configuration change may write"):
             configuration.load_settings([_file(tmp_path, {key: _entry()})])
+
+    @pytest.mark.parametrize("key", ["OIDC_ENABLED", "OIDC_ENTRA_CLIENT_SECRET", "EMAIL_HOST", "EMAIL_HOST_PASSWORD"])
+    def test_a_login_or_mail_setting_is_refused_from_any_file(self, tmp_path, key):
+        with pytest.raises(configuration.InvalidSettings, match="set from a shell on the host"):
+            configuration.load_settings([_file(tmp_path, {key: _entry()}, name="plugin-settings.json")])
 
     @pytest.mark.parametrize(
         "entry, fault",
@@ -230,8 +252,8 @@ class TestAgentList:
         assert list(document["keys"]) == sorted(document["keys"])
         hosts = document["keys"]["ALLOWED_HOSTS"]
         assert hosts == {"kind": "hostname_list", "secret": False, "require": ["localhost", "127.0.0.1"]}
-        assert document["keys"]["EMAIL_PORT"] == {"kind": "integer", "secret": False, "min": 1, "max": 65535}
-        assert document["keys"]["EMAIL_HOST_PASSWORD"] == {"kind": "token", "secret": True}
+        assert document["keys"]["RELAY_PORT"] == {"kind": "integer", "secret": False, "min": 1, "max": 65535}
+        assert document["keys"]["RELAY_HOST_PASSWORD"] == {"kind": "token", "secret": True}
         for entry in document["keys"].values():
             assert not {"label", "description", "group"} & set(entry)
 
@@ -251,13 +273,13 @@ class TestValues:
         [
             ("TWO_FACTOR_REQUIRED_FOR_STAFF", "true"),
             ("TWO_FACTOR_REQUIRED_FOR_STAFF", "Off"),
-            ("EMAIL_PORT", "465"),
-            ("EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend"),
-            ("EMAIL_HOST", "smtp.example.com"),
+            ("RELAY_PORT", "465"),
+            ("RELAY_BACKEND", "django.core.mail.backends.smtp.EmailBackend"),
+            ("RELAY_HOST", "smtp.example.com"),
             ("ALLOWED_HOSTS", "localhost,127.0.0.1,eeg.example.com,.example.org"),
-            ("EMAIL_FROM", "noreply@example.com"),
+            ("RELAY_FROM", "noreply@example.com"),
             ("FRONTEND_URL", "https://eeg.example.com"),
-            ("EMAIL_HOST_PASSWORD", "abcd-efgh_ijkl!1234"),
+            ("RELAY_HOST_PASSWORD", "abcd-efgh_ijkl!1234"),
         ],
     )
     def test_a_value_of_its_kind_is_accepted(self, key, value):
@@ -267,26 +289,26 @@ class TestValues:
         "key, value",
         [
             ("TWO_FACTOR_REQUIRED_FOR_STAFF", "maybe"),
-            ("EMAIL_PORT", "0"),
-            ("EMAIL_PORT", "70000"),
-            ("EMAIL_PORT", "5 87"),
-            ("EMAIL_BACKEND", "django.core.mail.backends.locmem.EmailBackend"),
-            ("EMAIL_HOST", "smtp_example"),
-            ("EMAIL_HOST", "smtp.example.com:587"),
+            ("RELAY_PORT", "0"),
+            ("RELAY_PORT", "70000"),
+            ("RELAY_PORT", "5 87"),
+            ("RELAY_BACKEND", "django.core.mail.backends.locmem.EmailBackend"),
+            ("RELAY_HOST", "smtp_example"),
+            ("RELAY_HOST", "smtp.example.com:587"),
             ("ALLOWED_HOSTS", "eeg.example.com"),
             ("ALLOWED_HOSTS", "localhost, 127.0.0.1"),
-            ("EMAIL_FROM", "Sender <noreply@example.com>"),
+            ("RELAY_FROM", "Sender <noreply@example.com>"),
             ("FRONTEND_URL", "ftp://example.com"),
-            ("EMAIL_HOST_PASSWORD", "two words"),
-            ("EMAIL_HOST_PASSWORD", "pa$$word"),
-            ("EMAIL_HOST_PASSWORD", "pass#word"),
-            ("EMAIL_HOST_PASSWORD", 'pass"word'),
-            ("EMAIL_HOST_PASSWORD", "pass\\word"),
-            ("EMAIL_HOST_PASSWORD", "pass`word"),
-            ("EMAIL_HOST_PASSWORD", " padded"),
-            ("EMAIL_HOST_PASSWORD", "line\nbreak"),
-            ("EMAIL_HOST_PASSWORD", ""),
-            ("EMAIL_HOST_PASSWORD", "x" * 501),
+            ("RELAY_HOST_PASSWORD", "two words"),
+            ("RELAY_HOST_PASSWORD", "pa$$word"),
+            ("RELAY_HOST_PASSWORD", "pass#word"),
+            ("RELAY_HOST_PASSWORD", 'pass"word'),
+            ("RELAY_HOST_PASSWORD", "pass\\word"),
+            ("RELAY_HOST_PASSWORD", "pass`word"),
+            ("RELAY_HOST_PASSWORD", " padded"),
+            ("RELAY_HOST_PASSWORD", "line\nbreak"),
+            ("RELAY_HOST_PASSWORD", ""),
+            ("RELAY_HOST_PASSWORD", "x" * 501),
         ],
     )
     def test_a_value_outside_its_kind_is_refused_without_being_quoted(self, key, value):

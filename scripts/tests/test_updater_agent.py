@@ -1222,7 +1222,7 @@ class TestAStatusThatCouldNotBeWritten:
     def test_a_settings_change_that_could_not_record_its_window_is_taken_back(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        job_id = _configure(staged, set={"EMAIL_HOST_PASSWORD": "a-new-password"})
+        job_id = _configure(staged, set={"RELAY_HOST_PASSWORD": "a-new-password"})
         _fail_writes(staged, "state=awaiting_verification")
         _run(staged)
         assert staged.active_lock.exists()
@@ -2233,7 +2233,7 @@ def test_the_agent_and_installer_parse_and_carry_a_version():
     for script in (AGENT, INSTALLER):
         subprocess.run(["bash", "-n", str(script)], check=True)
     body = AGENT.read_text()
-    assert "AGENT_VERSION=8" in body
+    assert "AGENT_VERSION=9" in body
     assert 'OPERATION_UPDATE="platform.update"' in body
     assert 'OPERATION_BACKUP="platform.backup"' in body and 'OPERATION_ROLLBACK="platform.rollback"' in body
 
@@ -2534,22 +2534,24 @@ class TestStatusQueries:
 
 # ── platform.configure ───────────────────────────────────────────────────────
 
-#: A list of configurable settings as a package ships it: one of every kind, a
-#: key the agent never writes whatever the list says, and a kind from a later
-#: agent.
+#: A list of configurable settings as a package ships it: one of every kind,
+#: keys the agent never writes whatever the list says (a credential, a login
+#: and a mail setting), and a kind from a later agent.
 KEYS_LIST = {
     "protocol": 1,
     "version": "0.1.0",
     "keys": {
-        "EMAIL_HOST": {"kind": "hostname", "secret": False},
-        "EMAIL_PORT": {"kind": "integer", "min": 1, "max": 65535, "secret": False},
-        "EMAIL_HOST_PASSWORD": {"kind": "token", "secret": True},
-        "EMAIL_USE_TLS": {"kind": "boolean", "secret": False},
+        "RELAY_HOST": {"kind": "hostname", "secret": False},
+        "RELAY_PORT": {"kind": "integer", "min": 1, "max": 65535, "secret": False},
+        "RELAY_HOST_PASSWORD": {"kind": "token", "secret": True},
+        "RELAY_USE_TLS": {"kind": "boolean", "secret": False},
         "ALLOWED_HOSTS": {"kind": "hostname_list", "require": ["localhost", "127.0.0.1"], "secret": False},
         "FRONTEND_URL": {"kind": "url", "secret": False},
         "DEFAULT_FROM_EMAIL": {"kind": "email", "secret": False},
         "LOG_LEVEL": {"kind": "choice", "choices": ["INFO", "DEBUG"], "secret": False},
         "SECRET_KEY": {"kind": "token", "secret": True},
+        "OIDC_ENABLED": {"kind": "boolean", "secret": False},
+        "EMAIL_HOST": {"kind": "hostname", "secret": False},
         "FUTURE_SETTING": {"kind": "duration", "secret": False},
     },
 }
@@ -2560,10 +2562,10 @@ ENV_BEFORE = (
     "# Deployment\n"
     "HOST_PORT=8001\n"
     "\n"
-    "# Mail  (EMAIL_HOST=commented.example)\n"
-    "EMAIL_HOST=old.example\n"
-    "  export EMAIL_PORT=25\r\n"
-    "EMAIL_HOST_PASSWORD=hunter2\n"
+    "# Mail  (RELAY_HOST=commented.example)\n"
+    "RELAY_HOST=old.example\n"
+    "  export RELAY_PORT=25\r\n"
+    "RELAY_HOST_PASSWORD=hunter2\n"
     "LOG_LEVEL=INFO"
 )
 PRE_CONFIGURE = "pre-configure-20260920-140000"
@@ -2604,7 +2606,7 @@ def _deltas(staged: Staged, job_id: str) -> list[Path]:
 
 
 def _configured_to_window(staged: Staged, **change) -> str:
-    job_id = _configure(staged, **(change or {"set": {"EMAIL_HOST": "smtp.example.org"}}))
+    job_id = _configure(staged, **(change or {"set": {"RELAY_HOST": "smtp.example.org"}}))
     result = _run(staged)
     assert result.returncode == 0, result.stderr
     assert staged.status(job_id)["state"] == "awaiting_verification", staged.log(job_id)
@@ -2619,7 +2621,7 @@ class TestConfigure:
     def test_a_change_is_applied_to_its_verification_window(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, window=45)
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"}, window=45)
         result = _run(staged)
         assert result.returncode == 0, result.stderr
 
@@ -2629,7 +2631,7 @@ class TestConfigure:
         assert status["operation"] == "platform.configure" and status["snapshot"] == PRE_CONFIGURE
         assert status["verify_deadline"].endswith("Z") and status["finished_at"] is None
         assert status["installed_version_before"] == "0.1.0" and status["running_version"] == "0.1.0"
-        assert "EMAIL_HOST=smtp.example.org\n" in _env(staged)
+        assert "RELAY_HOST=smtp.example.org\n" in _env(staged)
         assert (staged.root / "backups" / PRE_CONFIGURE / ".env").read_bytes().decode() == ENV_BEFORE
 
         assert staged.job_calls() == [f"--root {staged.root} --snapshot pre-configure --keep-lock"]
@@ -2638,7 +2640,7 @@ class TestConfigure:
         docker = [call for call in fakebin.calls() if call.startswith("docker")]
         assert not any(" build" in call or " stop " in call or "inspect active" in call for call in docker)
         log = staged.log(job_id)
-        assert "set EMAIL_HOST" in log and ".env: replaced EMAIL_HOST" in log
+        assert "set RELAY_HOST" in log and ".env: replaced RELAY_HOST" in log
 
     def test_the_window_runs_without_a_flag_or_a_lock(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
@@ -2652,7 +2654,7 @@ class TestConfigure:
         _configurable(staged)
         _configured_to_window(
             staged,
-            set={"EMAIL_HOST": "smtp.example.org", "EMAIL_PORT": "587", "EMAIL_USE_TLS": "true"},
+            set={"RELAY_HOST": "smtp.example.org", "RELAY_PORT": "587", "RELAY_USE_TLS": "true"},
             clear=["LOG_LEVEL", "FRONTEND_URL"],
         )
         today = time.strftime("%Y-%m-%d", time.gmtime())
@@ -2660,13 +2662,13 @@ class TestConfigure:
             "# Deployment\n"
             "HOST_PORT=8001\n"
             "\n"
-            "# Mail  (EMAIL_HOST=commented.example)\n"
-            "EMAIL_HOST=smtp.example.org\n"
-            "  export EMAIL_PORT=587\r\n"
-            "EMAIL_HOST_PASSWORD=hunter2\n"
+            "# Mail  (RELAY_HOST=commented.example)\n"
+            "RELAY_HOST=smtp.example.org\n"
+            "  export RELAY_PORT=587\r\n"
+            "RELAY_HOST_PASSWORD=hunter2\n"
             "\n"
             f"# Set from the Maintenance tab on {today}.\n"
-            "EMAIL_USE_TLS=true\n"
+            "RELAY_USE_TLS=true\n"
         )
 
     def test_the_rewritten_file_keeps_its_mode(self, fakebin, tmp_path):
@@ -2681,9 +2683,9 @@ class TestConfigure:
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
         secret = "S3cretRelayPassw0rd"
-        job_id = _configure(staged, set={"EMAIL_HOST_PASSWORD": secret, "EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST_PASSWORD": secret, "RELAY_HOST": "smtp.example.org"})
         result = _run(staged)
-        assert f"EMAIL_HOST_PASSWORD={secret}\n" in _env(staged)
+        assert f"RELAY_HOST_PASSWORD={secret}\n" in _env(staged)
         assert secret not in staged.log(job_id) and secret not in result.stderr and secret not in result.stdout
         assert secret not in json.dumps(staged.status(job_id))
         assert secret not in (staged.spool / "configuration.json").read_text()
@@ -2709,7 +2711,7 @@ class TestConfigure:
         _run(staged)
         status = staged.status(job_id)
         assert status["state"] == "succeeded" and status["finished_at"].endswith("Z")
-        assert "EMAIL_HOST=smtp.example.org\n" in _env(staged)
+        assert "RELAY_HOST=smtp.example.org\n" in _env(staged)
         assert _deltas(staged, job_id) == []
         assert len(staged.job_calls()) == 1, "a confirmation runs nothing"
 
@@ -2755,7 +2757,7 @@ class TestConfigure:
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
         (staged.fake_dir / "recreate-skips").write_text("celery")
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         _run(staged)
         status = staged.status(job_id)
         assert status["state"] == "rolled_back" and status["reason"] == "health_failed"
@@ -2766,7 +2768,7 @@ class TestConfigure:
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
         staged.mark("recreate-fail")
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         _run(staged)
         status = staged.status(job_id)
         assert status["state"] == "rolled_back" and status["reason"] == "recreate_failed"
@@ -2776,7 +2778,7 @@ class TestConfigure:
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
         staged.mark("snapshot-fail")
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         _run(staged)
         status = staged.status(job_id)
         assert status["state"] == "failed" and status["reason"] == "snapshot_failed" and status["snapshot"] == ""
@@ -2875,42 +2877,42 @@ class TestConfigureRefusals:
     def test_without_a_list_nothing_is_configurable(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged, keys=None)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         assert "holds no list of configurable settings" in self._refused(staged, job_id, "refused_key")
         assert _env(staged) == ENV_BEFORE
 
     def test_an_update_sh_that_cannot_restore_env_alone_refuses(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged, script_version=6)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         self._refused(staged, job_id, "refused_config_only")
 
     def test_a_disabled_agent_refuses_and_drops_the_values(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin, enabled=False)
         _configurable(staged)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         self._refused(staged, job_id, "refused_disabled")
 
     def test_a_request_without_its_values_is_refused(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, delta=False)
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"}, delta=False)
         self._refused(staged, job_id, "refused_hash")
 
     def test_values_that_do_not_match_the_digest_are_refused(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, sha="0" * 64)
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"}, sha="0" * 64)
         self._refused(staged, job_id, "refused_hash")
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, sha="")
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"}, sha="")
         self._refused(staged, job_id, "refused_hash")
 
     def test_a_link_where_the_values_belong_is_never_followed(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
         outside = tmp_path / "outside.json"
-        outside.write_text('{"protocol": 1, "set": {"EMAIL_HOST": "smtp.example.org"}, "clear": []}')
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, delta=False, body=outside.read_bytes())
+        outside.write_text('{"protocol": 1, "set": {"RELAY_HOST": "smtp.example.org"}, "clear": []}')
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"}, delta=False, body=outside.read_bytes())
         (staged.jobs / f"{job_id}.configuration.json").symlink_to(outside)
         result = _run(staged)
         assert result.returncode == 0, result.stderr
@@ -2924,10 +2926,12 @@ class TestConfigureRefusals:
             {"clear": ["HOST_PORT"]},
             {"set": {"SECRET_KEY": "abcdefgh"}},
             {"clear": ["SECRET_KEY"]},
+            {"set": {"OIDC_ENABLED": "true"}},
+            {"set": {"EMAIL_HOST": "smtp.example.org"}},
             {"set": {"FUTURE_SETTING": "5m"}},
             {"set": {"email_host": "smtp.example.org"}},
         ],
-        ids=["unlisted", "unlisted-clear", "never-set", "never-cleared", "unknown-kind", "not-a-key"],
+        ids=["unlisted", "unlisted-clear", "never-set", "never-cleared", "login", "mail", "unknown-kind", "not-a-key"],
     )
     def test_a_setting_outside_the_list_is_refused(self, fakebin, tmp_path, change):
         staged = _stage(tmp_path, fakebin)
@@ -2939,23 +2943,23 @@ class TestConfigureRefusals:
     @pytest.mark.parametrize(
         ("key", "value"),
         [
-            ("EMAIL_HOST", ""),
-            ("EMAIL_HOST", " smtp.example.org"),
-            ("EMAIL_HOST", "smtp.example.org\nDEBUG=true"),
-            ("EMAIL_HOST", "smtp example"),
-            ("EMAIL_HOST", "-smtp.example.org"),
-            ("EMAIL_HOST_PASSWORD", "pa$$word"),
-            ("EMAIL_HOST_PASSWORD", "pass#word"),
-            ("EMAIL_HOST_PASSWORD", "pass\\word"),
-            ("EMAIL_HOST_PASSWORD", 'pass"word'),
-            ("EMAIL_HOST_PASSWORD", "pass'word"),
-            ("EMAIL_HOST_PASSWORD", "pass`word"),
-            ("EMAIL_HOST_PASSWORD", "pass word"),
-            ("EMAIL_HOST_PASSWORD", "x" * 201),
-            ("EMAIL_PORT", "70000"),
-            ("EMAIL_PORT", "0"),
-            ("EMAIL_PORT", "smtp"),
-            ("EMAIL_USE_TLS", "maybe"),
+            ("RELAY_HOST", ""),
+            ("RELAY_HOST", " smtp.example.org"),
+            ("RELAY_HOST", "smtp.example.org\nDEBUG=true"),
+            ("RELAY_HOST", "smtp example"),
+            ("RELAY_HOST", "-smtp.example.org"),
+            ("RELAY_HOST_PASSWORD", "pa$$word"),
+            ("RELAY_HOST_PASSWORD", "pass#word"),
+            ("RELAY_HOST_PASSWORD", "pass\\word"),
+            ("RELAY_HOST_PASSWORD", 'pass"word'),
+            ("RELAY_HOST_PASSWORD", "pass'word"),
+            ("RELAY_HOST_PASSWORD", "pass`word"),
+            ("RELAY_HOST_PASSWORD", "pass word"),
+            ("RELAY_HOST_PASSWORD", "x" * 201),
+            ("RELAY_PORT", "70000"),
+            ("RELAY_PORT", "0"),
+            ("RELAY_PORT", "smtp"),
+            ("RELAY_USE_TLS", "maybe"),
             ("ALLOWED_HOSTS", "example.org"),
             ("ALLOWED_HOSTS", "example.org,localhost"),
             ("ALLOWED_HOSTS", "localhost,127.0.0.1,*"),
@@ -2976,19 +2980,19 @@ class TestConfigureRefusals:
     def test_a_refusal_names_the_setting_and_never_the_value(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        job_id = _configure(staged, set={"EMAIL_HOST_PASSWORD": "S3cret#Passw0rd"})
+        job_id = _configure(staged, set={"RELAY_HOST_PASSWORD": "S3cret#Passw0rd"})
         result = _run(staged)
-        assert "EMAIL_HOST_PASSWORD" in staged.log(job_id)
+        assert "RELAY_HOST_PASSWORD" in staged.log(job_id)
         assert "S3cret" not in staged.log(job_id) and "S3cret" not in result.stderr
 
     def test_every_kind_takes_a_value_that_fits(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
         good = {
-            "EMAIL_HOST": "smtp-1.mail.example.org",
-            "EMAIL_PORT": "587",
-            "EMAIL_HOST_PASSWORD": "Aa0!%&()*+,-./:;<=>?@[]^_{|}~",
-            "EMAIL_USE_TLS": "True",
+            "RELAY_HOST": "smtp-1.mail.example.org",
+            "RELAY_PORT": "587",
+            "RELAY_HOST_PASSWORD": "Aa0!%&()*+,-./:;<=>?@[]^_{|}~",
+            "RELAY_USE_TLS": "True",
             "ALLOWED_HOSTS": "localhost,127.0.0.1,.example.org,eeg.example.org",
             "FRONTEND_URL": "https://eeg.example.org:8443/app",
             "DEFAULT_FROM_EMAIL": "no-reply@example.org",
@@ -3000,25 +3004,25 @@ class TestConfigureRefusals:
 
     def test_a_setting_that_stands_in_env_twice_is_refused(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
-        _configurable(staged, env=ENV_BEFORE + "\nEMAIL_HOST=second.example\n")
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        _configurable(staged, env=ENV_BEFORE + "\nRELAY_HOST=second.example\n")
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         assert "appears 2 times" in self._refused(staged, job_id, "refused_env")
-        job_id = _configure(staged, clear=["EMAIL_HOST"])
+        job_id = _configure(staged, clear=["RELAY_HOST"])
         self._refused(staged, job_id, "refused_env")
 
     def test_a_setting_whose_value_runs_over_several_lines_is_refused(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
-        env = 'HOST_PORT=8001\nEMAIL_HOST="first\nsecond"\nLOG_LEVEL=INFO\n'
+        env = 'HOST_PORT=8001\nRELAY_HOST="first\nsecond"\nLOG_LEVEL=INFO\n'
         _configurable(staged, env=env)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         assert "does not end on its own line" in self._refused(staged, job_id, "refused_env")
         assert _env(staged) == env
 
     def test_a_quoted_value_on_one_line_is_replaced(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
-        _configurable(staged, env='HOST_PORT=8001\nEMAIL_HOST="old.example"\n')
+        _configurable(staged, env='HOST_PORT=8001\nRELAY_HOST="old.example"\n')
         _configured_to_window(staged)
-        assert _env(staged) == "HOST_PORT=8001\nEMAIL_HOST=smtp.example.org\n"
+        assert _env(staged) == "HOST_PORT=8001\nRELAY_HOST=smtp.example.org\n"
 
     def test_a_duplicate_of_a_setting_the_request_leaves_alone_does_not_matter(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
@@ -3032,7 +3036,7 @@ class TestConfigureRefusals:
         real.write_bytes(ENV_BEFORE.encode())
         (staged.root / ".env").unlink()
         (staged.root / ".env").symlink_to(real)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         self._refused(staged, job_id, "refused_env")
         assert real.read_bytes().decode() == ENV_BEFORE
 
@@ -3041,13 +3045,13 @@ class TestConfigureRefusals:
         [
             b"not json",
             b"[]",
-            b'{"protocol": 2, "set": {"EMAIL_HOST": "a.example"}, "clear": []}',
+            b'{"protocol": 2, "set": {"RELAY_HOST": "a.example"}, "clear": []}',
             b'{"protocol": 1, "set": {}, "clear": []}',
-            b'{"protocol": 1, "set": {"EMAIL_HOST": 5}, "clear": []}',
-            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": ["EMAIL_HOST"]}',
-            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": [], "run": "id"}',
-            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": [], "nonce": 5}',
-            b'{"protocol": 1, "set": {"EMAIL_HOST": "a.example"}, "clear": [], "nonce": "$(id)"}',
+            b'{"protocol": 1, "set": {"RELAY_HOST": 5}, "clear": []}',
+            b'{"protocol": 1, "set": {"RELAY_HOST": "a.example"}, "clear": ["RELAY_HOST"]}',
+            b'{"protocol": 1, "set": {"RELAY_HOST": "a.example"}, "clear": [], "run": "id"}',
+            b'{"protocol": 1, "set": {"RELAY_HOST": "a.example"}, "clear": [], "nonce": 5}',
+            b'{"protocol": 1, "set": {"RELAY_HOST": "a.example"}, "clear": [], "nonce": "$(id)"}',
         ],
         ids=[
             "not-json",
@@ -3064,7 +3068,7 @@ class TestConfigureRefusals:
     def test_values_in_another_shape_are_refused(self, fakebin, tmp_path, body):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        job_id = _configure(staged, keys=["EMAIL_HOST"], body=body)
+        job_id = _configure(staged, keys=["RELAY_HOST"], body=body)
         self._refused(staged, job_id, "refused_request")
 
     def test_the_nonce_the_platform_adds_is_read_past(self, fakebin, tmp_path):
@@ -3072,18 +3076,18 @@ class TestConfigureRefusals:
         # for it beyond admitting it.
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        body = json.dumps({"protocol": 1, "set": {"EMAIL_HOST": "smtp.example.org"}, "clear": [], "nonce": "ab" * 32})
-        job_id = _configure(staged, keys=["EMAIL_HOST"], body=body.encode())
+        body = json.dumps({"protocol": 1, "set": {"RELAY_HOST": "smtp.example.org"}, "clear": [], "nonce": "ab" * 32})
+        job_id = _configure(staged, keys=["RELAY_HOST"], body=body.encode())
         _run(staged)
         assert staged.status(job_id)["state"] == "awaiting_verification", staged.log(job_id)
-        assert "EMAIL_HOST=smtp.example.org" in _env(staged)
+        assert "RELAY_HOST=smtp.example.org" in _env(staged)
 
     def test_the_request_must_name_the_settings_its_values_carry(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _configurable(staged)
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org", "EMAIL_PORT": "587"}, keys=["EMAIL_HOST"])
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org", "RELAY_PORT": "587"}, keys=["RELAY_HOST"])
         self._refused(staged, job_id, "refused_request")
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"}, keys=[])
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"}, keys=[])
         self._refused(staged, job_id, "refused_request")
 
 
@@ -3116,23 +3120,24 @@ class TestConfigurableKeys:
         _configurable(staged, keys={"protocol": 2, "version": "0.1.0", "keys": {}})
         _run(staged)
         assert staged.heartbeat()["configurable_keys"] is None
-        job_id = _configure(staged, set={"EMAIL_HOST": "smtp.example.org"})
+        job_id = _configure(staged, set={"RELAY_HOST": "smtp.example.org"})
         _run(staged)
         assert staged.status(job_id)["reason"] == "refused_key"
 
     def test_the_report_shows_values_of_settings_that_are_not_secret(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
-        _configurable(staged, env=ENV_BEFORE + '\nFRONTEND_URL="https://eeg.example.org"\nEMAIL_HOST=second.example\n')
+        _configurable(staged, env=ENV_BEFORE + '\nFRONTEND_URL="https://eeg.example.org"\nRELAY_HOST=second.example\n')
         _run(staged)
         report = json.loads((staged.spool / "configuration.json").read_text())
         assert report["protocol"] == 1 and report["list_version"] == "0.1.0" and report["readable"] is True
         keys = report["keys"]
-        assert keys["EMAIL_HOST"] == {"secret": False, "set": True, "duplicated": True, "value": "old.example"}
-        assert keys["EMAIL_PORT"]["value"] == "25"
+        assert keys["RELAY_HOST"] == {"secret": False, "set": True, "duplicated": True, "value": "old.example"}
+        assert keys["RELAY_PORT"]["value"] == "25"
         assert keys["FRONTEND_URL"]["value"] == "https://eeg.example.org"
-        assert keys["EMAIL_HOST_PASSWORD"] == {"secret": True, "set": True, "duplicated": False}
-        assert keys["EMAIL_USE_TLS"] == {"secret": False, "set": False, "duplicated": False}
+        assert keys["RELAY_HOST_PASSWORD"] == {"secret": True, "set": True, "duplicated": False}
+        assert keys["RELAY_USE_TLS"] == {"secret": False, "set": False, "duplicated": False}
         assert "SECRET_KEY" not in keys and "HOST_PORT" not in keys
+        assert "OIDC_ENABLED" not in keys and "EMAIL_HOST" not in keys
         assert "hunter2" not in json.dumps(report)
 
     def test_the_report_follows_a_change_in_the_same_tick(self, fakebin, tmp_path):
@@ -3140,7 +3145,7 @@ class TestConfigurableKeys:
         _configurable(staged)
         _configured_to_window(staged)
         report = json.loads((staged.spool / "configuration.json").read_text())
-        assert report["keys"]["EMAIL_HOST"]["value"] == "smtp.example.org"
+        assert report["keys"]["RELAY_HOST"]["value"] == "smtp.example.org"
 
     def test_an_env_that_cannot_be_read_is_reported_as_such(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
@@ -3149,7 +3154,7 @@ class TestConfigurableKeys:
         (staged.root / ".env").symlink_to(tmp_path / "elsewhere")
         _run(staged)
         report = json.loads((staged.spool / "configuration.json").read_text())
-        assert report["readable"] is False and report["keys"]["EMAIL_HOST"]["set"] is False
+        assert report["readable"] is False and report["keys"]["RELAY_HOST"]["set"] is False
 
     def test_the_report_is_withdrawn_with_the_list(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)

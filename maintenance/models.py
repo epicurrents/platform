@@ -172,7 +172,7 @@ class MaintenanceJob(models.Model):
         by another celery-tier job and by a host-tier job that is doing
         something; one that awaits verification has finished changing the
         deployment, and the check a superuser makes before confirming is often
-        a celery-tier job itself, a test mail after a relay change.
+        a celery-tier job itself, such as the audit check.
         """
         in_flight = cls.objects.filter(in_flight=True)
         if executor == cls.Executor.CELERY:

@@ -67,7 +67,7 @@ def _configure_job(user, state=MaintenanceJob.State.AWAITING_VERIFICATION, **fie
         requested_by=user,
         state=state,
         in_flight=state in MaintenanceJob.IN_FLIGHT_STATES,
-        args={"keys": ["EMAIL_HOST"], "delta_sha256": "a" * 64, "verify_window_minutes": 30},
+        args={"keys": ["RELAY_HOST"], "delta_sha256": "a" * 64, "verify_window_minutes": 30},
         **fields,
     )
 
@@ -81,7 +81,7 @@ class TestReadConfiguration:
     def test_it_does_not_exist_while_the_feature_is_off(self, spool_dir, superuser_client):
         client, _ = superuser_client
         assert client.get(f"{BASE}/configuration").status_code == 404
-        assert _post(client, f"{BASE}/configuration", {"set": {"EMAIL_HOST": "smtp.example.com"}}).status_code == 404
+        assert _post(client, f"{BASE}/configuration", {"set": {"RELAY_HOST": "smtp.example.com"}}).status_code == 404
 
     def test_it_needs_staff(self, enabled, client, user):
         assert client.get(f"{BASE}/configuration").status_code == 401
@@ -99,8 +99,8 @@ class TestReadConfiguration:
         hosts = rows["ALLOWED_HOSTS"]
         assert hosts["kind"] == "hostname_list" and hosts["require"] == ["localhost", "127.0.0.1"]
         assert hosts["group"] == "Access" and hosts["label"] and hosts["description"].startswith("Every host name")
-        assert rows["EMAIL_PORT"]["minimum"] == 1 and rows["EMAIL_PORT"]["maximum"] == 65535
-        assert len(rows["EMAIL_BACKEND"]["choices"]) == 2
+        assert rows["RELAY_PORT"]["minimum"] == 1 and rows["RELAY_PORT"]["maximum"] == 65535
+        assert len(rows["RELAY_BACKEND"]["choices"]) == 2
         assert Activity.objects.filter(verb="maintenance.configuration.read").count() == 1
 
     @pytest.mark.parametrize(
@@ -125,47 +125,47 @@ class TestReadConfiguration:
     def test_the_file_and_the_running_value_are_shown_side_by_side(self, host_enabled, staff_client, monkeypatch):
         client, _ = staff_client
         _heartbeat()
-        _report({"EMAIL_HOST": _row("smtp.new.example.com"), "EMAIL_PORT": _row("587"), "EMAIL_TIMEOUT": _row()})
-        monkeypatch.setitem(os.environ, "EMAIL_HOST", "smtp.old.example.com")
-        monkeypatch.setitem(os.environ, "EMAIL_PORT", "587")
-        monkeypatch.delitem(os.environ, "EMAIL_TIMEOUT", raising=False)
-        monkeypatch.delitem(os.environ, "EMAIL_FROM", raising=False)
+        _report({"RELAY_HOST": _row("smtp.new.example.com"), "RELAY_PORT": _row("587"), "RELAY_TIMEOUT": _row()})
+        monkeypatch.setitem(os.environ, "RELAY_HOST", "smtp.old.example.com")
+        monkeypatch.setitem(os.environ, "RELAY_PORT", "587")
+        monkeypatch.delitem(os.environ, "RELAY_TIMEOUT", raising=False)
+        monkeypatch.delitem(os.environ, "RELAY_FROM", raising=False)
         body = client.get(f"{BASE}/configuration").json()
         assert body["list_version"] == "0.2.3" and body["file_readable"] is True
         rows = _settings(body)
-        host = rows["EMAIL_HOST"]
+        host = rows["RELAY_HOST"]
         assert host["file_value"] == "smtp.new.example.com" and host["running_value"] == "smtp.old.example.com"
         assert host["differs"] is True and host["on_agent"] is True
-        assert rows["EMAIL_PORT"]["differs"] is False
-        unset = rows["EMAIL_TIMEOUT"]
+        assert rows["RELAY_PORT"]["differs"] is False
+        unset = rows["RELAY_TIMEOUT"]
         assert unset["file_set"] is False and unset["running_set"] is False and unset["differs"] is False
-        absent = rows["EMAIL_FROM"]
+        absent = rows["RELAY_FROM"]
         assert absent["on_agent"] is False and absent["file_set"] is None and absent["differs"] is None
 
     def test_a_report_that_could_not_read_the_file_says_nothing_about_it(self, host_enabled, staff_client):
         client, _ = staff_client
         _heartbeat()
-        _report({"EMAIL_HOST": _row()}, readable=False)
+        _report({"RELAY_HOST": _row()}, readable=False)
         body = client.get(f"{BASE}/configuration").json()
-        row = _settings(body)["EMAIL_HOST"]
+        row = _settings(body)["RELAY_HOST"]
         assert body["file_readable"] is False
         assert row["on_agent"] is True and row["file_set"] is None and row["differs"] is None
 
     def test_without_a_report_nothing_is_said_about_the_file(self, host_enabled, staff_client):
         client, _ = staff_client
         _heartbeat()
-        row = _settings(client.get(f"{BASE}/configuration").json())["EMAIL_HOST"]
+        row = _settings(client.get(f"{BASE}/configuration").json())["RELAY_HOST"]
         assert row["on_agent"] is None and row["file_set"] is None and row["differs"] is None
 
     def test_no_value_of_a_secret_is_served_from_either_side(self, host_enabled, superuser_client, monkeypatch):
         client, _ = superuser_client
         _heartbeat()
         # A report that carries a value for a secret anyway, as a tampered spool could.
-        _report({"EMAIL_HOST_PASSWORD": {"secret": True, "set": True, "duplicated": False, "value": PLANTED}})
-        monkeypatch.setitem(os.environ, "EMAIL_HOST_PASSWORD", PLANTED)
+        _report({"RELAY_HOST_PASSWORD": {"secret": True, "set": True, "duplicated": False, "value": PLANTED}})
+        monkeypatch.setitem(os.environ, "RELAY_HOST_PASSWORD", PLANTED)
         response = client.get(f"{BASE}/configuration")
         assert PLANTED not in response.content.decode()
-        row = _settings(response.json())["EMAIL_HOST_PASSWORD"]
+        row = _settings(response.json())["RELAY_HOST_PASSWORD"]
         assert row["secret"] is True and row["file_set"] is True and row["running_set"] is True
         assert row["file_value"] is None and row["running_value"] is None and row["differs"] is False
 
@@ -174,9 +174,9 @@ class TestReadConfiguration:
     ):
         client, _ = staff_client
         _heartbeat()
-        _report({"EMAIL_HOST": {"set": True, "duplicated": False, "value": "smtp.example.com"}})
-        monkeypatch.setitem(os.environ, "EMAIL_HOST", "smtp.example.com")
-        row = _settings(client.get(f"{BASE}/configuration").json())["EMAIL_HOST"]
+        _report({"RELAY_HOST": {"set": True, "duplicated": False, "value": "smtp.example.com"}})
+        monkeypatch.setitem(os.environ, "RELAY_HOST", "smtp.example.com")
+        row = _settings(client.get(f"{BASE}/configuration").json())["RELAY_HOST"]
         assert row["file_value"] is None and row["file_set"] is True and row["differs"] is False
 
     def test_the_status_carries_the_release_of_the_agents_list(self, host_enabled, staff_client):
@@ -195,7 +195,7 @@ class TestRequestConfiguration:
         client, user = superuser_client
         _heartbeat()
         response = self._request(
-            client, set={"EMAIL_HOST": "smtp.example.com", "EMAIL_PORT": "465"}, clear=["EMAIL_FROM"]
+            client, set={"RELAY_HOST": "smtp.example.com", "RELAY_PORT": "465"}, clear=["RELAY_FROM"]
         )
         assert response.status_code == 202, response.content
         job = MaintenanceJob.objects.get(job_id=response.json()["job_id"])
@@ -206,11 +206,11 @@ class TestRequestConfiguration:
         assert len(values.pop("nonce")) == 64
         assert values == {
             "protocol": 1,
-            "set": {"EMAIL_HOST": "smtp.example.com", "EMAIL_PORT": "465"},
-            "clear": ["EMAIL_FROM"],
+            "set": {"RELAY_HOST": "smtp.example.com", "RELAY_PORT": "465"},
+            "clear": ["RELAY_FROM"],
         }
         assert job.args == {
-            "keys": ["EMAIL_FROM", "EMAIL_HOST", "EMAIL_PORT"],
+            "keys": ["RELAY_FROM", "RELAY_HOST", "RELAY_PORT"],
             "delta_sha256": hashlib.sha256(document).hexdigest(),
             "verify_window_minutes": 30,
         }
@@ -222,8 +222,8 @@ class TestRequestConfiguration:
     def test_the_window_can_be_named_and_is_bounded(self, host_enabled, superuser_client):
         client, _ = superuser_client
         _heartbeat()
-        assert self._request(client, set={"EMAIL_PORT": "465"}, verify_window_minutes=2).status_code == 400
-        response = self._request(client, set={"EMAIL_PORT": "465"}, verify_window_minutes=10)
+        assert self._request(client, set={"RELAY_PORT": "465"}, verify_window_minutes=2).status_code == 400
+        response = self._request(client, set={"RELAY_PORT": "465"}, verify_window_minutes=10)
         assert response.status_code == 202
         assert MaintenanceJob.objects.get().args["verify_window_minutes"] == 10
 
@@ -231,7 +231,7 @@ class TestRequestConfiguration:
         caplog.set_level(logging.DEBUG)
         client, _ = superuser_client
         _heartbeat()
-        response = self._request(client, set={"EMAIL_HOST_PASSWORD": PLANTED})
+        response = self._request(client, set={"RELAY_HOST_PASSWORD": PLANTED})
         assert response.status_code == 202, response.content
         job = MaintenanceJob.objects.get()
         assert PLANTED in spool.delta_path(job.job_id).read_text()
@@ -255,7 +255,7 @@ class TestRequestConfiguration:
     def test_the_request_is_audited_as_a_job_with_no_metadata(self, host_enabled, superuser_client):
         client, user = superuser_client
         _heartbeat()
-        self._request(client, set={"EMAIL_PORT": "465"})
+        self._request(client, set={"RELAY_PORT": "465"})
         row = Activity.objects.filter(verb="maintenance.job.create").get()
         assert row.actor == user and row.metadata == {}
         assert row.target_object_id == str(MaintenanceJob.objects.get().pk)
@@ -269,11 +269,11 @@ class TestRequestConfiguration:
             ({"set": {"REMOTE_UPDATE_ENABLED": "false"}}, "REMOTE_UPDATE_ENABLED is not a setting"),
             ({"clear": ["DB_PASSWORD"]}, "DB_PASSWORD is not a setting"),
             ({"set": {"lower case": "1"}}, "something that is not a setting"),
-            ({"set": {"EMAIL_PORT": "465"}, "clear": ["EMAIL_PORT"]}, "both set and cleared"),
-            ({"set": {"EMAIL_PORT": "99999"}}, "EMAIL_PORT: the value is not a whole number from 1 to 65535"),
-            ({"set": {"EMAIL_HOST": ""}}, "EMAIL_HOST: an empty value is not written"),
+            ({"set": {"RELAY_PORT": "465"}, "clear": ["RELAY_PORT"]}, "both set and cleared"),
+            ({"set": {"RELAY_PORT": "99999"}}, "RELAY_PORT: the value is not a whole number from 1 to 65535"),
+            ({"set": {"RELAY_HOST": ""}}, "RELAY_HOST: an empty value is not written"),
             ({"set": {"ALLOWED_HOSTS": "eeg.example.com"}}, "ALLOWED_HOSTS: the value must keep localhost, 127.0.0.1"),
-            ({"set": {"EMAIL_HOST_PASSWORD": "pa$$-" + PLANTED}}, "EMAIL_HOST_PASSWORD: the value carries one of"),
+            ({"set": {"RELAY_HOST_PASSWORD": "pa$$-" + PLANTED}}, "RELAY_HOST_PASSWORD: the value carries one of"),
         ],
     )
     def test_a_change_that_cannot_be_made_is_400_and_names_the_setting(
@@ -291,43 +291,43 @@ class TestRequestConfiguration:
     def test_what_the_agents_report_rules_out_is_refused_at_once(self, host_enabled, superuser_client):
         client, _ = superuser_client
         _heartbeat()
-        _report({"EMAIL_HOST": _row("a.example.com", duplicated=True), "EMAIL_PORT": _row("587")})
-        response = self._request(client, set={"EMAIL_TIMEOUT": "30"})
-        assert response.status_code == 400 and "does not carry EMAIL_TIMEOUT yet" in response.json()["detail"]
-        response = self._request(client, set={"EMAIL_HOST": "b.example.com"})
+        _report({"RELAY_HOST": _row("a.example.com", duplicated=True), "RELAY_PORT": _row("587")})
+        response = self._request(client, set={"RELAY_TIMEOUT": "30"})
+        assert response.status_code == 400 and "does not carry RELAY_TIMEOUT yet" in response.json()["detail"]
+        response = self._request(client, set={"RELAY_HOST": "b.example.com"})
         assert response.status_code == 400 and "more than once" in response.json()["detail"]
-        assert self._request(client, set={"EMAIL_PORT": "465"}).status_code == 202
+        assert self._request(client, set={"RELAY_PORT": "465"}).status_code == 202
 
     def test_it_needs_a_superuser(self, host_enabled, staff_client):
         client, _ = staff_client
         _heartbeat()
-        assert self._request(client, set={"EMAIL_PORT": "465"}).status_code == 403
+        assert self._request(client, set={"RELAY_PORT": "465"}).status_code == 403
         assert not MaintenanceJob.objects.exists()
 
     def test_it_needs_the_step_up(self, host_enabled, superuser_client):
         client, _ = superuser_client
         _heartbeat()
-        response = _post(client, f"{BASE}/configuration", {"set": {"EMAIL_PORT": "465"}, "password": "wrong"})
+        response = _post(client, f"{BASE}/configuration", {"set": {"RELAY_PORT": "465"}, "password": "wrong"})
         assert response.status_code == 400 and response.json()["detail"] == "Confirmation failed."
         assert not MaintenanceJob.objects.exists()
 
     def test_it_is_403_while_the_host_tier_is_off(self, enabled, superuser_client):
         client, _ = superuser_client
-        assert self._request(client, set={"EMAIL_PORT": "465"}).status_code == 403
+        assert self._request(client, set={"RELAY_PORT": "465"}).status_code == 403
 
     def test_it_is_409_while_a_job_is_in_flight_or_the_flag_is_up(self, host_enabled, superuser_client, write_flag):
         client, user = superuser_client
         _heartbeat()
         running = MaintenanceJob.objects.create(operation="tests.x", executor="celery", state="running", in_flight=True)
-        assert self._request(client, set={"EMAIL_PORT": "465"}).status_code == 409
+        assert self._request(client, set={"RELAY_PORT": "465"}).status_code == 409
         running.mark_finished(state="succeeded")
         flag = write_flag("verifying")
-        assert self._request(client, set={"EMAIL_PORT": "465"}).status_code == 409
+        assert self._request(client, set={"RELAY_PORT": "465"}).status_code == 409
         flag.unlink()
         from maintenance import lock
 
         lock.invalidate_cache()
-        assert self._request(client, set={"EMAIL_PORT": "465"}).status_code == 202
+        assert self._request(client, set={"RELAY_PORT": "465"}).status_code == 202
 
     def test_the_job_endpoint_refuses_the_operation(self, host_enabled, superuser_client):
         client, _ = superuser_client
@@ -337,7 +337,7 @@ class TestRequestConfiguration:
             f"{BASE}/jobs",
             {
                 "operation": "platform.configure",
-                "args": {"keys": ["EMAIL_PORT"], "delta_sha256": "a" * 64},
+                "args": {"keys": ["RELAY_PORT"], "delta_sha256": "a" * 64},
                 "password": PASSWORD,
             },
         )
@@ -354,7 +354,7 @@ class TestRequestConfiguration:
             raise OSError(28, "No space left on device")
 
         monkeypatch.setattr(spool, "write_request", _refuse)
-        response = self._request(client, set={"EMAIL_HOST_PASSWORD": PLANTED})
+        response = self._request(client, set={"RELAY_HOST_PASSWORD": PLANTED})
         assert response.status_code == 503
         job = MaintenanceJob.objects.get()
         assert job.state == "failed" and job.reason == "spool_write_failed"
@@ -415,7 +415,7 @@ class TestConfigureWindow:
         client, _ = staff_client
         job = _configure_job(superuser)
         body = client.get(f"{BASE}/jobs/{job.job_id}").json()
-        assert body["args"] == {"keys": ["EMAIL_HOST"], "verify_window_minutes": 30}
+        assert body["args"] == {"keys": ["RELAY_HOST"], "verify_window_minutes": 30}
         assert all("delta_sha256" not in row["args"] for row in client.get(f"{BASE}/jobs").json())
         client.force_login(superuser)
         assert client.get(f"{BASE}/jobs/{job.job_id}").json()["args"]["delta_sha256"] == "a" * 64
@@ -447,7 +447,7 @@ class TestConfigureWindow:
         client, _ = superuser_client
         _heartbeat()
         created = _post(
-            client, f"{BASE}/configuration", {"set": {"EMAIL_HOST_PASSWORD": PLANTED}, "password": PASSWORD}
+            client, f"{BASE}/configuration", {"set": {"RELAY_HOST_PASSWORD": PLANTED}, "password": PASSWORD}
         )
         job_id = created.json()["job_id"]
         assert spool.delta_path(job_id).exists()
@@ -457,7 +457,7 @@ class TestConfigureWindow:
     def test_a_claimed_change_keeps_its_values_for_the_agent(self, host_enabled, superuser_client):
         client, _ = superuser_client
         _heartbeat()
-        created = _post(client, f"{BASE}/configuration", {"set": {"EMAIL_PORT": "465"}, "password": PASSWORD})
+        created = _post(client, f"{BASE}/configuration", {"set": {"RELAY_PORT": "465"}, "password": PASSWORD})
         job_id = created.json()["job_id"]
         spool.request_path(job_id).rename(spool.claimed_path(job_id))
         assert _post(client, f"{BASE}/jobs/{job_id}/cancel").status_code == 409
@@ -585,7 +585,7 @@ class TestSyncAndTheValuesFile:
         import uuid
 
         job_id = uuid.uuid4()
-        spool.write_delta(job_id, json.dumps({"protocol": 1, "set": {"EMAIL_PORT": "465"}, "clear": []}).encode())
+        spool.write_delta(job_id, json.dumps({"protocol": 1, "set": {"RELAY_PORT": "465"}, "clear": []}).encode())
         spool.sync(force=True)
         assert not MaintenanceJob.objects.exists()
 

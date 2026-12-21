@@ -582,29 +582,6 @@ const MOCK_SETTINGS: {
         kind: 'boolean',
     },
     {
-        key: 'EMAIL_BACKEND',
-        group: 'Mail',
-        label: 'Mail delivery',
-        description: 'How mail is sent. The console backend writes each message to the container log and delivers nothing; the SMTP backend sends through the relay named by the EMAIL settings.',
-        kind: 'choice',
-        choices: ['django.core.mail.backends.console.EmailBackend', 'django.core.mail.backends.smtp.EmailBackend'],
-    },
-    {
-        key: 'EMAIL_HOST',
-        group: 'Mail',
-        label: 'Mail relay',
-        description: 'The host name of the SMTP relay.',
-        kind: 'hostname',
-    },
-    {
-        key: 'EMAIL_HOST_PASSWORD',
-        group: 'Mail',
-        label: 'Relay password',
-        description: 'The password for the relay, for most providers an app password made for this purpose. It is never shown again once set.',
-        kind: 'token',
-        secret: true,
-    },
-    {
         key: 'CELERY_CONCURRENCY',
         group: 'Capacity',
         label: 'Background jobs at once',
@@ -1104,18 +1081,16 @@ function buildSeed(): MockState {
         tags: MOCK_TAGS.map(tag => ({ ...tag })),
         recordingTagIds: {},
         seq: { rec: 17, coll: 3, ds: 3, item: 4, access: 2, account: 7, group: 3 },
-        // The relay in the file was edited from a shell and no restart followed, so the two sides differ.
+        // The session lifetime in the file was edited from a shell and no restart followed, so the two sides differ.
+        // The relay is a shell-only setting; the test mail names the running one.
         envFile: {
             ALLOWED_HOSTS: 'demo.example.org,localhost,127.0.0.1',
-            EMAIL_BACKEND: 'django.core.mail.backends.smtp.EmailBackend',
-            EMAIL_HOST: 'smtp.example.org',
-            EMAIL_HOST_PASSWORD: 'mock-relay-password',
+            SESSION_COOKIE_AGE: '28800',
         },
         envRunning: {
             ALLOWED_HOSTS: 'demo.example.org,localhost,127.0.0.1',
-            EMAIL_BACKEND: 'django.core.mail.backends.smtp.EmailBackend',
+            SESSION_COOKIE_AGE: '43200',
             EMAIL_HOST: 'relay.example.org',
-            EMAIL_HOST_PASSWORD: 'mock-relay-password',
         },
         snapshots: [
             {

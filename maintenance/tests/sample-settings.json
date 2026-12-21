@@ -1,0 +1,56 @@
+{
+  "protocol": 1,
+  "settings": {
+    "RELAY_BACKEND": {
+      "kind": "choice",
+      "choices": [
+        "django.core.mail.backends.console.EmailBackend",
+        "django.core.mail.backends.smtp.EmailBackend"
+      ],
+      "group": "Relay",
+      "label": "Mail delivery",
+      "description": "How mail is sent. The console backend writes each message to the container log and delivers nothing; the SMTP backend sends through the relay named by the EMAIL settings."
+    },
+    "RELAY_HOST": {
+      "kind": "hostname",
+      "group": "Relay",
+      "label": "Mail relay",
+      "description": "The host name of the SMTP relay."
+    },
+    "RELAY_PORT": {
+      "kind": "integer",
+      "min": 1,
+      "max": 65535,
+      "group": "Relay",
+      "label": "Relay port",
+      "description": "The port the relay listens on. 587 by default, the submission port."
+    },
+    "RELAY_USE_TLS": {
+      "kind": "boolean",
+      "group": "Relay",
+      "label": "Use STARTTLS",
+      "description": "Upgrade the connection to the relay with STARTTLS, as port 587 expects. On by default; turn it off when EMAIL_USE_SSL is on, since a relay takes one or the other."
+    },
+    "RELAY_HOST_PASSWORD": {
+      "kind": "token",
+      "secret": true,
+      "group": "Relay",
+      "label": "Relay password",
+      "description": "The password for the relay, for most providers an app password made for this purpose. It is never shown again once set."
+    },
+    "RELAY_FROM": {
+      "kind": "email",
+      "group": "Relay",
+      "label": "Sender address",
+      "description": "The address mail is sent from. Unset, it is the relay user name."
+    },
+    "RELAY_TIMEOUT": {
+      "kind": "integer",
+      "min": 1,
+      "max": 600,
+      "group": "Relay",
+      "label": "Relay timeout",
+      "description": "Seconds to wait on the relay before giving up on a message, 20 by default. Mail is sent from the workers, so a relay that stalls holds a worker for this long."
+    }
+  }
+}
