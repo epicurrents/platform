@@ -113,16 +113,13 @@ class TestRestorePerformerKeys:
         with pytest.raises(CommandError, match="An account holds key"):
             call_command("restore_performer_keys", "--user-id", str(live.pk), stdout=StringIO())
 
-    def test_an_older_row_is_sealed_so_the_floor_can_stay(self, make_user, settings):
+    def _as_v2(self, row, performer_pk):
+        """Rewrite *row* as a v2 row from before v4 with no performer, its legacy seal never written."""
         from activity.audit import compute_audit_hash, hash_payload_state
 
-        actor = make_user()
-        rows = _tag_rows(actor, make_user)
-        row = rows[0]
-        # Rewritten as a v2 row from before v4, as an older deployment holds it, its seal never written.
         after = compute_audit_hash(
             hash_payload_state(row.action, row.before_state, row.changes),
-            performed_by_id=actor.pk,
+            performed_by_id=performer_pk,
             content_type_id=row.content_type_id,
             object_id=row.object_id,
             action=row.action,
@@ -135,16 +132,139 @@ class TestRestorePerformerKeys:
         ObjectChangeLog.objects.filter(pk=row.pk).update(
             hash_algorithm="v2", after_hash=after, sequence_no=None, prev_hash="", performed_by=None
         )
+        row.refresh_from_db()
+
+    def test_an_older_row_needs_seal_to_be_sealed_while_the_floor_is_set(self, make_user, settings):
+        actor = make_user()
+        row = _tag_rows(actor, make_user)[0]
         actor_pk = actor.pk
+        self._as_v2(row, actor_pk)
         actor.delete()
         settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
-        row.refresh_from_db()
         assert not verify_change_hash(row)
         out = StringIO()
         call_command("restore_performer_keys", stdout=out)
+        assert "Run again with --seal" in out.getvalue()
+        row.refresh_from_db()
+        assert row.performed_by_id is None and not row.legacy_seal
+        out = StringIO()
+        call_command("restore_performer_keys", "--seal", stdout=out)
         assert "1 of them sealed" in out.getvalue()
         row.refresh_from_db()
         assert row.performed_by_id == actor_pk and row.legacy_seal and verify_change_hash(row)
+
+    def test_without_a_floor_an_older_row_is_restored_and_left_for_the_seal_command(self, make_user, settings):
+        actor = make_user()
+        row = _tag_rows(actor, make_user)[0]
+        actor_pk = actor.pk
+        self._as_v2(row, actor_pk)
+        actor.delete()
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        call_command("restore_performer_keys", stdout=StringIO())
+        row.refresh_from_db()
+        assert row.performed_by_id == actor_pk and not row.legacy_seal and verify_change_hash(row)
+
+    def test_with_seal_an_older_row_is_sealed_whether_or_not_the_floor_is_set(self, make_user, settings):
+        actor = make_user()
+        row = _tag_rows(actor, make_user)[0]
+        actor_pk = actor.pk
+        self._as_v2(row, actor_pk)
+        actor.delete()
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        call_command("restore_performer_keys", "--seal", stdout=StringIO())
+        row.refresh_from_db()
+        assert row.performed_by_id == actor_pk and row.legacy_seal
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
+        assert verify_change_hash(row)
+
+    def test_a_v1_erasure_that_does_not_hash_its_performer_is_left_alone(self, make_user, settings):
+        # The v1 erased seal leaves the key out, so any deleted key would match it (Copilot on PR 48).
+        from django.utils import timezone
+
+        from activity.audit import compute_erased_hash
+
+        gone = make_user()
+        call_command("erase_user", gone.username, "--yes", stdout=StringIO())
+        row = _tag_rows(make_user(), make_user)[0]
+        erased_at = timezone.now()
+        seal = compute_erased_hash(
+            before_state=row.before_state,
+            changes=row.changes,
+            after_hash=row.after_hash,
+            content_type_id=row.content_type_id,
+            object_id=row.object_id,
+            action=row.action,
+            erased_at=erased_at.isoformat(),
+            algorithm="v1",
+            hash_key_version=None,
+        )
+        ObjectChangeLog.objects.filter(pk=row.pk).update(
+            performed_by=None, erased_at=erased_at, erased_hash=seal, erased_hash_algorithm="v1"
+        )
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        row.refresh_from_db()
+        assert not verify_change_hash(row) and verify_change_hash(row, seal_required=False)
+        call_command("restore_performer_keys", "--seal", stdout=StringIO())
+        row.refresh_from_db()
+        assert row.performed_by_id is None and not row.legacy_seal
+
+    def test_a_v1_erasure_with_a_legacy_seal_is_matched_under_the_seal(self, make_user, settings):
+        # The legacy seal covers the performer although the v1 erased seal does not (Copilot on PR 49).
+        from django.utils import timezone
+
+        from activity.audit import compute_erased_hash, compute_legacy_seal
+
+        actor = make_user()
+        row = _tag_rows(actor, make_user)[0]
+        actor_pk = actor.pk
+        erased_at = timezone.now()
+        row.erased_at, row.erased_hash_algorithm = erased_at, "v1"
+        row.erased_hash = compute_erased_hash(
+            before_state=row.before_state,
+            changes=row.changes,
+            after_hash=row.after_hash,
+            content_type_id=row.content_type_id,
+            object_id=row.object_id,
+            action=row.action,
+            erased_at=erased_at.isoformat(),
+            algorithm="v1",
+            hash_key_version=None,
+        )
+        version = settings.ACTIVITY_HASH_KEY_CURRENT
+        seal = compute_legacy_seal(row, hash_key_version=version)
+        ObjectChangeLog.objects.filter(pk=row.pk).update(
+            erased_at=erased_at,
+            erased_hash=row.erased_hash,
+            erased_hash_algorithm="v1",
+            legacy_seal=seal,
+            legacy_seal_key_version=version,
+            performed_by=None,
+        )
+        actor.delete()
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        row.refresh_from_db()
+        assert not verify_change_hash(row)
+        call_command("restore_performer_keys", stdout=StringIO())
+        row.refresh_from_db()
+        assert row.performed_by_id == actor_pk and verify_change_hash(row)
+
+    def test_a_key_the_trail_names_above_the_sequence_is_still_tried(self, make_user):
+        from unittest import mock
+
+        from activity.management.commands import restore_performer_keys as command
+
+        calls = []
+
+        def fake(*, ceiling=None):
+            calls.append(ceiling)
+            return [] if ceiling is None else [ceiling]
+
+        with (
+            mock.patch("activity.user_keys.deleted_user_keys", side_effect=fake),
+            mock.patch("maintenance.erasures.read_records", return_value=[{"user_id": 4242}]),
+        ):
+            assert command._candidate_keys([]) == [4242]
+        assert calls == [None, 4242]
 
     def test_a_live_account_is_never_a_candidate(self, make_user):
         actor = make_user()
@@ -166,13 +286,25 @@ class TestRestorePerformerKeys:
 @pytest.mark.django_db
 class TestUserSequence:
     def test_a_sequence_behind_a_kept_key_is_reported(self, make_user, caplog):
-        from activity.integrity_check import _user_sequence_behind
+        from activity.integrity_check import _user_sequence_check
         from activity.user_keys import user_key_ceiling
 
         actor = make_user()
         _tag_rows(actor, make_user)
-        assert user_key_ceiling() is not None and not _user_sequence_behind()
+        assert user_key_ceiling() is not None and _user_sequence_check() == (False, 0)
         ObjectChangeLog.objects.filter(performed_by_id=actor.pk).update(performed_by_id=actor.pk + 1000)
         with caplog.at_level("WARNING"):
-            assert _user_sequence_behind()
+            assert _user_sequence_check() == (True, 0)
         assert "audit.user_sequence_behind" in caplog.text
+
+    def test_an_unreadable_sequence_is_an_error_not_a_pass(self, caplog):
+        from unittest import mock
+
+        from activity.integrity_check import _user_sequence_check
+
+        with (
+            mock.patch("activity.user_keys.user_key_ceiling", side_effect=PermissionError("no select")),
+            caplog.at_level("WARNING"),
+        ):
+            assert _user_sequence_check() == (False, 1)
+        assert "audit.verification_error" in caplog.text

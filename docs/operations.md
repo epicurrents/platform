@@ -396,7 +396,7 @@ A change row hashed under the unkeyed `v1` algorithm, or sealed under it after a
 
 ```bash
 docker compose run --rm web python manage.py restore_performer_keys --dry-run
-docker compose run --rm web python manage.py restore_performer_keys
+docker compose run --rm web python manage.py restore_performer_keys  # add --seal if the floor is already set
 docker compose run --rm web python manage.py seal_audit_history --dry-run
 docker compose run --rm web python manage.py seal_audit_history
 docker compose run --rm web python manage.py audit_unkeyed_floor
@@ -404,7 +404,7 @@ docker compose run --rm web python manage.py audit_unkeyed_floor
 docker compose up -d
 ```
 
-Once the floor is set, a row written before this release verifies and rolls back only if `seal_audit_history` sealed it. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. With the floor set the command seals nothing. After restoring a database dump from before the upgrade, remove the floor line from `.env`, run the command, and put the line back. `restore_performer_keys` writes back the performer key that rows of an account erased or deleted before this release lost, where the row's own hash names it, and seals each older row it repairs, so on a deployment that already set the floor it runs with the floor in place ([activity/README.md → Subject erasure](../activity/README.md#subject-erasure-gdpr-art-17)). Name an account it cannot find with `--user-id`. If the integrity run reports `audit.user_sequence_behind` after a `loaddata` or a restore, set the user table's sequence past the key it names before anyone creates an account. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal.
+Once the floor is set, a row written before this release verifies and rolls back only if `seal_audit_history` sealed it. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. With the floor set the command seals nothing. After restoring a database dump from before the upgrade, remove the floor line from `.env`, run the command, and put the line back. `restore_performer_keys` writes back the performer key that rows of an account erased or deleted before this release lost, where the row's own hash names it. Run it before `seal_audit_history`, which then seals the rows it repaired. On a deployment that already set the floor, pass `--seal` instead, which seals those rows itself under the same trust as `seal_audit_history`, so run it right after upgrading ([activity/README.md → Subject erasure](../activity/README.md#subject-erasure-gdpr-art-17)). Name an account it cannot find with `--user-id`. If the integrity run reports `audit.user_sequence_behind` after a `loaddata` or a restore, set the user table's sequence past the key it names before anyone creates an account. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal.
 
 A deployment that had `ACTIVITY_HASH_KEY_V1` from its first row prints `0`. Until the line is set, `manage.py check` warns `activity.W001` and each integrity-check run logs a warning. Leave it unchanged afterwards: no release writes an unkeyed row while a key is configured, so the value never needs to rise.
 
