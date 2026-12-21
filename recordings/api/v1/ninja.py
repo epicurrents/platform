@@ -2979,9 +2979,12 @@ def download_recording(
         )
 
     def digest_withheld() -> bool:
-        return _stored_digest_withheld(
-            recording, can_see_author_fields=_can_see_original_name(user, recording, fed), user=user
-        ) or (apply_middleware and _annotation_text_preserved(recording))
+        return _version_digest_withheld(
+            recording,
+            user=user,
+            author_view=_can_see_original_name(user, recording, fed),
+            apply_middleware=apply_middleware,
+        )
 
     # A version id is a SHA-256 over the stored digest and the public stage list, so a caller the digest is withheld
     # from could compute one from candidate bytes and read 200 against 409 as whether the guess was right (2b-08).

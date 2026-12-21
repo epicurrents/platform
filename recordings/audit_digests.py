@@ -19,7 +19,9 @@ Their values are author-private and change nothing a reader is served; a digest 
 fingerprint of what de-identification removed, kept for good on the row after the recording is purged. The key
 the digest is stored under is therefore ``signal_info_digest_v2``. Rows written before the fields were withheld
 carry ``signal_info_digest``, computed over the raw values; ``compute_legacy_signal_info_digest`` recomputes that
-form so those baselines keep verifying instead of raising a false tamper alarm.
+form so those baselines keep verifying instead of raising a false tamper alarm. Rows written before
+``source_physical_unit`` existed (``recordings.0009``) hashed no such field, so where it is empty on every channel
+the legacy form is also accepted without it.
 
 The digest is also mixed into the row's ``after_hash``, so an attacker
 who tampers with ``SignalInfo`` and then edits the row's stored digest
@@ -70,10 +72,23 @@ def _signal_rows(recording) -> list | None:
     return list(SignalInfo.objects.filter(meta=meta).order_by("index"))
 
 
-def compute_legacy_signal_info_digest(recording) -> str:
-    """Recompute ``signal_info_digest`` as rows written before the ``source_*`` fields were withheld stored it."""
-    rows = _signal_rows(recording)
-    return _digest([_serialize_signal_raw(row) for row in rows or []])
+# SignalInfo fields added after a legacy baseline could have been written, with the value they were backfilled
+# to. A legacy digest may predate each of them; any newer field is in the current digest only.
+_LEGACY_LATER_FIELDS = (("source_physical_unit", ""),)
+
+
+def compute_legacy_signal_info_digest(recording) -> tuple[str, ...]:
+    """The forms ``signal_info_digest`` took before the ``source_*`` fields were withheld.
+
+    One with every field, and one without the fields in ``_LEGACY_LATER_FIELDS`` where every channel still holds
+    their backfill value, as a baseline from before those fields existed hashed it.
+    """
+    items = [_serialize_signal_raw(row) for row in _signal_rows(recording) or []]
+    forms = [_digest(items)]
+    later = [name for name, backfill in _LEGACY_LATER_FIELDS if all(item.get(name) == backfill for item in items)]
+    if later and items:
+        forms.append(_digest([{k: v for k, v in item.items() if k not in later} for item in items]))
+    return tuple(forms)
 
 
 def compute_signal_info_digest(recording) -> str:

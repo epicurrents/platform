@@ -1,6 +1,7 @@
 """Tests for recordings Celery tasks — process_recording and purge_deleted_recordings."""
 
 import hashlib
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -937,6 +938,29 @@ class TestLegacySignalInfoDigest:
 
         SignalInfo = type(signal)
         SignalInfo.objects.filter(pk=signal.pk).update(source_label="EEG Fp1-other")
+        assert verify_derived_state(row).digests == {LEGACY_SIGNAL_INFO_DIGEST_KEY: "mismatch"}
+
+    def test_a_baseline_from_before_the_physical_unit_field_still_verifies(self, user):
+        from activity.audit import record_modify_change, serialize_instance
+        from activity.derived_state import verify_derived_state
+        from recordings.audit_digests import LEGACY_SIGNAL_INFO_DIGEST_KEY, _serialize_signal_raw
+
+        recording, signal = self._recording_with_source_label(user)
+        data = _serialize_signal_raw(signal)
+        assert data["source_label"] == "EEG Fp1-site"
+        data.pop("source_physical_unit")
+        baseline = hashlib.sha256(
+            json.dumps([data], sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        row = record_modify_change(
+            actor=None,
+            obj=recording,
+            before_state=serialize_instance(recording),
+            extra_payload={LEGACY_SIGNAL_INFO_DIGEST_KEY: baseline},
+        )
+        assert verify_derived_state(row).digests == {LEGACY_SIGNAL_INFO_DIGEST_KEY: "ok"}
+
+        type(signal).objects.filter(pk=signal.pk).update(source_physical_unit="uV")
         assert verify_derived_state(row).digests == {LEGACY_SIGNAL_INFO_DIGEST_KEY: "mismatch"}
 
     def test_the_current_digest_holds_no_source_value(self, user, monkeypatch):

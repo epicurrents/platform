@@ -15,9 +15,10 @@ Three things a release before keyed digests left behind, which this command sett
   ``erase`` record per shard. Only the values themselves are scrubbed: a row that holds none, such as every row
   written after the upgrade, is left as it is, with its rollback.
 
-  **A scrubbed row can no longer be rolled back**, as with any erased row: its state is incomplete. Every recording
-  and media file carried its filename as a mask, so this ends the rollback of most change rows written before the
-  upgrade on those models. ``--dry-run`` names how many objects are affected per model. ``--no-scrub`` recomputes the
+  **A scrubbed row can no longer be rolled back**, as with any erased row: its state is incomplete. A model whose
+  withheld field is always set (a recording's or media file's filename, a DICOM header value, an import path) has
+  that value on every row, so this ends the rollback of every change row written before the upgrade on those
+  models; on others (channels, access rights) only the rows that held a value are scrubbed. ``--dry-run`` names how many objects are affected per model. ``--no-scrub`` recomputes the
   annotation digests only and leaves the trail as it is, for an operator who needs those rollbacks first.
 
 - **Activity metadata.** ``user.search`` rows carried ``query_hash``, a 64-bit unsalted digest of the search text
@@ -178,9 +179,17 @@ class Command(BaseCommand):
         from activity.erasure import RowScrub, scrub_rows
         from activity.models import Activity
         from activity.system_activity import with_system_activity
+        from epicurrents.digests import digest_key_configured
 
         dry_run = options["dry_run"]
         scrub = not options["no_scrub"]
+        if not digest_key_configured():
+            self.stdout.write(
+                self.style.WARNING(
+                    "DIGEST_KEY is not set: digests are computed under the key derived from SECRET_KEY. "
+                    "Run this command again once DIGEST_KEY is set."
+                )
+            )
         with with_system_activity(
             "epicurrents.digests.rekey",
             interface=Activity.Interface.COMMAND,
