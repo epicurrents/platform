@@ -473,12 +473,17 @@ def store(package_file, manifest_bytes: bytes, signature_bytes: bytes, manifest:
 
     row, _ = MaintenancePackage.objects.update_or_create(
         sha256=manifest.sha256,
-        defaults=_row_fields(manifest, uploaded_by=uploaded_by, uploaded_at=timezone.now(), key_id=key_id),
+        defaults=_row_fields(
+            manifest,
+            uploaded_by_id=uploaded_by.pk if uploaded_by is not None else None,
+            uploaded_at=timezone.now(),
+            key_id=key_id,
+        ),
     )
     return row
 
 
-def _row_fields(manifest: Manifest, *, uploaded_by, uploaded_at, key_id: str, state=None) -> dict:
+def _row_fields(manifest: Manifest, *, uploaded_by_id, uploaded_at, key_id: str, state=None) -> dict:
     """The row of a package; ``key_id`` is the key that verified, blank when none did, never the manifest's claim."""
     from maintenance.models import MaintenancePackage
 
@@ -492,7 +497,7 @@ def _row_fields(manifest: Manifest, *, uploaded_by, uploaded_at, key_id: str, st
         "size": manifest.size,
         "key_id": key_id,
         "manifest": manifest.raw,
-        "uploaded_by": uploaded_by,
+        "uploaded_by_id": uploaded_by_id,
         "uploaded_at": uploaded_at,
         "state": state or MaintenancePackage.State.AVAILABLE,
     }
@@ -748,13 +753,11 @@ def reconcile() -> dict:
     be written is logged and skipped: this runs at the top of every maintenance
     request, and one directory must not be able to fail them all.
     """
-    from django.contrib.auth import get_user_model
-
     from activity.models import Activity
     from activity.system_activity import with_system_activity
     from maintenance.models import MaintenancePackage
 
-    counts = {"created": 0, "pruned": 0, "swept": _sweep_incoming()}
+    counts = {"created": 0, "pruned": 0, "attributed": 0, "swept": _sweep_incoming()}
     dirs = _scan_package_dirs()
     rows = {row.sha256: row for row in MaintenancePackage.objects.all()}
     to_create = []
@@ -766,24 +769,33 @@ def reconcile() -> dict:
             continue
         manifest, state, verified_key = examined
         upload = spool.read_json(path / UPLOAD_NAME) or {}
-        uploaded_by = None
-        if isinstance(upload.get("uploaded_by_id"), int):
-            uploaded_by = get_user_model().objects.filter(pk=upload["uploaded_by_id"]).first()
+        # Kept whether or not the account still exists: the second-superuser rule compares the key (6c-13).
+        uploaded_by_id = upload.get("uploaded_by_id")
+        if not isinstance(uploaded_by_id, int) or isinstance(uploaded_by_id, bool):
+            uploaded_by_id = None
         uploaded_at = spool.parse_timestamp(upload.get("uploaded_at")) or timezone.now()
         fields = _row_fields(
-            manifest, uploaded_by=uploaded_by, uploaded_at=uploaded_at, key_id=verified_key, state=state
+            manifest, uploaded_by_id=uploaded_by_id, uploaded_at=uploaded_at, key_id=verified_key, state=state
         )
         to_create.append((sha256, fields))
     to_prune = [
         row for sha256, row in rows.items() if row.state != MaintenancePackage.State.PRUNED and sha256 not in dirs
     ]
-    if not (to_create or to_prune):
+    # A deletion before the uploader key was kept nulled it on the row; upload.json still names it (6c-13).
+    to_attribute = []
+    for sha256, row in rows.items():
+        if row.uploaded_by_id is not None or row.state == MaintenancePackage.State.PRUNED or sha256 not in dirs:
+            continue
+        uploaded_by_id = (spool.read_json(dirs[sha256] / UPLOAD_NAME) or {}).get("uploaded_by_id")
+        if isinstance(uploaded_by_id, int) and not isinstance(uploaded_by_id, bool):
+            to_attribute.append((row, uploaded_by_id))
+    if not (to_create or to_prune or to_attribute):
         return counts
     pending = False
     with with_system_activity(
         "maintenance.package.sync",
         interface=Activity.Interface.CELERY,
-        metadata={"created": len(to_create), "pruned": len(to_prune)},
+        metadata={"created": len(to_create), "pruned": len(to_prune), "attributed": len(to_attribute)},
     ):
         for sha256, fields in to_create:
             try:
@@ -798,6 +810,10 @@ def reconcile() -> dict:
             row.state = MaintenancePackage.State.PRUNED
             row.save(update_fields=["state"])
             counts["pruned"] += 1
+        for row, uploaded_by_id in to_attribute:
+            row.uploaded_by_id = uploaded_by_id
+            row.save(update_fields=["uploaded_by"])
+            counts["attributed"] += 1
     if pending:
         _dispatch_verify()
     return counts

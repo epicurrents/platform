@@ -89,6 +89,7 @@ class TestRunIntegrityCheckCleanRun:
             "derived_rows_checked",
             "derived_mismatches",
             "derived_no_digester",
+            "user_sequence_behind",
         }
 
 

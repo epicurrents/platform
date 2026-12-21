@@ -160,6 +160,12 @@ Event types in current use:
 - ``audit.verification_error`` — verifying one shard raised an error other
   than a missing key; the check reports it and walks the other shards.
   Fields: ``content_type``, ``error`` (the exception's class name).
+- ``audit.user_sequence_behind`` — periodic check found the user table's key
+  sequence behind the highest user key that ``ObjectChangeLog.performed_by``,
+  ``Activity.actor`` or ``MaintenancePackage.uploaded_by`` still holds, which
+  outlive their accounts. The next account would take a deleted account's key
+  and its attribution. A ``loaddata`` or a restore moves a sequence back; set it
+  past the highest kept key. Fields: ``sequence_last``, ``highest_kept_key``.
 - ``audit.derived_state_mismatch`` — periodic check recomputed a
   derived-row digest (e.g. ``signal_info_digest`` for a ``Recording``)
   and the result diverged from the value stored in

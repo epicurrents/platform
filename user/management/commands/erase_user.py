@@ -7,7 +7,8 @@ recording / media files that a bare ``User.delete()`` would orphan on
 disk, flushes the subject's sessions, and finishes by scrubbing the
 subject's personal data out of the audit trail via
 ``activity.erasure.erase_subject``. It then appends the erasure (primary
-key and ``date_joined`` only) to the maintenance spool's erasure record,
+key and ``date_joined`` only; a scrub-only run records the key alone) to
+the maintenance spool's erasure record,
 which a database restore cannot reach, so a rollback to an older snapshot
 is refused without acknowledgement and re-erases the account afterwards;
 see ``maintenance/erasures.py``. Erasing a user any other way
@@ -130,6 +131,8 @@ class Command(BaseCommand):
     def _record_erasure(self, user_id: int, date_joined):
         """Append the erasure to the record a database restore cannot reach; warn when that fails.
 
+        ``date_joined`` is ``None`` for a scrub-only run.
+
         The erasure itself is complete either way. Without the record, a
         rollback to a snapshot older than this erasure restores the account and
         nothing re-erases it; see maintenance/README.md → *Erasures and
@@ -171,6 +174,9 @@ class Command(BaseCommand):
 
             summary = erase_subject(user_id)
         self.stdout.write(self.style.SUCCESS(f"Audit trail scrubbed for deleted user {user_id}."))
+        # Recorded too (6c-11): a restore from before the scrub brings the unscrubbed rows back, with no account
+        # for the full erasure's record to find.
+        self._record_erasure(user_id, None)
         for label, count in summary.items():
             self.stdout.write(f"Audit rows scrubbed [{label}]: {count}")
 

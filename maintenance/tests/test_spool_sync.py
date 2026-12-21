@@ -155,7 +155,7 @@ class TestApplyStatus:
             "interrupted": 0,
             "deltas_removed": 0,
             "skipped": False,
-            "packages": {"created": 0, "pruned": 0, "swept": 0},
+            "packages": {"created": 0, "pruned": 0, "attributed": 0, "swept": 0},
         }
         assert Activity.objects.count() == before
 

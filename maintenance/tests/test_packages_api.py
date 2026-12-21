@@ -508,7 +508,7 @@ class TestReconciliation:
         MaintenancePackage.objects.all().delete()
         # The list runs the sync, but under its five-second lock the upload just took; force it as beat would.
         with django_capture_on_commit_callbacks(execute=True):
-            assert spool.sync(force=True)["packages"] == {"created": 1, "pruned": 0, "swept": 0}
+            assert spool.sync(force=True)["packages"] == {"created": 1, "pruned": 0, "attributed": 0, "swept": 0}
         rows = ready.client.get(f"{BASE}/packages").json()
         assert [row["sha256"] for row in rows] == [sha_of(data)]
         assert rows[0]["uploaded_by"] == ready.user.username and rows[0]["version"] == NEWER
@@ -517,11 +517,19 @@ class TestReconciliation:
         assert row.key_id == packaging.key_id(packaging.load_release_key()), "the key that verified, not a claim"
         assert Activity.objects.filter(verb="maintenance.package.sync").exists()
 
+    def test_an_uploader_nulled_before_the_key_was_kept_comes_back_from_upload_json(self, ready):
+        data = tarball()
+        upload(ready, data)
+        MaintenancePackage.objects.update(uploaded_by=None)
+        assert spool.sync(force=True)["packages"]["attributed"] == 1
+        assert MaintenancePackage.objects.get().uploaded_by_id == ready.user.pk
+        assert spool.sync(force=True)["packages"]["attributed"] == 0
+
     def test_a_directory_removed_by_hand_marks_the_row_pruned(self, ready):
         data = tarball()
         upload(ready, data)
         packaging.remove_files(sha_of(data))
-        assert spool.sync(force=True)["packages"] == {"created": 0, "pruned": 1, "swept": 0}
+        assert spool.sync(force=True)["packages"] == {"created": 0, "pruned": 1, "attributed": 0, "swept": 0}
         assert MaintenancePackage.objects.get().state == "pruned"
 
     def test_incoming_directories_and_strays_are_not_packages(self, ready):
@@ -1016,13 +1024,29 @@ class TestSecondSuperuser:
                 assert self._request(ready.client, sha_of(data)).status_code == 202
         assert "sole_superuser" not in Activity.objects.get(verb="maintenance.job.create").metadata
 
-    def test_a_package_nobody_is_recorded_as_uploading_is_held_from_nobody(
-        self, ready, make_superuser, django_capture_on_commit_callbacks
-    ):
-        # Placed on the host by an operator, or uploaded by an account since erased.
-        make_superuser(password=PASSWORD)
+    def test_a_package_nobody_is_recorded_as_uploading_is_held_from_everyone(self, ready, make_superuser, client):
+        # Placed on the host by an operator: nothing shows the caller did not supply it (6c-13).
+        other = make_superuser(password=PASSWORD)
         data = tarball()
         upload(ready, data)
         MaintenancePackage.objects.update(uploaded_by=None)
-        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True), django_capture_on_commit_callbacks(execute=True):
-            assert self._request(ready.client, sha_of(data)).status_code == 202
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
+            for caller in (ready.user, other):
+                client.force_login(caller)
+                assert self._listed(client, sha_of(data))["needs_other_superuser"] is True
+                response = self._request(client, sha_of(data))
+                assert response.status_code == 403 and "No uploader is recorded" in response.json()["detail"]
+        assert not MaintenanceJob.objects.exists()
+
+    def test_the_uploader_key_outlives_the_account(self, ready, make_superuser):
+        # Nulled, the key left the package applicable by anyone (6c-13).
+        uploader = make_superuser(password=PASSWORD)
+        data = tarball()
+        upload(ready, data)
+        MaintenancePackage.objects.update(uploaded_by=uploader)
+        uploader_pk = uploader.pk
+        uploader.delete()
+        assert MaintenancePackage.objects.get(sha256=sha_of(data)).uploaded_by_id == uploader_pk
+        with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
+            row = self._listed(ready.client, sha_of(data))
+        assert row["uploaded_by"] is None and row["needs_other_superuser"] is False

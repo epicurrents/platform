@@ -491,7 +491,7 @@ The command, in order:
 3. **Deletes the `User` row**, cascading to owned recordings, media, collections, datasets, tags, annotations, access rights, subscriptions, and identities — each cascade-deleted row audited per the usual signals under a `user.account.erase` Activity.
 4. **Scrubs the audit trail** via [`activity.erasure.erase_subject`](../activity/README.md#subject-erasure-gdpr-art-17): tombstones every change-log row carrying the subject's PII while preserving hash-chain verifiability, and appends a chained `erase` record.
 
-For an account that was already deleted through another path, `erase_user --user-id <pk> --yes` runs the audit-trail scrub alone.
+For an account that was already deleted through another path, `erase_user --user-id <pk> --yes` runs the audit-trail scrub alone, and records it in the erasure record as scrub-only so a restore's re-erasure runs it again. Neither path removes the account's key from `Activity.actor` or `ObjectChangeLog.performed_by`: the first is the access log, the second is hashed.
 
 Erasing a user does **not** erase patient data inside recordings they uploaded — those are the recordings' own data subjects, handled by the soft-delete + purge pipeline ([recordings/README.md](../recordings/README.md#soft-delete-and-purge)). The command deletes the user's recordings outright because ownership dies with the account; trash them beforehand if the deployment needs the retention window instead.
 
