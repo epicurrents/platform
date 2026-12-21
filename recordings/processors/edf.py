@@ -129,11 +129,25 @@ _TAL_END = 0x00  # terminates a TAL (null byte)
 # served, names an annotation signal this way, whatever the source called it.
 ANNOTATION_LABELS = {"edf": "EDF Annotations", "bdf": "BDF Annotations"}
 
-# The start of a TAL as exporters write it: up to eight bytes of space or null padding, a signed onset with a point
-# or a comma for its decimal mark, an optional duration, and the separator that ends the onset field. A signal whose
-# record opens with one, and holds another separator after it, carries annotation lists, whatever its label says.
-_TAL_PAD = 8
-_TAL_START = re.compile(rb"[ \x00]{0,8}[+-][0-9]{1,16}(?:[.,][0-9]{0,16})?(?:\x15[0-9]{0,16}(?:[.,][0-9]{0,16})?)?\x14")
+# The start of a TAL as exporters write it: up to sixteen bytes of space, tab or null padding, an onset with or
+# without its sign, with a point or a comma for its decimal mark and an optional exponent, an optional duration, and
+# the separator that ends the onset field.
+_TAL_START = re.compile(
+    rb"[ \t\x00]{0,16}[+-]?[0-9]{1,16}(?:[.,][0-9]{0,16})?(?:[eE][+-]?[0-9]{1,3})?"
+    rb"(?:\x15[0-9]{0,16}(?:[.,][0-9]{0,16})?(?:[eE][+-]?[0-9]{1,3})?)?\x14"
+)
+
+# The bytes a TAL start can open with: its padding, a sign or a digit.
+_TAL_FIRST_BYTES = list(b" \t\x00+-0123456789")
+
+# The bytes annotation text never holds: control codes other than tab, line feed, carriage return, escape (which
+# ISO 2022 text carries), the TAL separators and the null that ends a TAL. Recorded samples hold them in nearly every
+# record, which is what tells a lone TAL from samples whose bytes happen to read as one.
+_NOT_TAL_TEXT = bytes(
+    [*range(0x01, 0x09), 0x0B, 0x0C, *range(0x0E, 0x14), *range(0x16, 0x1B), *range(0x1C, 0x20), 0x7F]
+)
+_TAL_TEXT = bytes([*range(0x01, 0x09), 0x0B, 0x0C, *range(0x0E, 0x14), *range(0x16, 0x20), 0x7F])
+_TAL_TEXT = bytes(byte for byte in range(256) if byte not in _NOT_TAL_TEXT)
 
 # Symbols with ASCII substitutions that preserve meaning in narrow fields.
 # Applied before NFKD decomposition so multi-char replacements are controlled.
@@ -392,16 +406,36 @@ def is_annotation_label(label: str) -> bool:
 
 
 def looks_like_tal(chunk: bytes | memoryview) -> bool:
-    """Whether one signal's bytes in one data record open with a TAL start and hold a later separator.
+    """Whether one signal's bytes in one data record read as annotation lists, whatever the signal's label says.
 
-    A signal that does carries annotation lists, whatever its label says. The test is wider than the EDF+ grammar
-    (:data:`_TAL_START`), since exporters pad the onset, write a decimal comma or end a TAL without its null, and
-    every shape it misses is text served as samples. A recorded signal opening with a signed decimal and a TAL
-    separator, with another separator later in the record, is not something an amplifier writes.
+    The bytes must open with a TAL start (:data:`_TAL_START`, wider than the EDF+ grammar, since exporters pad the
+    onset, drop its sign, write a decimal comma or an exponent), and then show a TAL's end in one of three ways:
+
+    - a separator and a null followed by another TAL start, whatever comes after it, so text cut off at the record's
+      end, a control byte in the text or padding other than nulls still reads as annotations;
+    - a separator and a null followed only by null or space padding, with no control byte text never holds
+      (:data:`_NOT_TAL_TEXT`) before it;
+    - no separator-and-null at all, the record ending in a separator once padding is removed and holding no such
+      control byte, as an exporter that drops the null writes it.
+
+    Samples whose first bytes read as an onset pass the start test about once in five thousand records of uniform
+    bytes; the end tests ask for a further byte pair and a second start, or for hundreds of bytes free of control
+    codes, which recorded samples almost never give. A channel held at one value whose bytes spell an onset and a
+    separator (an EDF sample of 5168 to 5177, for one) passes, and such a file is refused at ingest. A TAL in a shape
+    the start does not take (a letter before the onset, say) is not found, as with any shape test.
     """
     data = bytes(chunk)
-    match = _TAL_START.match(data[:96])
-    return match is not None and b"\x14" in data[match.end() :]
+    start = _TAL_START.match(data[:128])
+    if start is None:
+        return False
+    rest = data[start.end() :]
+    end = rest.find(b"\x14\x00")
+    if end >= 0:
+        after = rest[end + 2 :]
+        if _TAL_START.match(after[:128]) is not None:
+            return True
+        return not after.strip(b"\x00 ") and not rest[:end].translate(None, _TAL_TEXT)
+    return data.rstrip(b"\x00 ").endswith(b"\x14") and not data.translate(None, _TAL_TEXT)
 
 
 def resolve_unknown_record_count(header: EdfHeader, file_size: int) -> None:
@@ -1432,8 +1466,8 @@ def unnamed_annotation_signals(data, header: EdfHeader, signal_infos: Sequence[E
     """The indices of the signals that carry annotation lists under a label :func:`is_annotation_label` misses.
 
     *data* is the whole file, bytes or a memory map of it, and must hold every record the header declares. Every
-    record is checked, cheaply: only a signal whose bytes in a record hold a sign within the padding
-    :data:`_TAL_START` allows are read further.
+    record is checked, cheaply: only a signal whose bytes in a record open with a byte a TAL start can open with and
+    hold a TAL separator within the first 128 bytes, as every TAL start does, are read further (:func:`looks_like_tal`).
     """
     import numpy as np
 
@@ -1449,8 +1483,9 @@ def unnamed_annotation_signals(data, header: EdfHeader, signal_infos: Sequence[E
     for index, info in enumerate(signal_infos):
         if info.is_annotation_channel or widths[index] == 0:
             continue
-        lead = records[:, offsets[index] : offsets[index] + min(widths[index], _TAL_PAD + 1)]
-        for record in np.flatnonzero(((lead == ord("+")) | (lead == ord("-"))).any(axis=1)):
+        signal = records[:, offsets[index] : offsets[index] + widths[index]]
+        opens_like_a_start = np.isin(signal[:, 0], _TAL_FIRST_BYTES) & (signal[:, :128] == 0x14).any(axis=1)
+        for record in np.flatnonzero(opens_like_a_start):
             start = header.header_record_bytes + int(record) * record_size + offsets[index]
             if looks_like_tal(view[start : start + widths[index]]):
                 found.append(index)

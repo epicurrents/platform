@@ -34,6 +34,19 @@ from recordings.processors.edf import (
 from recordings.tasks import process_recording
 
 MARK = b"ZZPHIZZ"
+# 30 full-range 16-bit samples whose first bytes read as an onset and its separator; the rest hold control bytes no
+# text does, and the last does not end in a separator.
+FULL_RANGE = b"-0\x14" + bytes((index * 37 + 11) % 256 for index in range(57))
+# TALs whose end a test on the record's last bytes would miss, each already 60 bytes: text cut off at the record's
+# end, a TAL without its closing separator, padding other than nulls, and a control byte in the text.
+CUT_SHAPES = [
+    b"+0\x14\x14\x00+1\x14" + MARK * 7 + b"ZZZ",
+    (b"+0\x14\x14\x00+1\x14" + MARK).ljust(60, b"\x00"),
+    (b"+0\x14\x14\x00+1\x14" + MARK + b"\x14\x00").ljust(60, b"\xff"),
+    (b"+0\x14\x14\x00+1\x14ZZ\x01" + MARK + b"\x14\x00").ljust(60, b"\x00"),
+    (b"+1\x14ZZ\x1b" + MARK + b"\x14\x00").ljust(60, b"\x00"),
+]
+CUT_SHAPE_IDS = ["cut_off", "unclosed", "ff_padding", "control_byte", "escape_in_a_lone_tal"]
 UPLOAD_URL = "/recordings/api/v1/upload"
 
 
@@ -196,8 +209,25 @@ class TestIngestFailsClosed:
             b" +0\x14" + MARK + b"\x14\x00",
             b"\x00\x00+0\x14" + MARK + b"\x14\x00",
             b"+0\x150,5\x14" + MARK + b"\x14\x00",
+            b"0\x14\x14\x00 0.5\x14" + MARK + b"\x14\x00",
+            b"\t+0\x14" + MARK + b"\x14\x00",
+            b"\x00" * 9 + b"+0\x14" + MARK + b"\x14\x00",
+            b"+1e-3\x14" + MARK + b"\x14\x00",
+        ]
+        + CUT_SHAPES,
+        ids=[
+            "grammar",
+            "decimal_comma",
+            "space_terminator",
+            "leading_space",
+            "leading_nulls",
+            "comma_duration",
+            "unsigned_onset",
+            "leading_tab",
+            "nine_nulls",
+            "exponent",
+            *CUT_SHAPE_IDS,
         ],
-        ids=["grammar", "decimal_comma", "space_terminator", "leading_space", "leading_nulls", "comma_duration"],
     )
     def test_a_signal_carrying_tals_in_an_exporters_shape_is_refused(self, tmp_path, tal):
         content = build_edf(extra_signal=("Events", tal.ljust(60, b"\x00")))
@@ -205,6 +235,12 @@ class TestIngestFailsClosed:
         path.write_bytes(content)
         with pytest.raises(EdfParseError, match="Signal 4 carries annotation lists"):
             process_edf_file(path, modality="", strip_annotation_text=True)
+
+    def test_full_range_samples_that_open_like_an_onset_are_samples(self, tmp_path):
+        # The review's SEEG record: samples spanning the whole 16-bit range whose first bytes read "-0\x14".
+        path, result = _process(tmp_path, build_edf(extra_signal=("SEEG A1", FULL_RANGE)), strip_annotation_text=True)
+        assert result.header.signal_count == 4
+        assert FULL_RANGE in path.read_bytes()
 
     @pytest.mark.parametrize("onset", [0, 1, 0.5, 1e-5, 2.5e-7, -5, -0.25, 86399.999])
     def test_the_timekeeping_the_strip_writes_reads_back_as_cleared(self, onset):
@@ -320,6 +356,17 @@ class TestWirePassFailsClosed:
         out = StripAnnotationTextMiddleware().transform_record(record, self._infos("EEG Fp1", "MISC_1"), 2)
         assert out == bytes(120)
 
+    @pytest.mark.parametrize("tal", CUT_SHAPES, ids=CUT_SHAPE_IDS)
+    def test_a_tal_whose_end_is_not_the_records_is_zero_filled(self, tal):
+        record = bytes(60) + tal
+        out = StripAnnotationTextMiddleware().transform_record(record, self._infos("EEG Fp1", "MISC_1"), 2)
+        assert out == bytes(120)
+
+    def test_full_range_samples_are_served_unchanged(self):
+        record = bytes(60) + FULL_RANGE
+        out = StripAnnotationTextMiddleware().transform_record(record, self._infos("EEG Fp1", "SEEG A1"), 2)
+        assert out == record
+
     def test_a_header_it_cannot_parse_is_blanked_not_served(self):
         content = build_edf()
         header = bytearray(content[: 256 * 5])
@@ -329,6 +376,19 @@ class TestWirePassFailsClosed:
         assert len(out) == len(header)
         assert b"John Doe" not in out
         assert b"Doe John" not in out
+
+    def test_the_fallback_keeps_only_numbers_in_numeric_fields(self):
+        content = build_edf()
+        header = bytearray(content[: 256 * 4])  # three signals
+        header[0:8] = b"SECRET00"
+        header[236:244] = b"garbage "
+        minimum = 256 + (16 + 80 + 8) * 3  # the first signal's physical minimum
+        header[minimum : minimum + 8] = b"DOE1970 "
+        out = DeidentifyEDFHeader().transform_header(bytes(header))
+        assert len(out) == len(header)
+        assert out[0:8] == b"0       "
+        assert b"SECRET" not in out and b"garbage" not in out and b"DOE1970" not in out
+        assert out[244:252] == bytes(header[244:252])  # the record duration is a number and is kept
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +544,36 @@ class TestStoredByAnOlderPass:
 
 
 @pytest.mark.django_db
+class TestStoredBeforeChannelCleaning:
+    """A file a pass before version 3 stored, or one stored before the pass was recorded, names channels as written."""
+
+    def _stored(self, make_user, version):
+        author, reader = make_user(), make_user()
+        client = Client()
+        client.force_login(author)
+        recording = _upload(client, build_edf(), user_access=f"{reader.pk}:r")
+        RecordingMeta.objects.filter(object_id=str(recording.pk)).update(deidentification_version=version)
+        return client, recording, reader
+
+    @pytest.mark.parametrize("version", [0, 2])
+    def test_a_de_identified_reader_is_refused_the_version_surfaces(self, storage, make_user, version):
+        client, recording, reader = self._stored(make_user, version)
+        client.force_login(reader)
+        base = f"/recordings/api/v1/{recording.stored_name[:32]}/versions"
+        assert client.get(base).status_code == 403
+        assert client.get(f"{base}/source/signal?channels=Fp1").status_code == 403
+
+    def test_the_author_still_lists_versions(self, storage, make_user):
+        client, recording, _ = self._stored(make_user, 0)
+        assert client.get(f"/recordings/api/v1/{recording.stored_name[:32]}/versions").status_code == 200
+
+    def test_a_current_pass_is_listed_for_the_reader(self, storage, make_user):
+        client, recording, reader = self._stored(make_user, 11)
+        client.force_login(reader)
+        assert client.get(f"/recordings/api/v1/{recording.stored_name[:32]}/versions").status_code == 200
+
+
+@pytest.mark.django_db
 class TestCheckStoredRecordings:
     def test_a_clean_file_is_not_named(self, storage, make_user):
         client = Client()
@@ -512,6 +602,26 @@ class TestCheckStoredRecordings:
         out = io.StringIO()
         call_command("check_stored_recordings", "--format", "json", stdout=out)
         assert json.loads(out.getvalue())["recordings"] == []
+
+    def test_an_empty_stored_file_is_a_layout_finding(self, storage, make_user):
+        client = Client()
+        client.force_login(make_user())
+        recording = _upload(client, build_edf())
+        Path(recording.file_path).write_bytes(b"")
+        os.utime(recording.file_path, (0, 0))
+        out = io.StringIO()
+        call_command("check_stored_recordings", "--format", "json", stdout=out)
+        [row] = json.loads(out.getvalue())["recordings"]
+        assert row["problems"] == ["layout"]
+
+    def test_a_linked_files_times_are_not_a_finding(self, tmp_path):
+        from recordings.management.commands.check_stored_recordings import check_file
+
+        path = tmp_path / "linked.edf"
+        path.write_bytes(build_edf(text_in=()))
+        os.utime(path, (1793698887, 1793698887))
+        assert check_file(path, linked=True, text_recorded=False) == []
+        assert check_file(path, linked=False, text_recorded=False) == ["times"]
 
     def test_reset_file_times(self, storage, make_user):
         client = Client()

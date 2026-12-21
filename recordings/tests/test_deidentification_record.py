@@ -79,7 +79,7 @@ PINNED_SOURCE_DIGESTS = {
     8: "39ecc141b1ca7cb098b527ec37b1ed5e075a372673e1aa9d4df8c5a289c8b5cb",
     9: "8f8b73b9cc4778b343808f276c223f4f88f5ec03c5323ecf9554fff53e7fe25a",
     10: "67999a2588c2b85e6c481cf2aedb4c4a516d529b1fb42ebd512dbd9dc6dfb157",
-    11: "f4fb73c0167e61618e75e28bd4a7d60b195016262b4bc1a879c7e4614c66214f",
+    11: "c121acac04c6088a77e245e9b0f817fb1e26f30fa988645b4ca646ff4deb33ec",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 
@@ -104,8 +104,10 @@ _PASS_SCOPE_EDF = (
     "parse_signal_infos",
     "ANNOTATION_LABELS",
     "is_annotation_label",
-    "_TAL_PAD",
     "_TAL_START",
+    "_TAL_FIRST_BYTES",
+    "_NOT_TAL_TEXT",
+    "_TAL_TEXT",
     "looks_like_tal",
     "resolve_unknown_record_count",
     "record_layout_error",

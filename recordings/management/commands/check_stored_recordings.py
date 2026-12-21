@@ -13,6 +13,7 @@ For each recording with a stored EDF or BDF file it reports, by the recording's 
 - ``text``: an annotation signal holds more than timekeeping although the stored record says the text was removed.
 - ``unnamed``: a signal stored as samples carries annotation lists, which no pass reads as annotations.
 - ``times``: the file's modification time is not the epoch, which the proxy offload serves as ``Last-Modified``.
+  Not checked for a linked file, whose times are the operator's and which the command never touches.
 
 Linked recordings are read too, for ``layout`` and ``unnamed`` only: their text is the source's own, removed on the
 wire for de-identifying readers. A missing file is reported and skipped.
@@ -55,7 +56,8 @@ def check_file(path: Path, *, linked: bool, text_recorded: bool) -> list[str]:
     """The problems the stored file at *path* has, as the report names them.
 
     *text_recorded* is the stored ``annotation_text_preserved`` flag: text in a file whose record says so is not a
-    finding. *linked* leaves out the text check, since a linked file is never rewritten.
+    finding. *linked* leaves out the text and times checks, since a linked file is never rewritten. A file whose
+    header does not parse, an empty one included, is a ``layout`` finding and nothing more.
     """
     problems: list[str] = []
     size = path.stat().st_size
@@ -63,11 +65,11 @@ def check_file(path: Path, *, linked: bool, text_recorded: bool) -> list[str]:
         head = handle.read(256)
         try:
             header = parse_edf_header(head)
-        except EdfParseError:
+            handle.seek(0)
+            raw_header = handle.read(256 * (1 + max(header.signal_count, 0)))
+            signal_infos = parse_signal_infos(raw_header, header)
+        except (EdfParseError, IndexError, ValueError):
             return ["layout"]
-        handle.seek(0)
-        raw_header = handle.read(256 * (1 + max(header.signal_count, 0)))
-    signal_infos = parse_signal_infos(raw_header, header)
     if record_layout_error(header, size) is not None:
         problems.append("layout")
     elif size:
@@ -76,7 +78,7 @@ def check_file(path: Path, *, linked: bool, text_recorded: bool) -> list[str]:
                 problems.append("unnamed")
     if not linked and not text_recorded and annotation_text_remains(path, header, signal_infos):
         problems.append("text")
-    if path.stat().st_mtime != 0:
+    if not linked and path.stat().st_mtime != 0:
         problems.append("times")
     return problems
 

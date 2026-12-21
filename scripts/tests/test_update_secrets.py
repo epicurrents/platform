@@ -39,14 +39,14 @@ TARGET = "PROJECT_SECRET=the-target-deployments-own\nSITE_ONLY_KEY=kept-by-the-o
 
 #: One file per name the two lists carry, at the depths a project or plugin puts them.
 SECRET_MEMBERS = [
-    "projects/edu/.env",
-    "projects/edu/.env.production",
-    "projects/edu/signing.pem",
-    "projects/edu/keys/oidc.key",
-    "projects/edu/keys/client.p12",
+    "projects/clinic/.env",
+    "projects/clinic/.env.production",
+    "projects/clinic/signing.pem",
+    "projects/clinic/keys/oidc.key",
+    "projects/clinic/keys/client.p12",
     "plugins/dicom/certs/store.pfx",
-    "projects/edu/deploy/id_ed25519",
-    "projects/edu/deploy/id_rsa",
+    "projects/clinic/deploy/id_ed25519",
+    "projects/clinic/deploy/id_rsa",
     "id_ecdsa",
     "plugins/dicom/.env",
     "examples/evidence-host/shipper-password",
@@ -105,7 +105,7 @@ class TestUpdateRefusesAPackageCarryingASecret:
 
     def test_the_env_template_at_any_depth_still_ships(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
-        _build_package(tmp_path, files={".env.example": "A=\n", "projects/edu/.env.example": "B=\n"})
+        _build_package(tmp_path, files={".env.example": "A=\n", "projects/clinic/.env.example": "B=\n"})
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
@@ -129,7 +129,7 @@ class TestTheTargetsOwnFileSurvives:
     """V2's ``Test5eNV2``, inverted, with a real rsync and tar."""
 
     def _target_project(self, root, *, git=False):
-        proj = root / "projects" / "edu"
+        proj = root / "projects" / "clinic"
         proj.mkdir(parents=True)
         (proj / ".env").write_text(TARGET)
         (proj / "settings.py").write_text("# old\n")
@@ -139,28 +139,28 @@ class TestTheTargetsOwnFileSurvives:
 
     @pytest.mark.parametrize("git", [False, True])
     def test_a_package_carrying_the_projects_env_is_refused_and_changes_nothing(self, fakebin, tmp_path, git):
-        root = _deploy_apart(fakebin, tmp_path, EPICURRENTS_PROJECT="edu")
+        root = _deploy_apart(fakebin, tmp_path, EPICURRENTS_PROJECT="clinic")
         proj = self._target_project(root, git=git)
         archive = _build_package(
             tmp_path,
-            files={"projects/edu/.env": BUILDER, "projects/edu/settings.py": "# new and longer\n"},
-            project="edu",
+            files={"projects/clinic/.env": BUILDER, "projects/clinic/settings.py": "# new and longer\n"},
+            project="clinic",
         )
         result = _run_apart(fakebin, tmp_path, root, "--archive", str(archive))
         assert result.returncode != 0
-        assert "projects/edu/.env" in result.stderr
+        assert "projects/clinic/.env" in result.stderr
         assert (proj / ".env").read_text() == TARGET
         assert (proj / "settings.py").read_text() == "# old\n"
 
     def test_a_later_package_does_not_prune_a_project_env_an_earlier_one_shipped(self, fakebin, tmp_path):
-        # A deployment that applied a package from before the fix has projects/edu/.env in its installed file
+        # A deployment that applied a package from before the fix has projects/clinic/.env in its installed file
         # list. The next package does not ship it, and the prune must not take the file the project now reads.
-        root = _deploy_apart(fakebin, tmp_path, EPICURRENTS_PROJECT="edu")
+        root = _deploy_apart(fakebin, tmp_path, EPICURRENTS_PROJECT="clinic")
         proj = self._target_project(root)
         (root / ".epicurrents-files").write_text(
-            "epicurrents/version.py\nprojects/edu/.env\nprojects/edu/settings.py\n"
+            "epicurrents/version.py\nprojects/clinic/.env\nprojects/clinic/settings.py\n"
         )
-        archive = _build_package(tmp_path, files={"projects/edu/settings.py": "# new and longer\n"}, project="edu")
+        archive = _build_package(tmp_path, files={"projects/clinic/settings.py": "# new and longer\n"}, project="clinic")
         result = _run_apart(fakebin, tmp_path, root, "--archive", str(archive))
         assert result.returncode == 0, result.stderr
         assert (proj / ".env").read_text() == TARGET

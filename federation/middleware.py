@@ -146,6 +146,7 @@ be transmitted to federated peers or API consumers.
 from __future__ import annotations
 
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Literal, NamedTuple
 
@@ -693,30 +694,56 @@ _SIGNAL_SECTIONS = (16, 80, 8, 8, 8, 8, 8, 80, 8, 32)
 _BLANKED_SECTIONS = frozenset({0, 1, 2, 7, 9})  # label, transducer, unit, prefiltering, reserved
 
 
-def _scrubbed_header(raw_header: bytes) -> bytes:
-    """*raw_header* with every free-text field blanked, for a header the de-identification cannot parse.
+_NUMBER = re.compile(rb" *[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)? *")
+#: The version fields EDF and BDF define; anything else in the first eight bytes is free text.
+_VERSIONS = (b"0       ", b"\xffBIOSEMI")
+#: The numeric fields of the fixed part: header length, record count, record duration, signal count.
+_FIXED_NUMBERS = ((184, 192), (236, 244), (244, 252), (252, 256))
+#: The per-signal sections holding numbers: physical and digital minimum and maximum, samples per record.
+_NUMBER_SECTIONS = frozenset({3, 4, 5, 6, 8})
 
-    The identification fields take the values ``_build_clean_header`` writes, the reserved field is blanked, and
-    when the length is a whole signal block the label, transducer, unit, prefiltering and reserved fields of every
-    signal are too. Numbers are kept, so the result is the same length and still describes the records. A header
-    too short for the fixed part is blanked whole.
+
+def _number_or_blank(field: bytes) -> bytes:
+    """*field* when it is a number padded with spaces, otherwise as many spaces."""
+    return field if _NUMBER.fullmatch(field) else b" " * len(field)
+
+
+def _scrubbed_header(raw_header: bytes) -> bytes:
+    """*raw_header* with every field that is not a number it should hold blanked, for a header the de-identification
+    cannot parse.
+
+    The identification fields take the values ``_build_clean_header`` writes, the reserved field is blanked, the
+    version field keeps only EDF's ``0`` or BDF's ``\\xffBIOSEMI``, and each numeric field is kept only when it is a
+    number. When the length is a whole signal block the label, transducer, unit, prefiltering and reserved fields of
+    every signal are blanked and its numeric fields kept only when they are numbers; otherwise everything after the
+    fixed part is blanked. The result is the same length. A header too short for the fixed part is blanked whole.
     """
     size = len(raw_header)
     if size < 256:
         return b" " * size
     out = bytearray(raw_header)
+    if bytes(out[0:8]) not in _VERSIONS:
+        out[0:8] = _VERSIONS[0]
     out[8:88] = b"X X X X".ljust(80)
     out[88:168] = b"Startdate X X X X".ljust(80)
     out[168:176] = b"01.01.85"
     out[176:184] = b"00.00.00"
     out[192:236] = b" " * 44
+    for start, end in _FIXED_NUMBERS:
+        out[start:end] = _number_or_blank(bytes(out[start:end]))
     ns, rest = divmod(size - 256, 256)
-    if rest == 0:
-        base = 256
-        for index, width in enumerate(_SIGNAL_SECTIONS):
-            if index in _BLANKED_SECTIONS:
-                out[base : base + ns * width] = b" " * (ns * width)
-            base += ns * width
+    if rest != 0:
+        out[256:] = b" " * (size - 256)
+        return bytes(out)
+    base = 256
+    for index, width in enumerate(_SIGNAL_SECTIONS):
+        for signal in range(ns):
+            start = base + signal * width
+            if index in _NUMBER_SECTIONS:
+                out[start : start + width] = _number_or_blank(bytes(out[start : start + width]))
+            elif index in _BLANKED_SECTIONS:
+                out[start : start + width] = b" " * width
+        base += ns * width
     return bytes(out)
 
 
@@ -1017,7 +1044,6 @@ class StripAnnotationTextMiddleware(EDFSignalMiddleware):
 
     def transform_record(self, record_bytes: bytes, signal_infos: list, bytes_per_sample: int) -> bytes:
         from recordings.processors.edf import (
-            _TAL_PAD,
             _encode_timekeeping_tal,
             _parse_tal_record,
             is_annotation_label,
@@ -1042,7 +1068,7 @@ class StripAnnotationTextMiddleware(EDFSignalMiddleware):
                         "StripAnnotationTextMiddleware: TAL parse error; zero-filling the annotation signal"
                     )
                 result[offset : offset + size] = cleared
-            elif any(sign in channel_bytes[: _TAL_PAD + 1] for sign in (b"+", b"-")) and looks_like_tal(channel_bytes):
+            elif looks_like_tal(channel_bytes):
                 result[offset : offset + size] = bytes(size)
             offset += size
         return bytes(result)

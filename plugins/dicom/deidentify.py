@@ -359,18 +359,15 @@ def deidentify_dataset(
     *,
     key: str,
     author_id: int,
-    identity_removed: bool,
     retain_patient_characteristics: bool = False,
 ) -> Dataset:
     """De-identify *ds* in place and return it.
 
     *key* is ``DICOM_UID_KEY``, which must not be empty, and *author_id* the primary key of the user the file is
-    stored for: UIDs are replaced under that author's key. *identity_removed* is the caller's statement that the
-    pixels need nobody's check. Up to version 1 it decided the Patient Identity Removed stamp; from version 2 the stamp
-    is ``NO`` on every file, and the argument is kept, without a default, so the callers written against version 1
-    keep saying it and the caller's own record of it (``DicomInstance.pixel_review``) stays the place it lives.
+    stored for: UIDs are replaced under that author's key. Patient Identity Removed is ``NO`` on every file from
+    version 2, whatever the caller knows of the pixels, which ``DicomInstance.pixel_review`` records; version 1 took an
+    ``identity_removed`` argument for the stamp, removed with it.
     """
-    del identity_removed
     uid_key = author_uid_key(key, author_id)
     _walk(ds, uid_key, retain_patient_characteristics)
     _mark(ds, retain_patient_characteristics)
@@ -390,7 +387,6 @@ def deidentify_file(
     *,
     key: str,
     author_id: int,
-    identity_removed: bool,
     retain_patient_characteristics: bool = False,
 ) -> None:
     """Read the DICOM file at *source* in full, de-identify it and write the result to *target*.
@@ -403,7 +399,6 @@ def deidentify_file(
         ds,
         key=key,
         author_id=author_id,
-        identity_removed=identity_removed,
         retain_patient_characteristics=retain_patient_characteristics,
     )
     ds.save_as(target, enforce_file_format=True)

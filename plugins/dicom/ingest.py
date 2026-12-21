@@ -293,7 +293,6 @@ def prepare_file(
             target_path,
             key=key,
             author_id=author_id,
-            identity_removed=not review_required,
             retain_patient_characteristics=retain,
         )
         cleaned = parse_dicom_header(target_path)

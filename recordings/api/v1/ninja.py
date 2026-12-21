@@ -3307,16 +3307,37 @@ def _version_digest_withheld(recording, *, user, author_view: bool, apply_middle
     return _text_digest_withheld(meta, can_see_author_fields=False, under_middleware=lambda: apply_middleware)
 
 
+#: The first pass whose channel cleaning a digest pins. A file stored by an earlier pass, or before the record existed
+#: (version 0), may carry channel names as the source wrote them.
+_CHANNEL_CLEANING_PINNED = 3
+
+
+def _stored_before_channel_cleaning(recording) -> bool:
+    """Whether *recording*'s stored file was written by a pass older than :data:`_CHANNEL_CLEANING_PINNED`."""
+    from recordings.models import RecordingMeta
+
+    recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+    version = (
+        RecordingMeta.objects.filter(content_type=recording_ct, object_id=str(recording.pk))
+        .values_list("deidentification_version", flat=True)
+        .first()
+    )
+    return version is None or version < _CHANNEL_CLEANING_PINNED
+
+
 def _refuse_version_surfaces(recording, *, user, author_view: bool, apply_middleware: bool) -> None:
     """403 from the version listing and the signal route for a caller they cannot be served to.
 
-    Two cases. A linked recording read under middleware: a stored file carries de-identified channel names, which
-    these routes name, but a linked file keeps the operator's, which only ``/file``'s serve pipeline rewrites. And a
-    caller from whom the stored digest is withheld: every version id these routes carry would hand it back
-    (:func:`_version_digest_withheld`). Either can still open the default version through ``/file?version=default``,
-    which names no id.
+    Three cases. A linked recording read under middleware: a stored file carries de-identified channel names, which
+    these routes name, but a linked file keeps the operator's, which only ``/file``'s serve pipeline rewrites. A
+    recording stored by a pass before version 3, or before the pass was recorded (version 0), read under middleware,
+    for the same reason; one not yet ingested has no versions, which the routes answer with 409. And a caller from whom the stored digest is withheld: every version id these routes carry
+    would hand it back (:func:`_version_digest_withheld`). Each can still open the default version through
+    ``/file?version=default``, which names no id.
     """
     if apply_middleware and recording.storage == Recording.Storage.LINKED:
+        raise HttpError(403, "This recording's channels can be read de-identified only as a file download.")
+    if apply_middleware and recording.ingested_at is not None and _stored_before_channel_cleaning(recording):
         raise HttpError(403, "This recording's channels can be read de-identified only as a file download.")
     if _version_digest_withheld(recording, user=user, author_view=author_view, apply_middleware=apply_middleware):
         raise HttpError(403, "This recording's versions can be opened only as a file download.")
