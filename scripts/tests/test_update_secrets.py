@@ -160,7 +160,9 @@ class TestTheTargetsOwnFileSurvives:
         (root / ".epicurrents-files").write_text(
             "epicurrents/version.py\nprojects/clinic/.env\nprojects/clinic/settings.py\n"
         )
-        archive = _build_package(tmp_path, files={"projects/clinic/settings.py": "# new and longer\n"}, project="clinic")
+        archive = _build_package(
+            tmp_path, files={"projects/clinic/settings.py": "# new and longer\n"}, project="clinic"
+        )
         result = _run_apart(fakebin, tmp_path, root, "--archive", str(archive))
         assert result.returncode == 0, result.stderr
         assert (proj / ".env").read_text() == TARGET
