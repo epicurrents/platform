@@ -548,9 +548,12 @@ class TestRollbackOfAMembership:
         change = SimpleNamespace(
             action=ObjectChangeLog.ACTION_MODIFY,
             before_state={"dataset_id": dataset.pk, "added_by_id": cast["grantee"].pk},
+            # A rollback writes the fields its entry changed.
+            changes={"added_by_id": {"from": cast["grantee"].pk, "to": cast["owner"].pk}},
         )
         assert "Who added a member" in dataset_item_guard(change, item)
         change.before_state = {"dataset_id": dataset.pk, "object_id": "999999"}
+        change.changes = {"object_id": {"from": "999999", "to": str(item.object_id)}}
         assert "member is not changed" in dataset_item_guard(change, item)
 
 

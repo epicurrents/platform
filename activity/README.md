@@ -85,10 +85,10 @@ One row per tracked create / modify / delete / rollback. Lives in `activity_obje
 
 | Action | When | `before_state` | `changes` | Rollback effect |
 |---|---|---|---|---|
-| `create` | After `post_save` with `created=True` | Snapshot of the new object | `null` | Deletes the created object — soft (sets `deleted_at`, preserving the model's trash / retention pipeline) when the model supports it, hard otherwise. The deletion is itself recorded as `rollback` so it can be undone. |
-| `modify` | After `post_save` with `created=False`, when fields actually changed | Pre-save snapshot | Field-level diff | Restores `before_state`. |
-| `delete` | Before `pre_delete` fires | Final snapshot of the doomed object | `null` | Re-creates the object using `before_state`. |
-| `rollback` | After any rollback executes | Object state at the start of the rollback | Diff between that and the restored state | Same shape as `modify`, so rollback-of-rollback is well-defined. |
+| `create` | After `post_save` with `created=True` | Snapshot of the new object | `null` | Deletes the created object — soft (sets `deleted_at`, preserving the model's trash / retention pipeline) when the model supports it, hard otherwise. The deletion is itself recorded as `rollback` so it can be undone. A hard delete is refused when its cascade reaches a row owning a file (see Rollback execution under [API](#api)). |
+| `modify` | After `post_save` with `created=False`, when fields actually changed; and in `pre_delete` for each row whose foreign key the delete repoints (`SET_NULL`, `SET_DEFAULT`, `SET()`) | Pre-save snapshot | Field-level diff | Restores the fields named in `changes` to their `before_state` values. |
+| `delete` | Before `pre_delete` fires | Final snapshot of the doomed object | `null` | Re-creates the object using `before_state`; refused when the object exists again. |
+| `rollback` | After any rollback executes | Object state at the start of the rollback | Diff between that and the restored state | Same shape as `modify`, so rollback-of-rollback is well-defined. A rollback row that recreated a deleted object has an empty `before_state`, and rolling it back deletes the object again, under the creation rollback's rules (`rollback_deletes`). |
 | `erase` | Appended by `erase_subject` after a GDPR Art. 17 scrub, and by `scrub_rows` on each shard it scrubbed | Scrub summary (per-model row counts, reason; for a row scrub also the field names) — no object state | `null` | None — erasure records refuse rollback. |
 
 The `before_state → changes → after_hash` triple is enough to (a) reconstruct the object at any historical point and (b) detect *accidental* corruption or *naive* tampering with stored audit rows (see [Threat model](#threat-model) for the precise scope).
@@ -173,7 +173,7 @@ Complementing retroactive erasure, `serialize_instance` masks registered credent
 
 A digest hides a value only from someone who does not hold it, and anyone holding the key can test a guess against a keyed one; equal values also mask alike, so a mask links the rows that share a value. Masking therefore suits high-entropy secrets only. Personal data is registered with `register_masked_fields(..., withhold=True)`, which writes the constant `"<masked:withheld>"`: uploaded filenames and processing errors of recordings and media, bulk-import paths, submission files, a channel's `source_*` labels, DICOM demographics, dates, descriptions and UIDs, and a project's free text. The mask was an unsalted 48-bit digest until S-H3 (a birth date fell to under 47,000 guesses, 0b-05); `rekey_digests` scrubs what rows written before hold. A withheld field leaves no diff when it changes: a save that changes only such a field (a processing error rewritten, a DICOM description corrected) writes no change row, and one that changes other fields too shows only those. That is the price of keeping no trace of the value. A field registered both ways is withheld, and registrations for one label accumulate, so a later call cannot unmask a field (0b-11). `registered_masked_fields` answers for both.
 
-Session rows are excluded from audit tracking entirely (`EXCLUDED_MODELS` in [signals.py](signals.py)): auditing them would write `session_key` — a live bearer credential — into the permanent trail on every login.
+Session rows are excluded from audit tracking entirely (`EXCLUDED_MODELS` in [signals.py](signals.py)): auditing them would write `session_key` — a live bearer credential — into the permanent trail on every login. Two append-only logs are excluded by label (`EXCLUDED_LABELS`): `federation.FederationAuditLog` and `compute.PipelineRunAudit`. A copy in the change log outlived the federation log's retention prune and gave rollback a way to delete an entry of a log no endpoint edits (3a-04); `prune_federation_audit_log` scrubs the copies written before, as they pass the retention window ([federation/README.md](../federation/README.md)).
 
 ## Derived-row digests
 
@@ -238,11 +238,38 @@ The permission check ([audit.py](audit.py) `can_rollback_change`) returns `True`
 
 Note: there is no stored-`author_id` fallback. If the target object has been deleted and no `AccessRight` row survives the deletion, only a superuser can rollback the DELETE entry. The fallback was removed because it implicitly trusted every tracked model to maintain `author_id` honestly against API write paths — see the ROADMAP item that drove this decision.
 
+**Trash and untrash are the author's.** A rollback that would change `deleted_at` is allowed to the object's author (`can_modify_object`) and superusers only, in `can_rollback_change`, `rollbackable_change_ids` and `rollback_change` alike. Trashing is the author's act and the purge after it is a recording subject's erasure path; a write grantee rolling back the author's trash would keep the object out of the purge for as long as they watched for it (6c-05).
+
 The bulk endpoint does a **pre-flight pass**: every ID in `change_ids` is validated for existence and permission *before* any data is touched. A single 404 or 403 aborts the whole batch.
 
 ### Rollback guards
 
 A rollback writes a row's audited state back directly, past every endpoint rule, so an app whose rows carry rules its endpoints enforce registers a guard with `register_rollback_guard(model_label, guard)` from its `AppConfig.ready()`. `guard(change, existing_obj)` returns a reason to refuse or `None`; `existing_obj` is the live row or `None`. `rollback_refusal(change)` is the first reason any guard gives. `can_rollback_change` answers `False` for a refused change whoever asks, superusers included, so the change listing for non-superusers and the bulk pre-flight (403) never offer it, and `rollback_change` raises `RollbackRefused`, a `ValueError`, which the single endpoint answers with 400 once the caller's access is established. Guards protect invariants, not access. A guard that runs a query also registers `batch=`, `batch(entries)` taking a list of `(change, existing_obj)` pairs and returning a reason by `change.pk` for each entry the guard would refuse; the change listing asks it once for a chunk, and asks a guard without one for each entry. The single and bulk rollback paths always ask the guard itself, so the two forms have to agree, which the registering app tests. The library registers guards for the pool and release models ([library/README.md → Gotchas](../library/README.md#gotchas)).
+
+A guard decides on `rollback_target_state(change, existing_obj)`, the fields the rollback would write, not on `before_state`; `rollback_changed_fields(change, existing_obj, fields)` names which of *fields* it would set to another value than they hold (or than the model default, for a row it would recreate), and `field_change_guard(fields, reason)` is the guard refusing any such rollback. The core apps register:
+
+| Model | Refused |
+|---|---|
+| `user.user` | Rolling back the creation, recreating a deleted account, and any change to `is_superuser`, `is_staff`, `is_active`, `email`, `email_self_asserted`. The account endpoints gate those behind step-up and security events (1-04). |
+| `user.twofactorcredential`, `user.externalidentity` | Every rollback. |
+| `epicurrents.accessright` | Restoring a deleted share link whose value was withheld; recreating a grant to, or moving one onto, a [dedicated group](../user/README.md) (6a-07). |
+| `recordings.recording` | Any change to `status` or `ingested_at`, which belong to the pipeline (2b-06). |
+| `annotations.code` | A row its vocabulary refuses now, or not in the vocabulary's stored spelling (5c-04). |
+| `federation.federatedpeer` | Any change to `public_key`, `public_key_next` or `is_trusted`. |
+| `federation.federationauditlog`, `compute.pipelinerunaudit` | Every rollback. Both are kept out of the change log; the guard covers copies written before. |
+| `dicom.dicomstudy`, `dicom.dicominstance` | The study's `deidentification_version`, which the terms refusal reads (5d-02); an instance's file state. |
+
+### Rollback execution
+
+`rollback_change` runs in one transaction: the access check, the guards, the hash check, the write, the rollback `Activity` and the chained ROLLBACK row commit together or not at all (0b-08). The row is locked with `select_for_update` for the duration.
+
+**The diff, not the snapshot.** A MODIFY or ROLLBACK entry on a live row writes back only the fields in its `changes`, so rolling back an old entry reverts what that entry changed and leaves every later change to other fields standing, a later trash included (0b-10). A row that is gone is recreated from the whole snapshot. A snapshot whose primary key names another object is refused, though only the diff is written.
+
+**Creation rollbacks.** A hard delete runs with the signals on, in an audited scope whatever the caller's, under the rollback's `Activity` and user, so every row the cascade deletes gets a DELETE entry and every row it repoints a MODIFY entry; the deleted object itself is recorded once, by the ROLLBACK row. Before deleting, the collector's reach is checked: a delete whose object or cascade is of a soft-deletable model (a `deleted_at` field), a model with a `FileField`, or a model registered with `register_rollback_delete_barrier(label)` is refused, because a foreign-key cascade unlinks no file and skips the trash and purge (0b-04). The many-to-many tables Django creates are barriers too: their rows go without a delete signal, so a group with members is not removed by rolling back its creation. Recordings register their import and submission files, compute its artifact cache entries and the DICOM plugin its instances.
+
+**Pointers to a deleted row.** A rollback that would set a foreign key to a row that no longer exists is refused with a message naming the model, in the listing as in execution, instead of failing on the constraint at commit; this is the usual state of a delete's pointer rows until the deleted row is restored. The bulk endpoint leaves that check out of its pre-flight and runs it once after its last entry, on every row it restored, so one call may restore a cascade delete's entries in any order, as the `activity_id` filter lists them. Pointer rows cost a delete one query and one row per repointed child, so deleting an account that thousands of rows point at writes thousands of rows.
+
+**The ROLLBACK row's hash.** It is computed over the payload verification rebuilds from `before_state` and `changes`. Until fix PR 11 a rollback that deleted a row hashed `{}` and one that recreated a row hashed the whole row, so both failed verification and broke their shard's chain; verification also accepts those two shapes on ROLLBACK rows, each a function of the row's sealed columns, so rows written before verify without a reseal. A recreation row whose model has gained a column since still fails.
 
 ### Worked example — restore a recording from trash
 
@@ -279,7 +306,7 @@ The key that signs [chain-head anchors](#chain-head-anchoring), and the audit ag
 
 The auto-signal trail is **not** a complete record of every destructive change in the database. Two gaps share the same root cause: the signal handlers in [signals.py](signals.py) only run when (a) the underlying write fires `pre_save` / `post_save` / `pre_delete` and (b) `is_audited_context()` returns `True`.
 
-**Gap A — Bulk DML on tracked models.** Django's `Model.objects.filter(...).update(...)`, `bulk_create`, `bulk_update`, and raw SQL do not fire the relevant signals. Any of these on a tracked model leaves no `ObjectChangeLog` entry, even within an audited scope. The cross-cutting "Bulk ORM operations bypass the audit signal" rule in [the cross-cutting rules](../docs/agent-rules/cross-cutting-rules.md#bulk-orm-operations-bypass-the-audit-signal) covers the closure pattern: load the affected rows, iterate the explicit `record_*_change` helpers inside `transaction.atomic()`, then bulk-write. Known in-tree sites that rely on this deliberately:
+**Gap A — Bulk DML on tracked models.** Django's `Model.objects.filter(...).update(...)`, `bulk_create`, `bulk_update`, and raw SQL do not fire the relevant signals. Any of these on a tracked model leaves no `ObjectChangeLog` entry, even within an audited scope. A delete's `SET_NULL`, `SET_DEFAULT` and `SET()` updates are also bulk updates, but the delete's own `pre_delete` signal records each repointed row as a MODIFY entry (0b-06), so a rollback of the delete followed by those entries puts the pointers back. The cross-cutting "Bulk ORM operations bypass the audit signal" rule in [the cross-cutting rules](../docs/agent-rules/cross-cutting-rules.md#bulk-orm-operations-bypass-the-audit-signal) covers the closure pattern: load the affected rows, iterate the explicit `record_*_change` helpers inside `transaction.atomic()`, then bulk-write. Known in-tree sites that rely on this deliberately:
 
 - `annotations.models.AnnotationBase.recompute_content_hash` — uses `.update()` so a parent annotation's `content_hash` change from a Code mutation is invisible. See [annotations/README.md](../annotations/README.md#update_parent_hash_on_code_change) for the full context.
 - `activity.tasks.archive_old_activity` — batched archive of old Activity rows; self-referential (the audit trail archiving itself).
@@ -737,7 +764,7 @@ finally:
 
 The token is per-`ContextVar`-scope so nested suppress blocks compose correctly. Two production uses:
 
-- **Rollback execution** in [audit.py](audit.py) — the `save()` (or `delete()` on a CREATE rollback) performed during a rollback would otherwise fire the auto-signal and write a MODIFY (or DELETE) entry. Suppression silences that path; `rollback_change` writes its own `ACTION_ROLLBACK` entry directly via `ObjectChangeLog.objects.create()` immediately afterwards, so the change is logged with the correct action type and only once.
+- **Rollback execution** in [audit.py](audit.py) — the restoring `save()` would otherwise fire the auto-signal and write a MODIFY entry. Suppression silences that path; `rollback_change` writes its own `ACTION_ROLLBACK` entry, so the change is logged with the correct action type and only once. A hard delete on a CREATE rollback is not suppressed, so its cascade is recorded; the deleted object carries `_audit_recorded_by_rollback`, which keeps the signal from writing a second entry for it.
 - `_save_edf_results` in [recordings/tasks.py](../recordings/tasks.py) — annotations created from an EDF parse are pre-existing data, not user-driven changes.
 
 Project code can use suppression for the same reason: bulk import, fixture loading, or any path where the audit row would be noise.
@@ -798,7 +825,7 @@ What it does not do: host root can read the anchoring key as well as the hash ke
 
 Tracking is fully generic — project models are audited automatically:
 
-- Any model under `projects.<name>` is included in the auto-signal coverage (the excluded models are `Activity`, `ObjectChangeLog`, and `Session`; see `EXCLUDED_MODELS` in [signals.py](signals.py)).
+- Any model under `projects.<name>` is included in the auto-signal coverage (the excluded models are `Activity`, `ObjectChangeLog`, `Session` and the two append-only logs; see `EXCLUDED_MODELS` and `EXCLUDED_LABELS` in [signals.py](signals.py)).
 - API endpoints in `projects/<name>/urls.py` get their parent `Activity` row from the middleware and don't need to do anything else.
 - The `project` field on both models is populated automatically when the request path contains `/project/api/`.
 
@@ -831,6 +858,6 @@ Patterns to follow:
 - **`auto_now_add` cannot be overridden by `save()`.** Tests that need rows with old `created_at` values must use `Model.objects.filter(pk=...).update(created_at=...)` after creation. The `_backdate` helper in [test_tasks.py](tests/test_tasks.py) is the canonical example.
 - **Signals fire only on API requests.** A `model.save()` from a management command writes no ObjectChangeLog entry by default. Wrap such writes with `record_*_change` if audit coverage is required, or run the command via the API instead.
 - **`changes` is `null` on CREATE and DELETE entries.** The diff is only meaningful for MODIFY (and ROLLBACK, which is implemented as a MODIFY-shaped change). Filter accordingly when listing.
-- **Rollback of a CREATE is destructive.** It deletes the object. The deletion is itself logged as ROLLBACK with `before_state` capturing the deleted fields, so "undo my rollback" works — but until the rollback-of-rollback runs, the object is gone from regular queries.
+- **Rollback of a CREATE is destructive.** It deletes the object, and the cascade with it (recorded, and refused where it reaches a row owning a file). The deletion is itself logged as ROLLBACK with `before_state` capturing the deleted fields, so "undo my rollback" works — but until the rollback-of-rollback runs, the object is gone from regular queries.
 - **`Activity.project` ≠ `ObjectChangeLog.project` reliability.** When a request hits `/api/v1/...` (core, not project), both fields are empty. When a request hits `/project/api/v1/...`, both are set to `EPICURRENTS_PROJECT`. Don't filter the change log by `project` alone if your handler can be called from either path.
 - **Direct DB writes (`.update()`, raw SQL, `bulk_create`) bypass the signals entirely.** This is sometimes desirable (the archive task uses `.update()` for exactly this reason) and sometimes a bug. If you write a Celery task that mutates user data, prefer per-row `.save()` so it gets logged.

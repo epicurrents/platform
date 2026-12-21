@@ -68,6 +68,26 @@ class DicomConfig(PluginConfig):
         from epicurrents.permissions import register_terms_refusal
 
         register_terms_refusal("dicom.dicomstudy", lambda study: study.deidentification_version is None)
+        # The refusal reads the study's aggregate, so a rollback may not put an older one back over a raw file that
+        # joined since (5d-02), nor change what an instance says about its own file. An instance owns its file, which
+        # a creation rollback's cascade would orphan.
+        from activity.audit import field_change_guard, register_rollback_delete_barrier, register_rollback_guard
+
+        register_rollback_guard(
+            "dicom.dicomstudy",
+            field_change_guard(
+                ("deidentification_version",),
+                "A study's de-identification state follows its files and is never set by rollback.",
+            ),
+        )
+        register_rollback_guard(
+            "dicom.dicominstance",
+            field_change_guard(
+                ("deidentification_version", "status", "file_hash", "source_hash", "stored_name"),
+                "An instance's file state is set at ingest, never by rollback.",
+            ),
+        )
+        register_rollback_delete_barrier("dicom.dicominstance")
 
         # A study can be a dataset, collection or tag member, listed by its hash. The release gate has no gate for
         # studies, so a release-gated dataset takes none; under a de-identifying dataset grant a study stored

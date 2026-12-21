@@ -58,3 +58,22 @@ def dedicated_group(group_id: int | None) -> DedicatedGroup | None:
     if group_id is None:
         return None
     return dedicated_groups([group_id]).get(int(group_id))
+
+
+def refuse_dedicated_group_restore(change, existing_obj) -> str | None:
+    """Rollback guard for ``epicurrents.accessright``: refuse to point a grant at a group a feature owns (6a-07).
+
+    The grant routes refuse a dedicated group as a target, since its membership is the feature's to decide. A rollback
+    that recreates a grant row or changes its target group would place one where those routes refuse it, for example
+    on a group that became dedicated after the grant was revoked.
+    """
+    from activity.audit import rollback_changed_fields, rollback_target_state
+
+    if not rollback_changed_fields(change, existing_obj, ("access_target_group_id",)) and existing_obj is not None:
+        return None
+    group_id = (rollback_target_state(change, existing_obj) or {}).get("access_target_group_id")
+    if group_id is not None and dedicated_group(group_id) is not None:
+        return (
+            "A grant to a group a feature owns is not restored by rollback; that group's members come from the feature."
+        )
+    return None

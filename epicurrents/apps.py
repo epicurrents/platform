@@ -186,9 +186,11 @@ class EpicurrentsConfig(AppConfig):
         # A share token is a bearer credential: the trail records that a link was made or revoked, never its value.
         from activity.audit import register_masked_fields, register_rollback_guard
         from epicurrents.share_tokens import refuse_token_restore
+        from user.dedicated_groups import refuse_dedicated_group_restore
 
         register_masked_fields("epicurrents.accessright", {"public_share_token"}, withhold=True)
         register_rollback_guard("epicurrents.accessright", refuse_token_restore)
+        register_rollback_guard("epicurrents.accessright", refuse_dedicated_group_restore)
 
     def _validate_plugins(self):
         """Validate enabled plugins now that the app registry is populated.

@@ -1061,7 +1061,7 @@ When an API DELETE on a parent cascades to N child rows (e.g. an `Event` with at
 
 Two sharp edges remain for callers wanting to undo the whole cascade:
 
-**1. Rollback ordering is the caller's responsibility.** `rollback_bulk_endpoint` iterates `change_ids` in the order supplied. Cascade deletions log leaves-first (FK constraints force the SQL DELETE order), so a caller listing the entries by `?activity_id=` and passing them through to bulk-rollback as-is will try to restore a `Code` before its parent `Event` exists — the generic-FK target is gone, the restore fails. The caller must **reverse** the listing order to restore parent-first.
+**1. Rollback ordering is the caller's responsibility.** `rollback_bulk_endpoint` iterates `change_ids` in the order supplied. Cascade deletions log leaves-first (FK constraints force the SQL DELETE order), so a caller listing the entries by `?activity_id=` and passing them through to bulk-rollback as-is will try to restore a `Code` before its parent `Event` exists — the generic-FK target is gone, the restore fails. The caller must **reverse** the listing order to restore parent-first. Since fix PR 11 (S-H10) the same holds for a creation rollback's cascade, which is now recorded under the rollback's activity, and a delete also records a MODIFY entry for each row whose foreign key it nulled (`SET_NULL`, `SET_DEFAULT`, `SET()`); those entries restore the pointer and so roll back only after the parent's DELETE entry.
 
 **2. The rollback endpoint's docstring doesn't mention this.** A developer hitting this for the first time would have to derive the rule from a failure.
 

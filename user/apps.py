@@ -13,6 +13,42 @@ def refuse_acceptance_rollback(change, existing_obj) -> str:
     return "An acceptance of the user agreement is made by the account holder, not by rollback."
 
 
+# What the account endpoints gate behind step-up and an ``admin.*`` security event, and what superuser management keeps
+# to the shell; a rollback replays none of that (1-04).
+_ACCOUNT_FIELDS = ("is_superuser", "is_staff", "is_active", "email", "email_self_asserted")
+
+
+def refuse_account_rollback(change, existing_obj) -> str | None:
+    """The rollback guard for ``user.user``: no account is deleted, recreated or re-privileged by rollback.
+
+    Rolling back an account's creation would delete everything it owns by cascade, past ``erase_user`` and the purge
+    (0b-04). A rollback touching privileges, the active flag or the address would skip step-up and the security
+    events, and could leave no active superuser. Every other field (names, preferences) rolls back as before.
+    """
+    from activity.audit import rollback_changed_fields, rollback_deletes
+
+    if rollback_deletes(change):
+        return "An account is removed with erase_user or deactivated, never by rolling back its creation."
+    if existing_obj is None:
+        return "A deleted account is not recreated by rollback."
+    if rollback_changed_fields(change, existing_obj, _ACCOUNT_FIELDS):
+        return (
+            "A rollback cannot change an account's privileges, active state or email address; "
+            "the account endpoints or the shell do, with their checks."
+        )
+    return None
+
+
+def refuse_second_factor_rollback(change, existing_obj) -> str:
+    """The rollback guard for ``user.twofactorcredential``: every rollback is refused."""
+    return "A second factor is enrolled by its holder and reset by an operator with step-up, never by rollback."
+
+
+def refuse_external_identity_rollback(change, existing_obj) -> str:
+    """The rollback guard for ``user.externalidentity``: every rollback is refused."""
+    return "An external login is linked at sign-in and unlinked through its endpoint, never by rollback."
+
+
 class UserConfig(AppConfig):
     """Django app configuration for the custom User model."""
 
@@ -97,6 +133,9 @@ class UserConfig(AppConfig):
         # neither is restored or removed by rollback.
         register_rollback_guard("user.useragreement", refuse_agreement_rollback)
         register_rollback_guard("user.useragreementacceptance", refuse_acceptance_rollback)
+        register_rollback_guard("user.user", refuse_account_rollback)
+        register_rollback_guard("user.twofactorcredential", refuse_second_factor_rollback)
+        register_rollback_guard("user.externalidentity", refuse_external_identity_rollback)
 
         from user.audit_digests import (
             GROUP_MEMBERSHIP_DIGEST_KEY,

@@ -10,7 +10,9 @@ from ninja.errors import HttpError
 
 from activity.audit import (
     ChangeHashMismatch,
+    RollbackRefused,
     can_rollback_change,
+    dangling_reference_refusal,
     log_activity,
     rollback_change,
     rollbackable_change_ids,
@@ -215,7 +217,8 @@ def rollback_bulk_endpoint(request, payload: BulkRollbackIn):
             raise HttpError(404, f"Change log entry {change_id} not found.")
         if _RecordingEntries(user, [change]).is_hidden(change):
             raise HttpError(404, f"Change log entry {change_id} not found.")
-        if not can_rollback_change(user, change):
+        # A parent this batch restores does not exist yet; references are checked after the last entry.
+        if not can_rollback_change(user, change, check_references=False):
             raise HttpError(
                 403,
                 f"You do not have permission to rollback change log entry {change_id}.",
@@ -227,8 +230,10 @@ def rollback_bulk_endpoint(request, payload: BulkRollbackIn):
     results: list[dict] = []
     try:
         with transaction.atomic():
+            restored_rows = []
             for change_id in payload.change_ids:
-                restored = rollback_change(user=user, change_id=change_id)
+                restored = rollback_change(user=user, change_id=change_id, check_references=False)
+                restored_rows.append(restored)
                 change = changes[change_id]
                 # The target named as the listing names it: a recording by its hash for a non-superuser.
                 results.append(
@@ -239,6 +244,12 @@ def rollback_bulk_endpoint(request, payload: BulkRollbackIn):
                         "status": "rolled_back",
                     }
                 )
+            # Once, after the last entry: each restored row, as it stands now, names rows that exist.
+            for restored in restored_rows:
+                current = type(restored)._base_manager.filter(pk=restored.pk).first() if restored is not None else None
+                refusal = dangling_reference_refusal(current)
+                if refusal:
+                    raise RollbackRefused(refusal)
     except ChangeHashMismatch as exc:
         # rollback_change emits the security event before raising; the
         # transaction has already been rolled back by exit. Surface a 409

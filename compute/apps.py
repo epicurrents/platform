@@ -57,3 +57,12 @@ class ComputeConfig(AppConfig):
         from .lifecycle import PROVIDER
 
         register_lifecycle_provider(PROVIDER)
+
+        # A cache entry owns a file a cascade would orphan; the run audit is an append-only chain of its own, kept out
+        # of the change log (activity.signals.EXCLUDED_LABELS).
+        from activity.audit import register_rollback_delete_barrier, register_rollback_guard
+
+        register_rollback_delete_barrier("compute.artifactcacheentry")
+        register_rollback_guard(
+            "compute.pipelinerunaudit", lambda change, existing_obj: "The pipeline run audit is append-only."
+        )
