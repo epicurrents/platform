@@ -1,7 +1,7 @@
 """Header-derived DICOM values stay out of the audit trail (0b-05, 5d-05).
 
-Demographics were masked with an unsalted digest a guess recovers; dates, times, descriptions and UIDs were written in
-the clear, and with de-identification off they are the source's own. All are withheld as a constant now.
+Demographics, dates, times, descriptions and UIDs are withheld as a constant: with de-identification off they are the
+source's own, and a digest of a demographic is recovered by trying every value.
 """
 
 from activity.audit import _MASKED_FIELDS, _WITHHELD_FIELDS

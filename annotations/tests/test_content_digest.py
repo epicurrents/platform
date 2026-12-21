@@ -38,7 +38,7 @@ def _event(author, recording, **fields):
 
 
 def _legacy_digest(row) -> str:
-    """The unkeyed digest rows carried before this change, over the target's key."""
+    """The unkeyed digest over the text and the target's key, as legacy rows hold it."""
     payload = {
         "model": row.__class__.__name__,
         "author_id": row.author_id,

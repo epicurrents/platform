@@ -14,6 +14,11 @@ Two things a release before keyed digests left behind, which this command settle
   ``activity.erasure.scrub_rows`` under the reason ``unkeyed_mask``, which tombstones and seals it and appends one
   ``erase`` record per shard. Rows already carrying the constant or a tombstone are left as they are.
 
+  **A scrubbed row can no longer be rolled back**, as with any erased row: its state is incomplete. Every recording
+  and media file carried its filename as a mask, so this ends the rollback of most change rows written before the
+  upgrade on those models. ``--dry-run`` names how many objects are affected per model. ``--no-scrub`` recomputes the
+  annotation digests only and leaves the trail as it is, for an operator who needs those rollbacks first.
+
 Idempotent: a second run recomputes nothing that changed and finds nothing to scrub. ``--dry-run`` counts both and
 writes nothing. Run it once after upgrading, and again after setting or changing ``DIGEST_KEY``.
 
@@ -114,6 +119,11 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--dry-run", action="store_true", help="Count what would change and write nothing.")
+        parser.add_argument(
+            "--no-scrub",
+            action="store_true",
+            help="Recompute annotation digests only; leave the change log, and its rollbacks, as they are.",
+        )
 
     def handle(self, *args, **options):
         from activity.erasure import RowScrub, scrub_rows
@@ -121,13 +131,14 @@ class Command(BaseCommand):
         from activity.system_activity import with_system_activity
 
         dry_run = options["dry_run"]
+        scrub = not options["no_scrub"]
         with with_system_activity(
             "epicurrents.digests.rekey",
             interface=Activity.Interface.COMMAND,
-            metadata={"dry_run": dry_run},
+            metadata={"dry_run": dry_run, "scrub": scrub},
         ) as activity:
             rekeyed = rekey_annotation_digests(dry_run=dry_run)
-            stale = stale_withheld_values()
+            stale = stale_withheld_values() if scrub else {}
             scrubbed: dict[str, int] = {}
             if stale and not dry_run:
                 scrubbed = scrub_rows(
@@ -148,8 +159,13 @@ class Command(BaseCommand):
             self.stdout.write(f"{label}: {count} digest(s) {verb}")
         for label, (ids, fields) in sorted(stale.items()):
             if dry_run:
-                self.stdout.write(f"{label}: {len(ids)} object(s) hold {', '.join(sorted(fields))} in the trail")
+                self.stdout.write(
+                    f"{label}: {len(ids)} object(s) hold {', '.join(sorted(fields))} in the trail; "
+                    "their scrubbed rows could no longer be rolled back"
+                )
             else:
                 self.stdout.write(f"{label}: {scrubbed.get(label, 0)} change-log row(s) scrubbed")
-        if not stale:
+        if not scrub:
+            self.stdout.write("The change log was not scrubbed (--no-scrub).")
+        elif not stale:
             self.stdout.write("No change-log row holds a withheld value.")

@@ -157,3 +157,9 @@ class TestRekeyScrubsTheTrail:
 
         call_command("rekey_digests")
         assert not _rows_containing(MARK)
+
+    def test_no_scrub_leaves_the_trail(self, user):
+        recording, legacy = self._legacy_rows(user)
+        call_command("rekey_digests", "--no-scrub")
+        assert _rows_containing(legacy)
+        assert not ObjectChangeLog.objects.filter(object_id=str(recording.pk), erased_at__isnull=False).exists()

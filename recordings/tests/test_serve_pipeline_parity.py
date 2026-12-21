@@ -108,8 +108,13 @@ def _request_body(client, recording, shape, file_size):
         stored = Path(recording.file_path)
         built = stored.with_name("version-" + stored.name)
         built.write_bytes(stored.read_bytes())
-        with patch("recordings.lifecycle.version_file", return_value=built):
-            resp = client.get(base, {"version": _VERSION_ID})
+        # Named as ``default``: a reader the stored digest is withheld from, as for a linked recording, may not name
+        # a version id, which is that digest in another form (2b-08).
+        with (
+            patch("recordings.lifecycle.version_file", return_value=built),
+            patch("recordings.lifecycle.versions", return_value={"default_version": _VERSION_ID}),
+        ):
+            resp = client.get(base, {"version": "default"})
     else:
         raise AssertionError(f"unknown request shape {shape!r}")
     return resp.status_code, b"".join(resp.streaming_content)

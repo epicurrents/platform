@@ -385,7 +385,7 @@ docker compose run --rm web python manage.py rekey_digests --dry-run
 docker compose run --rm web python manage.py rekey_digests
 ```
 
-Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use a key derived from `SECRET_KEY`. `rekey_digests` recomputes every annotation's digest and scrubs from the change log the values of withheld fields that rows written before still hold (uploaded filenames, import paths, processing errors, DICOM header values, channels' source labels), sealing each scrubbed row as an erasure does. Keep the key with the rest of `.env`; changing it later means running `rekey_digests` again.
+Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use a key derived from `SECRET_KEY`. `rekey_digests` recomputes every annotation's digest and scrubs from the change log the values of withheld fields that rows written before still hold (uploaded filenames, import paths, processing errors, DICOM header values, channels' source labels), sealing each scrubbed row as an erasure does. A scrubbed row cannot be rolled back afterwards, which covers most change rows on recordings and media written before the upgrade: `--dry-run` counts the objects, and `--no-scrub` recomputes the digests only, for a site that needs one of those rollbacks first. Keep the key with the rest of `.env`; changing it later means running `rekey_digests` again.
 
 ### Bound the workers
 
