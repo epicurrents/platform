@@ -23,7 +23,7 @@ from collections.abc import Callable
 
 from .models import ObjectChangeLog
 
-_DIGESTERS: dict[tuple[type, str], Callable[[object], str]] = {}
+_DIGESTERS: dict[tuple[type, str], Callable[[object], str | tuple[str, ...]]] = {}
 _RECORDS: set[tuple[type, str]] = set()
 
 
@@ -31,14 +31,16 @@ def register_derived_state_digester(
     *,
     target_model: type,
     key: str,
-    digester: Callable[[object], str],
+    digester: Callable[[object], str | tuple[str, ...]],
 ) -> None:
     """Register a callable that recomputes a derived-state digest.
 
     ``target_model`` is the model class whose audit rows carry the digest
     in their ``extra_payload``. ``key`` is the dict key under which the
     writer stored the hex digest. ``digester`` takes the target instance
-    and returns a hex string equal to what the writer hashed.
+    and returns a hex string equal to what the writer hashed, or a tuple of
+    them when writers of different releases hashed the same state in
+    different forms; the stored digest must equal one of them.
 
     Registration is idempotent — re-registering the same ``(target_model,
     key)`` pair overwrites the previous entry (so app ``ready()`` re-runs
@@ -128,7 +130,8 @@ def verify_derived_state(change: ObjectChangeLog) -> DerivedStateVerificationRes
             digests[key] = "no_digester"
             continue
         recomputed = digester(target)
-        digests[key] = "ok" if recomputed == stored else "mismatch"
+        accepted = recomputed if isinstance(recomputed, tuple) else (recomputed,)
+        digests[key] = "ok" if stored in accepted else "mismatch"
 
     return DerivedStateVerificationResult(
         change_id=change.pk,
