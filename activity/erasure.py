@@ -148,7 +148,8 @@ def _scrub_row(
     *,
     keep: Callable[[object], bool] | None = None,
     performer_candidates=(),
-) -> bool:
+    skip_unverified: bool = False,
+) -> bool | None:
     """Tombstone one change-log row: scrub PII fields and re-seal.
 
     Returns ``True`` when the row was mutated. Rows with nothing left to
@@ -162,6 +163,11 @@ def _scrub_row(
     launder the rewrite. A row that fails is still scrubbed, since the personal
     data must go either way, but is left unsealed: it keeps failing
     verification, and ``audit.hash_verification_failed`` names it.
+
+    With *skip_unverified* a row that fails and holds something to scrub is
+    left as it is and ``None`` is returned, for a caller with no duty to remove the value now. A row that
+    fails only until ``restore_performer_keys`` or ``seal_audit_history`` has
+    run could never be sealed once scrubbed (R1-02).
     """
     verified = _verified_before_scrub(row, performer_candidates)
     mutated = False
@@ -190,6 +196,9 @@ def _scrub_row(
 
     if not mutated:
         return False
+    if skip_unverified and not verified:
+        # The scrub above changed only this in-memory copy; the stored row stays as it is.
+        return None
 
     algorithm, key_version = current_erased_hash_version()
     row.erased_at = timezone.now()
@@ -384,7 +393,12 @@ def _validate_scrub(scrub: RowScrub):
 
 
 def scrub_rows(
-    scrubs: Iterable[RowScrub], *, reason: str, performed_by=None, keep: Callable[[object], bool] | None = None
+    scrubs: Iterable[RowScrub],
+    *,
+    reason: str,
+    performed_by=None,
+    keep: Callable[[object], bool] | None = None,
+    unverified: dict[str, int] | None = None,
 ) -> dict[str, int]:
     """Scrub the named fields from every change-log row of the named objects, and record the run.
 
@@ -400,6 +414,12 @@ def scrub_rows(
 
     *keep*, when given, spares every value it accepts (see ``_scrub_row``), so a caller scrubbing
     only some values of a field leaves the rows that hold none of them unsealed and rollbackable.
+
+    *unverified*, when given, makes the run leave alone every row that does not verify, rather
+    than scrub it unsealed, and counts those rows into it per model label. It is for a caller with
+    no duty to remove the values now, such as ``rekey_digests``: a row failing for want of its
+    performer key or its legacy seal is repaired by ``restore_performer_keys`` and
+    ``seal_audit_history``, which a scrub first would rule out for good (R1-02).
 
     Every scrub is validated before any write, and the whole run is atomic. Returns the scrubbed
     row count per model label.
@@ -421,7 +441,10 @@ def scrub_rows(
                     object_id__in=scrub.object_ids[start : start + _ID_CHUNK],
                 ).exclude(action=ObjectChangeLog.ACTION_ERASE)
                 for row in rows.iterator():
-                    if _scrub_row(row, scrub.fields, keep=keep):
+                    outcome = _scrub_row(row, scrub.fields, keep=keep, skip_unverified=unverified is not None)
+                    if outcome is None:
+                        unverified[scrub.model_label] = unverified.get(scrub.model_label, 0) + 1
+                    elif outcome:
                         scrubbed += 1
             summary[scrub.model_label] = summary.get(scrub.model_label, 0) + scrubbed
             fields.setdefault(scrub.model_label, set()).update(scrub.fields)

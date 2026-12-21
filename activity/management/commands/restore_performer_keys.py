@@ -17,12 +17,14 @@ A row whose own hash or seal holds with no performer is never touched, even when
 seal: its hash does not name a performer (an erasure sealed under v1 or v2 leaves the key out), so any key would match.
 
 A row older than the v4 hash that ``seal_audit_history`` passed over, because it failed then, still lacks a legacy seal
-once its key is back. ``--seal`` seals it under the current key, so the floor never has to come off. That is a trust
-step of the same kind as ``seal_audit_history``: a hash before v4 does not cover ``before_state`` or the "from" values
-of ``changes``, so the seal certifies them as they stand. Pass it right after upgrading, before anyone could have
-written to the database unobserved. Without ``--seal`` such a row is restored only where it then verifies, which is
-while the floor is unset; ``seal_audit_history`` seals it later, and a row that would still fail is left for a run
-with ``--seal``.
+once its key is back. Such a row is restored only where it then verifies, which is while the floor
+(``ACTIVITY_HASH_UNKEYED_THROUGH``) is unset; ``seal_audit_history`` seals it afterwards. ``--seal`` seals it under the
+current key in the same run. Either is a trust step: a hash before v4 does not cover ``before_state`` or the "from"
+values of ``changes``, so the seal certifies them as they stand. ``--seal`` is therefore refused while the floor is
+set, as ``seal_audit_history`` seals nothing then (R1-01): otherwise a database writer could strip a seal, rewrite the
+state of a deleted account's row and null its performer, and the documented remedy for that symptom would seal the
+forgery. Taking the floor out of ``.env`` for the run is the operator's step, outside the database. Run this command
+before ``rekey_digests``, whose scrub leaves a row that fails verification as it is.
 
 The write touches ``performed_by_id`` and, for an older row, the seal columns, on rows that fail verification today;
 the run is recorded with its counts.
@@ -56,11 +58,12 @@ class Command(BaseCommand):
         parser.add_argument(
             "--seal",
             action="store_true",
-            help="Seal the older rows restored under the current key, trusting their state as it stands.",
+            help="Seal the older rows restored under the current key, trusting their state as it stands. Refused while "
+            "ACTIVITY_HASH_UNKEYED_THROUGH is set.",
         )
 
     def handle(self, *args, **options):
-        from activity.audit import ActivityHashKeyMissing, compute_legacy_seal, verify_change_hash
+        from activity.audit import ActivityHashKeyMissing, compute_legacy_seal, unkeyed_floor, verify_change_hash
         from activity.models import Activity, ObjectChangeLog
         from activity.system_activity import with_system_activity
 
@@ -70,6 +73,12 @@ class Command(BaseCommand):
         if live:
             raise CommandError(
                 f"An account holds key {', '.join(str(key) for key in sorted(live))}; name deleted ones."
+            )
+        if options["seal"] and unkeyed_floor() is not None:
+            raise CommandError(
+                "ACTIVITY_HASH_UNKEYED_THROUGH is set, so --seal is refused: it would seal a row a database writer "
+                "rewrote since the floor was set. Remove the floor from .env, restart, run this command and "
+                "seal_audit_history, then set the floor again."
             )
         candidates = _candidate_keys(named)
         seal_version = _seal_key_version() if options["seal"] else None
@@ -140,9 +149,8 @@ class Command(BaseCommand):
             self.stdout.write(
                 self.style.WARNING(
                     f"{held} row(s) match a deleted account's key but predate the v4 hash and would still fail "
-                    "verification without a legacy seal, so they were left as they are. Run again with --seal (a "
-                    "current ACTIVITY_HASH_KEY is needed), or remove the floor and run seal_audit_history after this "
-                    "command."
+                    "verification without a legacy seal, so they were left as they are. Remove the floor from .env, "
+                    "restart, run this command again and then seal_audit_history, and set the floor again."
                 )
             )
 
@@ -171,12 +179,12 @@ def _seal_key_version() -> int | None:
 
 
 def _seal_eligible(row) -> bool:
-    """Whether ``seal_audit_history`` would seal *row*: older than v4, unsealed, and not erased under a key."""
-    from activity.audit import STATE_SEALING_ALGORITHMS
+    """Whether ``seal_audit_history`` would seal *row*: older than v4, unsealed, and not erased under a ``v3`` seal."""
+    from activity.audit import LEGACY_ERASED_ALGORITHMS, STATE_SEALING_ALGORITHMS
 
     if row.hash_algorithm in STATE_SEALING_ALGORITHMS or row.legacy_seal:
         return False
-    return row.erased_at is None or row.erased_hash_algorithm == "v1"
+    return row.erased_at is None or row.erased_hash_algorithm in LEGACY_ERASED_ALGORITHMS
 
 
 def _candidate_keys(named: list[int]) -> list[int]:

@@ -755,6 +755,10 @@ def hash_payload_state(action: str, before_state: dict | None, changes: dict | N
 #: Algorithms whose hash covers the state a rollback restores.
 STATE_SEALING_ALGORITHMS = frozenset({"v4"})
 
+#: Erased-seal algorithms that leave out the performer, timestamp, request and project (0b-02). Below the floor such a
+#: row verifies only with a legacy seal, which covers every column (R1-03).
+LEGACY_ERASED_ALGORITHMS = frozenset({"v1", "v2"})
+
 
 def compute_legacy_seal(change, *, hash_key_version: int) -> str:
     """A keyed seal over a row written before v4, as the database holds it now.
@@ -900,9 +904,10 @@ def _verify_change_hash(change, *, seal_required: bool = True) -> bool:
     if change.erased_at is not None:
         if _unkeyed_refused(change, change.erased_hash_algorithm):
             return False
-        if closed and change.erased_hash_algorithm == "v1" and not _legacy_seal_holds(change):
-            # A v1 erased seal below the floor needs no key, so a sealed row rewritten as erased would verify. Only an
-            # erasure from before the upgrade carries v1, and seal_audit_history sealed it as erased.
+        if closed and change.erased_hash_algorithm in LEGACY_ERASED_ALGORITHMS and not _legacy_seal_holds(change):
+            # A v1 erased seal below the floor needs no key, so a sealed row rewritten as erased would verify, and a v2
+            # seal leaves out the performer, timestamp, request and project, so those could be rewritten (R1-03). Only
+            # an erasure from before the upgrade carries either, and seal_audit_history sealed it as erased.
             return False
         expected = compute_erased_hash(
             before_state=change.before_state,

@@ -7,14 +7,16 @@ runs (``activity.audit.compute_legacy_seal``). From then on a rewrite of such a 
 
 The command trusts the rows as they stand, as ``audit_unkeyed_floor`` does, so run it once right after upgrading,
 before setting the floor and before anyone could have written to the database unobserved. It seals only rows that
-verify now: a row that fails is listed by count and stays unsealed, so it cannot be rolled back. Rows erased under the
-unkeyed v1 seal are sealed as well, since nothing else would tell them from a sealed row rewritten as erased; rows
-erased under a key are skipped.
+verify now: a row that fails is listed by count and stays unsealed, so it cannot be rolled back. Rows erased before
+the upgrade are sealed as well: under the unkeyed v1 seal nothing else would tell them from a sealed row rewritten as
+erased, and the keyed v2 seal leaves out the performer, timestamp, request and project, which a database writer could
+otherwise change (R1-03). Rows erased under v3, which covers those, are skipped.
 
 Once ``ACTIVITY_HASH_UNKEYED_THROUGH`` is set, an older row without a seal fails verification, so this command seals
 nothing: otherwise a database writer could strip a seal, rewrite the row and have the next run seal the forgery. To
 seal rows a restore brought back, remove the floor from ``.env``, run the command, and set the floor again; that step
-is the operator's, outside the database.
+is the operator's, outside the database. A deployment that sealed its history before v2 erasures were sealed needs that
+step once more.
 
 Usage::
 
@@ -38,6 +40,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         from activity.audit import (
+            LEGACY_ERASED_ALGORITHMS,
             STATE_SEALING_ALGORITHMS,
             ActivityHashKeyMissing,
             compute_legacy_seal,
@@ -64,7 +67,7 @@ class Command(BaseCommand):
         sealed = failed = 0
         rows = (
             ObjectChangeLog.objects.exclude(hash_algorithm__in=STATE_SEALING_ALGORITHMS)
-            .filter(Q(erased_at__isnull=True) | Q(erased_hash_algorithm="v1"), legacy_seal="")
+            .filter(Q(erased_at__isnull=True) | Q(erased_hash_algorithm__in=LEGACY_ERASED_ALGORITHMS), legacy_seal="")
             .order_by("pk")
         )
         with with_system_activity(

@@ -134,7 +134,10 @@ class TestRestorePerformerKeys:
         )
         row.refresh_from_db()
 
-    def test_an_older_row_needs_seal_to_be_sealed_while_the_floor_is_set(self, make_user, settings):
+    def test_an_older_row_waits_for_the_floor_to_come_off_while_it_is_set(self, make_user, settings):
+        # --seal with the floor set would seal whatever a database writer left in the row (R1-01).
+        from django.core.management.base import CommandError
+
         actor = make_user()
         row = _tag_rows(actor, make_user)[0]
         actor_pk = actor.pk
@@ -144,12 +147,16 @@ class TestRestorePerformerKeys:
         assert not verify_change_hash(row)
         out = StringIO()
         call_command("restore_performer_keys", stdout=out)
-        assert "Run again with --seal" in out.getvalue()
+        assert "Remove the floor from .env" in out.getvalue()
         row.refresh_from_db()
         assert row.performed_by_id is None and not row.legacy_seal
+        with pytest.raises(CommandError, match="--seal is refused"):
+            call_command("restore_performer_keys", "--seal", stdout=StringIO())
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
         out = StringIO()
         call_command("restore_performer_keys", "--seal", stdout=out)
         assert "1 of them sealed" in out.getvalue()
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
         row.refresh_from_db()
         assert row.performed_by_id == actor_pk and row.legacy_seal and verify_change_hash(row)
 
@@ -204,6 +211,10 @@ class TestRestorePerformerKeys:
         settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
         row.refresh_from_db()
         assert not verify_change_hash(row) and verify_change_hash(row, seal_required=False)
+        call_command("restore_performer_keys", stdout=StringIO())
+        row.refresh_from_db()
+        assert row.performed_by_id is None and not row.legacy_seal
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
         call_command("restore_performer_keys", "--seal", stdout=StringIO())
         row.refresh_from_db()
         assert row.performed_by_id is None and not row.legacy_seal

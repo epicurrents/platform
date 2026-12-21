@@ -114,8 +114,8 @@ class TestWriteTime:
 
 @pytest.mark.django_db
 class TestRekeyScrubsTheTrail:
-    def _legacy_rows(self, user):
-        """A recording whose trail holds its filename as the old unkeyed mask and in the clear."""
+    def _legacy_rows(self, user, extra=None):
+        """A recording whose trail holds its filename as the old unkeyed mask, and *extra* in the clear."""
         with _scope():
             recording = baker.make("recordings.Recording", author=user, original_name="scan.edf")
             recording.display_name = "renamed"
@@ -127,6 +127,7 @@ class TestRekeyScrubsTheTrail:
             # Rewritten as the v3 row an older release wrote, so the rows verify as genuine history does.
             if "original_name" in row.before_state:
                 row.before_state["original_name"] = legacy
+                row.before_state.update(extra or {})
             after_hash = compute_audit_hash(
                 hash_payload_state(row.action, row.before_state, row.changes),
                 performed_by_id=row.performed_by_id,
@@ -182,10 +183,8 @@ class TestRekeyScrubsTheTrail:
 
     def test_scrubs_a_clear_value_of_a_field_withheld_since(self, user):
         """Rows from before a field was withheld hold it in the clear, as DICOM dates and source labels do."""
-        recording, _ = self._legacy_rows(user)
-        row = ObjectChangeLog.objects.filter(object_id=str(recording.pk)).first()
-        row.before_state["processing_error"] = f"header of {MARK}"
-        ObjectChangeLog.objects.filter(pk=row.pk).update(before_state=row.before_state)
+        recording, _ = self._legacy_rows(user, extra={"processing_error": f"header of {MARK}"})
+        assert _rows_containing(MARK)
 
         call_command("rekey_digests")
         assert not _rows_containing(MARK)
