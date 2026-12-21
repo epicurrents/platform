@@ -169,8 +169,8 @@ def _grant(recording, giver, target, **flags):
 
 @pytest.mark.django_db
 class TestDeidentifiedReader:
-    """5e-02: a reader whose grant carries apply_middleware was served the note's text and site identifier, which
-    name the recording's subject, and the reviewer's integer user key."""
+    """5e-02: a reader whose grant carries apply_middleware gets neither the note's text nor its site identifier, which
+    name the recording's subject, nor a user key."""
 
     def test_the_subjects_details_are_withheld(self, recording, note_url, make_user, user):
         RecordingNote.objects.create(recording=recording, site_id="MRN-123", notes="Patient Jane Doe", reviewed_by=user)
@@ -205,7 +205,7 @@ class TestDeidentifiedReader:
 
 @pytest.mark.django_db
 class TestWritePath:
-    """5e-09: the reviewer came from the body unchecked, and a PUT told a stranger the recording existed."""
+    """5e-09: the reviewer is the caller, and a PUT tells a stranger nothing about whether the recording exists."""
 
     def test_the_reviewer_is_the_caller(self, auth_client, recording, note_url):
         c, user = auth_client

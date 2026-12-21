@@ -388,7 +388,7 @@ The endpoints owned by this app:
 
 All other `/api/v1/*` mounts are owned by other apps — see [urls.py](urls.py) for the full list.
 
-Every `NinjaAPI`, a project's and a plugin's included, takes `docs_url=settings.API_DOCS_URL` and `openapi_url=settings.API_OPENAPI_URL`, which are `None` outside `DEBUG`: the schema lists every route and field to an anonymous caller. `manage.py check` refuses a mount that serves either with `DEBUG` off (`epicurrents.E060`, [checks.py](checks.py)); the route-authentication sweep cannot catch one, since Ninja's docs routes are plain URL patterns.
+Every `NinjaAPI`, a project's and a plugin's included, takes `docs_url=settings.API_DOCS_URL` and `openapi_url=settings.API_OPENAPI_URL`, which are `None` in production: the schema lists every route and field to an anonymous caller. `manage.py check` refuses a mount that serves either with `DEBUG` off (`epicurrents.E060`, [checks.py](checks.py)); the route-authentication sweep cannot catch one, since Ninja's docs routes are plain URL patterns.
 
 ## System user
 

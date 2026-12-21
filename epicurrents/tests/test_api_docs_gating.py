@@ -54,7 +54,7 @@ def test_docs_endpoints_are_not_served(client, mount):
 
 
 class TestDocsMountCheck:
-    """0a-07, 5e-08, 5d-07: a project or plugin API built without the docs settings served its schema in production.
+    """0a-07, 5e-08, 5d-07: every mounted API, a project's or a plugin's included, serves no schema with DEBUG off.
     The sweep cannot see those routes, so a system check names every mount that does."""
 
     def test_the_platforms_mounts_pass(self):

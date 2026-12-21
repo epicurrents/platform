@@ -315,8 +315,8 @@ def check_api_docs_mounts(app_configs, **kwargs):
 
     The schema lists every route and field of an API to an anonymous caller. The platform's mounts pass
     ``docs_url=settings.API_DOCS_URL`` and ``openapi_url=settings.API_OPENAPI_URL``, which are ``None`` outside
-    ``DEBUG``; a project or plugin API built without them served both in production (review findings 0a-07, 5e-08,
-    5d-07), and the route-authentication sweep cannot see them, since they are plain URL patterns.
+    ``DEBUG``. A project's or plugin's API must take them too (review findings 0a-07, 5e-08, 5d-07), and the
+    route-authentication sweep cannot see the docs routes, since they are plain URL patterns, so this check does.
     """
     if settings.DEBUG:
         return []

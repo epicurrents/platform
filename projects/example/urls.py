@@ -56,6 +56,7 @@ from ninja.errors import HttpError
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.permissions import can_read_object, can_write_object, get_read_access_result
+from library.release import release_month_for
 from projects.example.models import RecordingNote
 from recordings.lookup import resolve_recording
 from recordings.models import Recording
@@ -65,8 +66,8 @@ api = NinjaAPI(
     version="1",
     # Must be unique across all mounted NinjaAPI instances.
     urls_namespace="example-api-v1",
-    # The interactive docs and the schema list every route and field to an anonymous caller, so they are served only
-    # with DEBUG on, as the platform's own mounts are; the system check epicurrents.E060 refuses a mount without these.
+    # The interactive docs and the schema list every route and field to an anonymous caller, so a mount takes the
+    # platform's settings, which are None in production; the system check epicurrents.E060 refuses one without them.
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
 )
@@ -198,15 +199,24 @@ def _note_out(note: RecordingNote, user, *, withheld: bool) -> NoteOut:
     """
     exact = note.recording.author_id == user.pk or user.is_superuser
     withheld = withheld and note.recording.author_id != user.pk
+
+    def visible(moment):
+        if exact or moment is None:
+            return moment
+        # A released member of a release-gated dataset is dated by its release month for a reader, as the recordings
+        # API dates it; the note's own month would say when the recording arrived.
+        return release_month or _month(moment)
+
+    release_month = None if exact else release_month_for(note.recording)
     return NoteOut(
         withheld=withheld,
         site_id="" if withheld else note.site_id,
         notes="" if withheld else note.notes,
         reviewed=note.reviewed_by_id is not None,
         reviewed_by_me=note.reviewed_by_id is not None and note.reviewed_by_id == user.pk,
-        reviewed_at=None if withheld else (note.reviewed_at if exact else _month(note.reviewed_at)),
-        created_at=note.created_at if exact else _month(note.created_at),
-        modified_at=note.modified_at if exact else _month(note.modified_at),
+        reviewed_at=None if withheld else visible(note.reviewed_at),
+        created_at=visible(note.created_at),
+        modified_at=visible(note.modified_at),
     )
 
 

@@ -44,10 +44,10 @@ EXAMPLE_NOTE_MAX_LENGTH = 2000
 
 
 # ── Example: add a Django web middleware ───────────────────────────────────────
-# List entries are *appended* to the base MIDDLEWARE list, skipping any the
-# base list already has, so a middleware here runs after the platform's. A
-# project cannot remove or reorder a base entry: a full list here is appended
-# as well, not put in the base list's place.
+# The list settings the loader names are *appended* to the base list,
+# skipping entries it already has, so a middleware here runs after the
+# platform's. A project cannot remove or reorder a base entry: a full list here
+# is appended as well, not put in the base list's place.
 MIDDLEWARE = [
     # A hypothetical project-specific request logger.
     # "projects.example.http_middleware.ExampleRequestLogger",
