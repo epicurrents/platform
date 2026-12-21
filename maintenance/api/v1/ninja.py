@@ -265,8 +265,10 @@ class PackageOut(Schema):
     uploaded_at: str
     state: str
     applicable: bool
-    #: The caller uploaded it and the deployment asks for a second superuser to apply it.
+    #: Held from the caller under the second-superuser rule: they uploaded it, or no uploader is recorded.
     needs_other_superuser: bool
+    #: No uploader is recorded, so under the second-superuser rule nobody applies it until it is uploaded again.
+    uploader_unknown: bool
 
 
 class SettingOut(Schema):
@@ -553,6 +555,7 @@ def _serialize_package(package, *, held_from=None) -> dict:
         "state": package.state,
         "applicable": _package_applicable(package),
         "needs_other_superuser": held_from is not None and _held_package(package, held_from),
+        "uploader_unknown": package.uploaded_by_id is None,
     }
 
 

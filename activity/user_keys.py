@@ -12,11 +12,13 @@ from django.db import connection
 from django.db.models import Max
 
 
-def user_key_ceiling() -> int | None:
+def user_key_ceiling(*, raise_errors: bool = False) -> int | None:
     """The highest key the user table has handed out, from its sequence; ``None`` where it cannot be read.
 
     On PostgreSQL the sequence's last value, on SQLite the ``sqlite_sequence`` row. Not the highest live key: an
-    account deleted after it was the newest leaves its key above every live one.
+    account deleted after it was the newest leaves its key above every live one. A database without a readable
+    sequence gives ``None``; so does a query that fails, unless *raise_errors* asks for the error, which the
+    integrity run reports rather than taking the check as passed.
     """
     model = get_user_model()
     table = model._meta.db_table
@@ -37,6 +39,8 @@ def user_key_ceiling() -> int | None:
                 row = cursor.fetchone()
                 return row[0] if row else 0
     except Exception:
+        if raise_errors:
+            raise
         return None
     return None
 

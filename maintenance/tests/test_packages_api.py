@@ -16,6 +16,7 @@ import sys
 import tarfile
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from django.apps import apps as django_apps
@@ -138,6 +139,15 @@ def upload(ready, data: bytes | None = None, manifest: bytes | None = None, sign
     manifest = manifest if manifest is not None else manifest_for(data, **kw)
     signature = signature if signature is not None else ready.key.sign(manifest)
     return post_package(ready.client, data, manifest, signature)
+
+
+def _forget_uploader(sha256: str) -> None:
+    """Leave a package with no uploader anywhere, as one an operator placed on the host has: row and upload.json."""
+    path = packaging.package_dir(sha256) / packaging.UPLOAD_NAME
+    upload_json = json.loads(path.read_text())
+    upload_json["uploaded_by_id"] = None
+    path.write_text(json.dumps(upload_json))
+    MaintenancePackage.objects.filter(sha256=sha256).update(uploaded_by=None)
 
 
 def sha_of(data: bytes) -> str:
@@ -524,6 +534,36 @@ class TestReconciliation:
         assert spool.sync(force=True)["packages"]["attributed"] == 1
         assert MaintenancePackage.objects.get().uploaded_by_id == ready.user.pk
         assert spool.sync(force=True)["packages"]["attributed"] == 0
+
+    def test_an_uploader_already_filled_in_is_not_overwritten(self, ready, make_superuser):
+        # A remove and re-upload since the sync's snapshot has its own uploader (6c-13 follow-up).
+        data = tarball()
+        upload(ready, data)
+        newer = make_superuser()
+        MaintenancePackage.objects.update(uploaded_by=None)
+        real_upload_key = packaging._upload_key
+
+        def reupload_after_the_snapshot(upload):
+            MaintenancePackage.objects.update(uploaded_by=newer)
+            return real_upload_key(upload)
+
+        with mock.patch.object(packaging, "_upload_key", side_effect=reupload_after_the_snapshot):
+            assert spool.sync(force=True)["packages"]["attributed"] == 0
+        assert MaintenancePackage.objects.get().uploaded_by_id == newer.pk
+
+    @pytest.mark.parametrize("value", [2**63, 0, -1, True, "7"])
+    def test_an_uploader_key_no_column_holds_is_ignored(self, ready, value):
+        data = tarball()
+        upload(ready, data)
+        path = packaging.package_dir(sha_of(data)) / packaging.UPLOAD_NAME
+        upload_json = json.loads(path.read_text())
+        upload_json["uploaded_by_id"] = value
+        path.write_text(json.dumps(upload_json))
+        MaintenancePackage.objects.update(uploaded_by=None)
+        assert spool.sync(force=True)["packages"]["attributed"] == 0
+        MaintenancePackage.objects.all().delete()
+        assert spool.sync(force=True)["packages"]["created"] == 1
+        assert MaintenancePackage.objects.get().uploaded_by_id is None
 
     def test_a_directory_removed_by_hand_marks_the_row_pruned(self, ready):
         data = tarball()
@@ -1029,11 +1069,12 @@ class TestSecondSuperuser:
         other = make_superuser(password=PASSWORD)
         data = tarball()
         upload(ready, data)
-        MaintenancePackage.objects.update(uploaded_by=None)
+        _forget_uploader(sha_of(data))
         with override_settings(REMOTE_UPDATE_SECOND_SUPERUSER=True):
             for caller in (ready.user, other):
                 client.force_login(caller)
-                assert self._listed(client, sha_of(data))["needs_other_superuser"] is True
+                listed = self._listed(client, sha_of(data))
+                assert listed["needs_other_superuser"] is True and listed["uploader_unknown"] is True
                 response = self._request(client, sha_of(data))
                 assert response.status_code == 403 and "No uploader is recorded" in response.json()["detail"]
         assert not MaintenanceJob.objects.exists()
