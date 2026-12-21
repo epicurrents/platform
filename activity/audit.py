@@ -104,6 +104,10 @@ _MASKED_FIELDS: dict[str, frozenset[str]] = {}
 _WITHHELD_FIELDS: dict[str, frozenset[str]] = {}
 
 
+def _json_key(key):
+    return key if isinstance(key, str) else json.dumps(key)
+
+
 def _canonical_numbers(value):
     """*value* with every integral float written as an int and ``-0.0`` as ``0``, recursively.
 
@@ -117,9 +121,12 @@ def _canonical_numbers(value):
     if isinstance(value, float):
         if not math.isfinite(value):
             return value
-        return int(value) if value.is_integer() else value
+        # The decimal spelling jsonb keeps, not the float's binary value: int(1e23) is 99999999999999991611392.
+        return int(Decimal(repr(value))) if value.is_integer() else value
     if isinstance(value, dict):
-        return {key: _canonical_numbers(item) for key, item in value.items()}
+        # Keys as JSON writes them, so the order sort_keys gives is the stored one: {10: .., 2: ..} sorts 2 first
+        # as ints and "10" first once stored.
+        return {_json_key(key): _canonical_numbers(item) for key, item in value.items()}
     if isinstance(value, list | tuple):
         return [_canonical_numbers(item) for item in value]
     return value
@@ -752,9 +759,9 @@ STATE_SEALING_ALGORITHMS = frozenset({"v4"})
 def compute_legacy_seal(change, *, hash_key_version: int) -> str:
     """A keyed seal over a row written before v4, as the database holds it now.
 
-    Covers every column a v4 hash covers plus the row's own id and its original hash fields, so the seal cannot be
-    lifted onto another row and the row cannot be relabelled. ``seal_audit_history`` writes it once at upgrade; it
-    trusts the rows as they stand then, as the unkeyed floor does.
+    Covers every column a v4 hash covers plus the row's own id, its original hash fields and its erasure fields, so
+    the seal cannot be lifted onto another row and the row cannot be relabelled or marked erased. ``seal_audit_history``
+    writes it once at upgrade; it trusts the rows as they stand then, as the unkeyed floor does.
     """
     key = _load_activity_hash_key(hash_key_version)
     payload = {
@@ -775,6 +782,10 @@ def compute_legacy_seal(change, *, hash_key_version: int) -> str:
         "hash_key_version": change.hash_key_version,
         "prev_hash": change.prev_hash,
         "sequence_no": change.sequence_no,
+        "erased_at": change.erased_at.isoformat() if change.erased_at else None,
+        "erased_hash": change.erased_hash or "",
+        "erased_hash_algorithm": change.erased_hash_algorithm or "",
+        "erased_hash_key_version": change.erased_hash_key_version,
     }
     encoded = json.dumps(_canonical_numbers(payload), sort_keys=True, separators=(",", ":"), default=str)
     return hmac.new(key, encoded.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
@@ -866,12 +877,28 @@ def _same_hash(expected: str, stored) -> bool:
     return hmac.compare_digest(expected.encode("utf-8"), str(stored or "").encode("utf-8"))
 
 
+def _legacy_seal_holds(change) -> bool:
+    """Whether *change* carries a legacy seal that recomputes. Raises ActivityHashKeyMissing as a row hash does."""
+    if not change.legacy_seal or change.legacy_seal_key_version is None:
+        # seal_audit_history writes both together; a seal without its key version was not written by it.
+        return False
+    return _same_hash(compute_legacy_seal(change, hash_key_version=change.legacy_seal_key_version), change.legacy_seal)
+
+
 def _verify_change_hash(change) -> bool:
     if change.hash_algorithm in CHAINED_ALGORITHMS and change.sequence_no is None:
         # Written with a chain position by construction; without one it was copied or cut out of its chain.
         return False
+    # Once the floor is set the history was sealed (seal_audit_history runs first), so an older row with no seal had
+    # its seal stripped or was inserted since. Failing here, not only at rollback, is what lets the integrity check
+    # see it and keeps a later seal run from sealing it.
+    closed = unkeyed_floor() is not None
     if change.erased_at is not None:
         if _unkeyed_refused(change, change.erased_hash_algorithm):
+            return False
+        if closed and change.erased_hash_algorithm == "v1" and not _legacy_seal_holds(change):
+            # A v1 erased seal below the floor needs no key, so a sealed row rewritten as erased would verify. Only an
+            # erasure from before the upgrade carries v1, and seal_audit_history sealed it as erased.
             return False
         expected = compute_erased_hash(
             before_state=change.before_state,
@@ -892,15 +919,9 @@ def _verify_change_hash(change) -> bool:
         return _same_hash(expected, change.erased_hash)
     if _unkeyed_refused(change, change.hash_algorithm):
         return False
-    if change.legacy_seal:
-        # seal_audit_history writes both together; a seal without its key version was not written by it. A version
-        # that is not configured raises ActivityHashKeyMissing, as a row's own hash_key_version does.
-        if change.legacy_seal_key_version is None:
-            return False
-        if not _same_hash(
-            compute_legacy_seal(change, hash_key_version=change.legacy_seal_key_version), change.legacy_seal
-        ):
-            return False
+    needs_seal = change.legacy_seal or (closed and change.hash_algorithm not in STATE_SEALING_ALGORITHMS)
+    if needs_seal and not _legacy_seal_holds(change):
+        return False
     expected = compute_audit_hash(
         hash_payload_state(change.action, change.before_state, change.changes),
         performed_by_id=change.performed_by_id,

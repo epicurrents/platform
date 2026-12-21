@@ -6,9 +6,15 @@ than v4 unless it carries ``legacy_seal``: a keyed HMAC over the whole row as th
 runs (``activity.audit.compute_legacy_seal``). From then on a rewrite of such a row fails verification.
 
 The command trusts the rows as they stand, as ``audit_unkeyed_floor`` does, so run it once right after upgrading,
-before anyone could have written to the database unobserved. It seals only rows that verify now: a row that fails is
-listed by count and stays unsealed, so it cannot be rolled back. Erased rows are skipped, since they are never rolled
-back. Rows already sealed are left as they are, so a second run seals only what a restore brought back.
+before setting the floor and before anyone could have written to the database unobserved. It seals only rows that
+verify now: a row that fails is listed by count and stays unsealed, so it cannot be rolled back. Rows erased under the
+unkeyed v1 seal are sealed as well, since nothing else would tell them from a sealed row rewritten as erased; rows
+erased under a key are skipped.
+
+Once ``ACTIVITY_HASH_UNKEYED_THROUGH`` is set, an older row without a seal fails verification, so this command seals
+nothing: otherwise a database writer could strip a seal, rewrite the row and have the next run seal the forgery. To
+seal rows a restore brought back, remove the floor from ``.env``, run the command, and set the floor again; that step
+is the operator's, outside the database.
 
 Usage::
 
@@ -19,6 +25,7 @@ Usage::
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.db.models import Q
 
 _CHUNK = 1000
 
@@ -34,6 +41,7 @@ class Command(BaseCommand):
             STATE_SEALING_ALGORITHMS,
             ActivityHashKeyMissing,
             compute_legacy_seal,
+            unkeyed_floor,
             verify_change_hash,
         )
         from activity.models import Activity, ObjectChangeLog
@@ -45,10 +53,18 @@ class Command(BaseCommand):
             raise CommandError("No current ACTIVITY_HASH_KEY is configured; there is nothing to seal under.")
 
         dry_run = options["dry_run"]
+        if unkeyed_floor() is not None:
+            self.stdout.write(
+                self.style.WARNING(
+                    "ACTIVITY_HASH_UNKEYED_THROUGH is set, so an unsealed older row fails verification and none is "
+                    "sealed. To seal rows a restore brought back, remove the floor from .env, run this command, and "
+                    "set the floor again."
+                )
+            )
         sealed = failed = 0
         rows = (
             ObjectChangeLog.objects.exclude(hash_algorithm__in=STATE_SEALING_ALGORITHMS)
-            .filter(erased_at__isnull=True, legacy_seal="")
+            .filter(Q(erased_at__isnull=True) | Q(erased_hash_algorithm="v1"), legacy_seal="")
             .order_by("pk")
         )
         with with_system_activity(

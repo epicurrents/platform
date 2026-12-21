@@ -252,6 +252,9 @@ class TestUnkeyedFloor:
             ),
             created_at=now,
         )
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        call_command("seal_audit_history")
+        row.refresh_from_db()
         settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
         assert verify_change_hash(row)
         settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk - 1
@@ -419,9 +422,15 @@ def _v3_copy(row, **state):
 
 @pytest.mark.django_db
 class TestOlderRowsRollBackOnlyOnceSealed:
+    """The upgrade order is: seal the history with no floor set, then set the floor."""
+
     @pytest.fixture(autouse=True)
-    def _floor_set(self, settings):
-        settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
+    def _no_floor_yet(self, settings):
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        self.settings = settings
+
+    def _close(self):
+        self.settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
 
     def _v3_delete(self, user):
         with _scope(actor=user):
@@ -431,11 +440,45 @@ class TestOlderRowsRollBackOnlyOnceSealed:
         row = ObjectChangeLog.objects.get(content_type__model="tag", object_id=str(tag_pk), action="delete")
         return _v3_copy(row)
 
-    def test_an_unsealed_v3_row_is_refused_and_not_offered(self, user, superuser):
+    def _v1_erased(self, user):
+        """A row erased under the unkeyed seal, as an erasure before keyed seals left it."""
+        from activity.audit import compute_erased_hash
+
+        tag = _tag_rows(user, "a", "b")
+        row = _rows(tag).get(action="modify")
+        _v3_copy(row)
+        row.refresh_from_db()
+        erased_at = timezone.now()
+        state = {**row.before_state, "name": "<erased>"}
+        erased_hash = compute_erased_hash(
+            before_state=state,
+            changes=row.changes,
+            after_hash=row.after_hash,
+            content_type_id=row.content_type_id,
+            object_id=row.object_id,
+            action=row.action,
+            erased_at=erased_at.isoformat(),
+            algorithm="v1",
+            hash_key_version=None,
+            performed_by_id=row.performed_by_id,
+            timestamp=row.created_at.isoformat(),
+            activity_id=row.activity_id,
+            project=row.project,
+            extra_payload=row.extra_payload,
+        )
+        ObjectChangeLog.objects.filter(pk=row.pk).update(
+            before_state=state, erased_at=erased_at, erased_hash=erased_hash, erased_hash_algorithm="v1"
+        )
+        row.refresh_from_db()
+        return row
+
+    def test_an_unsealed_v3_row_fails_and_is_refused_once_the_floor_is_set(self, user, superuser):
         from activity.audit import can_rollback_change, rollbackable_change_ids
 
         row = self._v3_delete(user)
         assert verify_change_hash(row)
+        self._close()
+        assert not verify_change_hash(row)
         assert not can_rollback_change(superuser, row)
         assert row.pk not in rollbackable_change_ids(superuser, [row])
         with pytest.raises(RollbackRefused):
@@ -444,6 +487,7 @@ class TestOlderRowsRollBackOnlyOnceSealed:
     def test_a_sealed_v3_row_rolls_back_and_a_later_rewrite_fails(self, user, superuser):
         row = self._v3_delete(user)
         call_command("seal_audit_history")
+        self._close()
         row.refresh_from_db()
         assert row.legacy_seal
         assert verify_change_hash(row)
@@ -457,6 +501,78 @@ class TestOlderRowsRollBackOnlyOnceSealed:
         ObjectChangeLog.objects.filter(pk=row.pk).update(before_state=row.before_state)
         restored = rollback_change(user=superuser, change_id=row.pk)
         assert restored.name == "genuine"
+
+    def test_a_stripped_seal_fails_and_a_second_run_does_not_launder_it(self, user, superuser):
+        row = self._v3_delete(user)
+        call_command("seal_audit_history")
+        self._close()
+        ObjectChangeLog.objects.filter(pk=row.pk).update(
+            before_state={**row.before_state, "name": "forged"}, legacy_seal="", legacy_seal_key_version=None
+        )
+        row.refresh_from_db()
+        assert not verify_change_hash(row)
+        assert run_integrity_check()["chain_breaks"] + run_integrity_check()["unchained_failures"] > 0
+
+        call_command("seal_audit_history")
+        row.refresh_from_db()
+        assert row.legacy_seal == ""
+        with pytest.raises((RollbackRefused, ChangeHashMismatch)):
+            rollback_change(user=superuser, change_id=row.pk)
+
+    def test_a_sealed_row_rewritten_as_erased_under_v1_fails(self, user):
+        from activity.audit import compute_erased_hash
+
+        row = self._v3_delete(user)
+        call_command("seal_audit_history")
+        self.settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        row.refresh_from_db()
+        erased_at = timezone.now()
+        forged = {**row.before_state, "name": "forged"}
+        ObjectChangeLog.objects.filter(pk=row.pk).update(
+            before_state=forged,
+            erased_at=erased_at,
+            erased_hash_algorithm="v1",
+            erased_hash=compute_erased_hash(
+                before_state=forged,
+                changes=row.changes,
+                after_hash=row.after_hash,
+                content_type_id=row.content_type_id,
+                object_id=row.object_id,
+                action=row.action,
+                erased_at=erased_at.isoformat(),
+                algorithm="v1",
+                hash_key_version=None,
+                performed_by_id=row.performed_by_id,
+                timestamp=row.created_at.isoformat(),
+                activity_id=row.activity_id,
+                project=row.project,
+                extra_payload=row.extra_payload,
+            ),
+        )
+        row.refresh_from_db()
+        assert not verify_change_hash(row)
+
+    def test_an_erasure_from_before_the_upgrade_is_sealed_and_still_verifies(self, user):
+        row = self._v1_erased(user)
+        assert verify_change_hash(row)
+        call_command("seal_audit_history")
+        self.settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        row.refresh_from_db()
+        assert row.legacy_seal
+        assert verify_change_hash(row)
+
+    def test_an_unsealed_v1_erasure_fails_once_the_floor_is_set(self, user):
+        row = self._v1_erased(user)
+        self.settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        assert not verify_change_hash(row)
+
+    def test_with_the_floor_set_nothing_is_sealed(self, user, capsys):
+        row = self._v3_delete(user)
+        self._close()
+        call_command("seal_audit_history")
+        row.refresh_from_db()
+        assert row.legacy_seal == ""
+        assert "remove the floor" in capsys.readouterr().out
 
     def test_a_seal_without_its_key_version_fails(self, user):
         row = self._v3_delete(user)
@@ -472,12 +588,12 @@ class TestOlderRowsRollBackOnlyOnceSealed:
         row.refresh_from_db()
         assert row.legacy_seal == ""
 
-    def test_a_v1_row_below_the_floor_is_refused_until_sealed(self, user, superuser, settings):
+    def test_a_v1_row_below_the_floor_is_refused_until_sealed(self, user, superuser):
         tag = baker.make("library.Tag", author=user, name="live")
         ct = ContentType.objects.get(app_label="library", model="tag")
         now = timezone.now()
-        state = {"id": tag.pk, "name": "forged", "author_id": user.pk}
-        changes = {"name": {"from": "forged", "to": "live"}}
+        state = {"id": tag.pk, "name": "earlier", "author_id": user.pk}
+        changes = {"name": {"from": "earlier", "to": "live"}}
         row = ObjectChangeLog.objects.create(
             content_type=ct,
             object_id=str(tag.pk),
@@ -497,15 +613,21 @@ class TestOlderRowsRollBackOnlyOnceSealed:
             ),
             created_at=now,
         )
-        settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
-        assert verify_change_hash(row)
-        with pytest.raises(RollbackRefused):
+        self.settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        assert not verify_change_hash(row)
+        with pytest.raises((RollbackRefused, ChangeHashMismatch)):
             rollback_change(user=superuser, change_id=row.pk)
         tag.refresh_from_db()
         assert tag.name == "live"
 
-    def test_without_a_floor_an_unsealed_v3_row_still_rolls_back(self, user, superuser, settings):
-        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        self.settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        call_command("seal_audit_history")
+        self.settings.ACTIVITY_HASH_UNKEYED_THROUGH = row.pk
+        row.refresh_from_db()
+        assert verify_change_hash(row)
+        assert rollback_change(user=superuser, change_id=row.pk).name == "earlier"
+
+    def test_without_a_floor_an_unsealed_v3_row_still_rolls_back(self, user, superuser):
         row = self._v3_delete(user)
         assert rollback_change(user=superuser, change_id=row.pk).name == "genuine"
 
@@ -593,3 +715,29 @@ class TestNumbersSurviveAJsonbRoundTrip:
         read_back = {"a": 10000000000000000, "b": 0.0, "c": [123000000000000000, 2], "d": 0.5, "e": True}
         assert _canonical_numbers(written) == _canonical_numbers(read_back)
         assert _canonical_numbers(written)["e"] is True
+
+    @pytest.mark.parametrize(
+        ("value", "jsonb_returns"),
+        [
+            (1e23, 100000000000000000000000),
+            (float(2**63), 9223372036854776000),
+            (1.5e300, int("15" + "0" * 299)),
+            (5e-324, 5e-324),
+            (0.1, 0.1),
+        ],
+    )
+    def test_large_floats_hash_as_their_decimal_spelling(self, value, jsonb_returns):
+        from activity.audit import _canonical_numbers
+
+        assert _canonical_numbers([value]) == _canonical_numbers([jsonb_returns])
+
+    def test_integer_keys_sort_as_stored(self):
+        import json
+
+        from activity.audit import _canonical_numbers
+
+        written = {10: "a", 2: "b"}
+        stored = json.loads(json.dumps(written))
+        assert json.dumps(_canonical_numbers(written), sort_keys=True) == json.dumps(
+            _canonical_numbers(stored), sort_keys=True
+        )

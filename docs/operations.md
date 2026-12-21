@@ -402,7 +402,7 @@ docker compose run --rm web python manage.py audit_unkeyed_floor
 docker compose up -d
 ```
 
-Once the floor is set, a row written before this release rolls back only if `seal_audit_history` sealed it. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal.
+Once the floor is set, a row written before this release verifies and rolls back only if `seal_audit_history` sealed it. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. With the floor set the command seals nothing. After restoring a database dump from before the upgrade, remove the floor line from `.env`, run the command, and put the line back. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal.
 
 A deployment that had `ACTIVITY_HASH_KEY_V1` from its first row prints `0`. Until the line is set, `manage.py check` warns `activity.W001` and each integrity-check run logs a warning. Leave it unchanged afterwards: no release writes an unkeyed row while a key is configured, so the value never needs to rise.
 
