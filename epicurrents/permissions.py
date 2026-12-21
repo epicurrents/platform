@@ -583,6 +583,16 @@ def _own_effect(row: dict) -> RowEffect:
     )
 
 
+def _authored(content_type: Any) -> bool:
+    """Whether *content_type*'s model names its author in an ``author_id`` field, which the delegation rule needs.
+
+    A model with no such field has no author to tell a delegate from, so :func:`settle_rows` and
+    :func:`standing_row_effects` let each of its rows convey its own flags, as every row did before the rule.
+    """
+    model = content_type.model_class()
+    return model is not None and any(field.attname == "author_id" for field in model._meta.concrete_fields)
+
+
 def object_authors(content_type: Any, object_ids) -> dict[str, Any]:
     """The ``author_id`` of each of *object_ids* of *content_type*, keyed by id as text.
 
@@ -630,11 +640,14 @@ def settle_rows(content_type: Any, rows, authors: dict[str, Any] | None = None) 
     further query. The others are decided by :func:`standing_row_effects` over every active row of their objects, so a
     caller whose rows all come from the author pays nothing for the rule. *authors* maps object id to author id where
     the caller has the objects loaded; the authors of objects it leaves out are read in one query when a row needs
-    them.
+    them, so a caller that passes none pays that query. On a model with no ``author_id`` field every row conveys its
+    own flags (:func:`_authored`).
     """
     rows = list(rows)
     if not rows:
         return {}
+    if not _authored(content_type):
+        return {row["pk"]: _own_effect(row) for row in rows}
     # Read the authors the map does not hold: a partial map would take an author's own grants for a delegate's.
     authors = dict(authors or {})
     needing = {
@@ -684,6 +697,8 @@ def standing_row_effects(content_type: Any, object_ids, authors: dict[str, Any] 
     )
     if not rows:
         return {}
+    if not _authored(content_type):
+        return {row["pk"]: _own_effect(row) for row in rows}
     if authors is None:
         authors = object_authors(content_type, keys)
 

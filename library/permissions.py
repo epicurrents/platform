@@ -145,30 +145,53 @@ def _member_models():
     return models
 
 
-def _written_by(model, author_ref: str):
-    """A subquery condition: the object of *model* named by the outer row's ``object_id`` was written by *author_ref*."""
-    from django.db.models import CharField, Exists, OuterRef
-    from django.db.models.functions import Cast
+# A primary key as ``str(pk)`` writes it: digits with no leading zero, within a bigint.
+_INTEGER_KEY = r"^(0|[1-9][0-9]{0,17})$"
 
-    written = (
-        model._base_manager.filter(author_id=OuterRef(author_ref))
-        .alias(member_key=Cast("pk", CharField()))
-        .filter(member_key=OuterRef("object_id"))
-    )
-    return Exists(written)
+
+def _member_key(model):
+    """The outer row's ``object_id`` as *model*'s primary key, for a subquery that looks the member up by its key.
+
+    An integer key is compared typed, so the lookup is the key's own index whatever the author holds; an ``object_id``
+    that is not such a key reads as no key rather than failing the cast. Any other key type is compared as text.
+    """
+    from django.db.models import BigIntegerField, Case, CharField, IntegerField, OuterRef, When
+    from django.db.models.functions import Cast
+    from django.db.models.lookups import Regex
+
+    pk = model._meta.pk
+    if isinstance(pk, IntegerField):
+        object_id = OuterRef("object_id")
+        return None, Case(When(Regex(object_id, _INTEGER_KEY), then=Cast(object_id, BigIntegerField())))
+    return Cast("pk", CharField()), OuterRef("object_id")
+
+
+def _written_by(model, author_ref: str):
+    """A subquery condition: the object of *model* named by the outer row's ``object_id`` was written by *author_ref*.
+
+    The member is found by its key (:func:`_member_key`), then its author compared, so each outer row costs one index
+    probe however many objects the author wrote.
+    """
+    from django.db.models import Exists, OuterRef
+
+    cast_key, outer_key = _member_key(model)
+    members = model._base_manager.filter(author_id=OuterRef(author_ref))
+    if cast_key is None:
+        return Exists(members.filter(pk=outer_key))
+    return Exists(members.alias(member_key=cast_key).filter(member_key=outer_key))
 
 
 def delegation_conditions() -> dict:
     """The ways a membership's adder may share its member, as conditions on a ``DatasetItem`` queryset.
 
-    The database form of :func:`epicurrents.granting.standing_delegations`, for a listing that decides many memberships
-    without sending their ids to the database and back. ``superuser`` (the adder is one), ``author`` (the adder wrote
-    the member) and ``rows`` (the adder holds active ``can_share`` and ``can_read`` rows on the member, targeting them
-    or a group of theirs, given by the member's author or a superuser) each decide a membership by themselves.
-    ``delegated_rows`` is the adder holding such rows where some of them come from a delegate: whether those stand
-    is a closure the database is not asked (``epicurrents.permissions.standing_row_effects``), so a membership meeting
-    only it is decided in Python by :func:`conveying_memberships`. Each is a ``Q``. A membership with no adder meets
-    none. Share guards are not in them; see :func:`conveying_memberships`.
+    The database form of the cheap half of :func:`epicurrents.granting.standing_delegations`, for a listing that
+    decides many memberships without sending their ids to the database and back. ``superuser`` (the adder is one) and
+    ``author`` (the adder wrote the member) each decide a membership by themselves. ``held`` is the adder holding
+    active ``can_share`` and ``can_read`` rows on the member, targeting them or a group of theirs, whoever gave them:
+    whether those rows stand depends on their givers' own rights, a closure the database is not asked
+    (``epicurrents.permissions.settle_rows``), so a membership meeting only ``held`` is decided in Python by
+    :func:`conveying_memberships`, and one meeting none of the three conveys nothing. Each is a ``Q``. A membership
+    with no adder meets none. Share guards are not in them; see :func:`conveying_memberships`.
     """
     from django.contrib.contenttypes.models import ContentType
     from django.db.models import Exists, OuterRef, Q
@@ -181,19 +204,13 @@ def delegation_conditions() -> dict:
         .filter(Q(access_target_id=OuterRef("added_by_id")) | Q(access_target_group__user=OuterRef("added_by_id")))
     )
     author = Q(pk__in=[])
-    given_by_author = Q(pk__in=[])
     for model in _member_models():
         member_ct = ContentType.objects.get_for_model(model, for_concrete_model=False)
         author |= Q(content_type=member_ct) & _written_by(model, "added_by_id")
-        given_by_author |= Q(content_type=member_ct) & _written_by(model, "access_giver_id")
-    unrestricted = rows.filter(Q(access_giver__is_superuser=True) | given_by_author)
-    certain = Exists(unrestricted.filter(can_share=True)) & Exists(unrestricted.filter(can_read=True))
-    held = Exists(rows.filter(can_share=True)) & Exists(rows.filter(can_read=True))
     return {
         "superuser": Q(added_by__is_superuser=True),
         "author": author,
-        "rows": certain,
-        "delegated_rows": held & ~certain,
+        "held": Exists(rows.filter(can_share=True)) & Exists(rows.filter(can_read=True)),
     }
 
 
@@ -201,13 +218,14 @@ def conveying_memberships(memberships, *, exact: bool = True):
     """Narrow a ``DatasetItem`` queryset to the memberships that convey read now: the database form of
     :func:`_conveyed_memberships`, without the terms.
 
-    The adder may share the member (:func:`delegation_conditions`) and no share guard holds it. Most memberships are
-    decided in the database. Two kinds are loaded and decided in Python: those whose adder shares the member only
-    through rows a delegate gave (``delegated_rows``), which :func:`epicurrents.granting.standing_delegations` decides,
-    and, where a share guard is registered for a member type, the members of that type. The platform registers no
-    guard, and a dataset filled by its members' authors has no delegated adder, so that case stays one query, lazy
-    until evaluated. With *exact* false the delegated memberships are kept undecided, and the queryset is lazy
-    whatever it holds: a superset, for a listing prefilter whose rows are each decided afterwards.
+    The adder may share the member and no share guard holds it. A membership whose adder is a superuser or wrote the
+    member is decided in the database. The rest, the memberships a delegate added, are loaded in one query and decided
+    together by :func:`epicurrents.granting.standing_delegations`, a fixed number of queries per member type. The
+    queryset returned names the smaller of two lists, the memberships that stand or those that do not, so it stays one
+    lazy query, and a dataset filled by its members' authors costs one more query, which finds nothing to decide.
+    Where a share guard is registered for a member type, the members of that type are loaded too. With *exact* false
+    nothing is decided in Python: the memberships a delegate added whose adder holds rows are kept, a superset for a
+    listing prefilter whose rows are each decided afterwards.
     """
     from django.contrib.contenttypes.models import ContentType
     from django.db.models import Q
@@ -215,24 +233,33 @@ def conveying_memberships(memberships, *, exact: bool = True):
     from epicurrents.granting import standing_delegations
 
     conditions = delegation_conditions()
-    certain = conditions["superuser"] | conditions["author"] | conditions["rows"]
+    certain = conditions["superuser"] | conditions["author"]
     with_adder = memberships.filter(added_by__isnull=False)
     if not exact:
-        return _without_guarded(memberships, with_adder.filter(certain | conditions["delegated_rows"]))
-    residual = with_adder.exclude(certain).filter(conditions["delegated_rows"])
+        return _without_guarded(memberships, with_adder.filter(certain | conditions["held"]))
+    delegated = with_adder.exclude(certain)
     by_type: dict[int, list[tuple]] = {}
-    for pk, content_type_id, object_id, added_by_id in residual.values_list(
+    for pk, content_type_id, object_id, added_by_id in delegated.values_list(
         "pk", "content_type_id", "object_id", "added_by_id"
     ):
         by_type.setdefault(content_type_id, []).append((pk, str(object_id), added_by_id))
-    confirmed: list[int] = []
+    if not by_type:
+        return _without_guarded(memberships, with_adder.filter(certain))
+    standing: list[int] = []
+    lapsed: list[int] = []
     for content_type_id, found in by_type.items():
         member_ct = ContentType.objects.get_for_id(content_type_id)
         delegations = standing_delegations(
             member_ct, {object_id for _, object_id, _ in found}, {adder for _, _, adder in found}
         )
-        confirmed.extend(pk for pk, object_id, adder in found if (object_id, adder) in delegations)
-    conveying = with_adder.filter(certain | Q(pk__in=confirmed)) if confirmed else with_adder.filter(certain)
+        for pk, object_id, adder in found:
+            (standing if (object_id, adder) in delegations else lapsed).append(pk)
+    if not lapsed:
+        conveying = with_adder
+    elif len(lapsed) <= len(standing):
+        conveying = with_adder.exclude(pk__in=lapsed)
+    else:
+        conveying = with_adder.filter(certain | Q(pk__in=standing))
     return _without_guarded(memberships, conveying)
 
 

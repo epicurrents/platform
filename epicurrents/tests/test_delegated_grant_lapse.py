@@ -448,3 +448,92 @@ class TestAuthorsMap:
         loaded = list(Recording.objects.filter(pk=chain["recording"].pk).only("pk", "status", "deleted_at"))
         result = get_read_access_results(chain["delegate"], loaded)
         assert _terms(result[str(chain["recording"].pk)]) == RAW
+
+
+class TestRowsAProjectWrites:
+    """Rows written through the ORM, as a project writes them, with a giver who only reads the object (review of
+    PR 44, correctness 1): they convey nothing, and the changelog tells a project to write them as the author."""
+
+    def test_a_row_from_a_giver_who_only_reads_conveys_nothing(self, make_user):
+        author, reader_giver, target = make_user(), make_user(), make_user()
+        recording = _recording(author, stored_name=f"{MEMBER}.edf")
+        _grant(recording, author, target=reader_giver)
+        _grant(recording, reader_giver, target=target)
+        token = _grant(recording, reader_giver, token="t" * 43)
+        assert _terms(get_read_access_result(target, recording)) == DENIED
+        assert _terms(get_read_access_result(None, recording, share_token=token.public_share_token)) == DENIED
+
+    def test_the_same_row_written_as_the_author_conveys(self, make_user):
+        author, target = make_user(), make_user()
+        recording = _recording(author, stored_name=f"{MEMBER}.edf")
+        _grant(recording, author, target=target, apply_middleware=True)
+        assert _terms(get_read_access_result(target, recording)) == DEIDENTIFIED
+
+
+class TestAModelWithoutAnAuthor:
+    """A model naming no ``author_id`` has no author to tell a delegate from (review of PR 44, correctness 4)."""
+
+    def test_its_rows_convey_their_own_flags(self, make_user):
+        from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+        giver, target = make_user(), make_user()
+        group = Group.objects.create(name="no author")
+        group_ct = ContentType.objects.get_for_model(Group)
+        row = AccessRight.objects.create(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            access_giver=giver,
+            access_target=target,
+            can_read=True,
+            apply_middleware=False,
+        )
+        rows = list(AccessRight.objects.filter(pk=row.pk).values(*ROW_FIELDS))
+        assert settle_rows(group_ct, rows)[row.pk].can_read is True
+        assert row.pk in standing_row_effects(group_ct, [str(group.pk)])
+
+
+class TestConveyanceCost:
+    """What deciding a dataset's memberships costs (review of PR 44, performance 1 and 2)."""
+
+    def _members(self, author, adder, count, start):
+        dataset = Dataset.objects.create(author=author, name=f"{count}")
+        for index in range(count):
+            recording = _recording(author, stored_name=f"{start + index:032X}.edf")
+            if adder != author:
+                _grant(recording, author, target=adder, can_share=True)
+            DatasetItem.objects.create(
+                dataset=dataset, content_type=_ct(recording), object_id=str(recording.pk), added_by=adder
+            )
+        return DatasetItem.objects.filter(dataset=dataset)
+
+    @pytest.mark.parametrize("by_delegate", [False, True])
+    def test_the_queries_do_not_grow_with_the_dataset(self, make_user, by_delegate):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from library.permissions import conveying_memberships
+
+        author, delegate = make_user(), make_user()
+        adder = delegate if by_delegate else author
+        counts = []
+        for count, start in ((2, 100), (40, 200)):
+            memberships = self._members(author, adder, count, start)
+            # Warm the content type cache, so only the decision's own queries count.
+            list(conveying_memberships(memberships).values_list("pk", flat=True))
+            with CaptureQueriesContext(connection) as queries:
+                conveyed = list(conveying_memberships(memberships).values_list("pk", flat=True))
+            assert len(conveyed) == count
+            counts.append(len(queries))
+        assert counts[0] == counts[1], counts
+        if not by_delegate:
+            # One query finds no delegated membership to decide, one lists the memberships.
+            assert counts[0] == 2
+
+    def test_the_member_is_looked_up_by_its_typed_key(self):
+        from django.db import connection
+
+        from library.permissions import delegation_conditions
+
+        sql = str(DatasetItem.objects.filter(delegation_conditions()["author"]).query).lower()
+        table = connection.ops.quote_name("recordings_recording")
+        assert f"cast({table}.{connection.ops.quote_name('id')}" not in sql
