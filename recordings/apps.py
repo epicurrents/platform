@@ -32,7 +32,9 @@ class RecordingsConfig(AppConfig):
         # event-translation tables are read at `manage.py check`.
         from recordings import checks  # noqa: F401
         from recordings.audit_digests import (
+            LEGACY_SIGNAL_INFO_DIGEST_KEY,
             SIGNAL_INFO_DIGEST_KEY,
+            compute_legacy_signal_info_digest,
             compute_signal_info_digest,
         )
         from recordings.converters.sidecar import handle_post_convert
@@ -136,6 +138,11 @@ class RecordingsConfig(AppConfig):
             target_model=Recording,
             key=SIGNAL_INFO_DIGEST_KEY,
             digester=compute_signal_info_digest,
+        )
+        register_derived_state_digester(
+            target_model=Recording,
+            key=LEGACY_SIGNAL_INFO_DIGEST_KEY,
+            digester=compute_legacy_signal_info_digest,
         )
         # The de-identification record on the same row is documentary — it holds
         # the settings in force at ingest, which nothing can recompute — so the

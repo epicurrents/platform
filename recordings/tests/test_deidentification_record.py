@@ -484,7 +484,7 @@ class TestAuditRecord:
         recording = _ingest(user, tmp_path)
         result = verify_derived_state(_final_row(recording))
         assert result.ok is True
-        assert result.digests == {"signal_info_digest": "ok", DEIDENTIFICATION_RECORD_KEY: "record"}
+        assert result.digests == {"signal_info_digest_v2": "ok", DEIDENTIFICATION_RECORD_KEY: "record"}
 
     def test_editing_the_record_breaks_the_row_hash(self, user, tmp_path):
         recording = _ingest(user, tmp_path)

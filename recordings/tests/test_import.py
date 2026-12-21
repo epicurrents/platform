@@ -567,7 +567,7 @@ class TestImportRecordingsAudit:
         # At least the explicit PROCESSING → READY transition with digest.
         assert len(modify_rows) >= 1
         assert modify_rows[-1].activity_id == activity.pk
-        assert "signal_info_digest" in modify_rows[-1].extra_payload
+        assert "signal_info_digest_v2" in modify_rows[-1].extra_payload
 
     def test_signal_info_digest_verifies_against_live_state(self, user, tmp_path):
         from django.contrib.contenttypes.models import ContentType
@@ -597,7 +597,7 @@ class TestImportRecordingsAudit:
         assert result.ok is True
         # An imported EDF has a meta row, so the READY row also seals the
         # de-identification record; the .bin fixture in test_tasks has none.
-        assert result.digests == {"signal_info_digest": "ok", "deidentification_record": "record"}
+        assert result.digests == {"signal_info_digest_v2": "ok", "deidentification_record": "record"}
 
 
 @pytest.mark.django_db

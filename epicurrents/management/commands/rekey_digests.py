@@ -1,6 +1,6 @@
 """Recompute annotation digests under the digest key and scrub the trail of values it must not keep (S-H3).
 
-Two things a release before keyed digests left behind, which this command settles once:
+Three things a release before keyed digests left behind, which this command settles once:
 
 - **Annotation ``content_hash``.** Rows written before were an unkeyed SHA-256 over the row's text and its target's
   primary key, so a reader who sees the digest beside text they were not given, or with no unknown text at all,
@@ -12,12 +12,22 @@ Two things a release before keyed digests left behind, which this command settle
   Rows written before hold its value in the clear or as the unkeyed 48-bit mask, which a guess recovers (0b-05,
   5d-05, 6c-04, 6c-09). Every change-log row on such a model that still holds one is scrubbed with
   ``activity.erasure.scrub_rows`` under the reason ``unkeyed_mask``, which tombstones and seals it and appends one
-  ``erase`` record per shard. Rows already carrying the constant or a tombstone are left as they are.
+  ``erase`` record per shard. Only the values themselves are scrubbed: a row that holds none, such as every row
+  written after the upgrade, is left as it is, with its rollback.
 
   **A scrubbed row can no longer be rolled back**, as with any erased row: its state is incomplete. Every recording
   and media file carried its filename as a mask, so this ends the rollback of most change rows written before the
   upgrade on those models. ``--dry-run`` names how many objects are affected per model. ``--no-scrub`` recomputes the
   annotation digests only and leaves the trail as it is, for an operator who needs those rollbacks first.
+
+- **Activity metadata.** ``user.search`` rows carried ``query_hash``, a 64-bit unsalted digest of the search text
+  (6c-08), and password-reset rows ``email_hash``, an unsalted digest of the address. New rows carry the keyed
+  ``query_digest`` and ``email_digest`` instead, so the old keys are unambiguous and are removed. Nothing recomputes
+  them: the text is gone. The removal touches no change-log row and no rollback.
+
+Dataset snapshots sealed before keyed digests name an annotation member by its old text digest. They are not
+rewritten, because the manifest hash pins them; the snapshot route serves that identity as ``withheld`` instead.
+The command counts such snapshots.
 
 Idempotent: a second run recomputes nothing that changed and finds nothing to scrub. ``--dry-run`` counts both and
 writes nothing. Run it once after upgrading, and again after setting or changing ``DIGEST_KEY``.
@@ -85,6 +95,45 @@ def stale_withheld_values() -> dict[str, tuple[set[str], set[str]]]:
     return found
 
 
+# Activity metadata keys that held an unkeyed digest of typed text, by the verb that wrote them.
+_LEGACY_METADATA_KEYS = (("user.search", "query_hash"), ("user.password.reset.request", "email_hash"))
+
+
+def drop_legacy_metadata_digests(*, dry_run: bool) -> int:
+    """Remove the unkeyed ``query_hash`` / ``email_hash`` from Activity metadata; the number of rows changed."""
+    from activity.models import Activity
+
+    changed = 0
+    for verb, key in _LEGACY_METADATA_KEYS:
+        rows = Activity.objects.filter(verb=verb, metadata__has_key=key).only("pk", "metadata").order_by("pk")
+        last_pk = 0
+        while True:
+            batch = list(rows.filter(pk__gt=last_pk)[:_CHUNK])
+            if not batch:
+                break
+            last_pk = batch[-1].pk
+            changed += len(batch)
+            if dry_run:
+                continue
+            for row in batch:
+                row.metadata.pop(key, None)
+            with transaction.atomic():
+                Activity.objects.bulk_update(batch, ["metadata"])
+    return changed
+
+
+def legacy_snapshot_count() -> int:
+    """How many dataset snapshots name an annotation member by an unkeyed text digest."""
+    from library.api.v1.ninja import served_manifest
+    from library.models import DatasetSnapshot
+
+    count = 0
+    for manifest in DatasetSnapshot.objects.values_list("manifest", flat=True).iterator(chunk_size=_CHUNK):
+        if served_manifest(manifest or []) != (manifest or []):
+            count += 1
+    return count
+
+
 def rekey_annotation_digests(*, dry_run: bool) -> dict[str, int]:
     """Recompute ``content_hash`` on every annotation row whose stored value differs; the count per model label."""
     changed: dict[str, int] = {}
@@ -138,12 +187,14 @@ class Command(BaseCommand):
             metadata={"dry_run": dry_run, "scrub": scrub},
         ) as activity:
             rekeyed = rekey_annotation_digests(dry_run=dry_run)
+            metadata_dropped = drop_legacy_metadata_digests(dry_run=dry_run)
             stale = stale_withheld_values() if scrub else {}
             scrubbed: dict[str, int] = {}
             if stale and not dry_run:
                 scrubbed = scrub_rows(
                     [RowScrub(label, sorted(ids), sorted(fields)) for label, (ids, fields) in sorted(stale.items())],
                     reason="unkeyed_mask",
+                    keep=lambda value: not _holds_value(value),
                 )
             if activity is not None:
                 activity.metadata = {
@@ -151,17 +202,26 @@ class Command(BaseCommand):
                     "annotations_rekeyed": sum(rekeyed.values()),
                     "objects_with_stale_values": sum(len(ids) for ids, _ in stale.values()),
                     "rows_scrubbed": sum(scrubbed.values()),
+                    "activity_digests_dropped": metadata_dropped,
                 }
                 activity.save(update_fields=["metadata"])
 
         for label, count in rekeyed.items():
             verb = "would be recomputed" if dry_run else "recomputed"
             self.stdout.write(f"{label}: {count} digest(s) {verb}")
+        snapshots = legacy_snapshot_count()
+        if snapshots:
+            self.stdout.write(
+                f"library.datasetsnapshot: {snapshots} snapshot(s) name an annotation by its old text digest; "
+                "it is served as 'withheld' and the snapshot is left as sealed"
+            )
+        verb = "would lose" if dry_run else "lost"
+        self.stdout.write(f"activity.activity: {metadata_dropped} row(s) {verb} an unkeyed query_hash or email_hash")
         for label, (ids, fields) in sorted(stale.items()):
             if dry_run:
                 self.stdout.write(
                     f"{label}: {len(ids)} object(s) hold {', '.join(sorted(fields))} in the trail; "
-                    "their scrubbed rows could no longer be rolled back"
+                    "the rows holding it could no longer be rolled back"
                 )
             else:
                 self.stdout.write(f"{label}: {scrubbed.get(label, 0)} change-log row(s) scrubbed")

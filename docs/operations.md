@@ -372,20 +372,23 @@ A project plugin that runs a shared-account population (the canonical case is a 
 
 ### Keyed digests
 
-Every digest the platform keeps or serves of protected content is an HMAC under `DIGEST_KEY` ([epicurrents/README.md → Keyed digests](../epicurrents/README.md#keyed-digests)). `init_env` generates it on a new deployment. On one upgraded from an earlier release, add the key once and recompute what the earlier release stored:
+Every digest the platform keeps or serves of annotation text, audited field values, search text or a reset address is an HMAC under `DIGEST_KEY`; the security log's hashes of usernames and addresses stay unkeyed so a SIEM can correlate them ([epicurrents/README.md → Keyed digests](../epicurrents/README.md#keyed-digests)). `init_env` generates it on a new deployment. On one upgraded from an earlier release, add the key once and recompute what the earlier release stored:
 
 ```bash
 # On the host, in the deployment root. A key .env already sets is left alone.
 grep -q '^DIGEST_KEY=.' .env || {
-    sed -i '/^DIGEST_KEY=$/d' .env
-    printf 'DIGEST_KEY=%s\n' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')" >> .env
+    { grep -v '^DIGEST_KEY=' .env || true; } > .env.new
+    printf 'DIGEST_KEY=%s\n' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')" >> .env.new
+    chmod 600 .env.new && mv .env.new .env
 }
 docker compose up -d        # the containers read .env at start
 docker compose run --rm web python manage.py rekey_digests --dry-run
 docker compose run --rm web python manage.py rekey_digests
 ```
 
-Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use a key derived from `SECRET_KEY`. `rekey_digests` recomputes every annotation's digest and scrubs from the change log the values of withheld fields that rows written before still hold (uploaded filenames, import paths, processing errors, DICOM header values, channels' source labels), sealing each scrubbed row as an erasure does. A scrubbed row cannot be rolled back afterwards, which covers most change rows on recordings and media written before the upgrade: `--dry-run` counts the objects, and `--no-scrub` recomputes the digests only, for a site that needs one of those rollbacks first. Keep the key with the rest of `.env`; changing it later means running `rekey_digests` again.
+Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use a key derived from `SECRET_KEY`. `rekey_digests` recomputes every annotation's digest and scrubs from the change log the values of withheld fields that rows written before still hold (uploaded filenames, import paths, processing errors, DICOM header values, channels' source labels), sealing each scrubbed row as an erasure does. A scrubbed row cannot be rolled back afterwards, which covers most change rows on recordings and media written before the upgrade: `--dry-run` counts the objects, and `--no-scrub` recomputes the digests only, for a site that needs one of those rollbacks first. It also removes the unkeyed search and reset-address hashes from older Activity rows, and counts dataset snapshots that name an annotation by its old text digest, which the snapshot route serves as `withheld`. Keep the key with the rest of `.env`; changing it later means running `rekey_digests` again.
+
+Run it again after three other events. A database restore to a point before the first run brings the old values back. The command sees only the registrations of the project and plugins that are active, so a plugin disabled at the time keeps its rows until it is enabled and the command runs. A downstream project that moves a registration to `withhold=True` needs a run to clear what its rows held before.
 
 ### Bound the workers
 

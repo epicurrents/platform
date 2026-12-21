@@ -47,6 +47,28 @@ class TestKeyConfiguration:
         with pytest.raises(ImproperlyConfigured):
             digest_key()
 
+    def test_a_stray_character_or_the_standard_alphabet_is_refused(self, settings):
+        good = _b64(b"k" * 32)
+        for raw in (good[:10] + "." + good[10:], good[:10] + "+" + good[11:], good[:10] + "/" + good[11:]):
+            settings.DIGEST_KEY = raw
+            with pytest.raises(ImproperlyConfigured):
+                digest_key()
+
+    def test_padding_is_accepted(self, settings):
+        settings.DIGEST_KEY = base64.urlsafe_b64encode(b"k" * 32).decode()
+        assert digest_key() == b"k" * 32
+
+    def test_the_web_tier_refuses_to_boot_with_a_bad_key(self, settings, monkeypatch):
+        from django.apps import apps
+
+        monkeypatch.setattr("sys.argv", ["gunicorn"])
+        config = apps.get_app_config("epicurrents")
+        settings.DIGEST_KEY = _b64(b"k" * 16)
+        with pytest.raises(ImproperlyConfigured):
+            config._guard_digest_key()
+        settings.DIGEST_KEY = ""
+        config._guard_digest_key()  # the fallback boots; W050 reports it
+
     def test_an_empty_key_falls_back_to_one_derived_from_the_secret_key_and_warns(self, settings):
         settings.DIGEST_KEY = ""
         assert not digest_key_configured()

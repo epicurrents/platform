@@ -3732,6 +3732,30 @@ def _manifest_hash(manifest: list[dict]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+#: Annotation types, whose identity in a snapshot sealed before keyed digests was the unkeyed ``content_hash`` of
+#: their text.
+_ANNOTATION_MEMBER_TYPES = frozenset(
+    {"annotations.annotation", "annotations.event", "annotations.interruption", "annotations.label"}
+)
+LEGACY_DIGEST_IDENTITY = "withheld"
+
+
+def served_manifest(manifest: list[dict]) -> list[dict]:
+    """*manifest* as a reader is served it: a legacy text digest of an annotation member is replaced (S-H3).
+
+    Snapshots sealed before keyed digests named an annotation member by the unkeyed SHA-256 of its text, which a
+    reader under a de-identifying grant could test guesses against. The stored manifest stays as sealed, so
+    ``manifest_hash`` keeps pinning what was sealed; only the served copy changes, and a served manifest holding
+    ``withheld`` no longer reproduces that hash. Newer snapshots name annotations by ``object_hash``, 32 characters.
+    """
+    served = []
+    for entry in manifest:
+        if entry.get("content_type") in _ANNOTATION_MEMBER_TYPES and len(str(entry.get("identity", ""))) == 64:
+            entry = {**entry, "identity": LEGACY_DIGEST_IDENTITY}
+        served.append(entry)
+    return served
+
+
 def _snapshot_out(snapshot: DatasetSnapshot, *, include_manifest: bool = False, account: bool = True) -> dict:
     """Serialise *snapshot*; a caller without an account is served it as ``_dataset_out`` serves the dataset."""
     return {
@@ -3743,7 +3767,7 @@ def _snapshot_out(snapshot: DatasetSnapshot, *, include_manifest: bool = False, 
         "manifest_hash": snapshot.manifest_hash,
         "member_count": len(snapshot.manifest),
         "created_at": snapshot.created_at if account else _to_month(snapshot.created_at),
-        "manifest": snapshot.manifest if include_manifest else None,
+        "manifest": served_manifest(snapshot.manifest) if include_manifest else None,
     }
 
 

@@ -927,7 +927,11 @@ def request_password_reset(request, payload: PasswordResetRequestIn):
         log_activity(
             verb="user.password.reset.request",
             target=users[0],
-            metadata={"email_hash": email_key, "found": True, "refused_external": len(refused)},
+            metadata={
+                "email_digest": keyed_digest("user.email", address.lower()),
+                "found": True,
+                "refused_external": len(refused),
+            },
         )
     else:
         # Several accounts share the address. The row cannot target all of them,
@@ -978,7 +982,7 @@ def search_users(request, q: str):
     log_activity(
         verb="user.search",
         metadata={
-            "query_hash": query_hash,
+            "query_digest": query_hash,
             "query_length": len(q.strip()),
             "returned_count": len(results),
         },

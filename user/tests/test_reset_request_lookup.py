@@ -85,7 +85,7 @@ class TestAuditRowIsErasable:
         activity = Activity.objects.filter(verb="user.password.reset.request").latest("created_at")
         assert activity.target_content_type_id is None
         assert activity.metadata.get("found") is False
-        assert "email_hash" not in activity.metadata
+        assert "email_digest" not in activity.metadata
 
     def test_a_shared_address_records_shape_not_identity(self, client, make_user):
         """One Activity row exists per request, so it cannot target every matching
@@ -100,7 +100,7 @@ class TestAuditRowIsErasable:
         activity = Activity.objects.filter(verb="user.password.reset.request").latest("created_at")
         assert activity.target_content_type_id is None
         assert activity.metadata["account_count"] == 2
-        assert "email_hash" not in activity.metadata
+        assert "email_digest" not in activity.metadata
 
     def test_exactly_one_row_is_written_per_request(self, client, make_user):
         """log_activity annotates the request's existing row rather than
@@ -121,7 +121,7 @@ class TestAuditRowIsErasable:
         _request(client, "found_row@example.com")
         activity = Activity.objects.filter(verb="user.password.reset.request").latest("created_at")
         assert activity.target_object_id == str(user.pk)
-        assert "email_hash" in activity.metadata
+        assert "email_digest" in activity.metadata
 
     def test_erasure_reaches_the_found_row(self, client, make_user):
         """The reason the hash is allowed to stay on this branch."""
@@ -132,4 +132,4 @@ class TestAuditRowIsErasable:
         _request(client, "erase_row@example.com")
         erase_subject(user.pk)
         activity = Activity.including_archived.filter(verb="user.password.reset.request").latest("created_at")
-        assert activity.metadata["email_hash"] == ERASED_SENTINEL
+        assert activity.metadata["email_digest"] == ERASED_SENTINEL

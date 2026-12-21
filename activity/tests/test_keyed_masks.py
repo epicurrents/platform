@@ -148,6 +148,20 @@ class TestRekeyScrubsTheTrail:
         call_command("rekey_digests")
         assert not ObjectChangeLog.objects.filter(object_id=str(recording.pk), erased_at__isnull=False).exists()
 
+    def test_spares_the_rows_of_the_same_object_that_hold_no_stale_value(self, user):
+        recording, legacy = self._legacy_rows(user)
+        with _scope():
+            recording.display_name = "renamed again"
+            recording.save()
+        later = ObjectChangeLog.objects.filter(object_id=str(recording.pk)).order_by("-pk").first()
+        assert legacy not in str(later.before_state)
+
+        call_command("rekey_digests")
+        later.refresh_from_db()
+        assert later.erased_at is None
+        assert later.before_state.get("original_name") == WITHHELD_SENTINEL
+        assert ObjectChangeLog.objects.filter(object_id=str(recording.pk), erased_at__isnull=False).exists()
+
     def test_scrubs_a_clear_value_of_a_field_withheld_since(self, user):
         """Rows from before a field was withheld hold it in the clear, as DICOM dates and source labels do."""
         recording, _ = self._legacy_rows(user)
@@ -163,3 +177,24 @@ class TestRekeyScrubsTheTrail:
         call_command("rekey_digests", "--no-scrub")
         assert _rows_containing(legacy)
         assert not ObjectChangeLog.objects.filter(object_id=str(recording.pk), erased_at__isnull=False).exists()
+
+
+@pytest.mark.django_db
+class TestRekeyDropsUnkeyedActivityDigests:
+    def test_removes_query_hash_and_email_hash_and_keeps_the_keyed_forms(self):
+        search = Activity.objects.create(verb="user.search", metadata={"query_hash": "ab" * 8, "query_length": 5})
+        reset = Activity.objects.create(
+            verb="user.password.reset.request", metadata={"email_hash": "cd" * 32, "found": True}
+        )
+        keyed = Activity.objects.create(verb="user.search", metadata={"query_digest": "ef" * 8, "query_length": 5})
+
+        call_command("rekey_digests", "--dry-run")
+        search.refresh_from_db()
+        assert "query_hash" in search.metadata
+
+        call_command("rekey_digests", "--no-scrub")
+        for row in (search, reset, keyed):
+            row.refresh_from_db()
+        assert search.metadata == {"query_length": 5}
+        assert reset.metadata == {"found": True}
+        assert keyed.metadata == {"query_digest": "ef" * 8, "query_length": 5}

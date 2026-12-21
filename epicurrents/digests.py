@@ -23,6 +23,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import re
 from functools import lru_cache
 
 from django.conf import settings
@@ -38,7 +39,9 @@ _PURPOSE_PREFIX = b"epicurrents.digest."
 
 def _decode_key(raw: str) -> bytes:
     """The bytes of a base64url ``DIGEST_KEY`` value, or ImproperlyConfigured for one that is malformed or short."""
-    padded = raw + "=" * (-len(raw) % 4)
+    if not _BASE64URL.fullmatch(raw):
+        raise ImproperlyConfigured("DIGEST_KEY is not base64url-encoded.")
+    padded = raw.rstrip("=") + "=" * (-len(raw.rstrip("=")) % 4)
     try:
         key = base64.urlsafe_b64decode(padded.encode("ascii"))
     except (binascii.Error, ValueError, UnicodeEncodeError) as exc:
@@ -46,6 +49,11 @@ def _decode_key(raw: str) -> bytes:
     if len(key) < MIN_KEY_BYTES:
         raise ImproperlyConfigured(f"DIGEST_KEY decodes to {len(key)} bytes; it must be at least {MIN_KEY_BYTES}.")
     return key
+
+
+# The base64url alphabet with optional padding. ``urlsafe_b64decode`` alone drops any other character in silence, so a
+# pasted key with a stray character would decode to a different key than the one the operator backed up.
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 
 
 @lru_cache(maxsize=4)

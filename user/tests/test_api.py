@@ -598,8 +598,11 @@ class TestUserAuditTrail:
         assert activity.target_content_type_id == user_ct.pk
         assert activity.target_object_id == str(user.pk)
         assert activity.metadata["found"] is True
-        expected_hash = hashlib.sha256(b"alice_rp@example.com").hexdigest()
-        assert activity.metadata["email_hash"] == expected_hash
+        # Keyed, unlike the security log's hash: the Activity row is kept for good beside the account it names.
+        from epicurrents.digests import keyed_digest
+
+        assert activity.metadata["email_digest"] == keyed_digest("user.email", "alice_rp@example.com")
+        assert activity.metadata["email_digest"] != hashlib.sha256(b"alice_rp@example.com").hexdigest()
 
     def test_reset_password_unknown_email_records_not_found(self, client):
         from activity.models import Activity
@@ -645,8 +648,8 @@ class TestUserAuditTrail:
 
         from epicurrents.digests import keyed_digest
 
-        assert activity.metadata["query_hash"] == keyed_digest("user.search", "searchable")[:16]
-        assert activity.metadata["query_hash"] != hashlib.sha256(b"searchable").hexdigest()[:16]
+        assert activity.metadata["query_digest"] == keyed_digest("user.search", "searchable")[:16]
+        assert activity.metadata["query_digest"] != hashlib.sha256(b"searchable").hexdigest()[:16]
         assert activity.metadata["query_length"] == len("searchable")
         assert "query" not in activity.metadata
         assert activity.metadata["returned_count"] >= 1

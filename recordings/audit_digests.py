@@ -13,6 +13,14 @@ value no longer matches — surfaced by
 excluding it means introducing the field — and backfilling it on recordings that
 were baselined before it existed — cannot raise a false tamper alarm.
 
+The ``source_*`` fields (the channel's labels as the file gave them) are withheld from the audit trail, so
+``serialize_instance`` writes them as a constant and the digest covers only whether each is set, not its value.
+Their values are author-private and change nothing a reader is served; a digest of them would be a guessable
+fingerprint of what de-identification removed, kept for good on the row after the recording is purged. The key
+the digest is stored under is therefore ``signal_info_digest_v2``. Rows written before the fields were withheld
+carry ``signal_info_digest``, computed over the raw values; ``compute_legacy_signal_info_digest`` recomputes that
+form so those baselines keep verifying instead of raising a false tamper alarm.
+
 The digest is also mixed into the row's ``after_hash``, so an attacker
 who tampers with ``SignalInfo`` and then edits the row's stored digest
 to match still breaks chain verification (the row's recomputed
@@ -24,9 +32,10 @@ import json
 
 from django.contrib.contenttypes.models import ContentType
 
-from activity.audit import serialize_instance
+from activity.audit import _WITHHELD_FIELDS, _json_safe, serialize_instance
 
-SIGNAL_INFO_DIGEST_KEY = "signal_info_digest"
+SIGNAL_INFO_DIGEST_KEY = "signal_info_digest_v2"
+LEGACY_SIGNAL_INFO_DIGEST_KEY = "signal_info_digest"
 
 # Derived ``SignalInfo`` fields kept OUT of the digest. ``canonical_label`` is a
 # deterministic function of ``label`` (already covered), so including it would add
@@ -43,6 +52,30 @@ def _serialize_signal_for_digest(row) -> dict:
     return data
 
 
+def _serialize_signal_raw(row) -> dict:
+    """The legacy form: withheld fields at their raw value, as rows were serialised before they were withheld."""
+    data = _serialize_signal_for_digest(row)
+    for field_name in _WITHHELD_FIELDS.get("recordings.signalinfo", frozenset()):
+        data[field_name] = _json_safe(getattr(row, field_name))
+    return data
+
+
+def _signal_rows(recording) -> list | None:
+    from recordings.models import RecordingMeta, SignalInfo
+
+    recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+    meta = RecordingMeta.objects.filter(content_type=recording_ct, object_id=str(recording.pk)).first()
+    if meta is None:
+        return None
+    return list(SignalInfo.objects.filter(meta=meta).order_by("index"))
+
+
+def compute_legacy_signal_info_digest(recording) -> str:
+    """Recompute ``signal_info_digest`` as rows written before the ``source_*`` fields were withheld stored it."""
+    rows = _signal_rows(recording)
+    return _digest([_serialize_signal_raw(row) for row in rows or []])
+
+
 def compute_signal_info_digest(recording) -> str:
     """Return a deterministic sha256 hex digest over the recording's signals.
 
@@ -57,15 +90,8 @@ def compute_signal_info_digest(recording) -> str:
     "tampered to remove all rows" — the latter is caught by the parent
     recording's other state diff (signal_count).
     """
-    from recordings.models import RecordingMeta, SignalInfo
-
-    recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
-    meta = RecordingMeta.objects.filter(content_type=recording_ct, object_id=str(recording.pk)).first()
-    if meta is None:
-        return _digest([])
-
-    rows = list(SignalInfo.objects.filter(meta=meta).order_by("index"))
-    return _digest([_serialize_signal_for_digest(row) for row in rows])
+    rows = _signal_rows(recording)
+    return _digest([_serialize_signal_for_digest(row) for row in rows or []])
 
 
 def _digest(items: list[dict]) -> str:
