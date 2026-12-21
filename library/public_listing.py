@@ -28,6 +28,7 @@ PROBLEMS = {
     "no_read": "The share token does not grant read access.",
     "original_data": "The share token serves original data; only a de-identifying token can be listed.",
     "expired": "The share token has expired.",
+    "lapsed": "The share token was made by someone who may no longer share the dataset, so it conveys nothing.",
     "no_recordings": "The dataset holds no recordings.",
     "other_members": "Only recordings can be listed; the dataset holds other members.",
     "unsourced_recordings": "Every recording must name the published dataset it was taken from.",
@@ -70,6 +71,8 @@ def listing_problems(dataset: Dataset, right) -> list[dict]:
             add("original_data")
         if right.expires_at is not None and right.expires_at <= timezone.now():
             add("expired")
+        elif not _stands(right, dataset, dataset_ct):
+            add("lapsed")
 
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
     items = DatasetItem.objects.filter(dataset=dataset)
@@ -99,6 +102,16 @@ def listing_problems(dataset: Dataset, right) -> list[dict]:
     if attached:
         add("attached_media", attached)
     return problems
+
+
+def _stands(right, dataset: Dataset, dataset_ct) -> bool:
+    """Whether the active token row *right* stands: its giver may still share *dataset*
+    (``epicurrents.permissions.settle_rows``)."""
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+    rows = list(AccessRight.objects.filter(pk=right.pk).values(*ROW_FIELDS))
+    return bool(settle_rows(dataset_ct, rows, authors={str(dataset.pk): dataset.author_id}))
 
 
 def listed_datasets() -> list[Dataset]:

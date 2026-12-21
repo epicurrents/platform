@@ -315,7 +315,8 @@ def _shareable_study_ids(user, studies) -> set[int]:
 
     The batch form of ``_can_share_study``, and the same rule as
     ``epicurrents.granting.conferrable_rights``: the author, a superuser, or
-    an active ``can_share`` row targeting the user or one of their groups.
+    an active ``can_share`` row targeting the user or one of their groups that
+    stands (``epicurrents.permissions.settle_rows``).
     """
     if user.is_superuser:
         return {study.pk for study in studies}
@@ -323,13 +324,17 @@ def _shareable_study_ids(user, studies) -> set[int]:
     others = [str(study.pk) for study in studies if study.pk not in own]
     if not others:
         return own
-    granted = (
+    from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+    rows = list(
         AccessRight.objects.active()
         .for_target(user)
         .filter(content_type=_study_ct(), object_id__in=others, can_share=True)
-        .values_list("object_id", flat=True)
+        .values(*ROW_FIELDS)
     )
-    return own | {int(object_id) for object_id in granted}
+    # Only a row that stands lets them share: one from a delegate who may no longer share the study conveys nothing.
+    effects = settle_rows(_study_ct(), rows, authors={str(study.pk): study.author_id for study in studies})
+    return own | {int(row["object_id"]) for row in rows if row["pk"] in effects and effects[row["pk"]].can_share}
 
 
 #: How many recordings sharing one identifier an attachment lookup checks for write access.

@@ -91,6 +91,7 @@ from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
 from epicurrents.permissions import (
+    ROW_FIELDS,
     ReadAccessTerms,
     can_modify_object,
     can_read_object,
@@ -99,6 +100,7 @@ from epicurrents.permissions import (
     get_federated_read_access_result,
     get_federated_visible_ids,
     get_read_access_result,
+    settle_rows,
 )
 from epicurrents.share_tokens import CLIENT_TOKEN_REFUSED, new_share_token
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
@@ -2127,7 +2129,7 @@ def list_recordings(
         fed_peer, remote_user_id = fed
         recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
         now = timezone.now()
-        granted_ids = set(
+        rows = list(
             AccessRight.objects.filter(
                 federated_peer=fed_peer,
                 can_read=True,
@@ -2135,8 +2137,11 @@ def list_recordings(
             )
             .filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id))
             .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
-            .values_list("object_id", flat=True)
+            .values(*ROW_FIELDS)
         )
+        # A grant from a delegate who may no longer share the recording conveys nothing, as in the per-object check.
+        effects = settle_rows(recording_ct, rows)
+        granted_ids = {row["object_id"] for row in rows if row["pk"] in effects}
         # Plus whatever the peer reaches without a row of its own — a recording in
         # a dataset shared with it. Left out, a peer holding a dataset grant is told
         # it can read nothing, while a per-object request for the same recording
@@ -3691,7 +3696,7 @@ def _require_access_manager(request, hash: str):
 
     Mirrors the collection and dataset rule: the data owner decides, where owner
     means ``can_modify_object`` (author or superuser) or the holder of a
-    ``can_share`` grant. Deliberately *not* staff — who may see a recording is
+    ``can_share`` grant that stands. Deliberately *not* staff — who may see a recording is
     the author's call, not an operator's, and an account administrator with no
     grant of their own has no business reading the guest list.
 
@@ -3705,22 +3710,8 @@ def _require_access_manager(request, hash: str):
     if can_modify_object(user=user, obj=recording):
         return user, recording
 
-    recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
-    group_ids = list(user.groups.values_list("id", flat=True))
-    target_filter = Q(access_target=user)
-    if group_ids:
-        target_filter |= Q(access_target_group_id__in=group_ids)
-    has_share = (
-        AccessRight.objects.filter(
-            content_type=recording_ct,
-            object_id=str(recording.pk),
-            can_share=True,
-        )
-        .filter(target_filter)
-        .active()
-        .exists()
-    )
-    if not has_share:
+    # A share row stands only while whoever gave it may still share the recording (conferrable_rights).
+    if not conferrable_rights(user, recording).can_share:
         raise HttpError(403, "You do not have permission to manage access for this recording")
     return user, recording
 

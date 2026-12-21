@@ -1289,12 +1289,25 @@ def rollbackable_change_ids(user, changes) -> set:
         targets = models.Q()
         for content_type_id, object_ids in write_refs.items():
             targets |= models.Q(content_type_id=content_type_id, object_id__in=object_ids)
-        written = set(
+        from epicurrents.permissions import ROW_FIELDS, settle_rows
+
+        rows_of: dict[int, list[dict]] = {}
+        for row in (
             AccessRight.objects.active()
             .for_target(user)
             .filter(targets, can_write=True)
-            .values_list("content_type_id", "object_id")
-        )
+            .values(*ROW_FIELDS, "content_type_id")
+        ):
+            rows_of.setdefault(row["content_type_id"], []).append(row)
+        # A write row from a delegate who may no longer share the object or write it conveys nothing, as in
+        # can_write_object.
+        for content_type_id, rows in rows_of.items():
+            effects = settle_rows(ContentType.objects.get_for_id(content_type_id), rows)
+            written |= {
+                (content_type_id, row["object_id"])
+                for row in rows
+                if row["pk"] in effects and effects[row["pk"]].can_write
+            }
 
     allowed = []
     for change in changes:

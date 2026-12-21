@@ -18,7 +18,9 @@ Three silent-failure classes are in scope:
 4. **Membership is sharing.** A member conveys read only while the account
    that added it (``DatasetItem.added_by``) may still share it, on terms no
    better than that account's own, decided at read time
-   (``_conveyed_memberships``). Dropping that check lets any reader of an object
+   (``_conveyed_memberships``). The dataset's own rows, and the adder's rows on
+   the member, count only while they stand
+   (``epicurrents.permissions.settle_rows``). Dropping that check lets any reader of an object
    put it in a dataset of their own and grant it onward raw, past the owner's
    revocation.
 
@@ -143,18 +145,56 @@ def _member_models():
     return models
 
 
-def delegation_conditions() -> dict:
-    """The three ways a membership's adder may share its member, as conditions on a ``DatasetItem`` queryset.
+# A primary key as ``str(pk)`` writes it: digits with no leading zero, within a bigint.
+_INTEGER_KEY = r"^(0|[1-9][0-9]{0,17})$"
 
-    The database form of :func:`epicurrents.granting.standing_delegations`, for a listing that decides many memberships
-    without sending their ids to the database and back: ``superuser`` (the adder is one), ``author`` (the adder wrote
-    the member) and ``rows`` (the adder holds active ``can_share`` and ``can_read`` rows on the member, targeting them
-    or a group of theirs). Each is a ``Q``. A membership with no adder meets none. Share guards are not in them; see
-    :func:`conveying_memberships`.
+
+def _member_key(model):
+    """The outer row's ``object_id`` as *model*'s primary key, for a subquery that looks the member up by its key.
+
+    An integer key is compared typed, so the lookup is the key's own index whatever the author holds; an ``object_id``
+    that is not such a key reads as no key rather than failing the cast. Any other key type is compared as text.
+    """
+    from django.db.models import BigIntegerField, Case, CharField, IntegerField, OuterRef, When
+    from django.db.models.functions import Cast
+    from django.db.models.lookups import Regex
+
+    pk = model._meta.pk
+    if isinstance(pk, IntegerField):
+        object_id = OuterRef("object_id")
+        return None, Case(When(Regex(object_id, _INTEGER_KEY), then=Cast(object_id, BigIntegerField())))
+    return Cast("pk", CharField()), OuterRef("object_id")
+
+
+def _written_by(model, author_ref: str):
+    """A subquery condition: the object of *model* named by the outer row's ``object_id`` was written by *author_ref*.
+
+    The member is found by its key (:func:`_member_key`), then its author compared, so each outer row costs one index
+    probe however many objects the author wrote.
+    """
+    from django.db.models import Exists, OuterRef
+
+    cast_key, outer_key = _member_key(model)
+    members = model._base_manager.filter(author_id=OuterRef(author_ref))
+    if cast_key is None:
+        return Exists(members.filter(pk=outer_key))
+    return Exists(members.alias(member_key=cast_key).filter(member_key=outer_key))
+
+
+def delegation_conditions() -> dict:
+    """The ways a membership's adder may share its member, as conditions on a ``DatasetItem`` queryset.
+
+    The database form of the cheap half of :func:`epicurrents.granting.standing_delegations`, for a listing that
+    decides many memberships without sending their ids to the database and back. ``superuser`` (the adder is one) and
+    ``author`` (the adder wrote the member) each decide a membership by themselves. ``held`` is the adder holding
+    active ``can_share`` and ``can_read`` rows on the member, targeting them or a group of theirs, whoever gave them:
+    whether those rows stand depends on their givers' own rights, a closure the database is not asked
+    (``epicurrents.permissions.settle_rows``), so a membership meeting only ``held`` is decided in Python by
+    :func:`conveying_memberships`, and one meeting none of the three conveys nothing. Each is a ``Q``. A membership
+    with no adder meets none. Share guards are not in them; see :func:`conveying_memberships`.
     """
     from django.contrib.contenttypes.models import ContentType
-    from django.db.models import CharField, Exists, OuterRef, Q
-    from django.db.models.functions import Cast
+    from django.db.models import Exists, OuterRef, Q
 
     from epicurrents.models import AccessRight
 
@@ -166,35 +206,69 @@ def delegation_conditions() -> dict:
     author = Q(pk__in=[])
     for model in _member_models():
         member_ct = ContentType.objects.get_for_model(model, for_concrete_model=False)
-        written = (
-            model._base_manager.filter(author_id=OuterRef("added_by_id"))
-            .alias(member_key=Cast("pk", CharField()))
-            .filter(member_key=OuterRef("object_id"))
-        )
-        author |= Q(content_type=member_ct) & Exists(written)
+        author |= Q(content_type=member_ct) & _written_by(model, "added_by_id")
     return {
         "superuser": Q(added_by__is_superuser=True),
         "author": author,
-        "rows": Exists(rows.filter(can_share=True)) & Exists(rows.filter(can_read=True)),
+        "held": Exists(rows.filter(can_share=True)) & Exists(rows.filter(can_read=True)),
     }
 
 
-def conveying_memberships(memberships):
+def conveying_memberships(memberships, *, exact: bool = True):
     """Narrow a ``DatasetItem`` queryset to the memberships that convey read now: the database form of
     :func:`_conveyed_memberships`, without the terms.
 
-    The adder may share the member (:func:`delegation_conditions`) and no share guard holds it. The guards are Python,
-    so where one is registered for a member type the members of that type in *memberships* are loaded and asked; the
-    platform registers none, and the rest stays one query, lazy until evaluated.
+    The adder may share the member and no share guard holds it. A membership whose adder is a superuser or wrote the
+    member is decided in the database. The rest, the memberships a delegate added, are loaded in one query and decided
+    together by :func:`epicurrents.granting.standing_delegations`, a fixed number of queries per member type. The
+    queryset returned names the smaller of two lists, the memberships that stand or those that do not, so it stays one
+    lazy query, and a dataset filled by its members' authors costs one more query, which finds nothing to decide.
+    Where a share guard is registered for a member type, the members of that type are loaded too. With *exact* false
+    nothing is decided in Python: the memberships a delegate added whose adder holds rows are kept, a superset for a
+    listing prefilter whose rows are each decided afterwards.
     """
+    from django.contrib.contenttypes.models import ContentType
+    from django.db.models import Q
+
+    from epicurrents.granting import standing_delegations
+
+    conditions = delegation_conditions()
+    certain = conditions["superuser"] | conditions["author"]
+    with_adder = memberships.filter(added_by__isnull=False)
+    if not exact:
+        return _without_guarded(memberships, with_adder.filter(certain | conditions["held"]))
+    delegated = with_adder.exclude(certain)
+    by_type: dict[int, list[tuple]] = {}
+    for pk, content_type_id, object_id, added_by_id in delegated.values_list(
+        "pk", "content_type_id", "object_id", "added_by_id"
+    ):
+        by_type.setdefault(content_type_id, []).append((pk, str(object_id), added_by_id))
+    if not by_type:
+        return _without_guarded(memberships, with_adder.filter(certain))
+    standing: list[int] = []
+    lapsed: list[int] = []
+    for content_type_id, found in by_type.items():
+        member_ct = ContentType.objects.get_for_id(content_type_id)
+        delegations = standing_delegations(
+            member_ct, {object_id for _, object_id, _ in found}, {adder for _, _, adder in found}
+        )
+        for pk, object_id, adder in found:
+            (standing if (object_id, adder) in delegations else lapsed).append(pk)
+    if not lapsed:
+        conveying = with_adder
+    elif len(lapsed) <= len(standing):
+        conveying = with_adder.exclude(pk__in=lapsed)
+    else:
+        conveying = with_adder.filter(certain | Q(pk__in=standing))
+    return _without_guarded(memberships, conveying)
+
+
+def _without_guarded(memberships, conveying):
+    """*conveying* without the members of *memberships* a share guard holds now."""
     from django.contrib.contenttypes.models import ContentType
 
     from epicurrents.granting import _SHARE_GUARDS, share_refused_ids
 
-    conditions = delegation_conditions()
-    conveying = memberships.filter(added_by__isnull=False).filter(
-        conditions["superuser"] | conditions["author"] | conditions["rows"]
-    )
     for label, guards in _SHARE_GUARDS.items():
         if not guards:
             continue
@@ -240,7 +314,7 @@ def _dataset_terms(caller, content_type, keys) -> dict:
     from django.contrib.contenttypes.models import ContentType
 
     from epicurrents.models import AccessRight
-    from epicurrents.permissions import ReadAccessTerms
+    from epicurrents.permissions import ROW_FIELDS, ReadAccessTerms, settle_rows
     from library.models import Dataset, DatasetItem
 
     keys = {str(key) for key in keys}
@@ -263,7 +337,7 @@ def _dataset_terms(caller, content_type, keys) -> dict:
 
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
     rows_of: dict[int, list[tuple]] = {}
-    rights = (
+    rights = list(
         AccessRight.objects.active()
         .filter(
             content_type=dataset_ct,
@@ -271,11 +345,14 @@ def _dataset_terms(caller, content_type, keys) -> dict:
             can_read=True,
         )
         .filter(target_filter)
-        .values_list("object_id", "access_target_id", "apply_middleware")
+        .values(*ROW_FIELDS)
     )
-    for object_id, access_target_id, apply_middleware in rights:
-        if str(object_id).isdigit():
-            rows_of.setdefault(int(object_id), []).append((access_target_id, apply_middleware))
+    # A dataset row given by a delegate on the dataset holds only while they may still share it, on capped terms.
+    effects = settle_rows(dataset_ct, rights)
+    for row in rights:
+        effect = effects.get(row["pk"])
+        if effect is not None and effect.can_read and str(row["object_id"]).isdigit():
+            rows_of.setdefault(int(row["object_id"]), []).append((row["access_target_id"], effect.apply_middleware))
     conveyed = _conveyed_memberships(content_type, [row for row in memberships if row[1] in rows_of])
 
     best: dict[str, tuple] = {}
@@ -291,14 +368,14 @@ def _dataset_terms(caller, content_type, keys) -> dict:
 def dataset_conveys_read(user, dataset, share_token: str | None = None) -> bool:
     """Whether *dataset*'s own grants reach this caller, so that its conveying members resolve through it.
 
-    True when the caller holds an active ``can_read`` row on the live dataset, by user, group or share token; a
-    release-gated dataset conveys nothing to a share token. Not every member then resolves: one whose membership no
+    True when the caller holds an active ``can_read`` row on the live dataset, by user, group or share token, that
+    stands (``epicurrents.permissions.settle_rows``); a release-gated dataset conveys nothing to a share token. Not every member then resolves: one whose membership no
     longer conveys (:func:`lapsed_member_ids`) does not, and a read-visibility gate may hide one.
     """
     from django.contrib.contenttypes.models import ContentType
 
     from epicurrents.models import AccessRight
-    from epicurrents.permissions import _read_caller
+    from epicurrents.permissions import ROW_FIELDS, _read_caller, settle_rows
     from library.models import Dataset
 
     token_value = (share_token or "").strip()
@@ -308,12 +385,14 @@ def dataset_conveys_read(user, dataset, share_token: str | None = None) -> bool:
     if not target_filter:
         return False
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
-    return (
+    rows = list(
         AccessRight.objects.active()
         .filter(content_type=dataset_ct, object_id=str(dataset.pk), can_read=True)
         .filter(target_filter)
-        .exists()
+        .values(*ROW_FIELDS)
     )
+    effects = settle_rows(dataset_ct, rows, authors={str(dataset.pk): dataset.author_id})
+    return any(effect.can_read for effect in effects.values())
 
 
 def lapsed_member_ids(dataset, content_type, object_ids=None) -> set[str]:
@@ -409,7 +488,8 @@ def dataset_read_candidate_ids(user, content_type):
     it carries it as a subquery: a reader of a large dataset would otherwise have every member id sent to them and
     back with each listing. No share token is considered, which is the case where a release-gated dataset conveys
     nothing, so gated datasets are kept here as the extension keeps them. A membership that no longer conveys is left
-    out (:func:`conveying_memberships`), in the same subquery, so a lapsed member is no candidate through it.
+    out (:func:`conveying_memberships`), in the same subquery, so a lapsed member is no candidate through it; one whose
+    adder shares it only through a delegate's rows is kept, and decided when the listing checks it.
     """
     from django.contrib.contenttypes.models import ContentType
     from django.db.models import CharField, Q
@@ -434,7 +514,8 @@ def dataset_read_candidate_ids(user, content_type):
         .values("pk")
     )
     members = DatasetItem.objects.filter(content_type=content_type, dataset__in=datasets)
-    return conveying_memberships(members).values_list("object_id", flat=True)
+    # A prefilter: the delegated memberships stay in, undecided, so the subquery stays lazy.
+    return conveying_memberships(members, exact=False).values_list("object_id", flat=True)
 
 
 def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None) -> dict:
@@ -456,7 +537,7 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
     from django.db.models import Q
 
     from epicurrents.models import AccessRight
-    from epicurrents.permissions import ReadAccessTerms, is_federated_media
+    from epicurrents.permissions import ROW_FIELDS, ReadAccessTerms, is_federated_media, settle_rows
     from library.models import Dataset, DatasetItem
 
     if peer is None:
@@ -464,14 +545,21 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
     media = is_federated_media(content_type)
     grants = AccessRight.objects.active().filter(content_type=dataset_ct, can_read=True, federated_peer=peer)
-    grants = grants.filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id)).values_list(
-        "object_id", "remote_user_id", "apply_middleware", "include_media"
+    grants = list(
+        grants.filter(Q(remote_user_id="") | Q(remote_user_id=remote_user_id)).values(
+            *ROW_FIELDS, "remote_user_id", "include_media"
+        )
     )
+    # A dataset grant given by a delegate on the dataset holds only while they may still share it, on capped terms.
+    effects = settle_rows(dataset_ct, grants)
     grants_of: dict[int, list[tuple]] = {}
-    for object_id, grant_user_id, apply_middleware, include_media in grants:
-        if str(object_id).isdigit():
-            withholds = media and not include_media
-            grants_of.setdefault(int(object_id), []).append((bool(grant_user_id), apply_middleware, withholds))
+    for grant in grants:
+        effect = effects.get(grant["pk"])
+        if effect is not None and effect.can_read and str(grant["object_id"]).isdigit():
+            withholds = media and not grant["include_media"]
+            grants_of.setdefault(int(grant["object_id"]), []).append(
+                (bool(grant["remote_user_id"]), effect.apply_middleware, withholds)
+            )
     if not grants_of:
         return {}
 
