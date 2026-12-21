@@ -149,8 +149,12 @@ class Command(BaseCommand):
             self.stdout.write(
                 self.style.WARNING(
                     f"{held} row(s) match a deleted account's key but predate the v4 hash and would still fail "
-                    "verification without a legacy seal, so they were left as they are. Remove the floor from .env, "
-                    "restart, run this command again and then seal_audit_history, and set the floor again."
+                    "verification without a legacy seal, so they were left as they are. On a deployment whose history "
+                    "was sealed and whose floor was set, that is an integrity alarm unless a restore of a dump from "
+                    "before the upgrade explains it: a stripped seal looks the same. Run verify_audit_integrity with "
+                    "the floor set and account for every row it names. Only then remove the floor from .env, restart, "
+                    "run this command and seal_audit_history, and set the floor again; the reseal certifies whatever "
+                    "the rows hold."
                 )
             )
 
@@ -179,12 +183,14 @@ def _seal_key_version() -> int | None:
 
 
 def _seal_eligible(row) -> bool:
-    """Whether ``seal_audit_history`` would seal *row*: older than v4, unsealed, and not erased under a ``v3`` seal."""
+    """Whether ``seal_audit_history`` would seal *row*: unsealed, and older than v4 or erased under a v1 or v2 seal."""
     from activity.audit import LEGACY_ERASED_ALGORITHMS, STATE_SEALING_ALGORITHMS
 
-    if row.hash_algorithm in STATE_SEALING_ALGORITHMS or row.legacy_seal:
+    if row.legacy_seal:
         return False
-    return row.erased_at is None or row.erased_hash_algorithm in LEGACY_ERASED_ALGORITHMS
+    if row.erased_at is not None:
+        return row.erased_hash_algorithm in LEGACY_ERASED_ALGORITHMS
+    return row.hash_algorithm not in STATE_SEALING_ALGORITHMS
 
 
 def _candidate_keys(named: list[int]) -> list[int]:

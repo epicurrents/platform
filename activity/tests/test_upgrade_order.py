@@ -260,3 +260,64 @@ class TestScrubUnverified:
         assert scrubbed.exists()
         for row in scrubbed:
             assert row.before_state["original_name"] == ERASED_SENTINEL and not row.erased_hash
+
+
+@pytest.mark.django_db
+class TestReviewFollowUps:
+    def _failing_recording(self, make_user):
+        actor, author = make_user(), make_user()
+        recording, rows = _legacy_recording(actor, author)
+        actor.delete()
+        ObjectChangeLog.objects.filter(pk__in=[row.pk for row in rows]).update(performed_by=None)
+        return recording
+
+    def test_dry_run_with_scrub_unverified_writes_nothing(self, make_user):
+        recording = self._failing_recording(make_user)
+        before = list(ObjectChangeLog.objects.order_by("pk").values_list("pk", "erased_at", "before_state"))
+        out = StringIO()
+        call_command("rekey_digests", "--dry-run", "--scrub-unverified", stdout=out)
+        assert "would be scrubbed unsealed" in out.getvalue()
+        assert list(ObjectChangeLog.objects.order_by("pk").values_list("pk", "erased_at", "before_state")) == before
+        assert not ObjectChangeLog.objects.filter(object_id=str(recording.pk), erased_at__isnull=False).exists()
+
+    def test_a_run_that_leaves_rows_appends_no_empty_erase_record(self, make_user):
+        self._failing_recording(make_user)
+        erase = ObjectChangeLog.objects.filter(action=ObjectChangeLog.ACTION_ERASE)
+        count = erase.count()
+        call_command("rekey_digests", stdout=StringIO())
+        call_command("rekey_digests", stdout=StringIO())
+        assert erase.count() == count
+
+    def test_a_partial_run_records_what_it_left(self, make_user):
+        actor = make_user()
+        rows = _tag_rows(actor, make_user)
+        ObjectChangeLog.objects.filter(pk=rows[0].pk).update(performed_by=None)
+        unverified = {}
+        with with_system_activity("tests.upgrade.scrub", interface=Activity.Interface.COMMAND):
+            scrub_rows(
+                [RowScrub("library.tag", [rows[0].object_id], ["name"])], reason="unkeyed_mask", unverified=unverified
+            )
+        record = ObjectChangeLog.objects.filter(action=ObjectChangeLog.ACTION_ERASE).latest("pk")
+        assert record.before_state["unverified"] == {"library.tag": 1}
+        assert record.before_state["erased"]["library.tag"] >= 1
+
+    def test_a_v4_row_erased_under_v2_is_sealed(self, make_user, settings):
+        row = _tag_rows(make_user(), make_user)[0]
+        assert row.hash_algorithm == "v4"
+        _erase_v2(row)
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = None
+        call_command("seal_audit_history", stdout=StringIO())
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
+        row.refresh_from_db()
+        assert row.legacy_seal and verify_change_hash(row)
+
+    def test_held_rows_are_reported_as_an_alarm_not_a_reason_to_reseal(self, make_user, settings):
+        actor = make_user()
+        row = _tag_rows(actor, make_user)[-1]
+        _as_v2(row, actor.pk)
+        actor.delete()
+        ObjectChangeLog.objects.filter(pk=row.pk).update(performed_by=None)
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
+        out = StringIO()
+        call_command("restore_performer_keys", stdout=out)
+        assert "integrity alarm" in out.getvalue() and "verify_audit_integrity" in out.getvalue()

@@ -147,7 +147,7 @@ class TestRestorePerformerKeys:
         assert not verify_change_hash(row)
         out = StringIO()
         call_command("restore_performer_keys", stdout=out)
-        assert "Remove the floor from .env" in out.getvalue()
+        assert "remove the floor from .env" in out.getvalue()
         row.refresh_from_db()
         assert row.performed_by_id is None and not row.legacy_seal
         with pytest.raises(CommandError, match="--seal is refused"):

@@ -10,13 +10,15 @@ before setting the floor and before anyone could have written to the database un
 verify now: a row that fails is listed by count and stays unsealed, so it cannot be rolled back. Rows erased before
 the upgrade are sealed as well: under the unkeyed v1 seal nothing else would tell them from a sealed row rewritten as
 erased, and the keyed v2 seal leaves out the performer, timestamp, request and project, which a database writer could
-otherwise change (R1-03). Rows erased under v3, which covers those, are skipped.
+otherwise change (R1-03). That holds for a v4 row erased under v2 too, which a database that followed the development
+branch between the two can hold. Rows erased under v3, which covers those, are skipped.
 
 Once ``ACTIVITY_HASH_UNKEYED_THROUGH`` is set, an older row without a seal fails verification, so this command seals
 nothing: otherwise a database writer could strip a seal, rewrite the row and have the next run seal the forgery. To
 seal rows a restore brought back, remove the floor from ``.env``, run the command, and set the floor again; that step
-is the operator's, outside the database. A deployment that sealed its history before v2 erasures were sealed needs that
-step once more.
+is the operator's, outside the database. The reseal certifies whatever an unsealed row holds, and a stripped seal looks
+like a restored row, so on a deployment whose history was sealed run ``verify_audit_integrity`` with the floor set first
+and account for every row it names; after restoring a dump from before the upgrade there is nothing to compare.
 
 Usage::
 
@@ -66,9 +68,14 @@ class Command(BaseCommand):
             )
         sealed = failed = 0
         rows = (
-            ObjectChangeLog.objects.exclude(hash_algorithm__in=STATE_SEALING_ALGORITHMS)
-            .filter(Q(erased_at__isnull=True) | Q(erased_hash_algorithm__in=LEGACY_ERASED_ALGORITHMS), legacy_seal="")
-            .order_by("pk")
+            # A v1 or v2 erasure needs the seal whatever its row's own hash: verification asks for it on any row
+            # erased under either once the floor is set, and a database that followed main between v4 and the v3
+            # erased seal holds v4 rows erased under v2.
+            ObjectChangeLog.objects.filter(
+                Q(erased_at__isnull=True) & ~Q(hash_algorithm__in=STATE_SEALING_ALGORITHMS)
+                | Q(erased_hash_algorithm__in=LEGACY_ERASED_ALGORITHMS),
+                legacy_seal="",
+            ).order_by("pk")
         )
         with with_system_activity(
             "activity.history.seal", interface=Activity.Interface.COMMAND, metadata={"dry_run": dry_run}

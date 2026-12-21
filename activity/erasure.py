@@ -419,7 +419,9 @@ def scrub_rows(
     than scrub it unsealed, and counts those rows into it per model label. It is for a caller with
     no duty to remove the values now, such as ``rekey_digests``: a row failing for want of its
     performer key or its legacy seal is repaired by ``restore_performer_keys`` and
-    ``seal_audit_history``, which a scrub first would rule out for good (R1-02).
+    ``seal_audit_history``, which a scrub first would rule out for good (R1-02). In that mode the run
+    record goes only to shards it scrubbed a row in, and carries the per-label count of rows left
+    as ``unverified``; a run that scrubbed nothing appends no record.
 
     Every scrub is validated before any write, and the whole run is atomic. Returns the scrubbed
     row count per model label.
@@ -450,11 +452,17 @@ def scrub_rows(
             fields.setdefault(scrub.model_label, set()).update(scrub.fields)
             shards[scrub.model_label] = content_type
 
+        if unverified is not None:
+            # A repeated run that leaves failing rows would otherwise append an empty record each time. The record
+            # goes only to shards something was scrubbed in, and names how many rows were left.
+            shards = {label: ct for label, ct in shards.items() if summary.get(label)}
         record = {
             "erased": dict(sorted(summary.items())),
             "fields": {label: sorted(names) for label, names in sorted(fields.items())},
             "reason": reason,
         }
+        if unverified:
+            record["unverified"] = dict(sorted(unverified.items()))
         run_id = uuid.uuid4().hex
         timestamp = timezone.now()
         for label in sorted(shards):

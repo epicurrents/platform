@@ -243,7 +243,8 @@ class Command(BaseCommand):
             stale = stale_withheld_values() if scrub else {}
             scrubbed: dict[str, int] = {}
             unverified: dict[str, int] = {}
-            if stale and dry_run and not scrub_unverified:
+            if stale and dry_run:
+                # Counted whatever the flags; with --scrub-unverified these are the rows a real run scrubs unsealed.
                 unverified = unverified_stale_rows(stale)
             elif stale:
                 scrubbed = scrub_rows(
@@ -282,15 +283,23 @@ class Command(BaseCommand):
                 )
             else:
                 self.stdout.write(f"{label}: {scrubbed.get(label, 0)} change-log row(s) scrubbed")
-        if unverified:
+        if unverified and scrub_unverified:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"{sum(unverified.values())} change-log row(s) holding a withheld value do not verify and would "
+                    "be scrubbed unsealed (--scrub-unverified); they would fail verification for good."
+                )
+            )
+        elif unverified:
             verb = "would be left" if dry_run else "were left"
             self.stdout.write(
                 self.style.WARNING(
                     f"{sum(unverified.values())} change-log row(s) holding a withheld value do not verify and {verb} "
-                    "unscrubbed, since a scrubbed row can never be sealed. If restore_performer_keys or "
-                    "seal_audit_history has not run since the upgrade or the last restore, run them (with the "
-                    "unkeyed floor out of .env) and then this command again; a row that still fails is an integrity "
-                    "alarm, which verify_audit_integrity names."
+                    "unscrubbed, since a scrubbed row can never be sealed. Straight after the upgrade or a restore of "
+                    "a dump from before it, they wait for restore_performer_keys and seal_audit_history (with the "
+                    "unkeyed floor out of .env); run those, then this command again. Otherwise they are an integrity "
+                    "alarm: run verify_audit_integrity with the floor set and account for every row it names before "
+                    "taking the floor out for any reseal, which would seal whatever the rows now hold."
                 )
             )
         if not scrub:
