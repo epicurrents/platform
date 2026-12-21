@@ -35,7 +35,9 @@ and failing for good, and two kinds of row fail only until the operator repairs 
 deletion nulled before the upgrade, which ``restore_performer_keys`` repairs, and an older row a restore brought back
 while the unkeyed floor was set, which ``seal_audit_history`` seals with the floor taken out (R1-02). Run both before
 this command; it scrubs the rows on its next run. Unlike an erasure, which scrubs a failing row unsealed because the
-personal data must go now, the values here were already in the trail before the upgrade.
+personal data must go now, the values here were already in the trail before the upgrade. A row that still fails after
+the repair keeps its value until it verifies or until ``--scrub-unverified``, run once the alarm has been investigated,
+scrubs it unsealed as an erasure would.
 
 Idempotent: a second run recomputes nothing that changed and finds nothing to scrub. ``--dry-run`` counts both and
 writes nothing. Run it once after upgrading, and again after setting or changing ``DIGEST_KEY``.
@@ -205,6 +207,11 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--dry-run", action="store_true", help="Count what would change and write nothing.")
         parser.add_argument(
+            "--scrub-unverified",
+            action="store_true",
+            help="Scrub rows that do not verify as well, leaving them unsealed; for after the alarm is investigated.",
+        )
+        parser.add_argument(
             "--no-scrub",
             action="store_true",
             help="Recompute annotation digests only; leave the change log, and its rollbacks, as they are.",
@@ -218,6 +225,7 @@ class Command(BaseCommand):
 
         dry_run = options["dry_run"]
         scrub = not options["no_scrub"]
+        scrub_unverified = options["scrub_unverified"]
         if not digest_key_configured():
             self.stdout.write(
                 self.style.WARNING(
@@ -235,14 +243,14 @@ class Command(BaseCommand):
             stale = stale_withheld_values() if scrub else {}
             scrubbed: dict[str, int] = {}
             unverified: dict[str, int] = {}
-            if stale and dry_run:
+            if stale and dry_run and not scrub_unverified:
                 unverified = unverified_stale_rows(stale)
             elif stale:
                 scrubbed = scrub_rows(
                     [RowScrub(label, sorted(ids), sorted(fields)) for label, (ids, fields) in sorted(stale.items())],
                     reason="unkeyed_mask",
                     keep=lambda value: not _holds_value(value),
-                    unverified=unverified,
+                    unverified=None if scrub_unverified else unverified,
                 )
             if activity is not None:
                 activity.metadata = {

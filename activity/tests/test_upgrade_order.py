@@ -1,8 +1,8 @@
 """The audit upgrade steps hold whatever order an operator runs them in, and seal nothing a database writer forged.
 
-Regression tests for the whole-phase review of the security fixes: ``restore_performer_keys --seal`` refused while the
-unkeyed floor is set (R1-01), ``rekey_digests`` leaving a row that fails verification unscrubbed rather than scrubbing
-it unsealed for good (R1-02), and rows erased under the keyed ``v2`` seal sealed and held to it (R1-03).
+``restore_performer_keys --seal`` is refused while the unkeyed floor is set (R1-01), ``rekey_digests`` leaves a row that
+fails verification unscrubbed rather than scrubbing it unsealed for good (R1-02), and rows erased under the keyed ``v2``
+seal are sealed and held to it (R1-03).
 """
 
 import hashlib
@@ -246,3 +246,17 @@ class TestV2ErasuresAreSealed:
         assert erased.exists()
         for row in erased:
             assert row.erased_hash_algorithm == "v3" and not row.legacy_seal and verify_change_hash(row)
+
+
+@pytest.mark.django_db
+class TestScrubUnverified:
+    def test_scrub_unverified_scrubs_a_failing_row_unsealed(self, make_user):
+        actor, author = make_user(), make_user()
+        recording, rows = _legacy_recording(actor, author)
+        actor.delete()
+        ObjectChangeLog.objects.filter(pk__in=[row.pk for row in rows]).update(performed_by=None)
+        call_command("rekey_digests", "--scrub-unverified", stdout=StringIO())
+        scrubbed = ObjectChangeLog.objects.filter(object_id=str(recording.pk), erased_at__isnull=False)
+        assert scrubbed.exists()
+        for row in scrubbed:
+            assert row.before_state["original_name"] == ERASED_SENTINEL and not row.erased_hash
