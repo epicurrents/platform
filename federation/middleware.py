@@ -14,18 +14,18 @@ are in scope here:
    ``apply_full``, ``build_signal_context``, ``for_scope``: if any of
    these silently drops middlewares, the configured sanitization stops
    running while the API keeps serving 200s.
-3. **Fail-closed fall-backs.** The two de-identifying middlewares catch
-   every exception inside ``transform_header`` / ``transform_record`` and
-   still return bytes of the right length, so a file stays readable, but
-   never the raw ones: ``DeidentifyEDFHeader`` blanks every free-text
-   field of a header it cannot parse (``_scrubbed_header``), and
-   ``StripAnnotationTextMiddleware`` zero-fills an annotation signal whose
-   timekeeping it cannot read. A linked recording reaches its readers
-   through this pass alone, so a fall-back to the raw bytes serves what
-   the file holds. Length is kept (tested in
-   ``test_deidentify_returns_same_length_on_garbage_input``) because the
-   serving side has already sent ``Content-Length``. Errors are logged via
-   ``logger.exception`` so forensics has a trail.
+3. **Fail-closed fall-backs.** Neither de-identifying middleware ever
+   returns the raw bytes on an error. ``DeidentifyEDFHeader`` raises
+   :class:`HeaderNotDeidentifiable` for a header it cannot rewrite, which
+   the download and slice routes answer with 403
+   (``recording_not_deidentifiable``) before any byte is sent; a header is
+   the whole file's description, so a file whose header the pass cannot
+   rewrite is not served at all. ``StripAnnotationTextMiddleware``
+   zero-fills a record whose timekeeping it cannot read, keeping its
+   length, because a record is transformed after ``Content-Length`` has
+   gone out. A linked recording reaches its readers through this pass
+   alone, so a fall-back to the raw bytes would serve what the file holds.
+   Errors are logged via ``logger.exception`` so forensics has a trail.
 
 See AGENTS.md → *Load-bearing files* before modifying.  Contract tests
 are in ``federation/tests/test_middleware.py`` (73 cases covering
@@ -146,7 +146,6 @@ be transmitted to federated peers or API consumers.
 from __future__ import annotations
 
 import logging
-import re
 from abc import ABC, abstractmethod
 from typing import Literal, NamedTuple
 
@@ -636,6 +635,10 @@ class MiddlewarePipeline:
 # ---------------------------------------------------------------------------
 
 
+class HeaderNotDeidentifiable(Exception):
+    """Raised by :class:`DeidentifyEDFHeader` for a header it cannot rewrite; the caller refuses the file."""
+
+
 class DeidentifyEDFHeader(EDFHeaderMiddleware):
     """Remove patient, recording, and channel-block identifiers from EDF/BDF headers.
 
@@ -654,9 +657,9 @@ class DeidentifyEDFHeader(EDFHeaderMiddleware):
     no custom :class:`MiddlewarePipeline` is supplied.
 
     The transform is *isometric*: the output is always exactly the same length
-    as the input.  Falls back to returning the raw header unchanged on parse
-    errors so the filesystem remains accessible for non-standard or
-    vendor-extended EDF variants.
+    as the input.  A header it cannot parse or rewrite raises
+    :class:`HeaderNotDeidentifiable`: the file is refused, never served with
+    its header as stored.
     """
 
     targets: frozenset[Scope] = frozenset({"fuse", "api"})
@@ -684,67 +687,9 @@ class DeidentifyEDFHeader(EDFHeaderMiddleware):
             signal_infos = parse_signal_infos(raw_header, header)
             deidentify_signal_infos(signal_infos, modality=self.modality, keep_reference=self.keep_reference)
             return _build_clean_header(header, signal_infos)
-        except Exception:
-            logger.exception("EDF header de-identification failed; serving the header with its text fields blanked")
-            return _scrubbed_header(raw_header)
-
-
-#: The free-text sections of a signal block, as ``(offset per signal before it, width)``, in header order.
-_SIGNAL_SECTIONS = (16, 80, 8, 8, 8, 8, 8, 80, 8, 32)
-_BLANKED_SECTIONS = frozenset({0, 1, 2, 7, 9})  # label, transducer, unit, prefiltering, reserved
-
-
-_NUMBER = re.compile(rb" *[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)? *")
-#: The version fields EDF and BDF define; anything else in the first eight bytes is free text.
-_VERSIONS = (b"0       ", b"\xffBIOSEMI")
-#: The numeric fields of the fixed part: header length, record count, record duration, signal count.
-_FIXED_NUMBERS = ((184, 192), (236, 244), (244, 252), (252, 256))
-#: The per-signal sections holding numbers: physical and digital minimum and maximum, samples per record.
-_NUMBER_SECTIONS = frozenset({3, 4, 5, 6, 8})
-
-
-def _number_or_blank(field: bytes) -> bytes:
-    """*field* when it is a number padded with spaces, otherwise as many spaces."""
-    return field if _NUMBER.fullmatch(field) else b" " * len(field)
-
-
-def _scrubbed_header(raw_header: bytes) -> bytes:
-    """*raw_header* with every field that is not a number it should hold blanked, for a header the de-identification
-    cannot parse.
-
-    The identification fields take the values ``_build_clean_header`` writes, the reserved field is blanked, the
-    version field keeps only EDF's ``0`` or BDF's ``\\xffBIOSEMI``, and each numeric field is kept only when it is a
-    number. When the length is a whole signal block the label, transducer, unit, prefiltering and reserved fields of
-    every signal are blanked and its numeric fields kept only when they are numbers; otherwise everything after the
-    fixed part is blanked. The result is the same length. A header too short for the fixed part is blanked whole.
-    """
-    size = len(raw_header)
-    if size < 256:
-        return b" " * size
-    out = bytearray(raw_header)
-    if bytes(out[0:8]) not in _VERSIONS:
-        out[0:8] = _VERSIONS[0]
-    out[8:88] = b"X X X X".ljust(80)
-    out[88:168] = b"Startdate X X X X".ljust(80)
-    out[168:176] = b"01.01.85"
-    out[176:184] = b"00.00.00"
-    out[192:236] = b" " * 44
-    for start, end in _FIXED_NUMBERS:
-        out[start:end] = _number_or_blank(bytes(out[start:end]))
-    ns, rest = divmod(size - 256, 256)
-    if rest != 0:
-        out[256:] = b" " * (size - 256)
-        return bytes(out)
-    base = 256
-    for index, width in enumerate(_SIGNAL_SECTIONS):
-        for signal in range(ns):
-            start = base + signal * width
-            if index in _NUMBER_SECTIONS:
-                out[start : start + width] = _number_or_blank(bytes(out[start : start + width]))
-            elif index in _BLANKED_SECTIONS:
-                out[start : start + width] = b" " * width
-        base += ns * width
-    return bytes(out)
+        except Exception as exc:
+            logger.exception("EDF header de-identification failed; refusing to serve the header")
+            raise HeaderNotDeidentifiable("The EDF header could not be de-identified.") from exc
 
 
 #: The name this class carried before the vocabulary rule in AGENTS.md (a de-identifying pass is not an

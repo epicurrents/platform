@@ -992,7 +992,8 @@ def _serve_recording_with_middleware(
     (``recording_unprocessed``: a FAILED recording, or the rare partial-ingest
     race), and a file whose length disagrees with its header
     (``recording_layout_mismatch``: a file stored by an older pass, or a linked
-    file grown or cut since it was read). A linked recording is de-identified
+    file grown or cut since it was read), and a file whose header the wire pass
+    cannot rewrite (``recording_not_deidentifiable``). A linked recording is de-identified
     by this pass alone, so none of these is safe to serve raw.
     """
     pipeline = _build_serve_pipeline(recording)
@@ -1027,15 +1028,20 @@ def _serve_recording_with_middleware(
         return _not_deidentifiable("recording_layout_mismatch")
     raw_header, n_records = geometry[0], geometry[1].data_record_count
 
-    # ── Strategy 1: signal middleware ────────────────────────────────────────
-    if pipeline.has_signal_middleware:
-        ctx = pipeline.build_signal_context(raw_header, n_records)
-        return _serve_signal_pipeline(request, file_path, filename, ctx, header_size)
+    from federation.middleware import HeaderNotDeidentifiable
 
-    # ── Strategy 2: isometric (header-only) pipeline ─────────────────────────
-    if pipeline.is_isometric:
-        transformed_header = pipeline.apply_header(raw_header)
-        return _serve_isometric_pipeline(request, file_path, filename, transformed_header, header_size, file_size)
+    try:
+        # ── Strategy 1: signal middleware ────────────────────────────────────
+        if pipeline.has_signal_middleware:
+            ctx = pipeline.build_signal_context(raw_header, n_records)
+            return _serve_signal_pipeline(request, file_path, filename, ctx, header_size)
+
+        # ── Strategy 2: isometric (header-only) pipeline ─────────────────────
+        if pipeline.is_isometric:
+            transformed_header = pipeline.apply_header(raw_header)
+            return _serve_isometric_pipeline(request, file_path, filename, transformed_header, header_size, file_size)
+    except HeaderNotDeidentifiable:
+        return _not_deidentifiable("recording_not_deidentifiable")
 
     # ── Strategy 3: EDFFullFileMiddleware — refuse ───────────────────────────
     # Full-file buffering on the HTTP path is intentionally not supported;
@@ -1350,7 +1356,7 @@ def _serve_recording_slice(
     2. **Isometric** — header de-identified, signal bytes streamed raw.
     3. **Raw** — no transform; original header and records served verbatim.
     """
-    from federation.middleware import MiddlewarePipeline
+    from federation.middleware import HeaderNotDeidentifiable, MiddlewarePipeline
 
     with file_path.open("rb") as f:
         raw_header = f.read(header_size)
@@ -1365,7 +1371,10 @@ def _serve_recording_slice(
         from recordings.processors.edf import parse_edf_header
 
         n_total = parse_edf_header(raw_header).data_record_count
-        ctx = pipeline.build_signal_context(raw_header, n_total)
+        try:
+            ctx = pipeline.build_signal_context(raw_header, n_total)
+        except HeaderNotDeidentifiable:
+            return _not_deidentifiable("recording_not_deidentifiable")
         slice_header = _patch_record_count(ctx.new_header, n_slice_records)
         out_record_size = ctx.output_record_size
 
@@ -1376,7 +1385,10 @@ def _serve_recording_slice(
                     yield ctx.transform_record(fh.read(input_record_size))
     else:
         if not pipeline.is_empty:
-            base_header = pipeline.apply_header(raw_header)
+            try:
+                base_header = pipeline.apply_header(raw_header)
+            except HeaderNotDeidentifiable:
+                return _not_deidentifiable("recording_not_deidentifiable")
         else:
             base_header = raw_header
         slice_header = _patch_record_count(base_header, n_slice_records)

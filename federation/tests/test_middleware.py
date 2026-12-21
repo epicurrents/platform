@@ -260,10 +260,12 @@ def test_deidentify_targets_fuse_and_api():
     assert "api" in DeidentifyEDFHeader.targets
 
 
-def test_deidentify_returns_same_length_on_garbage_input():
-    anon = DeidentifyEDFHeader()
-    raw = b"\x00" * 256
-    assert len(anon.transform_header(raw)) == len(raw)
+def test_deidentify_refuses_garbage_input():
+    # Until 2026-12-21 a header the pass could not parse was served with its text fields blanked; it is refused now.
+    from federation.middleware import HeaderNotDeidentifiable
+
+    with pytest.raises(HeaderNotDeidentifiable):
+        DeidentifyEDFHeader().transform_header(b"\x00" * 256)
 
 
 def _make_fingerprinted_header():

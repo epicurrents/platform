@@ -19,7 +19,12 @@ from django.core.management import call_command
 from django.test import Client, override_settings
 
 from epicurrents.models import AccessRight
-from federation.middleware import DeidentifyEDFHeader, StripAnnotationTextMiddleware, _SignalInfoLike
+from federation.middleware import (
+    DeidentifyEDFHeader,
+    HeaderNotDeidentifiable,
+    StripAnnotationTextMiddleware,
+    _SignalInfoLike,
+)
 from recordings.models import Recording, RecordingMeta, SignalInfo
 from recordings.processors.channel_labels import classify_channel
 from recordings.processors.edf import (
@@ -367,28 +372,14 @@ class TestWirePassFailsClosed:
         out = StripAnnotationTextMiddleware().transform_record(record, self._infos("EEG Fp1", "SEEG A1"), 2)
         assert out == record
 
-    def test_a_header_it_cannot_parse_is_blanked_not_served(self):
+    @pytest.mark.parametrize("version", [b"SECRET00", b"0       "])
+    def test_a_header_it_cannot_parse_is_refused_not_served(self, version):
         content = build_edf()
         header = bytearray(content[: 256 * 5])
+        header[0:8] = version
         header[236:244] = b"garbage "  # no record count: the parser gives up
-        header[256 + 16 * 2 : 256 + 16 * 3] = b"Doe John 19700101"[:16]
-        out = DeidentifyEDFHeader().transform_header(bytes(header))
-        assert len(out) == len(header)
-        assert b"John Doe" not in out
-        assert b"Doe John" not in out
-
-    def test_the_fallback_keeps_only_numbers_in_numeric_fields(self):
-        content = build_edf()
-        header = bytearray(content[: 256 * 4])  # three signals
-        header[0:8] = b"SECRET00"
-        header[236:244] = b"garbage "
-        minimum = 256 + (16 + 80 + 8) * 3  # the first signal's physical minimum
-        header[minimum : minimum + 8] = b"DOE1970 "
-        out = DeidentifyEDFHeader().transform_header(bytes(header))
-        assert len(out) == len(header)
-        assert out[0:8] == b"0       "
-        assert b"SECRET" not in out and b"garbage" not in out and b"DOE1970" not in out
-        assert out[244:252] == bytes(header[244:252])  # the record duration is a number and is kept
+        with pytest.raises(HeaderNotDeidentifiable):
+            DeidentifyEDFHeader().transform_header(bytes(header))
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +455,18 @@ class TestThroughTheApi:
             status, body = _body(client, recording, suffix, **headers)
             assert status in (200, 206)
             assert MARK not in body
+
+    def test_a_header_the_pass_cannot_rewrite_is_refused(self, storage, make_user):
+        author, deid = make_user(), make_user()
+        client = Client()
+        client.force_login(author)
+        recording = _upload(client, build_edf(), user_access=f"{deid.pk}:r")
+        client.force_login(deid)
+        with patch("recordings.processors.edf._build_clean_header", side_effect=ValueError("a bug in the pass")):
+            for suffix, headers in (("", {}), ("", {"HTTP_RANGE": "bytes=0-"}), ("/slice?t_start=1", {})):
+                status, body = _body(client, recording, suffix, **headers)
+                assert status == 403
+                assert json.loads(body)["code"] == "recording_not_deidentifiable"
 
     def test_the_stored_file_is_dated_at_the_epoch(self, storage, make_user):
         client = Client()
