@@ -458,6 +458,13 @@ class TestOlderRowsRollBackOnlyOnceSealed:
         restored = rollback_change(user=superuser, change_id=row.pk)
         assert restored.name == "genuine"
 
+    def test_a_seal_without_its_key_version_fails(self, user):
+        row = self._v3_delete(user)
+        call_command("seal_audit_history")
+        ObjectChangeLog.objects.filter(pk=row.pk).update(legacy_seal_key_version=None)
+        row.refresh_from_db()
+        assert not verify_change_hash(row)
+
     def test_a_row_that_fails_is_not_sealed(self, user):
         row = self._v3_delete(user)
         ObjectChangeLog.objects.filter(pk=row.pk).update(performed_by=None)

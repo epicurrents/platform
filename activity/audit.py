@@ -892,10 +892,15 @@ def _verify_change_hash(change) -> bool:
         return _same_hash(expected, change.erased_hash)
     if _unkeyed_refused(change, change.hash_algorithm):
         return False
-    if change.legacy_seal and not _same_hash(
-        compute_legacy_seal(change, hash_key_version=change.legacy_seal_key_version), change.legacy_seal
-    ):
-        return False
+    if change.legacy_seal:
+        # seal_audit_history writes both together; a seal without its key version was not written by it. A version
+        # that is not configured raises ActivityHashKeyMissing, as a row's own hash_key_version does.
+        if change.legacy_seal_key_version is None:
+            return False
+        if not _same_hash(
+            compute_legacy_seal(change, hash_key_version=change.legacy_seal_key_version), change.legacy_seal
+        ):
+            return False
     expected = compute_audit_hash(
         hash_payload_state(change.action, change.before_state, change.changes),
         performed_by_id=change.performed_by_id,
