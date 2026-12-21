@@ -770,14 +770,19 @@ def verify_change_hash(change) -> bool:
     ``verify_chain``.
 
     A row or seal under an unknown algorithm, or an unkeyed one past
-    :func:`unkeyed_floor`, does not verify. It used to raise ``ValueError``,
-    which stopped the integrity check for every shard after it and made each
-    listing page that held the row answer 500.
+    :func:`unkeyed_floor`, does not verify. Raising instead would stop the
+    integrity check for every shard after it and make each listing page that
+    holds the row answer 500.
     """
     try:
         return _verify_change_hash(change)
     except ValueError:
         return False
+
+
+def _same_hash(expected: str, stored) -> bool:
+    """Constant-time comparison that answers False, never raises, for a stored value of any content."""
+    return hmac.compare_digest(expected.encode("utf-8"), str(stored or "").encode("utf-8"))
 
 
 def _verify_change_hash(change) -> bool:
@@ -800,7 +805,7 @@ def _verify_change_hash(change) -> bool:
             project=change.project,
             extra_payload=change.extra_payload,
         )
-        return hmac.compare_digest(expected, change.erased_hash or "")
+        return _same_hash(expected, change.erased_hash)
     if _unkeyed_refused(change, change.hash_algorithm):
         return False
     expected = compute_audit_hash(
@@ -819,7 +824,7 @@ def _verify_change_hash(change) -> bool:
         activity_id=change.activity_id,
         project=change.project,
     )
-    return hmac.compare_digest(expected, change.after_hash or "")
+    return _same_hash(expected, change.after_hash)
 
 
 class ChainVerificationResult:

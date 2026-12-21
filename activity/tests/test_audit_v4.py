@@ -348,6 +348,13 @@ class TestOneBadShardDoesNotStopTheCheck:
         summary = run_integrity_check(derived_window_days=0)
         assert summary["chain_breaks"] >= 1
 
+    def test_a_non_ascii_stored_hash_fails_without_raising(self, user):
+        tag = _tag_rows(user, "a")
+        row = _rows(tag).get()
+        ObjectChangeLog.objects.filter(pk=row.pk).update(after_hash="ä" * 32)
+        row.refresh_from_db()
+        assert verify_change_hash(row) is False
+
     def test_an_error_in_one_shard_is_reported_and_others_are_walked(self, user, monkeypatch, caplog):
         _tag_rows(user, "a")
         with _scope(actor=user):

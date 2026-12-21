@@ -12,8 +12,8 @@ Two layers of checks:
    any row and calls ``verify_chain``, then verifies each row outside the
    chain (v1 and v2) on its own. Detects content-hash tampering,
    chain-link breaks, missing ``sequence_no`` values (gaps), and
-   genesis-sentinel mismatches. A shard rewritten as unkeyed rows used to
-   leave this phase entirely, because only shards with v3 rows were walked
+   genesis-sentinel mismatches. Every shard is walked, not only chained
+   ones, so a shard rewritten as unkeyed rows cannot leave the phase
    (0b-02); with ``ACTIVITY_HASH_UNKEYED_THROUGH`` set, such rows fail.
 
 2. **Per-row derived-state recompute.** Walks recent rows that carry a
