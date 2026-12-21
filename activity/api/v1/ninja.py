@@ -90,6 +90,20 @@ class ChangeLogPageOut(Schema):
     next_cursor: str | None = None  # null on the last page; otherwise the next request's ``cursor``
 
 
+def _stored_state(change) -> dict:
+    """The state of a row as *change* stored it: ``before_state``, with a MODIFY's ``changes`` applied over it.
+
+    A DELETE stores the whole row as it stood, a CREATE the row as it was made; a MODIFY or ROLLBACK stores the state
+    before and what changed, so the state after is the two together, as the audit hash reads it.
+    """
+    state = dict(change.before_state) if isinstance(change.before_state, dict) else {}
+    if change.action in (ObjectChangeLog.ACTION_MODIFY, ObjectChangeLog.ACTION_ROLLBACK):
+        for field, delta in (change.changes or {}).items():
+            if isinstance(delta, dict):
+                state[field] = delta.get("to")
+    return state
+
+
 class _RecordingEntries:
     """The recordings a set of change entries names, and how each entry on one is served to the caller.
 
@@ -98,6 +112,9 @@ class _RecordingEntries:
     A recording entry hidden from the caller (``recordings.lookup``) is left out of the listing and refused as a
     missing entry; one the caller may see is named by its hash, and dated to the month for anyone but the recording's
     author, as ``created_at`` is on the recordings API. A superuser is served every entry as stored.
+
+    A trashed recording is hidden from everyone but its author, as every recordings route has it (ruled 2026-12-20,
+    R1-07). A recording that is gone is judged by the state its entry stored (R1-06).
     """
 
     def __init__(self, user, changes):
@@ -115,11 +132,15 @@ class _RecordingEntries:
         self.hidden = self._hidden_keys() if not self.superuser else set()
 
     def _hidden_keys(self) -> set[str]:
-        """Keys of the live recordings hidden from the caller: FAILED and not theirs, or an unreleased gated member."""
+        """Keys of the recordings hidden from the caller: FAILED or trashed and not theirs, or an unreleased member."""
         from library.release import hidden_member_ids
         from recordings.lookup import failed_hidden_from
 
-        hidden = {key for key, rec in self.recordings.items() if failed_hidden_from(rec, self.user)}
+        hidden = {
+            key
+            for key, rec in self.recordings.items()
+            if failed_hidden_from(rec, self.user) or (rec.deleted_at is not None and rec.author_id != self.user.pk)
+        }
         rest = [key for key in self.recordings if key not in hidden]
         if rest:
             content_type = ContentType.objects.get_for_id(self.content_type_id)
@@ -137,10 +158,10 @@ class _RecordingEntries:
             return True
         if change.object_id in self.recordings:
             return False
-        for state in (change.after_state, change.before_state):
-            if isinstance(state, dict) and state.get("status"):
-                return state["status"] == "failed" and state.get("author_id") != getattr(self.user, "pk", None)
-        return False
+        state = _stored_state(change)
+        if state.get("author_id") == getattr(self.user, "pk", None):
+            return False
+        return state.get("status") == "failed" or bool(state.get("deleted_at"))
 
     def object_id(self, change) -> str:
         """The identifier *change*'s target is served by: a recording's hash for a non-superuser, else the key."""
@@ -149,10 +170,7 @@ class _RecordingEntries:
         recording = self.recordings.get(change.object_id)
         stored_name = getattr(recording, "stored_name", None)
         if not stored_name:
-            for state in (change.after_state, change.before_state):
-                if isinstance(state, dict) and state.get("stored_name"):
-                    stored_name = state["stored_name"]
-                    break
+            stored_name = _stored_state(change).get("stored_name")
         return str(stored_name or "").split(".", 1)[0]
 
     def created_at(self, change) -> datetime:
@@ -162,10 +180,7 @@ class _RecordingEntries:
         recording = self.recordings.get(change.object_id)
         author_id = getattr(recording, "author_id", None)
         if author_id is None:
-            for state in (change.after_state, change.before_state):
-                if isinstance(state, dict) and state.get("author_id") is not None:
-                    author_id = state["author_id"]
-                    break
+            author_id = _stored_state(change).get("author_id")
         if author_id is not None and author_id == self.user.pk:
             return change.created_at
         return change.created_at.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)

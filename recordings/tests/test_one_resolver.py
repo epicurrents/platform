@@ -420,3 +420,66 @@ class TestReviewFollowUps:
         assert ObjectChangeLog.objects.filter(content_type=_ct(Recording), object_id=str(failed.pk)).exists()
         items = _client(grantee).get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
         assert FAILED_HASH not in {item["object_id"] for item in items}
+
+
+TRASHED_HASH = "7A" * 16
+
+
+def _trash(recording) -> None:
+    from django.utils import timezone
+
+    with with_system_activity("recordings.recording.delete", interface="command"):
+        recording.deleted_at = timezone.now()
+        recording.save(update_fields=["deleted_at"])
+
+
+class TestChangeLogTrashAndGone:
+    """R1-07: the change log served and rolled back a trashed recording's entries for a write grantee. R1-06: an
+    entry on a recording that is gone answered 500, reading a column the change log does not have."""
+
+    def _trashed(self, people):
+        author, grantee, _stranger = people
+        recording = _recording(author, TRASHED_HASH)
+        _grant(recording, author, author, can_write=True, can_share=True)
+        _grant(recording, author, grantee, can_write=True)
+        _rename(recording)
+        _trash(recording)
+        return recording
+
+    def test_a_write_grantee_neither_lists_nor_rolls_back_a_trashed_recordings_entries(self, people):
+        _author, grantee, _stranger = people
+        recording = self._trashed(people)
+        rename = ObjectChangeLog.objects.get(
+            content_type=_ct(Recording), object_id=str(recording.pk), changes__has_key="display_name"
+        )
+        client = _client(grantee)
+        items = client.get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        assert TRASHED_HASH not in {item["object_id"] for item in items}
+        assert post_json(client, f"/api/v1/activity/rollback/{rename.pk}", {}).status_code == 404
+        recording.refresh_from_db()
+        assert recording.display_name == "changed"
+
+    def test_the_author_still_lists_a_trashed_recordings_entries(self, people):
+        author, _grantee, _stranger = people
+        self._trashed(people)
+        items = _client(author).get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        assert TRASHED_HASH in {item["object_id"] for item in items}
+
+    def test_an_entry_on_a_recording_that_is_gone_is_refused_not_a_500(self, people, make_user):
+        author, _grantee, _stranger = people
+        recording = _recording(author, READY_HASH)
+        key = recording.pk
+        with with_system_activity("recordings.recording.purge", interface="command"):
+            recording.delete()
+        entry = ObjectChangeLog.objects.filter(content_type=_ct(Recording), object_id=str(key)).order_by("pk").first()
+        client = _client(make_user())
+        client.raise_request_exception = False
+        assert post_json(client, f"/api/v1/activity/rollback/{entry.pk}", {}).status_code in (403, 404)
+
+    def test_a_gone_trashed_recordings_entries_stay_hidden(self, people):
+        _author, grantee, _stranger = people
+        recording = self._trashed(people)
+        with with_system_activity("recordings.recording.purge", interface="command"):
+            recording.delete()
+        items = _client(grantee).get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        assert TRASHED_HASH not in {item["object_id"] for item in items}
