@@ -479,7 +479,22 @@ class TestChangeLogTrashAndGone:
     def test_a_gone_trashed_recordings_entries_stay_hidden(self, people):
         _author, grantee, _stranger = people
         recording = self._trashed(people)
+        key = recording.pk
         with with_system_activity("recordings.recording.purge", interface="command"):
             recording.delete()
-        items = _client(grantee).get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        client = _client(grantee)
+        items = client.get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
         assert TRASHED_HASH not in {item["object_id"] for item in items}
+        deletion = ObjectChangeLog.objects.get(content_type=_ct(Recording), object_id=str(key), action="delete")
+        assert post_json(client, f"/api/v1/activity/rollback/{deletion.pk}", {}).status_code == 404
+
+    def test_a_bulk_rollback_of_a_trashed_recordings_entry_is_refused(self, people):
+        _author, grantee, _stranger = people
+        recording = self._trashed(people)
+        rename = ObjectChangeLog.objects.get(
+            content_type=_ct(Recording), object_id=str(recording.pk), changes__has_key="display_name"
+        )
+        response = post_json(_client(grantee), "/api/v1/activity/rollback/bulk", {"change_ids": [rename.pk]})
+        assert response.status_code in (403, 404)
+        recording.refresh_from_db()
+        assert recording.display_name == "changed"

@@ -150,7 +150,7 @@ class _RecordingEntries:
     def is_hidden(self, change) -> bool:
         """Whether *change* is an entry on a recording hidden from the caller.
 
-        A recording that is gone is judged by its stored state: FAILED and not the caller's is hidden.
+        A recording that is gone is judged by its stored state: FAILED or trashed and not the caller's is hidden.
         """
         if self.superuser or change.content_type_id != self.content_type_id:
             return False
