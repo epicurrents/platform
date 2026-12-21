@@ -58,6 +58,26 @@ from .models import ObjectChangeLog
 logger = logging.getLogger(__name__)
 
 
+def _user_sequence_behind() -> bool:
+    """Whether the user key sequence has fallen behind a key the trail still holds, so a new account would take it.
+
+    The trail keeps a deleted account's key (S-H9). A ``loaddata`` or a restore that moves the sequence back hands that
+    key to the next account, with the deleted account's reads and changes attributed to it.
+    """
+    from epicurrents.security_log import log_security_event
+
+    from .user_keys import highest_kept_user_key, user_key_ceiling
+
+    ceiling = user_key_ceiling()
+    if ceiling is None:
+        return False
+    highest = highest_kept_user_key()
+    if highest <= ceiling:
+        return False
+    log_security_event("audit.user_sequence_behind", sequence_last=ceiling, highest_kept_key=highest)
+    return True
+
+
 def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, Any]:
     """Run chain + derived-state integrity checks. Emit security events
     on every anomaly and return a summary dict for the caller.
@@ -72,6 +92,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
 
     chain_summary = _run_chain_phase()
     derived_summary = _run_derived_phase(derived_window_days)
+    sequence_behind = _user_sequence_behind()
 
     summary = {
         "chains_checked": chain_summary["chains_checked"],
@@ -87,6 +108,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         "derived_rows_checked": derived_summary["rows_checked"],
         "derived_mismatches": derived_summary["mismatches"],
         "derived_no_digester": derived_summary["no_digester"],
+        "user_sequence_behind": sequence_behind,
     }
     anomaly_count = (
         summary["chain_breaks"]
@@ -96,6 +118,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         + summary["unchained_failures"]
         + summary["verification_errors"]
         + summary["derived_mismatches"]
+        + int(sequence_behind)
     )
     if not summary["unkeyed_floor_set"]:
         logger.warning(

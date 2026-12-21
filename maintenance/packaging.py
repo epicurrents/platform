@@ -757,7 +757,7 @@ def reconcile() -> dict:
     from activity.system_activity import with_system_activity
     from maintenance.models import MaintenancePackage
 
-    counts = {"created": 0, "pruned": 0, "swept": _sweep_incoming()}
+    counts = {"created": 0, "pruned": 0, "attributed": 0, "swept": _sweep_incoming()}
     dirs = _scan_package_dirs()
     rows = {row.sha256: row for row in MaintenancePackage.objects.all()}
     to_create = []
@@ -781,13 +781,21 @@ def reconcile() -> dict:
     to_prune = [
         row for sha256, row in rows.items() if row.state != MaintenancePackage.State.PRUNED and sha256 not in dirs
     ]
-    if not (to_create or to_prune):
+    # A deletion before the uploader key was kept nulled it on the row; upload.json still names it (6c-13).
+    to_attribute = []
+    for sha256, row in rows.items():
+        if row.uploaded_by_id is not None or row.state == MaintenancePackage.State.PRUNED or sha256 not in dirs:
+            continue
+        uploaded_by_id = (spool.read_json(dirs[sha256] / UPLOAD_NAME) or {}).get("uploaded_by_id")
+        if isinstance(uploaded_by_id, int) and not isinstance(uploaded_by_id, bool):
+            to_attribute.append((row, uploaded_by_id))
+    if not (to_create or to_prune or to_attribute):
         return counts
     pending = False
     with with_system_activity(
         "maintenance.package.sync",
         interface=Activity.Interface.CELERY,
-        metadata={"created": len(to_create), "pruned": len(to_prune)},
+        metadata={"created": len(to_create), "pruned": len(to_prune), "attributed": len(to_attribute)},
     ):
         for sha256, fields in to_create:
             try:
@@ -802,6 +810,10 @@ def reconcile() -> dict:
             row.state = MaintenancePackage.State.PRUNED
             row.save(update_fields=["state"])
             counts["pruned"] += 1
+        for row, uploaded_by_id in to_attribute:
+            row.uploaded_by_id = uploaded_by_id
+            row.save(update_fields=["uploaded_by"])
+            counts["attributed"] += 1
     if pending:
         _dispatch_verify()
     return counts

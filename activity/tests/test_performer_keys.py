@@ -94,6 +94,58 @@ class TestRestorePerformerKeys:
         assert rows[0].performed_by_id is not None and rows[-1].performed_by_id is None
         assert "1 row(s) with no performer do not verify" in out.getvalue()
 
+    def test_an_account_deleted_outside_any_scope_is_found(self, make_user):
+        # A shell or admin delete writes no trail row, so only the user sequence names the key.
+        actor = make_user()
+        rows = _tag_rows(actor, make_user)
+        actor_pk = actor.pk
+        actor.delete()
+        ObjectChangeLog.objects.filter(pk__in=[row.pk for row in rows]).update(performed_by=None)
+        call_command("restore_performer_keys", stdout=StringIO())
+        for row in rows:
+            row.refresh_from_db()
+            assert row.performed_by_id == actor_pk and verify_change_hash(row)
+
+    def test_a_named_key_must_be_a_deleted_account(self, make_user):
+        from django.core.management.base import CommandError
+
+        live = make_user()
+        with pytest.raises(CommandError, match="An account holds key"):
+            call_command("restore_performer_keys", "--user-id", str(live.pk), stdout=StringIO())
+
+    def test_an_older_row_is_sealed_so_the_floor_can_stay(self, make_user, settings):
+        from activity.audit import compute_audit_hash, hash_payload_state
+
+        actor = make_user()
+        rows = _tag_rows(actor, make_user)
+        row = rows[0]
+        # Rewritten as a v2 row from before v4, as an older deployment holds it, its seal never written.
+        after = compute_audit_hash(
+            hash_payload_state(row.action, row.before_state, row.changes),
+            performed_by_id=actor.pk,
+            content_type_id=row.content_type_id,
+            object_id=row.object_id,
+            action=row.action,
+            timestamp=row.created_at.isoformat(),
+            algorithm="v2",
+            hash_key_version=row.hash_key_version,
+            prev_hash=None,
+            extra_payload=row.extra_payload or None,
+        )
+        ObjectChangeLog.objects.filter(pk=row.pk).update(
+            hash_algorithm="v2", after_hash=after, sequence_no=None, prev_hash="", performed_by=None
+        )
+        actor_pk = actor.pk
+        actor.delete()
+        settings.ACTIVITY_HASH_UNKEYED_THROUGH = 0
+        row.refresh_from_db()
+        assert not verify_change_hash(row)
+        out = StringIO()
+        call_command("restore_performer_keys", stdout=out)
+        assert "1 of them sealed" in out.getvalue()
+        row.refresh_from_db()
+        assert row.performed_by_id == actor_pk and row.legacy_seal and verify_change_hash(row)
+
     def test_a_live_account_is_never_a_candidate(self, make_user):
         actor = make_user()
         rows = _tag_rows(actor, make_user)
@@ -109,3 +161,18 @@ class TestRestorePerformerKeys:
         call_command("restore_performer_keys", stdout=StringIO())
         tag_rows = ObjectChangeLog.objects.filter(content_type__model="tag")
         assert tag_rows.exists() and not tag_rows.filter(performed_by__isnull=False).exists()
+
+
+@pytest.mark.django_db
+class TestUserSequence:
+    def test_a_sequence_behind_a_kept_key_is_reported(self, make_user, caplog):
+        from activity.integrity_check import _user_sequence_behind
+        from activity.user_keys import user_key_ceiling
+
+        actor = make_user()
+        _tag_rows(actor, make_user)
+        assert user_key_ceiling() is not None and not _user_sequence_behind()
+        ObjectChangeLog.objects.filter(performed_by_id=actor.pk).update(performed_by_id=actor.pk + 1000)
+        with caplog.at_level("WARNING"):
+            assert _user_sequence_behind()
+        assert "audit.user_sequence_behind" in caplog.text

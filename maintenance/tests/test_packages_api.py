@@ -508,7 +508,7 @@ class TestReconciliation:
         MaintenancePackage.objects.all().delete()
         # The list runs the sync, but under its five-second lock the upload just took; force it as beat would.
         with django_capture_on_commit_callbacks(execute=True):
-            assert spool.sync(force=True)["packages"] == {"created": 1, "pruned": 0, "swept": 0}
+            assert spool.sync(force=True)["packages"] == {"created": 1, "pruned": 0, "attributed": 0, "swept": 0}
         rows = ready.client.get(f"{BASE}/packages").json()
         assert [row["sha256"] for row in rows] == [sha_of(data)]
         assert rows[0]["uploaded_by"] == ready.user.username and rows[0]["version"] == NEWER
@@ -517,11 +517,19 @@ class TestReconciliation:
         assert row.key_id == packaging.key_id(packaging.load_release_key()), "the key that verified, not a claim"
         assert Activity.objects.filter(verb="maintenance.package.sync").exists()
 
+    def test_an_uploader_nulled_before_the_key_was_kept_comes_back_from_upload_json(self, ready):
+        data = tarball()
+        upload(ready, data)
+        MaintenancePackage.objects.update(uploaded_by=None)
+        assert spool.sync(force=True)["packages"]["attributed"] == 1
+        assert MaintenancePackage.objects.get().uploaded_by_id == ready.user.pk
+        assert spool.sync(force=True)["packages"]["attributed"] == 0
+
     def test_a_directory_removed_by_hand_marks_the_row_pruned(self, ready):
         data = tarball()
         upload(ready, data)
         packaging.remove_files(sha_of(data))
-        assert spool.sync(force=True)["packages"] == {"created": 0, "pruned": 1, "swept": 0}
+        assert spool.sync(force=True)["packages"] == {"created": 0, "pruned": 1, "attributed": 0, "swept": 0}
         assert MaintenancePackage.objects.get().state == "pruned"
 
     def test_incoming_directories_and_strays_are_not_packages(self, ready):

@@ -930,7 +930,7 @@ def create_job(request, payload: JobCreateIn):
                         raise HttpError(
                             403,
                             "No uploader is recorded for this package, and this deployment has a second superuser "
-                            "apply what another uploaded. Upload the package through the maintenance page first.",
+                            "apply what another uploaded. Remove the package and upload it again through the Maintenance tab.",
                         )
                     raise HttpError(
                         403,

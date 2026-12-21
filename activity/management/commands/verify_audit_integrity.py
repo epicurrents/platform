@@ -37,6 +37,7 @@ class Command(BaseCommand):
             + summary["unchained_failures"]
             + summary["verification_errors"]
             + summary["derived_mismatches"]
+            + int(summary["user_sequence_behind"])
         )
         if anomalies:
             raise CommandError(f"{anomalies} anomalies found in the audit trail")
