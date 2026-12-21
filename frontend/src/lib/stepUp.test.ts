@@ -20,7 +20,7 @@ import {
     stepUpInfoFor,
 } from '#lib/stepUp'
 
-const account = { email: 'a@example.org', is_active: true, is_staff: false, is_superuser: false }
+const account = { email: 'a@example.org', is_active: true, is_staff: false }
 
 function user (overrides: Partial<AuthUser>): AuthUser {
     return {
@@ -64,7 +64,6 @@ describe('accountUpdateNeedsStepUp', () => {
 
     it('a tier change, an address change or an activation needs a confirmation', () => {
         expect(accountUpdateNeedsStepUp(account, { ...account, is_staff: true })).toBe(true)
-        expect(accountUpdateNeedsStepUp(account, { ...account, is_superuser: true })).toBe(true)
         expect(accountUpdateNeedsStepUp(account, { ...account, email: 'b@example.org' })).toBe(true)
         expect(accountUpdateNeedsStepUp({ ...account, is_active: false }, { ...account, is_active: true })).toBe(true)
     })
@@ -79,7 +78,6 @@ describe('accountCreateNeedsStepUp', () => {
         expect(accountCreateNeedsStepUp({})).toBe(false)
         expect(accountCreateNeedsStepUp({ password: 'long enough' })).toBe(true)
         expect(accountCreateNeedsStepUp({ is_staff: true })).toBe(true)
-        expect(accountCreateNeedsStepUp({ is_superuser: true })).toBe(true)
     })
 })
 

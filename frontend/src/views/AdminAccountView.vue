@@ -70,7 +70,6 @@ const form = reactive({
     lastName: '',
     isActive: true,
     isStaff: false,
-    isSuperuser: false,
 })
 const selectedGroupIds = ref(new Set<number>())
 
@@ -85,6 +84,11 @@ const credentials = reactive({ password: '', totp_code: '' })
 const canWrite = computed(() => authStore.isSuperuser)
 /** The server refuses a password set and a second-factor clear on the caller's own account. */
 const isSelf = computed(() => account.value !== null && account.value.id === authStore.user?.id)
+/**
+ * Another superuser's address, activation and password are changed from a shell only, so a superuser session
+ * cannot lock the others out.
+ */
+const isOtherSuperuser = computed(() => account.value !== null && account.value.is_superuser && !isSelf.value)
 
 const displayName = computed(() => {
     if (!account.value) {
@@ -149,7 +153,6 @@ function resetDetailsForm (loaded: Account) {
     form.lastName = loaded.last_name
     form.isActive = loaded.is_active
     form.isStaff = loaded.is_staff
-    form.isSuperuser = loaded.is_superuser
 }
 
 async function load () {
@@ -224,7 +227,6 @@ async function saveDetails () {
         last_name: form.lastName.trim(),
         is_active: form.isActive,
         is_staff: form.isStaff,
-        is_superuser: form.isSuperuser,
     }
     try {
         const saved = await withStepUp(
@@ -422,7 +424,7 @@ onMounted(load)
                 </wa-callout>
                 <div class="admin-form">
                     <wa-input
-                        :disabled="!canWrite"
+                        :disabled="!canWrite || isOtherSuperuser"
                         :label="t('Email', SCOPE)"
                         type="email"
                         v-wa="[form, 'email']"
@@ -437,16 +439,16 @@ onMounted(load)
                         :label="t('Last name', SCOPE)"
                         v-wa="[form, 'lastName']"
                     ></wa-input>
-                    <wa-switch :disabled="!canWrite" v-wa="[form, 'isActive']">
+                    <wa-switch :disabled="!canWrite || isOtherSuperuser" v-wa="[form, 'isActive']">
                         {{ t('Active', SCOPE) }}
                     </wa-switch>
                     <wa-switch :disabled="!canWrite" v-wa="[form, 'isStaff']">
                         {{ t('Staff', SCOPE) }}
                     </wa-switch>
-                    <wa-switch :disabled="!canWrite" v-wa="[form, 'isSuperuser']">
-                        {{ t('Superuser', SCOPE) }}
-                    </wa-switch>
                 </div>
+                <p v-if="canWrite" class="admin-hint">
+                    {{ t('The superuser tier is changed from a shell on the host, with the superuser command, and so are the address, activation and password of another superuser.', SCOPE) }}
+                </p>
                 <div v-if="canWrite" class="form-actions">
                     <wa-button
                         appearance="filled-outlined"
@@ -549,7 +551,7 @@ onMounted(load)
                     {{ t('This is your own account. Change its password and second factor on your profile page.', SCOPE) }}
                 </p>
                 <div v-if="canWrite" class="form-actions">
-                    <wa-button v-if="account.is_invite_pending"
+                    <wa-button v-if="account.is_invite_pending && !isOtherSuperuser"
                         appearance="plain"
                         :disabled="resendingInvitation || !account.email || !account.is_active"
                         variant="brand"
@@ -558,7 +560,7 @@ onMounted(load)
                         <wa-icon name="envelope" slot="start"></wa-icon>
                         {{ t('Resend invitation', SCOPE) }}
                     </wa-button>
-                    <wa-button v-if="!account.external_provider && !isSelf" appearance="plain" @click="openPassword">
+                    <wa-button v-if="!account.external_provider && !isSelf && !isOtherSuperuser" appearance="plain" @click="openPassword">
                         <wa-icon name="key" slot="start"></wa-icon>
                         {{ t('Set password', SCOPE) }}
                     </wa-button>

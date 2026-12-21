@@ -118,10 +118,10 @@ The one endpoint below with no client is `PUT /admin/groups/{id}/members`. Both 
 |---|---|---|---|
 | `GET` | `/admin/accounts?q=&limit=&offset=` | Staff | List accounts, inactive ones included. `limit` is capped at 500. |
 | `GET` | `/admin/accounts/{id}` | Staff | One account, with group membership and project roles. |
-| `POST` | `/admin/accounts` | Superuser | Create an account, by invitation unless a password is supplied. Step-up (`current_password`, `totp_code`) when a password is supplied or a staff tier set. Answers `invitation_sent`. |
-| `PATCH` | `/admin/accounts/{id}` | Superuser | Edit account fields. Username is not editable; roles belong to groups. Step-up when `is_staff`, `is_superuser` or `email` changes, or the account is activated. |
-| `POST` | `/admin/accounts/{id}/password` | Superuser | Set another account's password. Step-up; 409 on the caller's own account and on an externally authenticated one. |
-| `POST` | `/admin/accounts/{id}/invite` | Superuser | Send the set-password invitation again. Refused once the account has a password of its own. Answers `{status, invitation_sent}`. |
+| `POST` | `/admin/accounts` | Superuser | Create an account, by invitation unless a password is supplied. Step-up (`current_password`, `totp_code`) when a password is supplied or `is_staff` set. `is_superuser: true` answers 403 ([superusers from a shell](#superusers-are-managed-from-a-shell)). Answers `invitation_sent`. |
+| `PATCH` | `/admin/accounts/{id}` | Superuser | Edit account fields. Username is not editable; roles belong to groups. Step-up when `is_staff` or `email` changes, or the account is activated. A change to `is_superuser`, and to another superuser's `is_active` or `email`, answers 403. |
+| `POST` | `/admin/accounts/{id}/password` | Superuser | Set another account's password. Step-up; 403 on another superuser's account, 409 on the caller's own account and on an externally authenticated one. |
+| `POST` | `/admin/accounts/{id}/invite` | Superuser | Send the set-password invitation again. Refused once the account has a password of its own, and with 403 for another superuser. Answers `{status, invitation_sent}`. |
 | `DELETE` | `/admin/accounts/{id}/2fa` | Superuser | Remove an account's second factor, for a lost authenticator. Step-up in the body; 409 on the caller's own account. See [Two-factor authentication](#two-factor-authentication-totp). |
 | `PUT` | `/admin/accounts/{id}/groups` | Superuser | Replace one account's group membership. Step-up when it adds a group. |
 | `GET` | `/admin/groups` | Staff | Groups with member and grant counts, their project roles, and `dedicated_to` naming the feature that owns a [dedicated group](#dedicated-groups). |
@@ -131,15 +131,32 @@ The one endpoint below with no client is `PUT /admin/groups/{id}/members`. Both 
 | `PUT` | `/admin/groups/{id}/members` | Superuser | Replace one group's membership. Step-up when it adds a member. |
 | `GET` | `/admin/roles` | Staff | Project-supplied roles this deployment defines, each with the `group_kind` it applies to. |
 
-Five rules the surface enforces, each of which has a test that fails without it:
+Six rules the surface enforces, each of which has a test that fails without it:
 
 - **No account deletion.** [`erase_user`](#account-erasure-gdpr-art-17) is the only sanctioned path, because it unlinks owned recording and media files — something FK cascade never does. A CRUD delete would strand PHI on disk exactly as the admin's delete button did.
-- **The last active superuser cannot be demoted or deactivated.** Writes here are superuser-only, so that change would lock every operator out of account administration; the way back in is a management command on the host, which needs shell access the operator may not have at that moment. Refused with a 409.
+- **Superusers are managed from a shell.** No request makes or unmakes a superuser, or deactivates, reactivates, re-invites, sets the password of or changes the email of a superuser other than the caller; each answers 403 and logs `permission.denied` with `permission=superuser_management`. See [superusers from a shell](#superusers-are-managed-from-a-shell).
+- **The last active superuser cannot deactivate themself.** Writes here are superuser-only, so that change would lock every operator out of account administration; the way back in is a management command on the host, which needs shell access the operator may not have at that moment. Refused with a 409.
 - **A group with live `AccessRight` rows cannot be deleted.** The rows would cascade away with it, revoking access for everyone in the group at once and leaving no record of what was withdrawn. The refusal reports the count, and `GET /admin/groups` carries it so the answer is visible before the attempt.
 - **Passwords go through `AUTH_PASSWORD_VALIDATORS`.** Otherwise an operator-set password would face a lower bar than one a user sets for themselves.
-- **A write that could hand someone a way in needs step-up.** Without it a stolen superuser cookie was a permanent account: reset the caller's own second factor, set a new password, or mint a fresh superuser, all without proving a credential. The writes marked above call `confirm_step_up` with the caller's own credentials. The fields are `password` and `totp_code` everywhere except account creation, where `password` is already the new account's and the caller's is `current_password`. Setting a password or resetting the second factor on the caller's own account is refused with 409, since the profile flows cover that and ask for the current credential. Removals, deactivation, renames and no-op edits need nothing; adding group members does, because a group carries grants and roles added after the membership. Each of these writes also emits an `admin.*` security event (taxonomy in [epicurrents/security_log.py](../epicurrents/security_log.py)).
+- **A write that could hand someone a way in needs step-up.** Without it a stolen superuser cookie was a permanent account: reset the caller's own second factor, set a new password, or create a staff account, all without proving a credential. The writes marked above call `confirm_step_up` with the caller's own credentials. The fields are `password` and `totp_code` everywhere except account creation, where `password` is already the new account's and the caller's is `current_password`. Setting a password or resetting the second factor on the caller's own account is refused with 409, since the profile flows cover that and ask for the current credential. Removals, deactivation, renames and no-op edits need nothing; adding group members does, because a group carries grants and roles added after the membership. Each of these writes also emits an `admin.*` security event (taxonomy in [epicurrents/security_log.py](../epicurrents/security_log.py)).
 
 Setting a password deliberately does **not** flush the account's sessions. An operator setting a password is usually helping somebody back in rather than responding to a compromise, and signing them out of a viewer session mid-review is its own harm. For a compromise, deactivate the account — that does end its sessions.
+
+### Superusers are managed from a shell
+
+The maintenance tab's second-superuser rule (`REMOTE_UPDATE_SECOND_SUPERUSER`) counts superusers. Through this API one superuser could mint a second superuser, or take over another's account by changing its address or password, and vote with it (review finding 3b-03). So the API leaves superusers alone, and [manage.py superuser](management/commands/superuser.py) does it, by whoever holds a shell on the host:
+
+```bash
+scripts/manage.sh superuser list
+scripts/manage.sh superuser promote <username>
+scripts/manage.sh superuser demote <username>
+scripts/manage.sh superuser deactivate <username>
+scripts/manage.sh superuser activate <username>
+scripts/manage.sh superuser set-email <username> <address>
+scripts/manage.sh superuser set-password <username>
+```
+
+Every action but `list` and `promote` takes a superuser; an ordinary account is managed through the API. `demote` and `deactivate` refuse to leave no active superuser, `deactivate` ends the account's sessions, and `set-password` prompts twice, runs the password validators and refuses an externally authenticated account. A refusal or a no-op, such as promoting a superuser, records nothing; each write opens an audited scope (`user.superuser.<action>`, interface `command`) and emits `admin.superuser_changed`. The cost is accepted: demoting a rogue superuser takes a shell. A superuser still edits their own account through the API and their profile, and names, groups and the second factor of any account stay on the API.
 
 ### Creating an account by invitation
 
