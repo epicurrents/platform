@@ -137,6 +137,7 @@ from recordings.models import Recording, stored_original_name
 from recordings.pipeline import SOURCE_VERSION_ID
 from recordings.pipelines import get_converter
 from recordings.processors.channel_labels import channel_map_paths, get_channel_map
+from recordings.processors.units import canonical_unit
 from recordings.public_source import normalise_public_source
 
 logger = logging.getLogger(__name__)
@@ -194,6 +195,7 @@ class SignalInfoOut(Schema):
     source_label: str | None = None
     source_transducer_type: str | None = None
     source_prefiltering: str | None = None
+    source_physical_unit: str | None = None
     source_index: int | None = None
 
 
@@ -979,29 +981,27 @@ def _serve_recording_with_middleware(
        transformed in memory and signal bytes are streamed raw.  File size is
        unchanged so Range requests work with no extra logic.
 
-    3. **Raw fallback** — used when the pipeline is empty after scope filtering
-       or the file is not EDF/BDF.  :class:`~federation.middleware.EDFFullFileMiddleware`
-       pipelines also fall back here — full-file buffering on the HTTP path is
-       intentionally not supported.
+    3. **Refusal** — an :class:`~federation.middleware.EDFFullFileMiddleware`
+       pipeline: full-file buffering on the HTTP path is intentionally not
+       supported.
 
-    When ``RecordingMeta`` is missing the function refuses with **403** and the
-    structured code ``recording_unprocessed`` rather than falling back to raw
-    bytes.  This is the only branch where the caller asked for de-identification
-    and the server cannot satisfy the request — serving the original here
-    would leak the unrewritten EDF/BDF header to a grantee whose grant
-    specifically requires middleware to apply.  Fires for ``status=FAILED``
-    recordings (processing didn't write meta) and the rare partial-ingest
-    race; never fires for an AVAILABLE or READY recording, because successful ingest
-    always writes meta.
+    The caller asked for de-identification, so every case this function cannot
+    de-identify is refused with **403** and a structured code rather than served
+    as stored: an empty pipeline or a file that is not EDF/BDF
+    (``recording_not_deidentifiable``), a missing ``RecordingMeta``
+    (``recording_unprocessed``: a FAILED recording, or the rare partial-ingest
+    race), and a file whose length disagrees with its header
+    (``recording_layout_mismatch``: a file stored by an older pass, or a linked
+    file grown or cut since it was read), and a file whose header the wire pass
+    cannot rewrite (``recording_not_deidentifiable``). A linked recording is de-identified
+    by this pass alone, so none of these is safe to serve raw.
     """
     pipeline = _build_serve_pipeline(recording)
 
-    if pipeline.is_empty:
-        return _serve_recording_file(request, file_path, filename)
-
     ext = (recording.file_extension or "").lower()
-    if ext not in (".edf", ".bdf"):
-        return _serve_recording_file(request, file_path, filename)
+    if pipeline.is_empty or ext not in (".edf", ".bdf"):
+        logger.warning("Refusing to serve recording %s raw to a de-identifying reader", recording.pk)
+        return _not_deidentifiable("recording_not_deidentifiable")
 
     from recordings.models import RecordingMeta
 
@@ -1022,24 +1022,26 @@ def _serve_recording_with_middleware(
     if header_size is None:
         header_size = 256 * (1 + meta.signal_count)
     file_size = file_path.stat().st_size
-    if header_size > file_size:
-        return _serve_recording_file(request, file_path, filename)
+    geometry = _stored_geometry(file_path, header_size, file_size)
+    if geometry is None:
+        logger.warning("Refusing to serve recording %s: its length disagrees with its header", recording.pk)
+        return _not_deidentifiable("recording_layout_mismatch")
+    raw_header, n_records = geometry[0], geometry[1].data_record_count
 
-    with file_path.open("rb") as f:
-        raw_header = f.read(header_size)
+    from federation.middleware import HeaderNotDeidentifiable
 
-    # ── Strategy 1: signal middleware ────────────────────────────────────────
-    if pipeline.has_signal_middleware:
-        from recordings.processors.edf import parse_edf_header
+    try:
+        # ── Strategy 1: signal middleware ────────────────────────────────────
+        if pipeline.has_signal_middleware:
+            ctx = pipeline.build_signal_context(raw_header, n_records)
+            return _serve_signal_pipeline(request, file_path, filename, ctx, header_size)
 
-        n_records = parse_edf_header(raw_header).data_record_count
-        ctx = pipeline.build_signal_context(raw_header, n_records)
-        return _serve_signal_pipeline(request, file_path, filename, ctx, header_size)
-
-    # ── Strategy 2: isometric (header-only) pipeline ─────────────────────────
-    if pipeline.is_isometric:
-        transformed_header = pipeline.apply_header(raw_header)
-        return _serve_isometric_pipeline(request, file_path, filename, transformed_header, header_size, file_size)
+        # ── Strategy 2: isometric (header-only) pipeline ─────────────────────
+        if pipeline.is_isometric:
+            transformed_header = pipeline.apply_header(raw_header)
+            return _serve_isometric_pipeline(request, file_path, filename, transformed_header, header_size, file_size)
+    except HeaderNotDeidentifiable:
+        return _not_deidentifiable("recording_not_deidentifiable")
 
     # ── Strategy 3: EDFFullFileMiddleware — refuse ───────────────────────────
     # Full-file buffering on the HTTP path is intentionally not supported;
@@ -1059,6 +1061,47 @@ def _serve_recording_with_middleware(
         },
         status=403,
     )
+
+
+def _not_deidentifiable(code: str):
+    """The 403 a de-identifying reader gets for a file this server cannot de-identify, by *code*."""
+    return JsonResponse(
+        {"code": code, "detail": "This recording cannot be served in de-identified form."},
+        status=403,
+    )
+
+
+def _stored_geometry(file_path: Path, header_size: int, file_size: int, *, raw: bool = False):
+    """The raw header and parsed header of the file at *file_path*, or ``None`` when its length disagrees with them.
+
+    Every serving path that cuts a file into records takes the geometry from the file's own header and refuses one
+    that is not exactly the header and its declared records (``record_layout_error``): bytes past the declared
+    records are bytes no pass reads, and a record count read from anything else cuts the records wrong.
+    *header_size* is the header length the caller expects, from the metadata or a version's own header.
+
+    *raw* is for a caller who reads the stored bytes as they are, the author or a raw grantee: bytes after the
+    declared records are tolerated, since such a caller can download them anyway and the cut never reaches them. A
+    file shorter than its declared records is refused for everyone.
+    """
+    from recordings.processors.edf import EdfParseError, parse_edf_header, parse_signal_infos, record_layout_error
+
+    if header_size > file_size:
+        return None
+    with file_path.open("rb") as handle:
+        raw_header = handle.read(header_size)
+    try:
+        header = parse_edf_header(raw_header)
+        parse_signal_infos(raw_header, header)
+    except EdfParseError:
+        return None
+    if header.header_record_bytes != header_size:
+        return None
+    if raw and header.data_record_count >= 0 and header.record_byte_size > 0:
+        declared = header.header_record_bytes + header.data_record_count * header.record_byte_size
+        return (raw_header, header) if file_size >= declared else None
+    if record_layout_error(header, file_size) is not None:
+        return None
+    return raw_header, header
 
 
 _VERSION_ID_RE = re.compile(r"[0-9a-f]{64}")
@@ -1313,7 +1356,7 @@ def _serve_recording_slice(
     2. **Isometric** — header de-identified, signal bytes streamed raw.
     3. **Raw** — no transform; original header and records served verbatim.
     """
-    from federation.middleware import MiddlewarePipeline
+    from federation.middleware import HeaderNotDeidentifiable, MiddlewarePipeline
 
     with file_path.open("rb") as f:
         raw_header = f.read(header_size)
@@ -1328,7 +1371,10 @@ def _serve_recording_slice(
         from recordings.processors.edf import parse_edf_header
 
         n_total = parse_edf_header(raw_header).data_record_count
-        ctx = pipeline.build_signal_context(raw_header, n_total)
+        try:
+            ctx = pipeline.build_signal_context(raw_header, n_total)
+        except HeaderNotDeidentifiable:
+            return _not_deidentifiable("recording_not_deidentifiable")
         slice_header = _patch_record_count(ctx.new_header, n_slice_records)
         out_record_size = ctx.output_record_size
 
@@ -1339,7 +1385,10 @@ def _serve_recording_slice(
                     yield ctx.transform_record(fh.read(input_record_size))
     else:
         if not pipeline.is_empty:
-            base_header = pipeline.apply_header(raw_header)
+            try:
+                base_header = pipeline.apply_header(raw_header)
+            except HeaderNotDeidentifiable:
+                return _not_deidentifiable("recording_not_deidentifiable")
         else:
             base_header = raw_header
         slice_header = _patch_record_count(base_header, n_slice_records)
@@ -1453,7 +1502,12 @@ def _build_recording_out(
                     "sampling_rate": si.sampling_rate,
                     "is_annotation_channel": si.is_annotation_channel,
                     "signal_type": si.signal_type,
-                    "physical_unit": si.physical_unit,
+                    # A pass before version 11 stored the source's unit text; a grantee gets its canonical token.
+                    "physical_unit": (
+                        si.physical_unit
+                        if can_see_author_fields or not si.physical_unit
+                        else canonical_unit(si.physical_unit)
+                    ),
                     "physical_min": si.physical_min,
                     "physical_max": si.physical_max,
                     "digital_min": si.digital_min,
@@ -1463,6 +1517,7 @@ def _build_recording_out(
                     "source_label": (si.source_label if can_see_author_fields else None),
                     "source_transducer_type": (si.source_transducer_type if can_see_author_fields else None),
                     "source_prefiltering": (si.source_prefiltering if can_see_author_fields else None),
+                    "source_physical_unit": (si.source_physical_unit if can_see_author_fields else None),
                     "source_index": (si.source_index if can_see_author_fields else None),
                 }
                 for si in sorted(meta_obj.signals.all(), key=lambda s: s.index)
@@ -3104,16 +3159,21 @@ def slice_recording(
 
     file_path = _servable_file(recording)
 
-    dr = float(meta.data_record_duration)
-    n_records = meta.data_record_count
-    duration = n_records * dr
+    # The geometry is the stored header's own: a record size worked out from the file's length cuts a record past
+    # the count into a slice. Under middleware a file holding anything but the header and its declared records is
+    # refused; a raw reader's slice is cut from the declared records and leaves the rest.
     header_size = 256 * (1 + meta.signal_count)
-
     file_size = file_path.stat().st_size
-    signal_bytes = file_size - header_size
-    if signal_bytes <= 0 or signal_bytes % n_records != 0:
-        raise HttpError(422, "Recording file size is inconsistent with its metadata")
-    input_record_size = signal_bytes // n_records
+    geometry = _stored_geometry(file_path, header_size, file_size, raw=not apply_middleware)
+    if geometry is None:
+        raise HttpError(422, "Recording file size is inconsistent with its header")
+    stored = geometry[1]
+    n_records = stored.data_record_count
+    input_record_size = stored.record_byte_size
+    dr = float(stored.data_record_duration)
+    if n_records <= 0 or dr <= 0:
+        raise HttpError(422, "Recording metadata not available for time-range slicing")
+    duration = n_records * dr
 
     # Resolve negative offsets (relative to end) and apply defaults.
     if t_start < 0:
@@ -3259,16 +3319,37 @@ def _version_digest_withheld(recording, *, user, author_view: bool, apply_middle
     return _text_digest_withheld(meta, can_see_author_fields=False, under_middleware=lambda: apply_middleware)
 
 
+#: The first pass whose channel cleaning a digest pins. A file stored by an earlier pass, or before the record existed
+#: (version 0), may carry channel names as the source wrote them.
+_CHANNEL_CLEANING_PINNED = 3
+
+
+def _stored_before_channel_cleaning(recording) -> bool:
+    """Whether *recording*'s stored file was written by a pass older than :data:`_CHANNEL_CLEANING_PINNED`."""
+    from recordings.models import RecordingMeta
+
+    recording_ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+    version = (
+        RecordingMeta.objects.filter(content_type=recording_ct, object_id=str(recording.pk))
+        .values_list("deidentification_version", flat=True)
+        .first()
+    )
+    return version is None or version < _CHANNEL_CLEANING_PINNED
+
+
 def _refuse_version_surfaces(recording, *, user, author_view: bool, apply_middleware: bool) -> None:
     """403 from the version listing and the signal route for a caller they cannot be served to.
 
-    Two cases. A linked recording read under middleware: a stored file carries de-identified channel names, which
-    these routes name, but a linked file keeps the operator's, which only ``/file``'s serve pipeline rewrites. And a
-    caller from whom the stored digest is withheld: every version id these routes carry would hand it back
-    (:func:`_version_digest_withheld`). Either can still open the default version through ``/file?version=default``,
-    which names no id.
+    Three cases. A linked recording read under middleware: a stored file carries de-identified channel names, which
+    these routes name, but a linked file keeps the operator's, which only ``/file``'s serve pipeline rewrites. A
+    recording stored by a pass before version 3, or before the pass was recorded (version 0), read under middleware,
+    for the same reason; one not yet ingested has no versions, which the routes answer with 409. And a caller from whom the stored digest is withheld: every version id these routes carry
+    would hand it back (:func:`_version_digest_withheld`). Each can still open the default version through
+    ``/file?version=default``, which names no id.
     """
     if apply_middleware and recording.storage == Recording.Storage.LINKED:
+        raise HttpError(403, "This recording's channels can be read de-identified only as a file download.")
+    if apply_middleware and recording.ingested_at is not None and _stored_before_channel_cleaning(recording):
         raise HttpError(403, "This recording's channels can be read de-identified only as a file download.")
     if _version_digest_withheld(recording, user=user, author_view=author_view, apply_middleware=apply_middleware):
         raise HttpError(403, "This recording's versions can be opened only as a file download.")
@@ -3450,7 +3531,9 @@ def read_version_signal(
 
     Answers 202 while the version is being built, 409 when its build failed. The body is a little-endian ``uint32``
     header length, the header as UTF-8 JSON, then each channel's samples at its own rate in the order asked for.
-    Only signal channels are decoded — never annotation text — so a de-identifying grant reads the same samples.
+    Only signal channels are decoded — never annotation text. A de-identifying grant reads them as the wire pass
+    serves them (``read_window``'s *deidentify*): a signal whose bytes in a record are a TAL is zero there, which
+    matters for a file a pass before version 11 stored, and the unit is canonical.
     Unlike the contract's draft, the response is not marked cacheable: the platform keeps every PHI-bearing response
     out of shared caches (``SecurityHeadersMiddleware``).
     """
@@ -3506,7 +3589,7 @@ def read_version_signal(
     if not names:
         raise HttpError(400, "Name at least one channel.")
     try:
-        windows = read_window(path, names, int(start_record), int(n_records))
+        windows = read_window(path, names, int(start_record), int(n_records), deidentify=apply_middleware)
     except WindowError as exc:
         return JsonResponse({"detail": str(exc), "duration_seconds": total * record}, status=400)
     if sum(window.samples.size for window in windows) > _MAX_SIGNAL_SAMPLES:

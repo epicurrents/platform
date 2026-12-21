@@ -9,9 +9,11 @@ row in, and how do I get it to microvolts if it is a voltage at all?*
 This module answers exactly that and nothing else. It is the counterpart to
 :mod:`recordings.processors.channel_labels`: that module maps a free-text label
 onto a controlled name vocabulary, this one maps a free-text dimension onto a
-controlled unit vocabulary. Both are pure, dependency-free, and non-destructive —
-the raw ``SignalInfo.physical_unit`` is never mutated, so the header's own
-spelling stays available for forensics.
+controlled unit vocabulary. Both are pure and dependency-free. From pass version
+11 the ingest pass stores the canonical token as ``SignalInfo.physical_unit`` and
+in the stored header, so a unit missing from the table is ``a.u.`` for every
+reader for good; the header's own spelling is kept author-private in
+``SignalInfo.source_physical_unit``.
 
 Design
 ------
@@ -83,6 +85,9 @@ _KNOWN_NON_VOLTAGE: tuple[str, ...] = (
     "L/min",
     "mL",  # flow, volume
     "deg",  # position, angle
+    "deg/s",  # angular velocity (gyroscope)
+    "m/s2",
+    "g",  # acceleration (accelerometer); in an EDF dimension ``g`` is gravity, not grams
     "s",
     "ms",  # time
     "Hz",  # frequency
@@ -114,6 +119,8 @@ _ALIAS_SPELLINGS: dict[str, tuple[str, ...]] = {
     "L/min": ("lpm", "litres/min", "liters/min"),
     "mL": ("millilitre", "milliliter"),
     "deg": ("degree", "degrees"),
+    "deg/s": ("degree/s", "degrees/s", "dps"),
+    "m/s2": ("m/s^2", "m/s²", "m/s/s", "ms-2", "ms^-2"),
     "s": ("sec", "secs", "second", "seconds"),
     "ms": ("msec", "msecs", "millisecond", "milliseconds"),
     "Hz": ("hertz", "1/s", "s-1"),

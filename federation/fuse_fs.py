@@ -123,6 +123,8 @@ import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, NamedTuple
 
+from federation.middleware import HeaderNotDeidentifiable
+
 if TYPE_CHECKING:
     from federation.middleware import MiddlewarePipeline, SignalPipelineContext
 
@@ -1143,6 +1145,9 @@ class FederationOperations(Operations):
             # problem.
             logger.error("Cannot sign JWT for %s: %s", entry.peer_url, exc)
             raise FuseOSError(errno.EIO) from exc
+        except HeaderNotDeidentifiable as exc:
+            # The local pass cannot rewrite the peer's header: the file is refused, never read as it came.
+            raise FuseOSError(errno.EACCES) from exc
         except urllib.error.HTTPError as exc:
             # Must be caught before URLError and OSError (both are base classes).
             if exc.code in (401, 403):

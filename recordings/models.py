@@ -314,7 +314,7 @@ class SignalInfo(models.Model):
     index = models.PositiveSmallIntegerField()
     # Label as written in the stored (de-identified) file header. Canonical for
     # channels the ingest cleaner resolved, 'MISC<n>' for the rest; annotation
-    # channels keep their spec-mandated label.
+    # channels take the format's own label, 'EDF Annotations' or 'BDF Annotations'.
     label = models.CharField(max_length=64)
     # Author-private originals of the fields the ingest cleaner rewrites. Captured
     # from the uploaded file before the channel-block de-identification pass;
@@ -325,6 +325,7 @@ class SignalInfo(models.Model):
     source_label = models.CharField(max_length=64, blank=True, default="")
     source_transducer_type = models.CharField(max_length=160, blank=True, default="")
     source_prefiltering = models.CharField(max_length=160, blank=True, default="")
+    source_physical_unit = models.CharField(max_length=32, blank=True, default="")
     # Zero-based position of this channel in the uploaded file, before the
     # canonical reorder; null when unknown (rows replaced by a refresh that
     # could not carry it over). Author-private like the other source_* fields —

@@ -25,7 +25,7 @@ A cell is the status code, then `+db` when a write request ran SQL outside the a
 |---|---|
 | `rhash`, `mhash`, `ds` | R's, M's and D's public hashes |
 | `orig`, `morig` | R's and M's original filenames, author-private |
-| `perr`, `src`, `src_tt`, `src_pf` | R's `processing_error` and a channel's `source_label`, `source_transducer_type` and `source_prefiltering`, author-private |
+| `perr`, `src`, `src_tt`, `src_pf`, `src_pu` | R's `processing_error` and a channel's `source_label`, `source_transducer_type`, `source_prefiltering` and `source_physical_unit`, author-private |
 | `evname`, `lbname`, `anname`, `antext` | the author's annotation names and content on R; `m_` before each for M |
 | `g_evname` | the name of `wr`'s event on R |
 | `chg` | the audited change's `after_hash`: the caller was listed the change |

@@ -14,22 +14,24 @@ are in scope here:
    ``apply_full``, ``build_signal_context``, ``for_scope``: if any of
    these silently drops middlewares, the configured sanitization stops
    running while the API keeps serving 200s.
-3. **Fail-open trade-off.** Every concrete middleware here catches all
-   exceptions inside ``transform_header`` / ``transform_record`` and
-   falls back to returning the raw bytes.  This is a deliberate design
-   choice (filesystem remains accessible for non-standard or
-   vendor-extended EDF variants), tested in
-   ``test_deidentify_returns_same_length_on_garbage_input``, but it
-   means a malformed-but-parseable input could leak PHI.  Errors are
-   logged via ``logger.exception`` so forensics has a trail; do not
-   "improve" the fall-back to raise without coordinating the
-   serving-side behaviour.
+3. **Fail-closed fall-backs.** Neither de-identifying middleware ever
+   returns the raw bytes on an error. ``DeidentifyEDFHeader`` raises
+   :class:`HeaderNotDeidentifiable` for a header it cannot rewrite, which
+   the download and slice routes answer with 403
+   (``recording_not_deidentifiable``) before any byte is sent; a header is
+   the whole file's description, so a file whose header the pass cannot
+   rewrite is not served at all. ``StripAnnotationTextMiddleware``
+   zero-fills a record whose timekeeping it cannot read, keeping its
+   length, because a record is transformed after ``Content-Length`` has
+   gone out. A linked recording reaches its readers through this pass
+   alone, so a fall-back to the raw bytes would serve what the file holds.
+   Errors are logged via ``logger.exception`` so forensics has a trail.
 
 See AGENTS.md → *Load-bearing files* before modifying.  Contract tests
-are in ``federation/tests/test_middleware.py`` (65 cases covering
+are in ``federation/tests/test_middleware.py`` (73 cases covering
 pipeline shape, scope filtering, size-preserving properties, the
 actual PHI removal — ``"X X X X" in anon_hdr.patient_id`` — and the
-fail-open behaviour).  The companion file
+fail-closed fall-backs).  The companion file
 ``recordings/processors/edf.py`` (still on the LOAD-BEARING candidate
 watchlist) implements ``_build_clean_header`` that this module
 delegates to.
@@ -633,6 +635,10 @@ class MiddlewarePipeline:
 # ---------------------------------------------------------------------------
 
 
+class HeaderNotDeidentifiable(Exception):
+    """Raised by :class:`DeidentifyEDFHeader` for a header it cannot rewrite; the caller refuses the file."""
+
+
 class DeidentifyEDFHeader(EDFHeaderMiddleware):
     """Remove patient, recording, and channel-block identifiers from EDF/BDF headers.
 
@@ -651,9 +657,9 @@ class DeidentifyEDFHeader(EDFHeaderMiddleware):
     no custom :class:`MiddlewarePipeline` is supplied.
 
     The transform is *isometric*: the output is always exactly the same length
-    as the input.  Falls back to returning the raw header unchanged on parse
-    errors so the filesystem remains accessible for non-standard or
-    vendor-extended EDF variants.
+    as the input.  A header it cannot parse or rewrite raises
+    :class:`HeaderNotDeidentifiable`: the file is refused, never served with
+    its header as stored.
     """
 
     targets: frozenset[Scope] = frozenset({"fuse", "api"})
@@ -681,9 +687,9 @@ class DeidentifyEDFHeader(EDFHeaderMiddleware):
             signal_infos = parse_signal_infos(raw_header, header)
             deidentify_signal_infos(signal_infos, modality=self.modality, keep_reference=self.keep_reference)
             return _build_clean_header(header, signal_infos)
-        except Exception:
-            logger.exception("EDF header de-identification failed; serving raw header instead")
-            return raw_header
+        except Exception as exc:
+            logger.exception("EDF header de-identification failed; refusing to serve the header")
+            raise HeaderNotDeidentifiable("The EDF header could not be de-identified.") from exc
 
 
 #: The name this class carried before the vocabulary rule in AGENTS.md (a de-identifying pass is not an
@@ -952,9 +958,15 @@ class StripAnnotationTextMiddleware(EDFSignalMiddleware):
     exposing embedded clinical notes, while keeping the timekeeping
     structure valid and the file size identical to the original.
 
-    EDF files without annotation channels are passed through untouched.
-    Falls back to preserving raw annotation channel bytes on TAL parse
-    errors, so the file remains accessible for non-standard EDF variants.
+    An annotation signal is one the stored metadata marks or whose label
+    :func:`~recordings.processors.edf.is_annotation_label` reads as one. It
+    keeps its timekeeping TAL when one parses and is zero-filled otherwise,
+    which covers every annotation signal after the first (EDF+ puts the
+    timekeeping in the first alone) and one whose timekeeping is unreadable;
+    a parse error zero-fills too. A signal whose bytes in a record are a TAL
+    (:func:`~recordings.processors.edf.looks_like_tal`) is zero-filled in
+    that record whatever its label. Nothing here falls back to the bytes as
+    stored.
 
     Combine with :class:`DeidentifyEDFHeader` for full de-identification::
 
@@ -976,23 +988,32 @@ class StripAnnotationTextMiddleware(EDFSignalMiddleware):
         return sum(si.sample_count * bytes_per_sample for si in signal_infos)
 
     def transform_record(self, record_bytes: bytes, signal_infos: list, bytes_per_sample: int) -> bytes:
-        from recordings.processors.edf import _encode_timekeeping_tal, _parse_tal_record
+        from recordings.processors.edf import (
+            _encode_timekeeping_tal,
+            _parse_tal_record,
+            is_annotation_label,
+            looks_like_tal,
+        )
 
         result = bytearray(record_bytes)
         offset = 0
         for si in signal_infos:
             size = si.sample_count * bytes_per_sample
-            if si.is_annotation_channel:
-                channel_bytes = record_bytes[offset : offset + size]
+            channel_bytes = record_bytes[offset : offset + size]
+            if si.is_annotation_channel or is_annotation_label(si.label):
+                cleared = bytes(size)
                 try:
                     record_onset, _ = _parse_tal_record(channel_bytes)
                     if record_onset is not None:
                         tal = _encode_timekeeping_tal(record_onset)
-                        result[offset : offset + size] = tal + bytes(size - len(tal))
-                    # If no timekeeping TAL found, leave channel bytes unchanged.
+                        if len(tal) <= size:
+                            cleared = tal + bytes(size - len(tal))
                 except Exception:
                     logger.exception(
-                        "StripAnnotationTextMiddleware: TAL parse error; serving raw annotation channel bytes"
+                        "StripAnnotationTextMiddleware: TAL parse error; zero-filling the annotation signal"
                     )
+                result[offset : offset + size] = cleared
+            elif looks_like_tal(channel_bytes):
+                result[offset : offset + size] = bytes(size)
             offset += size
         return bytes(result)

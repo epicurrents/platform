@@ -501,15 +501,17 @@ def _emg_site(label: str) -> str:
 def _canonicalise_emg(label: str) -> str:
     """``EMG/<site>`` for a recognised site (derivations collapse to the site); a numbered
     channel keeps its number (``emg1+`` → ``EMG1``, ``EMG1-EMG2`` kept as-is), as ``ECGn``
-    does; the bare word is ``EMG``, the name of a muscle channel of no known site; else
-    '' — muscle-named or unmatched EMG is displayed by its raw label."""
+    does, up to two digits; the bare word is ``EMG``, the name of a muscle channel of no known site; else
+    '' — muscle-named or unmatched EMG is displayed by its raw label. A longer number is
+    unresolved: no montage numbers its leads past 99, and a label field holding more digits
+    holds something else."""
     site = _emg_site(label)
     if site:
         return f"EMG/{site}"
     parts = _label_parts(label)
     if len(parts) == 1 and _compact(parts[0]) == "EMG":
         return "EMG"
-    numbers = [re.fullmatch(r"EMG(\d+)", _compact(p)) for p in parts]
+    numbers = [re.fullmatch(r"EMG(\d{1,2})", _compact(p)) for p in parts]
     if 1 <= len(parts) <= 2 and all(numbers):
         return "-".join(f"EMG{m.group(1)}" for m in numbers if m)
     return ""
@@ -543,7 +545,10 @@ def _canonicalise_ecg(label: str) -> str:
     chest side, else generic ``ECG``.
 
     Numbered channels are kept because we can't know which standard position (if
-    any) they map to; bipolar numbered pairs (``ECG1-ECG2``) are kept as-is. The sides
+    any) they map to; bipolar numbered pairs (``ECG1-ECG2``) are kept as-is. A number
+    has at most two digits (``ECG1`` to ``ECG99``): a longer one is unresolved, so the
+    pass stores ``MISC_<n>`` rather than up to thirteen digits of whatever the
+    exporter or author wrote there. The sides
     stay distinct so a consumer can derive the bipolar trace (R - L), which carries no
     EEG reference. A pair already stored as one bipolar derivation (``ECG L-ECG R``) is
     a single trace and canonicalises to ``ECG``. A side written after a hyphen
@@ -560,7 +565,7 @@ def _canonicalise_ecg(label: str) -> str:
         if first == "" and second and not _ECG_WORD.match(_compact(parts[1])):
             core = second
         elif first and second and first.isdigit() and second.isdigit():
-            return f"ECG{first}-ECG{second}"
+            return f"ECG{first}-ECG{second}" if len(first) <= 2 and len(second) <= 2 else ""
         else:
             return "ECG"
     else:
@@ -568,7 +573,7 @@ def _canonicalise_ecg(label: str) -> str:
     if not core:
         return "ECG"
     if core.isdigit():
-        return f"ECG{core}"
+        return f"ECG{core}" if len(core) <= 2 else ""
     if core in ("L", "R"):
         return f"ECG{core}"
     return core

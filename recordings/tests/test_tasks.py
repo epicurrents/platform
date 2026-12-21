@@ -12,21 +12,27 @@ from recordings.models import Recording
 from recordings.tasks import process_recording, purge_deleted_recordings
 
 
-def _make_pending_recording(user, staging_dir):
+def _make_pending_recording(user, staging_dir, *, edf: bool = False):
     """Create a Recording in PENDING state with a real staged file.
 
     Uses a ``.bin`` extension so the format processor is skipped and the task
     focuses on general infrastructure (file movement, status, notifications).
-    EDF-specific processing is covered by test_edf_processor.py.
+    Such a file ends FAILED, since a file that is neither EDF nor converted is
+    not stored as READY; *edf* stages a small EDF instead, for a test that
+    needs the READY transition. EDF-specific processing is covered by
+    test_edf_processor.py.
     """
-    content = b"fake binary recording content"
-    staged_file = staging_dir / "AABBCCDD11223344AABBCCDD11223344.bin"
+    from recordings.tests.test_edf_processor import _make_edfplus_file
+
+    ext = ".edf" if edf else ".bin"
+    content = _make_edfplus_file(with_annotation_channel=False) if edf else b"fake binary recording content"
+    staged_file = staging_dir / f"AABBCCDD11223344AABBCCDD11223344{ext}"
     staged_file.write_bytes(content)
     return Recording.objects.create(
         author=user,
-        original_name="test.bin",
-        stored_name="AABBCCDD11223344AABBCCDD11223344.bin",
-        file_extension=".bin",
+        original_name=f"test{ext}",
+        stored_name=f"AABBCCDD11223344AABBCCDD11223344{ext}",
+        file_extension=ext,
         file_size=len(content),
         file_path=str(staged_file),
         file_hash=hashlib.sha256(content).hexdigest(),
@@ -42,7 +48,7 @@ class TestProcessRecording:
         uploads = tmp_path / "uploads"
         staging.mkdir()
         uploads.mkdir()
-        recording = _make_pending_recording(user, staging)
+        recording = _make_pending_recording(user, staging, edf=True)
 
         with (
             override_settings(
@@ -104,7 +110,7 @@ class TestProcessRecording:
         uploads = tmp_path / "uploads"
         staging.mkdir()
         uploads.mkdir()
-        recording = _make_pending_recording(user, staging)
+        recording = _make_pending_recording(user, staging, edf=True)
 
         with (
             override_settings(
@@ -159,7 +165,7 @@ class TestProcessRecording:
         uploads = tmp_path / "uploads"
         staging.mkdir()
         uploads.mkdir()
-        recording = _make_pending_recording(user, staging)
+        recording = _make_pending_recording(user, staging, edf=True)
 
         with (
             override_settings(
@@ -179,7 +185,7 @@ class TestProcessRecording:
             ).order_by("created_at")
         )
         # At least two modify rows: PENDING → PROCESSING and the final
-        # PROCESSING → READY transition. The `.bin` test fixture skips the
+        # PROCESSING → READY transition. The EDF fixture skips the
         # converter branch, so the file-metadata save() between them does
         # not run.
         assert len(modify_rows) >= 2

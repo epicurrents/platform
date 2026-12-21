@@ -166,6 +166,57 @@ class TestServePipelineParity:
         assert body == content
 
 
+# Annotation-signal layouts the wire pass must clear as it clears the plain one (S-H2): text in a second annotation
+# signal, which carries no timekeeping; a first signal whose timekeeping does not parse; and a signal labelled
+# otherwise than the format's exact label, whose stored row predates the one predicate. Each holds _SECRET.
+_SECRET = b"John Doe 010170-123A tonic seizure"
+_FAIL_CLOSED_LAYOUTS = ["second_signal", "unparsable_timekeeping", "bare_label"]
+
+
+def _fail_closed_content(layout: str) -> bytes:
+    eeg = b"\x01\x02" * 8
+    width = _ANNO_SAMPLE_COUNT * 2
+    text = _make_tal(0.5, _SECRET.decode())
+    if layout == "second_signal":
+        signals = [*_SIGNALS, {"label": "EDF Annotations", "sample_count": _ANNO_SAMPLE_COUNT}]
+        body = eeg + _make_anno_record(onset=0.0, tals=[], total_bytes=width) + text.ljust(width, b"\x00")
+    elif layout == "unparsable_timekeeping":
+        signals = _SIGNALS
+        body = eeg + (b"+0,0\x14\x14\x00" + text).ljust(width, b"\x00")
+    else:
+        signals = [_SIGNALS[0], {"label": "Annotations", "sample_count": _ANNO_SAMPLE_COUNT}]
+        body = eeg + _make_anno_record(onset=0.0, tals=[text], total_bytes=width)
+    return _make_edf_header(reserved="EDF+C", signals=signals, n_records=1) + body
+
+
+@pytest.mark.django_db
+class TestFailClosedLayouts:
+    """Every serving shape withholds annotation text the wire pass cannot parse or did not recognise."""
+
+    @pytest.mark.parametrize("shape", _SERVING_SHAPES)
+    @pytest.mark.parametrize("layout", _FAIL_CLOSED_LAYOUTS)
+    def test_no_text_reaches_a_middleware_caller(self, user, make_user, tmp_path, shape, layout):
+        recording, *_ = _make_recording_with_meta(user, tmp_path)
+        content = _fail_closed_content(layout)
+        Path(recording.file_path).write_bytes(content)
+        ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+        RecordingMeta.objects.filter(content_type=ct, object_id=str(recording.pk)).update(
+            signal_count=parse_edf_header(content).signal_count
+        )
+        Recording.objects.filter(pk=recording.pk).update(file_size=len(content))
+        recording.refresh_from_db()
+        reader = make_user()
+        _grant_with_middleware(user, reader, recording)
+        client = Client()
+        client.force_login(reader)
+
+        status, body = _request_body(client, recording, shape, len(content))
+        assert status in (200, 206)
+        assert len(body) == len(content)
+        assert _SECRET not in body
+        assert b"tonic" not in body
+
+
 @pytest.mark.django_db
 class TestStudyDerivationsSurviveServing:
     """The header pass re-runs on the way out, and a path not told the file is a study renames ``C4-M1``."""

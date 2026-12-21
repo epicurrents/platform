@@ -3,9 +3,9 @@
 Every Annex E action class on a fixture dataset, top level and nested; the platform's dummies, never the library's;
 the fallback for an attribute the table does not list, and what it leaves for rendering; a UID declared under
 another VR; private attributes, overlays, the preamble and the file meta header; UIDs keyed per author, deterministic
-for one and unrelated between two; the marking attributes, with Patient Identity Removed following the caller's
-decision; the retain option; and the version-bump discipline: a digest of the pass's definitions, of the Annex E
-table and of the upload gate's allowlist is pinned against ``DICOM_DEIDENTIFICATION_VERSION``.
+for one and unrelated between two; the marking attributes, with Patient Identity Removed ``NO`` on every file; the
+retain option; and the version-bump discipline: a digest of the pass's definitions, of the Annex E table and of the
+upload gate's allowlist is pinned against ``DICOM_DEIDENTIFICATION_VERSION``.
 """
 
 import ast
@@ -42,11 +42,12 @@ REFERENCED_UID = "1.2.826.0.1.3680043.2.1125.4"
 CT_IMAGE = "1.2.840.10008.5.1.4.1.1.2"
 
 # One entry per version: the sha256 of the pass's definitions with docstrings removed, followed by the Annex E
-# table it applies and by the upload gate's rule and allowlist, which decide the Patient Identity Removed stamp. Add
+# table it applies and by the upload gate's rule and allowlist, which decide a file's pixel review. Add
 # the next version's digest in the commit that bumps DICOM_DEIDENTIFICATION_VERSION, and never re-pin an existing
 # version: studies stamped with it were written by the old code.
 PINNED_SOURCE_DIGESTS = {
     1: "fe21262ce79d5551bc538324e6d137d9fb3dc3cf8247c90cd32463fba853f736",
+    2: "1caa8f2e4740401ad350a6e90d2d0c7dd3400bf27a2ed463279f4058b52c11ec",
 }
 
 
@@ -113,8 +114,8 @@ def _dataset() -> FileDataset:
     return ds
 
 
-def _clean(identity_removed: bool = True, **kwargs) -> Dataset:
-    return deidentify_dataset(_dataset(), key=KEY, author_id=AUTHOR, identity_removed=identity_removed, **kwargs)
+def _clean(**kwargs) -> Dataset:
+    return deidentify_dataset(_dataset(), key=KEY, author_id=AUTHOR, **kwargs)
 
 
 def _texts(ds: Dataset) -> list[str]:
@@ -193,18 +194,16 @@ class TestActions:
 
     def test_empty_key_is_refused(self):
         with pytest.raises(DeidentificationError):
-            deidentify_dataset(_dataset(), key="", author_id=AUTHOR, identity_removed=True)
+            deidentify_dataset(_dataset(), key="", author_id=AUTHOR)
 
     @pytest.mark.parametrize("author_id", [None, "7", True, 7.0])
     def test_an_author_that_is_not_a_primary_key_is_refused(self, author_id):
         with pytest.raises(DeidentificationError):
-            deidentify_dataset(_dataset(), key=KEY, author_id=author_id, identity_removed=True)
+            deidentify_dataset(_dataset(), key=KEY, author_id=author_id)
 
-    def test_the_stamp_and_the_author_have_no_default(self):
+    def test_the_author_has_no_default(self):
         with pytest.raises(TypeError):
-            deidentify_dataset(_dataset(), key=KEY, author_id=AUTHOR)
-        with pytest.raises(TypeError):
-            deidentify_dataset(_dataset(), key=KEY, identity_removed=True)
+            deidentify_dataset(_dataset(), key=KEY)
 
 
 CONCATENATION_SOURCE_UID = "1.2.826.0.1.3680043.2.1125.5"
@@ -219,7 +218,7 @@ class TestUnlistedAttributes:
         ds = _dataset()
         for keyword, value in attributes.items():
             setattr(ds, keyword, value)
-        return deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+        return deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
 
     @pytest.mark.parametrize(
         "keyword",
@@ -298,7 +297,7 @@ class TestUnlistedAttributes:
         item = ds.AnatomicRegionSequence[0]
         item.EvaluatorName = "Doe^Jane"
         item.SOPInstanceUIDOfConcatenationSource = CONCATENATION_SOURCE_UID
-        item = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True).AnatomicRegionSequence[0]
+        item = deidentify_dataset(ds, key=KEY, author_id=AUTHOR).AnatomicRegionSequence[0]
         assert item.EvaluatorName == ""
         assert item.SOPInstanceUIDOfConcatenationSource == hash_uid(CONCATENATION_SOURCE_UID, KEY, AUTHOR)
 
@@ -306,7 +305,7 @@ class TestUnlistedAttributes:
         ds = _dataset()
         ds.add_new(0x00142006, "LO", "Doe^Jane")  # Evaluator Name, a PN
         ds.add_new(0x00200242, "LO", CONCATENATION_SOURCE_UID)
-        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
         assert ds[0x00142006].value == ""
         assert ds[0x00200242].value == hash_uid(CONCATENATION_SOURCE_UID, KEY, AUTHOR)
 
@@ -317,7 +316,7 @@ class TestUnlistedAttributes:
         unknown = Dataset()
         unknown.add_new(0x00189998, "LO", "Jane Doe")
         ds.add_new(0x00189997, "SQ", Sequence([unknown]))
-        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
         assert 0x00189999 not in ds and 0x00080000 not in ds and 0x00189997 not in ds
 
     def test_an_unlisted_attribute_of_unknown_vr_is_removed(self):
@@ -327,7 +326,7 @@ class TestUnlistedAttributes:
         ds[0x00181200].VR = "UN"
         ds.add_new(0x00089123, "UI", CONCATENATION_SOURCE_UID)
         ds[0x00089123].VR = "UN"
-        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
         assert 0x00089123 not in ds
         assert 0x00181200 not in ds  # Date of Last Calibration: its X action removes it whatever the VR
 
@@ -343,7 +342,7 @@ class TestUnlistedAttributes:
             item.SegmentDescription = "Jane Doe, St Example Hospital"
             segments.append(item)
         ds.SegmentSequence = Sequence(segments)
-        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
         assert [segment.SegmentLabel for segment in ds.SegmentSequence] == ["LA1", "LA2"]
         assert [segment.SegmentDescription for segment in ds.SegmentSequence] == ["", ""]
 
@@ -393,7 +392,7 @@ class TestUnlistedAttributes:
             frames.append(frame)
         ds.PerFrameFunctionalGroupsSequence = Sequence(frames)
 
-        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
 
         assert ds.SOPInstanceUIDOfConcatenationSource == hash_uid(CONCATENATION_SOURCE_UID, KEY, AUTHOR)
         assert ds.FrameOfReferenceUID == hash_uid(REFERENCED_UID, KEY, AUTHOR)
@@ -426,13 +425,13 @@ class TestUidUnderAnotherVr:
     def test_a_string_value_is_replaced(self):
         ds = _dataset()
         ds.ReferencedImageSequence[0].add_new(0x00081155, "LO", REFERENCED_UID)
-        item = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True).ReferencedImageSequence[0]
+        item = deidentify_dataset(ds, key=KEY, author_id=AUTHOR).ReferencedImageSequence[0]
         assert item[0x00081155].value == hash_uid(REFERENCED_UID, KEY, AUTHOR)
 
     def test_every_value_of_a_multi_valued_string_is_replaced(self):
         ds = _dataset()
         ds.add_new(0x0020000E, "LO", [SERIES_UID, REFERENCED_UID])
-        values = list(deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)[0x0020000E].value)
+        values = list(deidentify_dataset(ds, key=KEY, author_id=AUTHOR)[0x0020000E].value)
         assert values == [hash_uid(SERIES_UID, KEY, AUTHOR), hash_uid(REFERENCED_UID, KEY, AUTHOR)]
 
     @pytest.mark.parametrize(("vr", "value"), [("OB", b"1.2.826.0.1.3680043.2.1125.4"), ("UL", 1125)])
@@ -440,12 +439,12 @@ class TestUidUnderAnotherVr:
         ds = _dataset()
         ds.ReferencedImageSequence[0].add_new(0x00081155, vr, value)
         with pytest.raises(DeidentificationError):
-            deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True)
+            deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
 
     def test_an_empty_value_is_left_empty(self):
         ds = _dataset()
         ds.ReferencedImageSequence[0].add_new(0x00081155, "LO", "")
-        item = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=True).ReferencedImageSequence[0]
+        item = deidentify_dataset(ds, key=KEY, author_id=AUTHOR).ReferencedImageSequence[0]
         assert item[0x00081155].value == ""
 
 
@@ -459,8 +458,8 @@ class TestUids:
 
     def test_two_authors_get_unrelated_replacements_for_one_uid(self):
         assert hash_uid(STUDY_UID, KEY, AUTHOR) != hash_uid(STUDY_UID, KEY, OTHER_AUTHOR)
-        own = deidentify_dataset(_dataset(), key=KEY, author_id=AUTHOR, identity_removed=True)
-        other = deidentify_dataset(_dataset(), key=KEY, author_id=OTHER_AUTHOR, identity_removed=True)
+        own = deidentify_dataset(_dataset(), key=KEY, author_id=AUTHOR)
+        other = deidentify_dataset(_dataset(), key=KEY, author_id=OTHER_AUTHOR)
         for keyword in ("StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID"):
             assert getattr(own, keyword) != getattr(other, keyword), keyword
         assert (
@@ -473,7 +472,7 @@ class TestUids:
         first = _clean()
         second_source = _dataset()
         second_source.SOPInstanceUID = REFERENCED_UID
-        second = deidentify_dataset(second_source, key=KEY, author_id=AUTHOR, identity_removed=True)
+        second = deidentify_dataset(second_source, key=KEY, author_id=AUTHOR)
         assert (first.StudyInstanceUID, first.SeriesInstanceUID) == (second.StudyInstanceUID, second.SeriesInstanceUID)
         # The first file's reference names the second file's instance, as it did before the pass.
         assert first.ReferencedImageSequence[0].ReferencedSOPInstanceUID == second.SOPInstanceUID
@@ -498,7 +497,7 @@ class TestUids:
         )
 
     def test_the_author_id_is_written_nowhere(self):
-        ds = deidentify_dataset(_dataset(), key=KEY, author_id=987654321, identity_removed=True)
+        ds = deidentify_dataset(_dataset(), key=KEY, author_id=987654321)
         assert not [t for t in _texts(ds) if "987654321" in t]
 
     def test_padding_does_not_change_the_result(self):
@@ -512,40 +511,32 @@ class TestUids:
 
 
 class TestMarking:
-    def test_identity_removed_and_method_recorded(self):
+    def test_the_stamp_is_no_and_the_method_says_best_effort(self):
+        """The pass is a best-effort failsafe over the header (ruling on 5d-01), so it states no identity removed."""
         ds = _clean()
-        assert ds.PatientIdentityRemoved == "YES"
+        assert ds.PatientIdentityRemoved == "NO"
         assert f"Epicurrents DICOM pass {DICOM_DEIDENTIFICATION_VERSION}" in ds.DeidentificationMethod
+        assert "Header attributes processed, best effort" in ds.DeidentificationMethod
         assert [i.CodeValue for i in ds.DeidentificationMethodCodeSequence] == ["113100"]
 
-    def test_a_file_stored_on_the_uploaders_word_is_stamped_no(self):
-        ds = _clean(identity_removed=False)
-        assert ds.PatientIdentityRemoved == "NO"
-
-    def test_the_method_is_recorded_whatever_the_stamp(self):
+    def test_the_method_is_recorded_whatever_the_options(self):
         """PS3.3 C.7.1.1: the method attributes are required with YES and may be present otherwise."""
-        stamped, unstamped = _clean(), _clean(identity_removed=False, retain_patient_characteristics=True)
-        assert list(unstamped.DeidentificationMethod)[:3] == list(stamped.DeidentificationMethod)
-        assert [i.CodeValue for i in unstamped.DeidentificationMethodCodeSequence] == ["113100", "113108"]
+        plain, retained = _clean(), _clean(retain_patient_characteristics=True)
+        assert list(retained.DeidentificationMethod)[:4] == list(plain.DeidentificationMethod)
+        assert [i.CodeValue for i in retained.DeidentificationMethodCodeSequence] == ["113100", "113108"]
 
-    def test_the_header_is_cleaned_the_same_whatever_the_stamp(self):
-        stamped, unstamped = _clean(), _clean(identity_removed=False)
-        unstamped.PatientIdentityRemoved = "YES"
-        assert stamped == unstamped
-
-    @pytest.mark.parametrize("identity_removed", [True, False])
-    def test_dates_are_marked_removed(self, identity_removed):
+    def test_dates_are_marked_removed(self):
         """PS3.15 E.2: REMOVED when no Retain Longitudinal Temporal Information option is applied."""
-        assert _clean(identity_removed=identity_removed).LongitudinalTemporalInformationModified == "REMOVED"
+        assert _clean().LongitudinalTemporalInformationModified == "REMOVED"
 
-    @pytest.mark.parametrize("identity_removed", [True, False])
-    def test_a_stamp_the_source_carried_is_overwritten(self, identity_removed):
+    @pytest.mark.parametrize("source_stamp", ["NO", "YES"])
+    def test_a_stamp_the_source_carried_is_overwritten(self, source_stamp):
         ds = _dataset()
-        ds.PatientIdentityRemoved = "NO" if identity_removed else "YES"
+        ds.PatientIdentityRemoved = source_stamp
         ds.LongitudinalTemporalInformationModified = "UNMODIFIED"
         ds.DeidentificationMethod = "Site tool 3"
-        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, identity_removed=identity_removed)
-        assert ds.PatientIdentityRemoved == ("YES" if identity_removed else "NO")
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
+        assert ds.PatientIdentityRemoved == "NO"
         assert ds.LongitudinalTemporalInformationModified == "REMOVED"
         assert "Site tool 3" not in ds.DeidentificationMethod
 
@@ -563,7 +554,7 @@ class TestFile:
     def test_round_trip_through_a_file(self, tmp_path):
         source, target = tmp_path / "in.dcm", tmp_path / "out.dcm"
         _dataset().save_as(source, enforce_file_format=True)
-        deidentify_file(str(source), str(target), key=KEY, author_id=AUTHOR, identity_removed=True)
+        deidentify_file(str(source), str(target), key=KEY, author_id=AUTHOR)
         stored = dcmread(target)
         assert stored.preamble == b"\x00" * 128
         assert stored.file_meta.MediaStorageSOPInstanceUID == stored.SOPInstanceUID == hash_uid(SOP_UID, KEY, AUTHOR)
@@ -605,8 +596,8 @@ def _pass_digest() -> str:
     definitions = [d for d in definitions if not d.startswith("DICOM_DEIDENTIFICATION_VERSION")]
     table = dicom_anonymization_database_selector(ANNEX_E_TABLE)
     table_text = json.dumps({k: sorted(map(list, v)) for k, v in table.items() if k != "ALL_TAGS"}, sort_keys=True)
-    # The upload gate decides which files the pass stamps Patient Identity Removed YES, so its rule and its
-    # allowlist are part of what the version describes although they live in ingest.py.
+    # The upload gate decides which files are stored without a pixel confirmation, so its rule and its allowlist
+    # are part of what the version describes although they live in ingest.py.
     gate = ast.unparse(_strip_docstrings(ast.parse(inspect.getsource(ingest.pixel_review_required))))
     allowlist = json.dumps({k: sorted(v) for k, v in ingest.ACQUISITION_ALLOWLIST.items()}, sort_keys=True)
     return hashlib.sha256("\n".join([*definitions, table_text, gate, allowlist]).encode()).hexdigest()
@@ -629,4 +620,4 @@ class TestVersionDiscipline:
 def test_io_round_trip_needs_no_file(tmp_path):
     buf = io.BytesIO()
     _clean().save_as(buf, enforce_file_format=True)
-    assert dcmread(io.BytesIO(buf.getvalue())).PatientIdentityRemoved == "YES"
+    assert dcmread(io.BytesIO(buf.getvalue())).PatientIdentityRemoved == "NO"

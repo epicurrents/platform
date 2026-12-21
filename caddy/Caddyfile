@@ -222,8 +222,15 @@
 			# on a response Django did not write, and an offloaded recording
 			# without no-store is PHI sitting in a browser cache. The `>` form
 			# defers each one until after file_server has written its own.
+			#
+			# Last-Modified and Etag are file_server's own and are removed: both
+			# carry the stored file's modification time, to the second and to the
+			# nanosecond, which is the ingest time if any path left it set. Range
+			# requests keep working; a client loses only If-Range resumption.
 			@offload header X-Epicurrents-Serve-Path *
 			handle_response @offload {
+				header -Last-Modified
+				header -Etag
 				header >Cache-Control "no-store, no-cache, must-revalidate, private"
 				header >Content-Type {rp.header.X-Epicurrents-Serve-Content-Type}
 				header >Content-Disposition {rp.header.X-Epicurrents-Serve-Disposition}

@@ -451,7 +451,11 @@ function userDisplayName(user: UserSearchResult): string {
                 <p class="assessment-help">
                     {{ t(
                         'Sharing through this platform hands the recipient pseudonymised personal data: the ' +
-                        'identification in the file is removed, the signal itself is not. Under the EDPB ' +
+                        'platform\'s pass removes the identification it finds in a recording file\'s header, ' +
+                        'channel descriptions and annotations, and leaves the signal itself as recorded. Files ' +
+                        'attached to what you share go as their author stored them, and a DICOM study after a ' +
+                        'best-effort pass over its header attributes that does not promise to remove everything. ' +
+                        'Under the EDPB ' +
                         'anonymisation guidelines a sharer may still conclude that the data is anonymous for ' +
                         'one particular recipient, by assessing what that recipient could reasonably do to ' +
                         'identify someone. That conclusion is yours to reach and to write down; this form only ' +

@@ -57,7 +57,7 @@ class TestUploadStoresTheCleanedFile:
         stored = (upload_dir / inst.stored_name).read_bytes()
         assert b"Roe" not in stored and b"MRN-4242" not in stored
         ds = dcmread(io.BytesIO(stored))
-        assert ds.PatientIdentityRemoved == "YES"
+        assert ds.PatientIdentityRemoved == "NO"
         assert ds.StudyInstanceUID == stored_uid(STUDY_UID, user)
 
         study = inst.series.study
@@ -525,7 +525,7 @@ class TestBurnedInConfirmation:
         assert _upload(client, payload).json()["accepted"] == 1
         inst = DicomInstance.objects.get()
         assert inst.pixel_review == DicomInstance.PixelReview.NOT_REQUIRED
-        assert dcmread(upload_dir / inst.stored_name).PatientIdentityRemoved == "YES"
+        assert dcmread(upload_dir / inst.stored_name).PatientIdentityRemoved == "NO"
 
     def test_the_allowlist_is_exactly_the_pairs_these_tests_cover(self):
         pairs = {(m, c) for m, classes in ingest.ACQUISITION_ALLOWLIST.items() for c in classes}
@@ -635,7 +635,7 @@ class TestBurnedInConfirmation:
         _upload_confirmed(client, _image(make_dicom_bytes, 1))
         inst = DicomInstance.objects.get()
         assert inst.pixel_review == DicomInstance.PixelReview.NOT_REQUIRED
-        assert dcmread(upload_dir / inst.stored_name).PatientIdentityRemoved == "YES"
+        assert dcmread(upload_dir / inst.stored_name).PatientIdentityRemoved == "NO"
 
     def test_the_refusal_text_claims_no_check_by_the_platform(self, auth_client, make_dicom_bytes):
         client, _ = auth_client

@@ -260,10 +260,12 @@ def test_deidentify_targets_fuse_and_api():
     assert "api" in DeidentifyEDFHeader.targets
 
 
-def test_deidentify_returns_same_length_on_garbage_input():
-    anon = DeidentifyEDFHeader()
-    raw = b"\x00" * 256
-    assert len(anon.transform_header(raw)) == len(raw)
+def test_deidentify_refuses_garbage_input():
+    # Until 2026-12-21 a header the pass could not parse was served with its text fields blanked; it is refused now.
+    from federation.middleware import HeaderNotDeidentifiable
+
+    with pytest.raises(HeaderNotDeidentifiable):
+        DeidentifyEDFHeader().transform_header(b"\x00" * 256)
 
 
 def _make_fingerprinted_header():
@@ -609,8 +611,9 @@ def test_downsample_skips_annotation_channel():
     new_hdr = parse_edf_header(new_header)
     new_infos = parse_signal_infos(new_header, new_hdr)
 
-    by_label = {si.label.strip(): si.sample_count for si in new_infos}
-    assert by_label["EEG Fp1"] == 4  # downsampled
+    # Case folded: the parser reads an annotation signal under the format's own label, "EDF Annotations".
+    by_label = {si.label.strip().lower(): si.sample_count for si in new_infos}
+    assert by_label["eeg fp1"] == 4  # downsampled
     assert by_label["edf annotations"] == 40  # unchanged
 
 

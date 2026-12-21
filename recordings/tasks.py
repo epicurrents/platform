@@ -221,6 +221,7 @@ def _save_edf_results(recording, result, *, events_from_sidecar: bool = False) -
                 source_label=("" if _drop_source else s.source_label),
                 source_transducer_type=("" if _drop_source else s.source_transducer_type),
                 source_prefiltering=("" if _drop_source else s.source_prefiltering),
+                source_physical_unit=("" if _drop_source else s.source_physical_unit),
                 source_index=(None if _drop_source else (s.source_index if s.source_index >= 0 else None)),
                 physical_min=s.physical_min,
                 physical_max=s.physical_max,
@@ -445,9 +446,6 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
 
         permanent_path = storage_root / recording.stored_name
         shutil.move(str(staging_path), str(permanent_path))
-        # Normalise file timestamps to a fixed epoch so the filesystem does not
-        # leak when or by whom the file was uploaded (UNIX timestamp 0 = 1970-01-01).
-        os.utime(str(permanent_path), (0, 0))
 
         # ── Pre-conversion (non-EDF formats) ──────────────────────────────────
         ext = recording.file_extension.lower()
@@ -506,7 +504,6 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
                 pass
 
             # Recompute file metrics from the converted EDF.
-            os.utime(str(new_permanent_path), (0, 0))
             edf_hasher = hashlib.sha256()
             with new_permanent_path.open("rb") as fh:
                 for chunk in iter(lambda: fh.read(65536), b""):
@@ -651,6 +648,11 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
                     exc_info=True,
                 )
 
+        # A file that is neither EDF nor BDF here had no converter run (one unregistered or disabled since the
+        # upload) and no pass either: stored as READY it would reach every reader as uploaded.
+        if format_error is None and ext not in _EDF_EXTENSIONS:
+            format_error = f"No converter is registered for {ext or 'this'} files, so the file was not processed."
+
         # Sidecar events (converter-generated) are handled by the
         # ``recordings.converters.sidecar.handle_post_convert``
         # post_convert hook, registered in RecordingsConfig.ready and
@@ -661,8 +663,10 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
         # failure: the file then still holds the bytes as uploaded (a detached footer aside, which
         # the stash above keeps for mode "failed"), and a digest of those is ``file_hash`` under
         # another name.
-        from recordings.metadata import stored_hash_of
+        from recordings.metadata import settle_file_times, stored_hash_of
 
+        # After the last write to the file, which set its times again.
+        settle_file_times(permanent_path)
         stored_hash = "" if format_error else stored_hash_of(permanent_path)
 
         # ── Compute content_hash ──────────────────────────────────────────────

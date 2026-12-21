@@ -171,7 +171,7 @@ class PixelReviewRequired(ValueError):
 #: acquisition's pixels. Photographs, endoscopy and microscopy (``XC``, ``ES``, ``GM``, ``SM``) show the patient or
 #: a labelled slide; projection radiography and fluoroscopy (``CR``, ``DX``, ``MG``, ``XA``, ``RF``) routinely carry
 #: markers and annotation rendered into the image; ultrasound draws its whole screen. Adding an entry stores that
-#: kind of object with nobody having looked at it, and stamps it Patient Identity Removed ``YES``.
+#: kind of object with nobody having looked at it (``pixel_review`` ``not_required``).
 ACQUISITION_ALLOWLIST: dict[str, frozenset[str]] = {
     "CT": frozenset({"1.2.840.10008.5.1.4.1.1.2", "1.2.840.10008.5.1.4.1.1.2.1"}),
     "MR": frozenset({"1.2.840.10008.5.1.4.1.1.4", "1.2.840.10008.5.1.4.1.1.4.1"}),
@@ -264,8 +264,9 @@ def prepare_file(
     confirmation is asked for, and the returned ``path`` is *source_path*.
 
     The pixel decision is made from the header as uploaded, before the pass
-    runs, and is handed to the pass: only a file the allowlist passed is
-    stamped Patient Identity Removed ``YES``.
+    runs, and decides ``pixel_review``: ``not_required`` for a file the
+    allowlist passed, ``attested`` otherwise. The pass stamps Patient
+    Identity Removed ``NO`` on every file either way.
     """
     ds = parse_dicom_header(source_path)
     required_uids(ds)
@@ -292,7 +293,6 @@ def prepare_file(
             target_path,
             key=key,
             author_id=author_id,
-            identity_removed=not review_required,
             retain_patient_characteristics=retain,
         )
         cleaned = parse_dicom_header(target_path)
