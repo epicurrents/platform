@@ -54,7 +54,6 @@ const createForm = reactive({
     lastName: '',
     isActive: true,
     isStaff: false,
-    isSuperuser: false,
 })
 
 /** Writes are superuser-only; a staff account sees the roster read-only. */
@@ -69,7 +68,6 @@ const hasPrevPage = computed(() => offset.value > 0)
 const createNeedsStepUp = computed(() => accountCreateNeedsStepUp({
     password: createForm.setPassword ? createForm.password : '',
     is_staff: createForm.isStaff,
-    is_superuser: createForm.isSuperuser,
 }))
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
@@ -131,7 +129,6 @@ function openCreate () {
     createForm.lastName = ''
     createForm.isActive = true
     createForm.isStaff = false
-    createForm.isSuperuser = false
     createDialog.show()
 }
 
@@ -146,7 +143,6 @@ async function confirmCreate () {
             last_name: createForm.lastName.trim(),
             is_active: createForm.isActive,
             is_staff: createForm.isStaff,
-            is_superuser: createForm.isSuperuser,
             // `password` above is the new account's; the operator's own goes as `current_password`.
             ...(confirmed.password ? { current_password: confirmed.password } : {}),
             ...(confirmed.totp_code ? { totp_code: confirmed.totp_code } : {}),
@@ -317,7 +313,9 @@ onUnmounted(() => clearTimeout(searchTimer))
             <wa-input :label="t('Last name', SCOPE)" v-wa="[createForm, 'lastName']"></wa-input>
             <wa-switch v-wa="[createForm, 'isActive']">{{ t('Active', SCOPE) }}</wa-switch>
             <wa-switch v-wa="[createForm, 'isStaff']">{{ t('Staff', SCOPE) }}</wa-switch>
-            <wa-switch v-wa="[createForm, 'isSuperuser']">{{ t('Superuser', SCOPE) }}</wa-switch>
+            <p class="form-hint">
+                {{ t('Superusers are made from a shell on the host, with the superuser command.', SCOPE) }}
+            </p>
             <StepUpFields v-if="createNeedsStepUp" :credentials="credentials" :step-up="authStore.stepUp" />
         </div>
         <div slot="footer" class="form-actions">

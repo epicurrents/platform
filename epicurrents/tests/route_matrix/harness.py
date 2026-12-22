@@ -326,6 +326,9 @@ def _requests(method: str, url: str, op, w: World):
         body = {"change_ids": [w.change_id]}
     elif url.endswith("/members") and "/groups/" in url and method == "PUT":
         body = {"user_ids": [w.callers["unr"].pk]}
+    elif "/admin/accounts/" in url and method == "PATCH":
+        # A change the edit really makes: an empty or same-value edit writes nothing.
+        body = {"first_name": "Matrix"}
     elif url.endswith("/groups") and "/accounts/" in url and method == "PUT":
         body = {"group_ids": [w.group.pk]}
     elif url == "/api/v1/library/datasets/" and method == "POST":

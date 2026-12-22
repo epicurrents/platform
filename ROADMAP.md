@@ -21,6 +21,7 @@ Items are grouped by priority. Within a tier the order is loose — re-sort by t
 
 ### 🟡 Medium
 
+- Security — a standalone `platform.rollback` with `restore_database` asks a second superuser, as an update does, unless the deployment has one superuser (ruled 2026-12-19). Superusers are now made only from a shell ([user/README.md → Superusers are managed from a shell](user/README.md#superusers-are-managed-from-a-shell)), so the second-superuser count can be relied on; the rollback half is its own change
 - Viewer — finish opening large datasets: rendering only the navigator rows in view, releasing the readers of opened recordings, the interface overhead left in a switch, and dropping the SPA's local declaration of the listing API (see the entry below)
 - Library — public listing follow-ups: whether the `public_source` condition holds up, and a way to find the listing (see the entry below)
 - DICOM — group grants on studies, the dicom plugin on the demo deployment and a side-by-side NCS + ultrasound view; the OHIF 3.13 viewer standalone and embedded in the signed-in viewer, its DICOMweb study list, user sharing, studies as attachments and dataset members, and the header safeguard at ingest work end to end (see the entry below)

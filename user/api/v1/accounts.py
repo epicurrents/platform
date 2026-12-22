@@ -11,6 +11,12 @@ Two rules shape the surface:
 - **Staff reads, superuser writes**, per the staff-vs-superuser tier in
   AGENTS.md. A staff account can see the roster and diagnose an access problem;
   changing who someone is takes superuser.
+- **Superusers are managed from a shell.** No request makes or unmakes a
+  superuser, and none deactivates, reactivates, re-invites, sets the password
+  of or changes the email of a superuser other than the caller. The second-
+  superuser rule on maintenance would otherwise be met by minting a second
+  superuser or taking over another one's account (review finding 3b-03, ruled
+  2026-12-19). ``manage.py superuser`` does these, audited.
 - **No user deletion.** ``erase_user`` is the sanctioned path — it unlinks owned
   recording and media files, flushes sessions, deletes the account and scrubs
   the audit trail. A plain CRUD delete would leave stranded PHI files on disk,
@@ -28,8 +34,8 @@ Every write that could hand someone a way in asks the caller for step-up
 confirmation (user/stepup.py) first: creating an account with a password or a
 staff tier, changing an account's tier, activation or email, setting a
 password, removing a second factor, adding group members, and giving a group a
-project role. A superuser session cookie is otherwise enough to mint a new
-superuser, or to strip the caller's own second factor and set a new password,
+project role. A superuser session cookie is otherwise enough to create a staff
+account, or to strip the caller's own second factor and set a new password,
 which turns one stolen cookie into a permanent account. Setting a password or
 resetting the second factor on the caller's own account is refused outright:
 the profile flows exist for that, and they ask for the current credential.
@@ -133,7 +139,7 @@ class AccountCreateIn(Schema):
 
     ``password`` here is the new account's. The caller's step-up credentials are
     ``current_password`` and ``totp_code``, required when ``password`` is
-    supplied or either staff tier is set.
+    supplied or ``is_staff`` is set. ``is_superuser`` set answers 403.
     """
 
     username: str
@@ -143,6 +149,7 @@ class AccountCreateIn(Schema):
     last_name: str = ""
     is_active: bool = True
     is_staff: bool = False
+    #: ``true`` answers 403: a superuser is made from a shell (``manage.py superuser promote``).
     is_superuser: bool = False
     current_password: str | None = None
     totp_code: str | None = None
@@ -168,9 +175,10 @@ class AccountUpdateIn(Schema):
     last_name: str | None = None
     is_active: bool | None = None
     is_staff: bool | None = None
+    #: Answers 403 unless equal to the account's current value: superusers are managed from a shell.
     is_superuser: bool | None = None
-    #: Step-up credentials, required when the edit changes ``is_staff``,
-    #: ``is_superuser`` or ``email``, or activates the account.
+    #: Step-up credentials, required when the edit changes ``is_staff`` or
+    #: ``email``, or activates the account.
     password: str | None = None
     totp_code: str | None = None
 
@@ -314,6 +322,34 @@ def _refuse_self(actor, account, what: str) -> None:
         )
 
 
+SUPERUSER_SHELL_ONLY = (
+    "Superuser accounts are managed from a shell on the host: scripts/manage.sh superuser --help. "
+    "No request makes or unmakes a superuser, or changes another superuser's account."
+)
+
+
+def _refuse_superuser_management(request, actor, account, action: str) -> None:
+    """Refuse, with 403 and a security event, a request that manages a superuser account.
+
+    *account* is the target, or ``None`` for a promotion at creation. *action* names what was refused, for the
+    security log.
+    """
+    log_security_event(
+        "permission.denied",
+        ip=get_client_ip(request),
+        actor_id=actor.pk,
+        target_id=account.pk if account is not None else None,
+        permission="superuser_management",
+        reason=action,
+    )
+    raise HttpError(403, SUPERUSER_SHELL_ONLY)
+
+
+def _manages_another_superuser(actor, account) -> bool:
+    """Whether *account* is a superuser other than *actor*, which only a shell may manage."""
+    return account.is_superuser and account.pk != actor.pk
+
+
 def _dedicated_out(owner) -> dict | None:
     if owner is None:
         return None
@@ -373,15 +409,16 @@ def _validated_email(raw: str) -> str:
 
 
 def _guard_last_superuser(account, *, is_active: bool, is_superuser: bool) -> None:
-    """Refuse a change that would leave the deployment with no active superuser.
+    """Refuse a self-deactivation that would leave the deployment with no active superuser.
 
-    The account surface is superuser-only for writes, so demoting or
-    deactivating the last one locks every operator out of it. Recovery is the
+    The account surface is superuser-only for writes, so deactivating the last
+    one locks every operator out of it. A demotion is refused earlier, since no
+    request changes ``is_superuser``. Recovery is the
     ``createadmin`` management command on the host, which needs shell access an
     operator may not have at the moment they need it. Cheaper to refuse.
 
-    Only checked when the change actually removes a superuser: promoting or
-    editing an unrelated account cannot reduce the count.
+    Only checked when the change actually removes a superuser: editing an
+    unrelated account cannot reduce the count.
     """
     if not account.is_superuser or not account.is_active:
         return
@@ -392,8 +429,9 @@ def _guard_last_superuser(account, *, is_active: bool, is_superuser: bool) -> No
     if remaining == 0:
         raise HttpError(
             409,
-            "This is the last active superuser. Promote another account first, or the deployment loses "
-            "access to account administration entirely.",
+            "This is the last active superuser. Promote another account from a shell first "
+            "(scripts/manage.sh superuser promote), or the deployment loses access to account administration "
+            "entirely.",
         )
 
 
@@ -479,12 +517,15 @@ def create_account(request, payload: AccountCreateIn):
     anything is written, so a rejected password leaves no half-made account.
 
     Step-up (``current_password``, ``totp_code``) is required when a password is
-    supplied or either staff tier is set. Both leave the caller holding a way in
-    that outlives their session: a staff or superuser account is one directly,
-    and so is any account whose password they chose. An invited ordinary
-    account needs none, since its credential reaches only the invited address.
+    supplied or ``is_staff`` is set. Both leave the caller holding a way in
+    that outlives their session: a staff account is one directly, and so is any
+    account whose password they chose. An invited ordinary account needs none,
+    since its credential reaches only the invited address. ``is_superuser``
+    answers 403: a superuser is made from a shell.
     """
     actor = _require_superuser(request)
+    if payload.is_superuser:
+        _refuse_superuser_management(request, actor, None, "create_superuser")
     username = payload.username.strip()
     if not username:
         raise HttpError(400, "Username is required.")
@@ -576,6 +617,8 @@ def resend_account_invitation(request, account_id: int):
     """
     actor = _require_superuser(request)
     account = _get_account(account_id)
+    if _manages_another_superuser(actor, account):
+        _refuse_superuser_management(request, actor, account, "invite_superuser")
     if is_externally_authenticated(account):
         raise HttpError(
             409,
@@ -607,8 +650,12 @@ def update_account(request, account_id: int, payload: AccountUpdateIn):
     it is also what an operator recognises an account by in a log line; renaming
     silently rewrites the meaning of every historical line that names it.
 
+    ``is_superuser`` is never changed here, and another superuser's active flag
+    and email are not either: both answer 403 (superusers are managed from a
+    shell). A value equal to the current one is no change and passes.
+
     Step-up (``password``, ``totp_code``) is required when the edit changes
-    ``is_staff``, ``is_superuser`` or ``email``, or activates the account. A
+    ``is_staff`` or ``email``, or activates the account. A
     tier change is privilege by definition; activation restores a way in that
     was closed; and the address is where a password reset goes, so changing it
     is a takeover by another name. Values equal to the current ones are not
@@ -616,45 +663,63 @@ def update_account(request, account_id: int, payload: AccountUpdateIn):
     """
     actor = _require_superuser(request)
     account = _get_account(account_id)
+    with transaction.atomic():
+        # Lock every active superuser with the target, in the order manage.py superuser locks them, so a
+        # self-deactivation here and a demotion from the shell cannot each count the other as the one remaining,
+        # and the refusals below judge the account as it is written.
+        locked = (
+            get_user_model().objects.select_for_update().filter(Q(is_superuser=True, is_active=True) | Q(pk=account.pk))
+        )
+        account = {row.pk: row for row in locked.order_by("pk")}[account.pk]
+        if payload.is_superuser is not None and payload.is_superuser != account.is_superuser:
+            _refuse_superuser_management(request, actor, account, "promote" if payload.is_superuser else "demote")
+        if _manages_another_superuser(actor, account):
+            if payload.is_active is not None and payload.is_active != account.is_active:
+                verb = "activate" if payload.is_active else "deactivate"
+                _refuse_superuser_management(request, actor, account, verb)
+            if payload.email is not None and _validated_email(payload.email) != account.email:
+                _refuse_superuser_management(request, actor, account, "set_email")
 
-    is_active = payload.is_active if payload.is_active is not None else account.is_active
-    is_superuser = payload.is_superuser if payload.is_superuser is not None else account.is_superuser
-    _guard_last_superuser(account, is_active=is_active, is_superuser=is_superuser)
+        is_active = payload.is_active if payload.is_active is not None else account.is_active
+        is_superuser = payload.is_superuser if payload.is_superuser is not None else account.is_superuser
+        _guard_last_superuser(account, is_active=is_active, is_superuser=is_superuser)
 
-    new_email = _validated_email(payload.email) if payload.email is not None else account.email
-    email_changed = new_email != account.email
-    privilege_changed = [
-        field
-        for field, value in (("is_staff", payload.is_staff), ("is_superuser", payload.is_superuser))
-        if value is not None and value != getattr(account, field)
-    ]
-    if payload.is_active is True and not account.is_active:
-        privilege_changed.append("is_active")
-    if email_changed or privilege_changed:
-        _step_up(request, actor, password=payload.password, totp_code=payload.totp_code)
+        new_email = _validated_email(payload.email) if payload.email is not None else account.email
+        email_changed = new_email != account.email
+        privilege_changed = [
+            field
+            for field, value in (("is_staff", payload.is_staff), ("is_superuser", payload.is_superuser))
+            if value is not None and value != getattr(account, field)
+        ]
+        if payload.is_active is True and not account.is_active:
+            privilege_changed.append("is_active")
+        if email_changed or privilege_changed:
+            _step_up(request, actor, password=payload.password, totp_code=payload.totp_code)
 
-    changed: list[str] = []
-    if payload.email is not None:
-        account.email = new_email
-        if email_changed:
-            # An operator set it, so a verified-email link may use it again.
-            account.email_self_asserted = False
-        changed.append("email")
-    if payload.first_name is not None:
-        account.first_name = payload.first_name.strip()
-        changed.append("first_name")
-    if payload.last_name is not None:
-        account.last_name = payload.last_name.strip()
-        changed.append("last_name")
-    for field, value in (("is_active", payload.is_active), ("is_staff", payload.is_staff)):
-        if value is not None:
-            setattr(account, field, value)
-            changed.append(field)
-    if payload.is_superuser is not None:
-        account.is_superuser = payload.is_superuser
-        changed.append("is_superuser")
+        changed: list[str] = []
+        written: list[str] = []
+        if payload.email is not None:
+            account.email = new_email
+            if email_changed:
+                # An operator set it, so a verified-email link may use it again.
+                account.email_self_asserted = False
+                written.append("email_self_asserted")
+            changed.append("email")
+        if payload.first_name is not None:
+            account.first_name = payload.first_name.strip()
+            changed.append("first_name")
+        if payload.last_name is not None:
+            account.last_name = payload.last_name.strip()
+            changed.append("last_name")
+        for field, value in (("is_active", payload.is_active), ("is_staff", payload.is_staff)):
+            if value is not None:
+                setattr(account, field, value)
+                changed.append(field)
 
-    account.save()
+        # Only the fields this request sets are written: a full save would write back the `is_superuser`, `is_active`
+        # or `email` read above over a change `manage.py superuser` made in between.
+        if changed:
+            account.save(update_fields=changed + written)
 
     log_activity(
         verb="user.account.update",
@@ -688,7 +753,8 @@ def set_account_password(request, account_id: int, payload: SetPasswordIn):
     signing the account out of a viewer session mid-review is its own harm. For
     a compromise, deactivate the account — that does end its sessions.
 
-    Needs step-up (``password``, ``totp_code`` — the caller's own). Refused with
+    Refused with 403 on another superuser's account, which is managed from a
+    shell. Needs step-up (``password``, ``totp_code`` — the caller's own). Refused with
     409 on the caller's own account, where change-password is the route and asks
     for the current password, and on an account that signs in through an
     identity provider, for the reason every other password surface refuses it:
@@ -697,6 +763,8 @@ def set_account_password(request, account_id: int, payload: SetPasswordIn):
     actor = _require_superuser(request)
     account = _get_account(account_id)
     _refuse_self(actor, account, "change the password")
+    if account.is_superuser:
+        _refuse_superuser_management(request, actor, account, "set_password")
     if is_externally_authenticated(account):
         raise HttpError(
             409,
@@ -731,10 +799,14 @@ def reset_account_two_factor(request, account_id: int, payload: StepUpIn | None 
     refused with 409 on the caller's own account: stripping one's own factor
     here is exactly the first step of turning a stolen session into a stolen
     account, and the self-service disable endpoint asks for the password.
+    Another superuser's factor answers 403: ``manage.py superuser reset-2fa``.
     """
     actor = _require_superuser(request)
     account = _get_account(account_id)
     _refuse_self(actor, account, "remove the second factor")
+    if _manages_another_superuser(actor, account):
+        # With the address or the mail relay in reach, removing the factor is the last step of a takeover.
+        _refuse_superuser_management(request, actor, account, "reset_2fa")
     credential = getattr(account, "two_factor", None)
     if credential is None:
         raise HttpError(409, "This account does not have two-factor authentication set up.")
