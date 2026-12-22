@@ -183,21 +183,15 @@ class TestLastSuperuserGuard:
     management command on the host, which needs shell access the operator may
     not have at the moment they need it."""
 
-    def test_cannot_demote_the_last_superuser(self, su_client, superuser):
-        response = patch_json(su_client, f"{ACCOUNTS}/{superuser.pk}", {"is_superuser": False, **STEP})
-        assert response.status_code == 409
-        superuser.refresh_from_db()
-        assert superuser.is_superuser is True
-
     def test_cannot_deactivate_the_last_superuser(self, su_client, superuser):
         response = patch_json(su_client, f"{ACCOUNTS}/{superuser.pk}", {"is_active": False})
         assert response.status_code == 409
         superuser.refresh_from_db()
         assert superuser.is_active is True
 
-    def test_can_demote_when_another_active_superuser_remains(self, su_client, superuser, make_superuser):
+    def test_can_deactivate_oneself_when_another_active_superuser_remains(self, su_client, superuser, make_superuser):
         make_superuser(username="second_root")
-        response = patch_json(su_client, f"{ACCOUNTS}/{superuser.pk}", {"is_superuser": False, **STEP})
+        response = patch_json(su_client, f"{ACCOUNTS}/{superuser.pk}", {"is_active": False})
         assert response.status_code == 200
 
     def test_an_inactive_second_superuser_does_not_count(self, su_client, superuser, make_superuser):
@@ -205,7 +199,7 @@ class TestLastSuperuserGuard:
         spare = make_superuser(username="dormant_root")
         spare.is_active = False
         spare.save(update_fields=["is_active"])
-        response = patch_json(su_client, f"{ACCOUNTS}/{superuser.pk}", {"is_superuser": False, **STEP})
+        response = patch_json(su_client, f"{ACCOUNTS}/{superuser.pk}", {"is_active": False})
         assert response.status_code == 409
 
     def test_editing_an_ordinary_account_is_unaffected(self, su_client, user):

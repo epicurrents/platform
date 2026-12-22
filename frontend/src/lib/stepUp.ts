@@ -70,12 +70,11 @@ interface AccountFlags {
     email: string
     is_active: boolean
     is_staff: boolean
-    is_superuser: boolean
 }
 
 /**
- * `PATCH /admin/accounts/{id}` asks for confirmation when the edit changes `is_staff`, `is_superuser` or the
- * email address, or activates the account.
+ * `PATCH /admin/accounts/{id}` asks for confirmation when the edit changes `is_staff` or the email address, or
+ * activates the account. The superuser tier is managed from a shell on the host, so no edit here changes it.
  */
 export function accountUpdateNeedsStepUp(current: AccountFlags, next: Partial<AccountFlags>): boolean {
     if (next.email !== undefined && next.email.trim() !== current.email) {
@@ -84,15 +83,12 @@ export function accountUpdateNeedsStepUp(current: AccountFlags, next: Partial<Ac
     if (next.is_staff !== undefined && next.is_staff !== current.is_staff) {
         return true
     }
-    if (next.is_superuser !== undefined && next.is_superuser !== current.is_superuser) {
-        return true
-    }
     return next.is_active === true && !current.is_active
 }
 
-/** `POST /admin/accounts` asks for confirmation when a password is supplied or either staff tier is set. */
-export function accountCreateNeedsStepUp(next: { password?: string, is_staff?: boolean, is_superuser?: boolean }) {
-    return Boolean(next.password) || next.is_staff === true || next.is_superuser === true
+/** `POST /admin/accounts` asks for confirmation when a password is supplied or the staff tier is set. */
+export function accountCreateNeedsStepUp(next: { password?: string, is_staff?: boolean }) {
+    return Boolean(next.password) || next.is_staff === true
 }
 
 /** A membership replacement asks for confirmation when it adds anyone; removals need nothing. */
