@@ -730,6 +730,13 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `user.profile.update` | `update_profile_endpoint` |
 | `user.role.list` | `list_role_providers` |
 | `user.search` | `search_users` |
+| `user.superuser.activate` | `handle` † |
+| `user.superuser.deactivate` | `handle` † |
+| `user.superuser.demote` | `handle` † |
+| `user.superuser.promote` | `handle` † |
+| `user.superuser.reset_2fa` | `handle` † |
+| `user.superuser.set_email` | `handle` † |
+| `user.superuser.set_password` | `handle` † |
 
 Project and plugin verbs are not listed here. They live in `projects/<name>/README.md` or `plugins/<name>/README.md`, per the segregation rule that keeps a project's surface documented with the project, and a project is expected to leave this repository once it is finished — a core-side list of them would go stale the first time one did. They follow the same taxonomy with the project or plugin name as the leading segment.
 

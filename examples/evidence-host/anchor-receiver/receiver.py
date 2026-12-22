@@ -288,10 +288,13 @@ class Store:
 
     def queued(self) -> list[dict]:
         """The outbox, oldest first. A line that does not parse is skipped: it was never a whole event."""
-        if not self.outbox_path.exists():
+        try:
+            text = self.outbox_path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            # Checked by opening, not by exists(): a flush on another thread can settle the outbox in between.
             return []
         events = []
-        for line in self.outbox_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in text.splitlines():
             try:
                 event = json.loads(line)
             except ValueError:

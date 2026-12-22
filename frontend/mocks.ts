@@ -1545,6 +1545,11 @@ function groupOut(group: MockAuthGroup) {
     }
 }
 
+/** The API's refusal of a request that manages a superuser account (manage.py superuser does that). */
+const SUPERUSER_SHELL_ONLY =
+    'Superuser accounts are managed from a shell on the host: scripts/manage.sh superuser --help. '
+    + 'No request makes or unmakes a superuser, or changes another superuser\'s account.'
+
 /**
  * The refusal message when a change would leave no active superuser, or `null`
  * when it would not. Mirrors the server guard, which is the only thing standing
@@ -2173,7 +2178,10 @@ export async function handleMock(
                     detail: 'An account created without a password needs an email address to send the invitation to.',
                 })
             }
-            if (password || body.is_staff === true || body.is_superuser === true) {
+            if (body.is_superuser === true) {
+                return send(res, 403, { detail: SUPERUSER_SHELL_ONLY })
+            }
+            if (password || body.is_staff === true) {
                 // The caller's own password arrives as `current_password`; `password` is the new account's.
                 if (refuseStepUp(res, { password: body.current_password, totp_code: body.totp_code })) return true
             }
@@ -2185,7 +2193,7 @@ export async function handleMock(
                 last_name: String(body.last_name ?? ''),
                 is_active: body.is_active !== false,
                 is_staff: body.is_staff === true,
-                is_superuser: body.is_superuser === true,
+                is_superuser: false,
                 is_2fa_enabled: false,
                 date_joined: new Date().toISOString(),
                 last_login: null,
@@ -2201,6 +2209,14 @@ export async function handleMock(
             const account = _state.accounts.find(a => a.id === Number(accountMatch[1]))
             if (!account) return send(res, 404, { detail: 'Account not found.' })
             const suffix = accountMatch[2] ?? ''
+            // Another superuser's account is managed from a shell (manage.py superuser), as in the API.
+            const otherSuperuser = account.is_superuser && account.id !== MOCK_USER_ID
+            if (otherSuperuser && method === 'POST' && (suffix === '/password' || suffix === '/invite')) {
+                return send(res, 403, { detail: SUPERUSER_SHELL_ONLY })
+            }
+            if (otherSuperuser && method === 'DELETE' && suffix === '/2fa') {
+                return send(res, 403, { detail: SUPERUSER_SHELL_ONLY })
+            }
 
             if (suffix === '' && method === 'GET') {
                 return send(res, 200, accountOut(account))
@@ -2209,23 +2225,25 @@ export async function handleMock(
             if (suffix === '' && method === 'PATCH') {
                 const body = await readBody(req)
                 const nextActive = body.is_active === undefined ? account.is_active : body.is_active === true
-                const nextSuper = body.is_superuser === undefined ? account.is_superuser : body.is_superuser === true
-                const guard = lastSuperuserRefusal(account, nextActive, nextSuper)
-                if (guard) return conflict(res, guard)
                 const emailChanged = body.email !== undefined && String(body.email).trim() !== account.email
+                if (body.is_superuser !== undefined && (body.is_superuser === true) !== account.is_superuser) {
+                    return send(res, 403, { detail: SUPERUSER_SHELL_ONLY })
+                }
+                if (otherSuperuser && (nextActive !== account.is_active || emailChanged)) {
+                    return send(res, 403, { detail: SUPERUSER_SHELL_ONLY })
+                }
+                const guard = lastSuperuserRefusal(account, nextActive, account.is_superuser)
+                if (guard) return conflict(res, guard)
                 const staffChanged = body.is_staff !== undefined && (body.is_staff === true) !== account.is_staff
-                const granted = emailChanged || staffChanged || nextSuper !== account.is_superuser
-                    || (nextActive && !account.is_active)
+                const granted = emailChanged || staffChanged || (nextActive && !account.is_active)
                 if (granted && refuseStepUp(res, body)) return true
                 if (body.email !== undefined) account.email = String(body.email)
                 if (body.first_name !== undefined) account.first_name = String(body.first_name)
                 if (body.last_name !== undefined) account.last_name = String(body.last_name)
                 if (body.is_staff !== undefined) account.is_staff = body.is_staff === true
                 account.is_active = nextActive
-                account.is_superuser = nextSuper
                 if (account.id === MOCK_USER_ID) {
                     _state.user.is_staff = account.is_staff
-                    _state.user.is_superuser = account.is_superuser
                 }
                 return send(res, 200, accountOut(account))
             }

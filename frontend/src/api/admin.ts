@@ -62,7 +62,6 @@ export interface AccountCreate {
     last_name?: string
     is_active?: boolean
     is_staff?: boolean
-    is_superuser?: boolean
 }
 
 /**
@@ -75,7 +74,6 @@ export interface AccountUpdate extends StepUpCredentials {
     last_name?: string
     is_active?: boolean
     is_staff?: boolean
-    is_superuser?: boolean
 }
 
 /** What owns a dedicated group, which then carries no grant or role and is removed with its owner. */
