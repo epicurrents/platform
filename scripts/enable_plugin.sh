@@ -94,7 +94,7 @@ echo ""
 # migrate must not leave the plugin half-enabled in .env.
 echo "--- Step 2/4: Ensuring database is running and applying migrations..."
 "${COMPOSE[@]}" up -d db redis
-"${COMPOSE[@]}" run --rm --no-deps -e EPICURRENTS_PLUGINS="$NEW_BACKEND" web python manage.py migrate
+"${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} -e EPICURRENTS_PLUGINS="$NEW_BACKEND" web python manage.py migrate
 echo ""
 
 echo "--- Step 3/4: Updating environment files..."

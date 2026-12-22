@@ -60,6 +60,26 @@ class TestActivateInProduction:
         self._guard()
 
     @PRODUCTION
+    def test_a_first_activation_on_an_empty_database_passes(self):
+        # Bootstrap activates before the stack's first migrate, when django_migrations does not exist yet.
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE django_migrations RENAME TO matrix_hidden_migrations")
+        try:
+            self._guard()
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("ALTER TABLE matrix_hidden_migrations RENAME TO django_migrations")
+
+    @PRODUCTION
+    def test_a_disabled_plugin_is_no_switch(self):
+        # disable_plugin.sh leaves the plugin's tables and history; dicom is not installed in the platform suite.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO django_migrations (app, name, applied) VALUES ('dicom', '0001_initial', CURRENT_TIMESTAMP)"
+            )
+        self._guard()
+
+    @PRODUCTION
     def test_fresh_is_refused(self):
         with pytest.raises(CommandError, match="migration history"):
             self._guard(fresh=True)

@@ -413,7 +413,9 @@ step_activate() {
     # Through the production overlay, as the stack will run: the base file alone
     # would run the activation's migrate under development settings against the
     # deployment's database.
-    $COMPOSE_PROD run --rm --no-deps web python manage.py activate_project "$ACTIVE_PROJECT"
+    # The checkout mounted, as the base file mounts it: the command writes projects/.state.json, which the
+    # production web service, serving the image's /code, has no writable copy of.
+    $COMPOSE_PROD run --rm --no-deps -v "$PWD:/code" web python manage.py activate_project "$ACTIVE_PROJECT"
     step_note "project '$ACTIVE_PROJECT' activated"
 }
 # Only when starting the stack: activation brings db up, which --no-start must not

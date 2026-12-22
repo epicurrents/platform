@@ -144,7 +144,7 @@ echo ""
 # exits cleanly, and the switch carries on.
 if [[ -n "$CURRENT_PROJECT" ]]; then
     echo "--- Step 4/6: Deactivating project '$CURRENT_PROJECT'..."
-    "${COMPOSE[@]}" run --rm --no-deps web python manage.py deactivate_project
+    "${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} web python manage.py deactivate_project
 else
     echo "--- Step 4/6: No project active — nothing to deactivate."
 fi
@@ -158,7 +158,7 @@ echo ""
 # run rather than read from .env, which still names the old one until this has
 # succeeded.
 echo "--- Step 5/6: Activating project '$NEW_PROJECT'..."
-"${COMPOSE[@]}" run --rm --no-deps -e EPICURRENTS_PROJECT="$NEW_PROJECT" web python manage.py activate_project "$NEW_PROJECT"
+"${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} -e EPICURRENTS_PROJECT="$NEW_PROJECT" web python manage.py activate_project "$NEW_PROJECT"
 echo ""
 
 # 6. Update .env files

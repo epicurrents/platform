@@ -119,7 +119,8 @@ class TestRestoreComposeFiles:
         result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
         assert result.returncode == 0, result.stderr
         compose = f"docker compose -f {tmp_path}/docker-compose.yml -f {tmp_path}/docker-compose.prod.yml"
-        assert fakebin.has_call(f"{compose} run --rm --no-deps --entrypoint python web manage.py migrate")
+        migrate = f"{compose} run --rm --no-deps -v {tmp_path}:/code --entrypoint python web manage.py migrate"
+        assert fakebin.has_call(migrate)
         assert fakebin.has_call(f"{compose} run --rm borg borgmatic restore")
 
     def test_a_development_stack_uses_the_base_file(self, fakebin, tmp_path):

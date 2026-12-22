@@ -39,12 +39,14 @@ services:
     ports: !override
       - "127.0.0.1:${HOST_PORT:-8000}:8000"
     environment:
-      # Production settings whatever else is in the file list. The base file
-      # runs web with DJANGO_MODE=development (runserver, DEBUG=True, CSRF not
+      # Production settings for web whatever else is in the file list. The
+      # base file runs web with DJANGO_MODE=development (DEBUG=True, CSRF not
       # enforced on sessions, no throttle, none of the boot guards) and only the
-      # prod overlay flips it, so this overlay layered on the base file alone
-      # would put a public TLS front on a development server. The overlay is
-      # meant to follow docker-compose.prod.yml, where this changes nothing.
+      # prod overlay flips it. On the base file alone this still leaves web on
+      # runserver with the checkout mounted, and celery, celery-beat and migrate
+      # on development settings: it narrows that misuse, it does not make it a
+      # deployment. The overlay is meant to follow docker-compose.prod.yml,
+      # where this changes nothing.
       - DJANGO_MODE=production
       - USE_X_FORWARDED_PROTO=True
       # Only true where a proxy is in front AND mounts the recordings volume —

@@ -26,8 +26,9 @@ The server must not be running while this command executes.
 
 Under production settings a project switch is refused unless
 ``--allow-production`` is passed: ``--fresh``, archived project tables in the
-database, or migration history for an app that is not installed. The first
-activation of a deployment, and a re-run for the same project, pass.
+database, or migration history for an app that is neither installed nor a
+plugin's. The first activation of a deployment, on an empty database too, and
+a re-run for the same project, pass.
 
 Examples
 --------
@@ -48,8 +49,10 @@ from epicurrents.project_loader import (
     add_allow_production_argument,
     get_active_project,
     get_project_state,
+    plugin_app_labels,
     refuse_in_production,
     rename_db_table,
+    running_production_settings,
     set_project_state,
 )
 
@@ -116,24 +119,28 @@ class Command(BaseCommand):
     def _refuse_a_switch_in_production(self, name: str, options: dict) -> None:
         """Refuse, under production settings, an activation that is part of a project switch.
 
-        The first activation on a deployment (bootstrap's step) and a re-run for the same project pass. A switch is
-        recognised by what the database holds: archived project tables, which only ``deactivate_project`` writes,
-        or migration history for an app that is not installed, which is what a project or plugin leaves behind when
-        ``.env`` was edited to another name without deactivating it first. ``--fresh`` is refused too, because it
-        discards the project's migration history.
+        The first activation on a deployment (bootstrap's step, which runs before the first ``migrate`` and so may
+        find no tables at all) and a re-run for the same project pass. A switch is recognised by what the database
+        holds: archived project tables, which only ``deactivate_project`` writes, or migration history for an app
+        that is neither installed nor a plugin's, which is what a project leaves behind when ``.env`` was edited to
+        another name without deactivating it first. A disabled plugin keeps its history and is not a switch.
+        ``--fresh`` is refused too, because it discards the project's migration history.
         """
-        if options["allow_production"]:
+        if options["allow_production"] or not running_production_settings():
             return
         if options["fresh"]:
             refuse_in_production(
                 "activate_project --fresh", False, "it discards the project's migration history and tables."
             )
         with connection.cursor() as cursor:
-            archived = [t for t in connection.introspection.table_names(cursor) if t.startswith(ARCHIVE_PREFIX)]
-            cursor.execute("SELECT DISTINCT app FROM django_migrations")
-            migrated = {row[0] for row in cursor.fetchall()}
+            tables = connection.introspection.table_names(cursor)
+            archived = [t for t in tables if t.startswith(ARCHIVE_PREFIX)]
+            migrated = set()
+            if "django_migrations" in tables:
+                cursor.execute("SELECT DISTINCT app FROM django_migrations")
+                migrated = {row[0] for row in cursor.fetchall()}
         installed = {config.label for config in apps.get_app_configs()}
-        strangers = sorted(migrated - installed - {name})
+        strangers = sorted(migrated - installed - plugin_app_labels() - {name})
         if archived:
             refuse_in_production(
                 "activate_project",

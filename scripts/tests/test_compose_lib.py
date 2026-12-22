@@ -287,6 +287,34 @@ class TestStackFiles:
             f"{root}/{ANCHOR_OVERLAY}",
         ]
 
+    def test_compose_file_in_env_replaces_the_chosen_list(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:/etc/site.yml\n")
+        assert self._stack(fakebin, tmp_path, tmp_path) == [
+            "docker", "compose", "-f", f"{tmp_path}/docker-compose.yml", "-f", f"{tmp_path}/docker-compose.prod.yml",
+            "-f", "/etc/site.yml",
+        ]  # fmt: skip
+
+    def test_compose_file_in_the_environment_wins_over_env(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("COMPOSE_FILE=a.yml\n")
+        code = _helper("compose_detect_runtime", f'COMPOSE_FILE=b.yml compose_add_stack_files "{tmp_path}"')
+        assert _settled(fakebin, tmp_path, code)[1] == ["docker", "compose", "-f", f"{tmp_path}/b.yml"]
+
+    @pytest.mark.parametrize(
+        ("env", "flags"), [("DJANGO_MODE=production\n", "-v|{root}:/code|"), ("DJANGO_MODE=development\n", "")]
+    )
+    def test_a_one_off_run_mounts_the_checkout_on_a_deployment_only(self, fakebin, tmp_path, env, flags):
+        root = tmp_path / "my deployment"
+        root.mkdir()
+        (root / ".env").write_text(env)
+        code = _helper(
+            "compose_detect_runtime",
+            f'compose_add_stack_files "{root}"',
+            'for word in ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"}; do printf "%s|" "$word"; done',
+        )
+        result = _bash(fakebin, tmp_path, code)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == flags.format(root=root)
+
     def test_the_choice_is_reported_on_stderr(self, fakebin, tmp_path):
         result = _bash(fakebin, tmp_path, _helper("compose_detect_runtime", f'compose_add_stack_files "{tmp_path}"'))
         assert result.returncode == 0, result.stderr
@@ -455,4 +483,7 @@ class TestOperatorScriptsDriveTheDeployedStack:
         fakebin.stub("docker", body=f'[ "$*" = "compose {files} ps --services" ] && echo borg')
         result = run_script(script, fakebin, cwd=tmp_path, args=args)
         assert result.returncode == 0, result.stderr
+        if script == "manage.sh" and not dev:
+            # A one-off command on a deployment mounts the checkout: it may read or write host files under it.
+            call = call.replace("run --rm ", f"run --rm -v {tmp_path}:/code ")
         assert fakebin.has_call(f"docker compose {files} {call}")

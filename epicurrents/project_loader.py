@@ -28,6 +28,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -182,6 +183,27 @@ def add_allow_production_argument(parser) -> None:
     )
 
 
+def running_production_settings() -> bool:
+    """Whether the loaded settings module is the production one, the test ``refuse_in_production`` applies."""
+    from django.conf import settings
+
+    return getattr(settings, "SETTINGS_MODULE", "").endswith(".production")
+
+
+def plugin_app_labels() -> set[str]:
+    """The app labels of the plugins in the checkout, installed or not.
+
+    A disabled plugin keeps its tables and its migration history (``scripts/disable_plugin.sh`` leaves the data), so
+    its label in ``django_migrations`` says nothing about a project switch. Read from each plugin's ``apps.py``
+    rather than imported, so a plugin whose dependencies are not installed is still named.
+    """
+    labels = set()
+    for apps_py in (_BASE_DIR / "plugins").glob("*/apps.py"):
+        found = re.search(r"""^\s*label\s*=\s*["'](\w+)["']""", apps_py.read_text(), re.MULTILINE)
+        labels.add(found.group(1) if found else apps_py.parent.name)
+    return labels
+
+
 def refuse_in_production(command: str, allowed: bool, reason: str) -> None:
     """Raise ``CommandError`` when *command* runs under production settings without ``--allow-production``.
 
@@ -191,10 +213,9 @@ def refuse_in_production(command: str, allowed: bool, reason: str) -> None:
     settings module that is actually loaded, not ``DJANGO_MODE``, because that is what decides which database and
     which guards are in force.
     """
-    from django.conf import settings
     from django.core.management.base import CommandError
 
-    if allowed or not getattr(settings, "SETTINGS_MODULE", "").endswith(".production"):
+    if allowed or not running_production_settings():
         return
     raise CommandError(
         f"{command} refuses to run under production settings: {reason} Project switching is for development "

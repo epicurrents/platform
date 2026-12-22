@@ -142,7 +142,7 @@ fi
 # codebase before traffic resumes.
 
 info "Applying any pending migrations"
-"${COMPOSE[@]}" run --rm --no-deps --entrypoint python web manage.py migrate
+"${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} --entrypoint python web manage.py migrate
 ok "Migrations applied"
 
 # ── 7. Restart application containers ────────────────────────────────────────

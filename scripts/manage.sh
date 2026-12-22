@@ -30,4 +30,4 @@ compose_detect_runtime
 compose_require_runtime || exit 1
 compose_add_stack_files "$(pwd)"
 
-exec "${COMPOSE[@]}" run --rm web python manage.py "$@"
+exec "${COMPOSE[@]}" run --rm ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} web python manage.py "$@"
