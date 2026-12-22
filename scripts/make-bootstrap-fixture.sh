@@ -1414,6 +1414,20 @@ if [ -n "$ACTIVE_PLUGINS" ]; then
     (umask 077 && grep -v '^EPICURRENTS_PLUGINS=' .env > .env.tmp) && mv .env.tmp .env
     echo "EPICURRENTS_PLUGINS=$ACTIVE_PLUGINS" >> .env
 fi
+# The mode this script chose, in .env, where the platform's operator scripts
+# (scripts/lib/compose.sh) read it: they drive a stack whose DJANGO_MODE is not
+# development through the production overlays, which on the local stack would
+# recreate db and redis with the production definitions. The services take
+# their own DJANGO_MODE from the compose files, so this changes nothing they run.
+if [ "$MODE" = production ]; then
+    STACK_MODE=production
+else
+    STACK_MODE=development
+fi
+if [ "$(read_env DJANGO_MODE)" != "$STACK_MODE" ]; then
+    (umask 077 && grep -v '^DJANGO_MODE=' .env > .env.tmp) && mv .env.tmp .env
+    echo "DJANGO_MODE=$STACK_MODE" >> .env
+fi
 if [ "$RECORD_DEPLOY_IDS" = true ]; then
     echo "==> Recording the deployment account: uid ${DEPLOY_UID}, gid ${DEPLOY_GID}"
     (umask 077 && grep -v -E '^EPICURRENTS_(UID|GID)=' .env > .env.tmp) && mv .env.tmp .env

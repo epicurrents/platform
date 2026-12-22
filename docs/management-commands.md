@@ -44,7 +44,7 @@ Full detail: [epicurrents/README.md](../epicurrents/README.md#management-command
 
 ## Project lifecycle
 
-Commands for activating, switching, or removing project plugins. **Stop the application services first** — the helper script [`scripts/switch_project.sh`](../scripts/switch_project.sh) automates the full switch sequence.
+Commands for activating, switching, or removing project plugins. Under production settings a project switch is refused unless `--allow-production` is passed; see [epicurrents/README.md → Project switching](../epicurrents/README.md#project-switching). **Stop the application services first** — the helper script [`scripts/switch_project.sh`](../scripts/switch_project.sh) automates the full switch sequence.
 
 | Command | What it does | Example |
 |---|---|---|
@@ -69,9 +69,8 @@ Day-to-day data management.
 | `deidentification_report` | Report, per READY recording, which de-identification pass wrote the stored file, whether its annotation text was kept, and the ingest privacy overrides sealed into its audit row, beside the running code's values; flags recordings behind the current pass and repeats each recording's `public_source`, the published dataset the author says it was taken from. Reads only; the artefact for a process record under EDPB Guidelines 02/2026 ¶ 41.<br/>**Args:** `--recording <hash>`, `--format {text,json}`. | `scripts/manage.sh deidentification_report --format json` |
 | `backfill_canonical_labels` | Re-derive `SignalInfo.canonical_label` from raw labels. Idempotent; `signal_type` is never changed. Reports channels it could not classify.<br/>**Args:** `--dry-run`, `--batch-size <n>` (default 2000), `--show-unclassified`. | `scripts/manage.sh backfill_canonical_labels --show-unclassified` |
 | `validate_originals` | Validate the recordings originals volume against the database. Read-only and metadata-only; the check a restore drill ends with.<br/>**Args:** `--json`, `--no-size-check`, `--expect-tier <mode>` (validate against a given originals-preservation mode instead of the current setting, e.g. when auditing a volume after a mode switch). | `scripts/manage.sh validate_originals --json` |
-| `sync_prod_to_dev` | Copy data from the production database to the development database via an intermediate JSON dump. Excludes `contenttypes`, `auth.permission`, `admin.logentry`, `sessions.session` by default.<br/>**Args:** `--output <path>` (keep the dump at a specific location), `--no-flush` (don't wipe dev DB before loading), `--keep-dump` (don't delete the intermediate file), `--exclude <app.Model>` (repeatable), `--no-default-excludes`. | `scripts/manage.sh sync_prod_to_dev` |
 
-Full detail: [recordings/README.md](../recordings/README.md) for the recordings commands; [plugins/dicom/README.md](../plugins/dicom/README.md) for `index_dicom`; [epicurrents/README.md](../epicurrents/README.md#management-commands) for `sync_prod_to_dev`.
+Full detail: [recordings/README.md](../recordings/README.md) for the recordings commands; [plugins/dicom/README.md](../plugins/dicom/README.md) for `index_dicom`.
 
 ## Compute and analysis
 

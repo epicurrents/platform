@@ -12,12 +12,25 @@ import subprocess
 
 import pytest
 
-from scripts.tests.conftest import SCRIPTS_DIR, system_path
+from scripts.tests.conftest import SCRIPTS_DIR, run_script, system_path
 
 HELPER = SCRIPTS_DIR / "lib" / "compose.sh"
 
 #: The scripts that source the helper. Each lives only in a checkout, beside scripts/lib/.
-SOURCING_SCRIPTS = ("switch_project.sh", "enable_plugin.sh", "disable_plugin.sh", "rebuild-frontend.sh")
+SOURCING_SCRIPTS = (
+    "manage.sh",
+    "logs.sh",
+    "backup.sh",
+    "restore.sh",
+    "switch_project.sh",
+    "enable_plugin.sh",
+    "disable_plugin.sh",
+    "rebuild-frontend.sh",
+)
+
+#: The sourcing scripts that name compose files, and so must take them from ``compose_add_stack_files`` rather than
+#: spell the base file alone (review finding B-05). rebuild-frontend.sh only restarts a running container by name.
+STACK_SCRIPTS = tuple(name for name in SOURCING_SCRIPTS if name != "rebuild-frontend.sh")
 
 #: The scripts that run as a single file somewhere, a package's root or the agent's root-owned directory, and so
 #: must never come to depend on a file beside them.
@@ -235,6 +248,86 @@ class TestProductionOverlays:
         assert self._overlaid(fakebin, tmp_path) == self.BASE
 
 
+class TestStackFiles:
+    """``compose_add_stack_files``: the production overlays unless .env says development, named absolutely."""
+
+    def _stack(self, fakebin, tmp_path, root):
+        return _settled(fakebin, tmp_path, _helper("compose_detect_runtime", f'compose_add_stack_files "{root}"'))[1]
+
+    @pytest.mark.parametrize("env", [None, "", "DJANGO_MODE=production\n", "DJANGO_MODE=\n", "DJANGO_MODE=dev\n"])
+    def test_anything_but_development_is_a_deployment(self, fakebin, tmp_path, env):
+        if env is not None:
+            (tmp_path / ".env").write_text(env)
+        root = str(tmp_path)
+        assert self._stack(fakebin, tmp_path, root) == [
+            "docker", "compose", "-f", f"{root}/docker-compose.yml", "-f", f"{root}/docker-compose.prod.yml"
+        ]  # fmt: skip
+
+    @pytest.mark.parametrize(
+        "line", ["DJANGO_MODE=development", "DJANGO_MODE='development'", 'DJANGO_MODE="development" ']
+    )
+    def test_development_gives_the_base_file_alone(self, fakebin, tmp_path, line):
+        (tmp_path / ".env").write_text(line + "\n")
+        assert self._stack(fakebin, tmp_path, tmp_path) == ["docker", "compose", "-f", f"{tmp_path}/docker-compose.yml"]
+
+    def test_the_last_assignment_wins_as_in_compose(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("DJANGO_MODE=development\nDJANGO_MODE=production\n")
+        assert f"{tmp_path}/docker-compose.prod.yml" in self._stack(fakebin, tmp_path, tmp_path)
+
+    def test_the_overlays_are_read_from_the_root_not_the_working_directory(self, fakebin, tmp_path):
+        root = tmp_path / "my deployment"
+        root.mkdir()
+        _configure_anchoring(root)
+        (root / ".env").write_text("PROXY_DOMAIN=eeg.example.org\n" + ANCHOR_ENV)
+        files = [word for word in self._stack(fakebin, tmp_path, root) if word.startswith("/")]
+        assert files == [
+            f"{root}/docker-compose.yml",
+            f"{root}/docker-compose.prod.yml",
+            f"{root}/docker-compose.proxy.yml",
+            f"{root}/{ANCHOR_OVERLAY}",
+        ]
+
+    def test_compose_file_in_env_replaces_the_chosen_list(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml:/etc/site.yml\n")
+        assert self._stack(fakebin, tmp_path, tmp_path) == [
+            "docker", "compose", "-f", f"{tmp_path}/docker-compose.yml", "-f", f"{tmp_path}/docker-compose.prod.yml",
+            "-f", "/etc/site.yml",
+        ]  # fmt: skip
+
+    def test_the_path_separator_is_read_from_env_too(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE=a.yml;b.yml\n")
+        assert self._stack(fakebin, tmp_path, tmp_path) == [
+            "docker", "compose", "-f", f"{tmp_path}/a.yml", "-f", f"{tmp_path}/b.yml"
+        ]  # fmt: skip
+
+    def test_compose_file_in_the_environment_wins_over_env(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("COMPOSE_FILE=a.yml\n")
+        code = _helper("compose_detect_runtime", f'COMPOSE_FILE=b.yml compose_add_stack_files "{tmp_path}"')
+        assert _settled(fakebin, tmp_path, code)[1] == ["docker", "compose", "-f", f"{tmp_path}/b.yml"]
+
+    @pytest.mark.parametrize(
+        ("env", "flags"), [("DJANGO_MODE=production\n", "-v|{root}:/code|"), ("DJANGO_MODE=development\n", "")]
+    )
+    def test_a_one_off_run_mounts_the_checkout_on_a_deployment_only(self, fakebin, tmp_path, env, flags):
+        root = tmp_path / "my deployment"
+        root.mkdir()
+        (root / ".env").write_text(env)
+        code = _helper(
+            "compose_detect_runtime",
+            f'compose_add_stack_files "{root}"',
+            'for word in ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"}; do printf "%s|" "$word"; done',
+        )
+        result = _bash(fakebin, tmp_path, code)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == flags.format(root=root)
+
+    def test_the_choice_is_reported_on_stderr(self, fakebin, tmp_path):
+        result = _bash(fakebin, tmp_path, _helper("compose_detect_runtime", f'compose_add_stack_files "{tmp_path}"'))
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
+        assert "Using the production compose stack (DJANGO_MODE=<unset>" in result.stderr
+
+
 class TestCommandLine:
     def test_plain_words_print_as_typed(self, fakebin, tmp_path):
         code = _helper(
@@ -360,6 +453,12 @@ class TestWhoSourcesTheHelper:
             words = code.replace("$(", " ").replace("|", " ").replace(";", " ").split()
             assert not {"docker", "podman", "docker-compose", "podman-compose"} & set(words), line
 
+    @pytest.mark.parametrize("name", STACK_SCRIPTS)
+    def test_an_operator_script_takes_the_stacks_files(self, name):
+        text = (SCRIPTS_DIR / name).read_text()
+        assert "compose_add_stack_files" in text
+        assert 'docker-compose.yml")' not in text
+
     @pytest.mark.parametrize("name", SINGLE_FILE_SCRIPTS)
     def test_a_single_file_script_does_not_depend_on_it(self, name):
         # update.sh ships at a package's root and as the agent's root-owned copy, with no lib/ beside
@@ -367,3 +466,30 @@ class TestWhoSourcesTheHelper:
         for line in (SCRIPTS_DIR / name).read_text().splitlines():
             if not line.lstrip().startswith("#"):
                 assert "lib/compose.sh" not in line, line
+
+
+class TestOperatorScriptsDriveTheDeployedStack:
+    """manage.sh, logs.sh and backup.sh run on a deployment through its overlays (review finding B-05): a command run through the base file alone reaches the production database in development
+    mode."""
+
+    @pytest.mark.parametrize(
+        ("script", "args", "call"),
+        [
+            ("manage.sh", ["migrate"], "run --rm web python manage.py migrate"),
+            ("logs.sh", ["web", "10"], "logs -f --tail=10 web"),
+            ("backup.sh", [], "run --rm borg borgmatic create --stats --list"),
+        ],
+    )
+    @pytest.mark.parametrize("dev", [False, True])
+    def test_the_files_follow_the_env(self, fakebin, tmp_path, script, args, call, dev):
+        if dev:
+            (tmp_path / ".env").write_text("DJANGO_MODE=development\n")
+        files = f"-f {tmp_path}/docker-compose.yml" + ("" if dev else f" -f {tmp_path}/docker-compose.prod.yml")
+        # backup.sh first asks the stack for its borg service, through the same files.
+        fakebin.stub("docker", body=f'[ "$*" = "compose {files} ps --services" ] && echo borg')
+        result = run_script(script, fakebin, cwd=tmp_path, args=args)
+        assert result.returncode == 0, result.stderr
+        if script == "manage.sh" and not dev:
+            # A one-off command on a deployment mounts the checkout: it may read or write host files under it.
+            call = call.replace("run --rm ", f"run --rm -v {tmp_path}:/code ")
+        assert fakebin.has_call(f"docker compose {files} {call}")

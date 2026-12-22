@@ -13,11 +13,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/.."
 
+# shellcheck source=scripts/lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
+compose_detect_runtime
+compose_require_runtime || exit 1
+compose_add_stack_files "$(pwd)"
+
 SERVICE="${1:-}"
 LINES="${2:-100}"
 
 if [ -n "$SERVICE" ]; then
-    exec docker compose logs -f --tail="$LINES" "$SERVICE"
+    exec "${COMPOSE[@]}" logs -f --tail="$LINES" "$SERVICE"
 else
-    exec docker compose logs -f --tail="$LINES"
+    exec "${COMPOSE[@]}" logs -f --tail="$LINES"
 fi

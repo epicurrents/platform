@@ -9,8 +9,7 @@ This app owns:
 - Plugin loader (``epicurrents.plugin_loader``) — composable add-on layer validated at boot.
 - Background tasks: ``purge_expired_access_rights``, ``clear_expired_sessions``.
 - Management commands: ``activate_project``, ``deactivate_project``,
-  ``remove_project_data``, ``init_env``, ``createadmin``, ``generate_vapid_keys``,
-  ``sync_prod_to_dev``.
+  ``remove_project_data``, ``init_env``, ``createadmin``, ``generate_vapid_keys``.
 """
 
 import logging
