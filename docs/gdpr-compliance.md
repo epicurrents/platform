@@ -177,6 +177,7 @@ Tracked in [ROADMAP.md](../ROADMAP.md) with the `Privacy` / `Federation` /
   erase today; the gap opens on the first write. Either extend `erase_subject`
   to the table or keep `meta` to identifiers, and decide before it starts
   recording rather than after.
+- A change-log row that fails hash verification keeps the withheld values an older release wrote into it (a filename, a DICOM header value) after `rekey_digests`, which scrubs only rows it can seal. It holds them until the row verifies or the operator runs `rekey_digests --scrub-unverified` after investigating the alarm ([operations.md → Upgrade from 0.3 to 0.4](operations.md#upgrade-from-03-to-04)). An erasure request still scrubs such a row.
 - Project-specific gaps live in each project README (dicom ingest
   de-identification and retention; a project's participant-identity erasure,
   where free-text feedback about a participant typically sits unmasked next
