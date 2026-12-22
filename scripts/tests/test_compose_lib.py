@@ -294,6 +294,12 @@ class TestStackFiles:
             "-f", "/etc/site.yml",
         ]  # fmt: skip
 
+    def test_the_path_separator_is_read_from_env_too(self, fakebin, tmp_path):
+        (tmp_path / ".env").write_text("COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE=a.yml;b.yml\n")
+        assert self._stack(fakebin, tmp_path, tmp_path) == [
+            "docker", "compose", "-f", f"{tmp_path}/a.yml", "-f", f"{tmp_path}/b.yml"
+        ]  # fmt: skip
+
     def test_compose_file_in_the_environment_wins_over_env(self, fakebin, tmp_path):
         (tmp_path / ".env").write_text("COMPOSE_FILE=a.yml\n")
         code = _helper("compose_detect_runtime", f'COMPOSE_FILE=b.yml compose_add_stack_files "{tmp_path}"')

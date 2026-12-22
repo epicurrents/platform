@@ -92,8 +92,7 @@ compose_add_production_overlays() {
 # compose_add_production_overlays chooses. The base file alone runs web with
 # DJANGO_MODE=development and the checkout bind-mounted, so a command a script
 # runs through it on a production host reaches the production database under
-# development settings: no boot guards, the in-process cache, and whatever code
-# the checkout holds. Prints the stack it chose to stderr, so a developer whose
+# development settings: no boot guards and the in-process cache. Prints the stack it chose to stderr, so a developer whose
 # .env still carries .env.example's DJANGO_MODE=production sees why the
 # production overlay was used.
 #
@@ -105,14 +104,22 @@ compose_add_production_overlays() {
 # COMPOSE_CHECKOUT holds `-v <root>:/code` on a production stack, for `run`
 # only: the production web service mounts no checkout, and the commands these
 # scripts run read and write host files under it (projects/.state.json, .env,
-# an --output path). The production settings, and the image's entrypoint, stay.
-# Never pass it to `up`, which would put the checkout under the serving tier.
+# an --output path). The production settings, and the image's entrypoint, stay,
+# but the code is the checkout's, as it was through the base file: on a
+# deployment whose checkout is ahead of its image, a restore's migrate applies
+# the checkout's migrations. Update the image and the checkout together. Never
+# pass it to `up`, which would put the checkout under the serving tier.
 compose_add_stack_files() {
     local root="$1" env_file="$1/.env" mode="" start here word previous="" files="" file
-    local separator="${COMPOSE_PATH_SEPARATOR:-:}"
+    local separator="${COMPOSE_PATH_SEPARATOR:-}"
     if [ -f "$env_file" ]; then
         mode="$(grep -E '^DJANGO_MODE=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'"'"'' || true)"
+        if [ -z "$separator" ]; then
+            separator="$(grep -E '^COMPOSE_PATH_SEPARATOR=' "$env_file" | tail -n 1 | cut -d= -f2- \
+                | tr -d '[:space:]"'"'"'' || true)"
+        fi
     fi
+    separator="${separator:-:}"
     files="${COMPOSE_FILE:-}"
     if [ -z "$files" ] && [ -f "$env_file" ]; then
         files="$(grep -E '^COMPOSE_FILE=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'"'"'' || true)"
