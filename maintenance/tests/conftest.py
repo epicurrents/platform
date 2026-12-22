@@ -1,11 +1,12 @@
 """Fixtures shared by the maintenance tests: an isolated spool and the feature flags."""
 
 import json
+from pathlib import Path
 
 import pytest
 from django.test import override_settings
 
-from maintenance import lock, spool
+from maintenance import configuration, lock, spool
 
 PASSWORD = "testpass123"
 
@@ -118,3 +119,18 @@ def place_package_files(sha256: str, version: str = "0.9.9") -> None:
     (directory / packaging.MANIFEST_NAME).write_text(
         json.dumps({"manifest_version": 1, "sha256": sha256, "size": 18, "version": version, "project": ""})
     )
+
+
+@pytest.fixture(autouse=True)
+def sample_settings():
+    """Register a plugin's worth of sample settings beside the platform's, as ``RELAY_*``.
+
+    The platform's own file declares no setting of the secret, choice, host name or address kinds since login and
+    mail settings became shell-only, so the tests of those kinds read these.
+    """
+    booted = dict(configuration._REGISTRY)
+    sample = Path(__file__).resolve().parent / "sample-settings.json"
+    configuration.load_registry([configuration.core_settings_path(), sample])
+    yield
+    configuration._REGISTRY.clear()
+    configuration._REGISTRY.update(booted)

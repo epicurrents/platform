@@ -16,8 +16,9 @@
  * `platform.configure` is registered like any operation and is left out of
  * the list: its request carries values the schema form has no input for, so
  * the Configuration section requests it. One job runs at a time, except that
- * a worker job may run beside a configuration change awaiting confirmation,
- * which is how the test mail checks a new relay before the change is kept.
+ * a worker job may run beside a configuration change awaiting confirmation.
+ * Login and mail settings are not among the configurable ones: they are set
+ * from a shell on the host.
  *
  * A package is uploaded as the three files the packager writes, picked
  * together from one file input and sorted by name; the server checks the
@@ -73,7 +74,6 @@ const BACKUP_OPERATION = 'platform.backup'
 const ROLLBACK_OPERATION = 'platform.rollback'
 /** Requested by the Configuration section, never from the operation list. */
 const CONFIGURE_OPERATION = 'platform.configure'
-const TEST_MAIL_OPERATION = 'mail.send_test'
 
 const authStore = useAuthStore()
 const maintenanceStore = useMaintenanceStore()
@@ -117,9 +117,6 @@ const updateOperation = computed(() => operations.value.find(operation => operat
 const backupOperation = computed(() => operations.value.find(operation => operation.key === BACKUP_OPERATION) ?? null)
 const rollbackOperation = computed(() => {
     return operations.value.find(operation => operation.key === ROLLBACK_OPERATION) ?? null
-})
-const testMailOperation = computed(() => {
-    return operations.value.find(operation => operation.key === TEST_MAIL_OPERATION) ?? null
 })
 const listedOperations = computed(() => operations.value.filter(operation => operation.key !== CONFIGURE_OPERATION))
 /** Moves whenever the job list does, so the Configuration section reads the file's state again. */
@@ -419,15 +416,6 @@ function canRun (operation: MaintenanceOperation) {
     return !operation.requires_step_up || stepUp.value.available
 }
 
-const canTestMail = computed(() => testMailOperation.value !== null && canRun(testMailOperation.value))
-
-function runTestMail () {
-    const operation = testMailOperation.value
-    if (operation) {
-        openRun(operation)
-    }
-}
-
 /** A configuration change was accepted: follow it on its job page. */
 function onConfigurationRequested (job: MaintenanceJob) {
     showToast(t('Change of settings requested.', SCOPE), 'neutral')
@@ -711,12 +699,10 @@ onBeforeUnmount(() => {
 
             <MaintenanceConfiguration
                 :busy="inFlight !== null"
-                :can-test-mail="canTestMail"
                 :can-write="canWrite"
                 :refresh-key="jobsKey"
                 :step-up="stepUp"
                 @requested="onConfigurationRequested"
-                @test-mail="runTestMail"
             />
 
             <section v-if="showPackages" class="maintenance-section">

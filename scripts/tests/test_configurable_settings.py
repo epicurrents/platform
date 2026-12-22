@@ -60,6 +60,10 @@ class TestOnePattern:
         packager = runpy.run_path(str(RELEASE_SIGN))["ENV_NEVER_ADD"]
         assert configuration.NEVER_SET == agent == update_sh.group(1) == packager
 
+    def test_the_agent_refuses_the_login_and_mail_settings_the_registry_does(self):
+        agent = re.search(r"^CONFIG_SHELL_ONLY='([^']*)'$", AGENT.read_text(), re.MULTILINE).group(1)
+        assert agent == configuration.SHELL_ONLY
+
 
 VALUES = [
     "true",

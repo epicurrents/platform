@@ -55,7 +55,7 @@ set -euo pipefail
 # the files it publishes into the spool set their own mode.
 umask 077
 
-AGENT_VERSION=8
+AGENT_VERSION=9
 PROTOCOL=1
 OPERATION_UPDATE="platform.update"
 OPERATION_BACKUP="platform.backup"
@@ -114,7 +114,13 @@ CONFIGURABLE_KEYS="$CONFIG_DIR/configurable-keys"
 # maintenance itself. The same pattern as ENV_NEVER_ADD in update.sh and in
 # scripts/lib/release_sign.py; scripts/tests/test_updater_agent.py keeps them
 # equal.
-CONFIG_NEVER_SET='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED)$'
+CONFIG_NEVER_SET='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED|ACTIVITY_HASH_[A-Z0-9_]*|DIGEST_KEY|DICOM_UID_KEY)$'
+# Login and mail settings, set from a shell on the host only: whoever sets them
+# decides who signs in and where password-reset links go. Refused whatever the
+# list says, as CONFIG_NEVER_SET is. The same pattern as SHELL_ONLY in
+# maintenance/configuration.py, which refuses them in every settings file.
+CONFIG_SHELL_ONLY='^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$'
+CONFIG_REFUSED="$CONFIG_NEVER_SET|$CONFIG_SHELL_ONLY"
 # The state of record, root's own. The spool holds copies of some of it.
 STATE_JOBS="$STATE_DIR/jobs"
 ACTIVE_LOCK="$STATE_DIR/active.lock"
@@ -1296,7 +1302,7 @@ write_configuration() {
         return 0
     fi
     tmp="$(mktemp "$STATE_DIR/.configuration.XXXXXX")"
-    if configure_py report "$CONFIGURABLE_KEYS" "$DEPLOY_ROOT" "$tmp" "$CONFIG_NEVER_SET" >/dev/null 2>&1; then
+    if configure_py report "$CONFIGURABLE_KEYS" "$DEPLOY_ROOT" "$tmp" "$CONFIG_REFUSED" >/dev/null 2>&1; then
         mv -f "$tmp" "$STATE_CONFIGURATION"
         publish configuration.json "$STATE_CONFIGURATION" || true
     else
@@ -2349,7 +2355,7 @@ refresh_agent() {
 # Values in .env, changed on request. The request names the settings and the
 # digest of a file beside it in the spool that carries the values; the agent
 # copies that file out, and from then on works from the copy. Every setting
-# must be on the agent's own list and outside CONFIG_NEVER_SET, every value
+# must be on the agent's own list and outside CONFIG_REFUSED, every value
 # must fit its kind, and no setting may stand in .env twice. Then a snapshot,
 # the rewrite, the application containers recreated without a rebuild, the
 # gate, and a verification window as an update has. Its rollback restores
@@ -2390,7 +2396,7 @@ accept_configure() {
         return
     fi
     rc=0
-    answer="$(configure_py check "$CONFIGURABLE_KEYS" "$(job_delta)" "$DEPLOY_ROOT" "$CONFIG_NEVER_SET" "$request" 2>/dev/null)" || rc=$?
+    answer="$(configure_py check "$CONFIGURABLE_KEYS" "$(job_delta)" "$DEPLOY_ROOT" "$CONFIG_REFUSED" "$request" 2>/dev/null)" || rc=$?
     if [ "$rc" -ne 0 ]; then
         token="${answer%%$'\t'*}"
         case "$token" in

@@ -598,7 +598,7 @@ onBeforeUnmount(() => {
 
             <wa-callout v-else-if="job.state === 'awaiting_verification' && isConfigure" variant="warning">
                 <strong>{{ t('The new settings are in effect and wait for your confirmation.', SCOPE) }}</strong>
-                {{ t('Check that the platform works with them, then confirm; a test mail can be sent from the Maintenance page meanwhile. Without a confirmation the previous settings are restored when the window closes.', SCOPE) }}
+                {{ t('Check that the platform works with them, then confirm. Without a confirmation the previous settings are restored when the window closes.', SCOPE) }}
                 <span v-if="countdown"> {{ t('Time left: {countdown}', SCOPE, { countdown }) }}</span>
             </wa-callout>
 
