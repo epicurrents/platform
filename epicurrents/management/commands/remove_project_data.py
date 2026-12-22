@@ -11,6 +11,10 @@ Only archived tables (prefixed with ``_archived_<name>_``) are affected.
 Live tables (i.e. those belonging to a currently active project) are never
 touched by this command.
 
+Refuses under production settings unless ``--allow-production`` is passed.
+On a deployment that was switched anyway, dropping the archived tables is what
+lifts their foreign keys off core tables, so the flag is the repair route.
+
 Example
 -------
 ::
@@ -26,7 +30,9 @@ from django.db import connection
 
 from epicurrents.project_loader import (
     ARCHIVE_PREFIX,
+    add_allow_production_argument,
     get_project_state,
+    refuse_in_production,
     set_project_state,
 )
 
@@ -45,8 +51,14 @@ class Command(BaseCommand):
             default=False,
             help="Skip the interactive confirmation prompt.",
         )
+        add_allow_production_argument(parser)
 
     def handle(self, *args, **options):
+        refuse_in_production(
+            "remove_project_data",
+            options["allow_production"],
+            "it drops tables for good, and a deployment has no project data to remove unless it was switched.",
+        )
         name = options["name"]
         skip_confirm = options["yes"]
 

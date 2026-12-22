@@ -32,6 +32,15 @@ confirm() {
 
 APP_SERVICES="web celery celery-beat"
 
+# The deployment's compose files. The migrate in step 6 is the reason: through
+# the base file alone it runs the checkout's code under development settings
+# against the production database.
+# shellcheck source=scripts/lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
+compose_detect_runtime
+compose_require_runtime || die "No container runtime found."
+compose_add_stack_files "$(pwd)"
+
 # Which repository holds the archives depends on which tiers the deployment
 # runs; resolved once so listing and extracting cannot disagree.
 # shellcheck source=scripts/lib/borg_repo.sh
@@ -46,7 +55,7 @@ if [ -z "$ARCHIVE" ]; then
     info "Available Borg archives"
     # Capture archive list; borg list outputs lines like:
     #   <name>                       <date>   <time>  [<size>]
-    ARCHIVE_LIST="$(docker compose run --rm borg borg list --short "$BORG_REPO_TARGET" 2>/dev/null)"
+    ARCHIVE_LIST="$("${COMPOSE[@]}" run --rm borg borg list --short "$BORG_REPO_TARGET" 2>/dev/null)"
 
     if [ -z "$ARCHIVE_LIST" ]; then
         die "No archives found in the Borg repository. Run './scripts/backup.sh' first."
@@ -81,7 +90,7 @@ confirm "Proceed with restore?" || { echo "Cancelled."; exit 0; }
 
 info "Stopping application containers"
 # shellcheck disable=SC2086
-docker compose stop $APP_SERVICES
+"${COMPOSE[@]}" stop $APP_SERVICES
 ok "Application containers stopped"
 
 # ── 4. Restore PostgreSQL ─────────────────────────────────────────────────────
@@ -95,9 +104,9 @@ info "Restoring PostgreSQL from archive: $ARCHIVE"
 # transaction, so a restore that fails after this leaves an empty database.
 # SC2016: $POSTGRES_* must expand inside the db container's shell, not here.
 # shellcheck disable=SC2016
-docker compose exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SET lock_timeout = '"'"'30s'"'"'; DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"' \
+"${COMPOSE[@]}" exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SET lock_timeout = '"'"'30s'"'"'; DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"' \
     || die "Could not clear the database schema; nothing was restored. Stop whatever holds a connection (the borg service mid-backup, a shell) and retry."
-docker compose run --rm borg borgmatic restore --archive "$ARCHIVE"
+"${COMPOSE[@]}" run --rm borg borgmatic restore --archive "$ARCHIVE"
 ok "Database restored"
 
 # ── 5. Optionally restore recording files ────────────────────────────────────
@@ -113,7 +122,7 @@ if confirm "Also restore recording and media files from this archive?"; then
     # from before the media volume existed has no data/media/uploads
     # match — which must not abort the restore; only rc >= 2 is an error.
     extract_rc=0
-    docker compose run --rm borg-restore \
+    "${COMPOSE[@]}" run --rm borg-restore \
         borg extract "${BORG_REPO_TARGET}::$ARCHIVE" data/recordings data/media/uploads \
         || extract_rc=$?
     if [ "$extract_rc" -ge 2 ]; then
@@ -133,14 +142,14 @@ fi
 # codebase before traffic resumes.
 
 info "Applying any pending migrations"
-docker compose run --rm --no-deps --entrypoint python web manage.py migrate
+"${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} --entrypoint python web manage.py migrate
 ok "Migrations applied"
 
 # ── 7. Restart application containers ────────────────────────────────────────
 
 info "Restarting application containers"
 # shellcheck disable=SC2086
-docker compose start $APP_SERVICES
+"${COMPOSE[@]}" start $APP_SERVICES
 ok "Application containers restarted"
 
 echo
