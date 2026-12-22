@@ -5,16 +5,20 @@ another's account through its address or password, could vote twice. The API ans
 ``permission.denied``; ``manage.py superuser`` makes the change, audited and with ``admin.superuser_changed``.
 """
 
+import json
 import logging
 from unittest import mock
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.contrib.sessions.models import Session
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.utils import timezone
 
 from activity.models import Activity, ObjectChangeLog
 from conftest import patch_json, post_json
+from user.models import TwoFactorCredential
 
 ACCOUNTS = "/api/v1/user/admin/accounts"
 SU_PASSWORD = "adminpass123"
@@ -96,6 +100,14 @@ class TestTheApiLeavesSuperusersAlone:
             assert post_json(client, f"{ACCOUNTS}/{other.pk}/invite", {}).status_code == 403
         send.assert_not_called()
 
+    def test_another_superusers_second_factor_is_not_reset(self, superuser_client, other, events):
+        client, _ = superuser_client
+        TwoFactorCredential.objects.create(user=other, secret="JBSWY3DPEHPK3PXP", confirmed_at=timezone.now())
+        response = client.delete(f"{ACCOUNTS}/{other.pk}/2fa", json.dumps(STEP), content_type="application/json")
+        assert response.status_code == 403
+        assert TwoFactorCredential.objects.filter(user=other).exists()
+        assert _events(events, "permission.denied")[0].reason == "reset_2fa"
+
     def test_unchanged_values_and_names_pass(self, superuser_client, other):
         client, _ = superuser_client
         body = {"is_superuser": True, "is_active": True, "email": other.email, "first_name": "Renamed"}
@@ -128,6 +140,37 @@ class TestTheShellCommand:
         assert "is_superuser" in (change.changes or {})
         (event,) = _events(events, "admin.superuser_changed")
         assert (event.target_id, event.action) == (user.pk, "promote")
+
+    def test_promote_takes_the_account_without_its_credentials(self, superuser_client, user, client):
+        # A superuser prepares an ordinary account through the API, which may set its password and its factor.
+        api, _ = superuser_client
+        body = {"new_password": "Prepar3d-Passw0rd!", **STEP}
+        assert post_json(api, f"{ACCOUNTS}/{user.pk}/password", body).status_code == 200
+        TwoFactorCredential.objects.create(user=user, secret="JBSWY3DPEHPK3PXP", confirmed_at=timezone.now())
+        client.force_login(user)
+        session_key = client.session.session_key
+        self._run("promote", user.username)
+        user.refresh_from_db()
+        assert user.is_superuser is True
+        assert not user.has_usable_password()
+        assert not TwoFactorCredential.objects.filter(user=user).exists()
+        assert not Session.objects.filter(session_key=session_key).exists()
+
+    def test_set_email_to_the_address_it_has_records_nothing(self, other, events):
+        get_user_model().objects.filter(pk=other.pk).update(email="root@example.com")
+        self._run("set-email", other.username, "root@example.com")
+        assert not Activity.objects.filter(verb="user.superuser.set_email").exists()
+        assert not _events(events, "admin.superuser_changed")
+
+    def test_reset_2fa(self, other, events):
+        self._run("reset-2fa", other.username)
+        assert not Activity.objects.filter(verb="user.superuser.reset_2fa").exists()
+        TwoFactorCredential.objects.create(user=other, secret="JBSWY3DPEHPK3PXP", confirmed_at=timezone.now())
+        self._run("reset-2fa", other.username)
+        assert not TwoFactorCredential.objects.filter(user=other).exists()
+        assert Activity.objects.filter(verb="user.superuser.reset_2fa").exists()
+        (event,) = _events(events, "admin.superuser_changed")
+        assert event.action == "reset-2fa"
 
     def test_demote_and_deactivate_keep_one_active_superuser(self, superuser):
         for action in ("demote", "deactivate"):

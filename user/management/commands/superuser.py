@@ -15,14 +15,21 @@ Actions::
     manage.py superuser activate <username>
     manage.py superuser set-email <username> <address>
     manage.py superuser set-password <username>
+    manage.py superuser reset-2fa <username>
 
 ``promote`` takes any active account; every other action but ``list`` takes a
 superuser, and an ordinary account is managed through the account API as
-before. ``demote`` and ``deactivate`` refuse to leave the deployment with no
+before. ``promote`` takes the account without the credentials it had: its
+password becomes unusable, its second factor is removed and its sessions end,
+since whoever prepared the account through the API may hold them. It prints
+the address resets go to; set the password with ``set-password``. ``demote`` and ``deactivate`` refuse to leave the deployment with no
 active superuser. ``set-password`` prompts twice and runs the deployment's
 password validators; it refuses an account that signs in through an identity
-provider. ``deactivate`` ends the account's sessions. A refusal or a no-op (promoting a
-superuser, deactivating a deactivated account) changes nothing and records nothing.
+provider. ``deactivate`` ends the account's sessions. ``reset-2fa`` removes the
+second factor, for the recovery case the account API serves for ordinary
+accounts. A refusal or a no-op (promoting a superuser, deactivating a
+deactivated account, setting the address it has) changes nothing and records
+nothing.
 
 Each write runs in an audited scope (``user.superuser.<action>``, interface
 ``command``) so the account's change row lands on the hash chain, and emits the
@@ -45,11 +52,11 @@ from activity.system_activity import with_system_activity
 from epicurrents.security_log import log_security_event
 from user.identity import is_externally_authenticated, provider_label
 
-ACTIONS = ("list", "promote", "demote", "deactivate", "activate", "set-email", "set-password")
+ACTIONS = ("list", "promote", "demote", "deactivate", "activate", "set-email", "set-password", "reset-2fa")
 
 
 class Command(BaseCommand):
-    help = "Manage superuser accounts: list, promote, demote, deactivate, activate, set-email, set-password."
+    help = "Manage superuser accounts: list, promote, demote, deactivate, activate, set-email, set-password, reset-2fa."
 
     def add_arguments(self, parser):
         parser.add_argument("action", choices=ACTIONS)
@@ -76,6 +83,7 @@ class Command(BaseCommand):
 
         password = self._ask_password(account) if action == "set-password" else None
         address = self._validated_address(options["address"]) if action == "set-email" else None
+        self._address = address
 
         name = action.replace("-", "_")
         with transaction.atomic():
@@ -177,20 +185,38 @@ class Command(BaseCommand):
             return f"{account.username!r} is already active. Nothing was changed."
         return None
 
-    @staticmethod
-    def _check_set_email(account):
+    def _check_set_email(self, account):
+        if account.email == self._address:
+            return f"{account.username!r} already has that address. Nothing was changed."
         return None
 
     @staticmethod
     def _check_set_password(account):
         return None
 
+    @staticmethod
+    def _check_reset_2fa(account):
+        if getattr(account, "two_factor", None) is None:
+            return f"{account.username!r} has no second factor. Nothing was changed."
+        return None
+
     # ── Writes, inside the audited scope and the transaction ─────────────────
 
     def _promote(self, account, **_):
+        # The account may have been prepared through the API by a superuser who set its password or enrolled its
+        # second factor; promoted as it is, that superuser would hold a second superuser's credentials.
         account.is_superuser = True
-        account.save(update_fields=["is_superuser"])
-        return f"{account.username!r} is now a superuser."
+        account.set_unusable_password()
+        account.save(update_fields=["is_superuser", "password"])
+        credential = getattr(account, "two_factor", None)
+        if credential is not None:
+            credential.delete()
+        ended = _end_sessions(account)
+        return (
+            f"{account.username!r} is now a superuser. Its password is unusable, its second factor removed and "
+            f"{ended} session(s) ended. Resets go to {account.email or '(no address)'}: check it, or change it with "
+            "set-email, and set a password with set-password."
+        )
 
     def _demote(self, account, **_):
         account.is_superuser = False
@@ -214,6 +240,10 @@ class Command(BaseCommand):
         account.email_self_asserted = False
         account.save(update_fields=["email", "email_self_asserted"])
         return f"The email address of {account.username!r} is changed."
+
+    def _reset_2fa(self, account, **_):
+        account.two_factor.delete()
+        return f"The second factor of {account.username!r} is removed; it signs in with its password alone."
 
     def _set_password(self, account, *, password, **_):
         account.set_password(password)

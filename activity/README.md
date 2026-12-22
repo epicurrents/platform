@@ -734,6 +734,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `user.superuser.deactivate` | `handle` † |
 | `user.superuser.demote` | `handle` † |
 | `user.superuser.promote` | `handle` † |
+| `user.superuser.reset_2fa` | `handle` † |
 | `user.superuser.set_email` | `handle` † |
 | `user.superuser.set_password` | `handle` † |
 

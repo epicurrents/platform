@@ -663,54 +663,63 @@ def update_account(request, account_id: int, payload: AccountUpdateIn):
     """
     actor = _require_superuser(request)
     account = _get_account(account_id)
-    if payload.is_superuser is not None and payload.is_superuser != account.is_superuser:
-        _refuse_superuser_management(request, actor, account, "promote" if payload.is_superuser else "demote")
-    if _manages_another_superuser(actor, account):
-        if payload.is_active is not None and payload.is_active != account.is_active:
-            _refuse_superuser_management(request, actor, account, "activate" if payload.is_active else "deactivate")
-        if payload.email is not None and _validated_email(payload.email) != account.email:
-            _refuse_superuser_management(request, actor, account, "set_email")
+    with transaction.atomic():
+        # Lock every active superuser with the target, in the order manage.py superuser locks them, so a
+        # self-deactivation here and a demotion from the shell cannot each count the other as the one remaining,
+        # and the refusals below judge the account as it is written.
+        locked = (
+            get_user_model().objects.select_for_update().filter(Q(is_superuser=True, is_active=True) | Q(pk=account.pk))
+        )
+        account = {row.pk: row for row in locked.order_by("pk")}[account.pk]
+        if payload.is_superuser is not None and payload.is_superuser != account.is_superuser:
+            _refuse_superuser_management(request, actor, account, "promote" if payload.is_superuser else "demote")
+        if _manages_another_superuser(actor, account):
+            if payload.is_active is not None and payload.is_active != account.is_active:
+                verb = "activate" if payload.is_active else "deactivate"
+                _refuse_superuser_management(request, actor, account, verb)
+            if payload.email is not None and _validated_email(payload.email) != account.email:
+                _refuse_superuser_management(request, actor, account, "set_email")
 
-    is_active = payload.is_active if payload.is_active is not None else account.is_active
-    is_superuser = payload.is_superuser if payload.is_superuser is not None else account.is_superuser
-    _guard_last_superuser(account, is_active=is_active, is_superuser=is_superuser)
+        is_active = payload.is_active if payload.is_active is not None else account.is_active
+        is_superuser = payload.is_superuser if payload.is_superuser is not None else account.is_superuser
+        _guard_last_superuser(account, is_active=is_active, is_superuser=is_superuser)
 
-    new_email = _validated_email(payload.email) if payload.email is not None else account.email
-    email_changed = new_email != account.email
-    privilege_changed = [
-        field
-        for field, value in (("is_staff", payload.is_staff), ("is_superuser", payload.is_superuser))
-        if value is not None and value != getattr(account, field)
-    ]
-    if payload.is_active is True and not account.is_active:
-        privilege_changed.append("is_active")
-    if email_changed or privilege_changed:
-        _step_up(request, actor, password=payload.password, totp_code=payload.totp_code)
+        new_email = _validated_email(payload.email) if payload.email is not None else account.email
+        email_changed = new_email != account.email
+        privilege_changed = [
+            field
+            for field, value in (("is_staff", payload.is_staff), ("is_superuser", payload.is_superuser))
+            if value is not None and value != getattr(account, field)
+        ]
+        if payload.is_active is True and not account.is_active:
+            privilege_changed.append("is_active")
+        if email_changed or privilege_changed:
+            _step_up(request, actor, password=payload.password, totp_code=payload.totp_code)
 
-    changed: list[str] = []
-    written: list[str] = []
-    if payload.email is not None:
-        account.email = new_email
-        if email_changed:
-            # An operator set it, so a verified-email link may use it again.
-            account.email_self_asserted = False
-            written.append("email_self_asserted")
-        changed.append("email")
-    if payload.first_name is not None:
-        account.first_name = payload.first_name.strip()
-        changed.append("first_name")
-    if payload.last_name is not None:
-        account.last_name = payload.last_name.strip()
-        changed.append("last_name")
-    for field, value in (("is_active", payload.is_active), ("is_staff", payload.is_staff)):
-        if value is not None:
-            setattr(account, field, value)
-            changed.append(field)
+        changed: list[str] = []
+        written: list[str] = []
+        if payload.email is not None:
+            account.email = new_email
+            if email_changed:
+                # An operator set it, so a verified-email link may use it again.
+                account.email_self_asserted = False
+                written.append("email_self_asserted")
+            changed.append("email")
+        if payload.first_name is not None:
+            account.first_name = payload.first_name.strip()
+            changed.append("first_name")
+        if payload.last_name is not None:
+            account.last_name = payload.last_name.strip()
+            changed.append("last_name")
+        for field, value in (("is_active", payload.is_active), ("is_staff", payload.is_staff)):
+            if value is not None:
+                setattr(account, field, value)
+                changed.append(field)
 
-    # Only the fields this request sets are written: a full save would write back the `is_superuser`, `is_active`
-    # or `email` read above over a change `manage.py superuser` made in between.
-    if changed:
-        account.save(update_fields=changed + written)
+        # Only the fields this request sets are written: a full save would write back the `is_superuser`, `is_active`
+        # or `email` read above over a change `manage.py superuser` made in between.
+        if changed:
+            account.save(update_fields=changed + written)
 
     log_activity(
         verb="user.account.update",
@@ -790,10 +799,14 @@ def reset_account_two_factor(request, account_id: int, payload: StepUpIn | None 
     refused with 409 on the caller's own account: stripping one's own factor
     here is exactly the first step of turning a stolen session into a stolen
     account, and the self-service disable endpoint asks for the password.
+    Another superuser's factor answers 403: ``manage.py superuser reset-2fa``.
     """
     actor = _require_superuser(request)
     account = _get_account(account_id)
     _refuse_self(actor, account, "remove the second factor")
+    if _manages_another_superuser(actor, account):
+        # With the address or the mail relay in reach, removing the factor is the last step of a takeover.
+        _refuse_superuser_management(request, actor, account, "reset_2fa")
     credential = getattr(account, "two_factor", None)
     if credential is None:
         raise HttpError(409, "This account does not have two-factor authentication set up.")

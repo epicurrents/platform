@@ -122,7 +122,7 @@ The one endpoint below with no client is `PUT /admin/groups/{id}/members`. Both 
 | `PATCH` | `/admin/accounts/{id}` | Superuser | Edit account fields. Username is not editable; roles belong to groups. Step-up when `is_staff` or `email` changes, or the account is activated. A change to `is_superuser`, and to another superuser's `is_active` or `email`, answers 403. |
 | `POST` | `/admin/accounts/{id}/password` | Superuser | Set another account's password. Step-up; 403 on another superuser's account, 409 on the caller's own account and on an externally authenticated one. |
 | `POST` | `/admin/accounts/{id}/invite` | Superuser | Send the set-password invitation again. Refused once the account has a password of its own, and with 403 for another superuser. Answers `{status, invitation_sent}`. |
-| `DELETE` | `/admin/accounts/{id}/2fa` | Superuser | Remove an account's second factor, for a lost authenticator. Step-up in the body; 409 on the caller's own account. See [Two-factor authentication](#two-factor-authentication-totp). |
+| `DELETE` | `/admin/accounts/{id}/2fa` | Superuser | Remove an account's second factor, for a lost authenticator. Step-up in the body; 409 on the caller's own account, 403 on another superuser's. See [Two-factor authentication](#two-factor-authentication-totp). |
 | `PUT` | `/admin/accounts/{id}/groups` | Superuser | Replace one account's group membership. Step-up when it adds a group. |
 | `GET` | `/admin/groups` | Staff | Groups with member and grant counts, their project roles, and `dedicated_to` naming the feature that owns a [dedicated group](#dedicated-groups). |
 | `POST` | `/admin/groups` | Superuser | Create a group, or with `affiliation: true` an [affiliation](#affiliations). |
@@ -154,9 +154,10 @@ scripts/manage.sh superuser deactivate <username>
 scripts/manage.sh superuser activate <username>
 scripts/manage.sh superuser set-email <username> <address>
 scripts/manage.sh superuser set-password <username>
+scripts/manage.sh superuser reset-2fa <username>
 ```
 
-Every action but `list` and `promote` takes a superuser; an ordinary account is managed through the API. `demote` and `deactivate` refuse to leave no active superuser, `deactivate` ends the account's sessions, and `set-password` prompts twice, runs the password validators and refuses an externally authenticated account. A refusal or a no-op, such as promoting a superuser, records nothing; each write opens an audited scope (`user.superuser.<action>`, interface `command`) and emits `admin.superuser_changed`. The cost is accepted: demoting a rogue superuser takes a shell. A superuser still edits their own account through the API and their profile, and names, groups and the second factor of any account stay on the API.
+Every action but `list` and `promote` takes a superuser; an ordinary account is managed through the API. `demote` and `deactivate` refuse to leave no active superuser, `deactivate` ends the account's sessions, `set-password` prompts twice, runs the password validators and refuses an externally authenticated account, and `reset-2fa` removes the second factor. `promote` takes the account without its credentials: the password becomes unusable, the second factor is removed and the sessions end, because a superuser who prepared the account through the API could have set them. It prints the address resets go to, and the operator sets the password with `set-password`. A refusal or a no-op, such as promoting a superuser or setting the address an account already has, records nothing; each write opens an audited scope (`user.superuser.<action>`, interface `command`) and emits `admin.superuser_changed`. The cost is accepted: demoting a rogue superuser takes a shell. A superuser still edits their own account through the API and their profile, and names and groups of any account stay on the API, as does the second factor of an ordinary account. Removing another superuser's second factor answers 403: with the account's address or the mail relay in reach, it was the last step of a takeover.
 
 ### Creating an account by invitation
 
