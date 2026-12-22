@@ -83,7 +83,9 @@ jobs:
         # every -r it is given in ONE pip --dry-run, and a single --hash= line puts
         # that whole resolution into --require-hashes mode, which then rejects the
         # range-pinned entries in the other files. The combined form fails outright.
-        run: pip-audit -r requirements.lock
+        # CVE-2026-137940 (pillow 13.0.0) has no fixed release yet; ignored until one exists, then bump the lock
+        # and drop the flag.
+        run: pip-audit -r requirements.lock --ignore-vuln CVE-2026-137940
       - name: Audit the test and lint dependencies
         # Separate invocation, and unpinned by design: these never reach a runtime
         # container, so they are audited for developer-machine exposure only.
