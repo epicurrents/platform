@@ -382,29 +382,19 @@ grep -q '^DIGEST_KEY=.' .env || {
     chmod 600 .env.new && mv .env.new .env
 }
 docker compose up -d        # the containers read .env at start
-docker compose run --rm web python manage.py rekey_digests --dry-run
-docker compose run --rm web python manage.py rekey_digests
 ```
 
-Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use a key derived from `SECRET_KEY`. `rekey_digests` recomputes every annotation's digest and scrubs from the change log the values of withheld fields that rows written before still hold (uploaded filenames, import paths, processing errors, DICOM header values, channels' source labels), sealing each scrubbed row as an erasure does. A scrubbed row cannot be rolled back afterwards, which covers every change row written before the upgrade on a model whose withheld field is always set (recordings, media files, DICOM instances, series and studies, import jobs and their files) and some on others (channels, access rights): `--dry-run` counts the objects, and `--no-scrub` recomputes the digests only, for a site that needs one of those rollbacks first. It also removes the unkeyed search and reset-address hashes from older Activity rows, and counts dataset snapshots that name an annotation by its old text digest, which the snapshot route serves as `withheld`. Keep the key with the rest of `.env`; changing it later means running `rekey_digests` again.
+Then run `rekey_digests` at its place in [the upgrade order](#upgrade-from-03-to-04): after `restore_performer_keys` and before `seal_audit_history`. Until the key is set, `manage.py check` warns `epicurrents.W050` and digests use a key derived from `SECRET_KEY`. `rekey_digests` recomputes every annotation's digest and scrubs from the change log the values of withheld fields that rows written before still hold (uploaded filenames, import paths, processing errors, DICOM header values, channels' source labels), sealing each scrubbed row as an erasure does. A scrubbed row cannot be rolled back afterwards, which covers every change row written before the upgrade on a model whose withheld field is always set (recordings, media files, DICOM instances, series and studies, import jobs and their files) and some on others (channels, access rights): `--dry-run` counts the objects, and `--no-scrub` recomputes the digests only, for a site that needs one of those rollbacks first. It also removes the unkeyed search and reset-address hashes from older Activity rows, and counts dataset snapshots that name an annotation by its old text digest, which the snapshot route serves as `withheld`. Keep the key with the rest of `.env`; changing it later means running `rekey_digests` again.
 
-Run it again after three other events. A database restore to a point before the first run brings the old values back. The command sees only the registrations of the project and plugins that are active, so a plugin disabled at the time keeps its rows until it is enabled and the command runs. A downstream project that moves a registration to `withhold=True` needs a run to clear what its rows held before.
+A change row that holds such a value but does not verify is left unscrubbed and counted, because a scrubbed row is never sealed afterwards and would fail every integrity run for good. Two kinds fail only until they are repaired: a row whose performer was nulled by a deletion before the upgrade (`restore_performer_keys`) and an older row a restore brought back while the floor was set (`seal_audit_history`, floor out). After running those, run `rekey_digests` again; a row it still leaves is an integrity alarm, and keeps its value in the change log until it verifies. Once the alarm has been investigated, `rekey_digests --scrub-unverified` scrubs such rows as an erasure does, unsealed.
+
+Run it again after three other events. A database restore to a point before the first run brings the old values back; follow [the restore order](#after-restoring-a-dump-from-before-the-upgrade). The command sees only the registrations of the project and plugins that are active, so a plugin disabled at the time keeps its rows until it is enabled and the command runs. A downstream project that moves a registration to `withhold=True` needs a run to clear what its rows held before.
 
 ### Audit hash floor
 
-A change row hashed under the unkeyed `v1` algorithm, or sealed under it after an erasure, verifies against a SHA-256 anyone can compute, so a database writer could rewrite it with every check passing. `ACTIVITY_HASH_UNKEYED_THROUGH` names the highest row id that may still be unkeyed; past it such a row fails verification ([activity/README.md → Threat model](../activity/README.md#threat-model)). Rows written before this release also keep the state a rollback restores outside any keyed hash. Seal them, then set the floor, once after upgrading and before anyone could have written to the database unobserved, since both commands trust the rows as they stand:
+A change row hashed under the unkeyed `v1` algorithm, or sealed under it after an erasure, verifies against a SHA-256 anyone can compute, so a database writer could rewrite it with every check passing. `ACTIVITY_HASH_UNKEYED_THROUGH` names the highest row id that may still be unkeyed; past it such a row fails verification ([activity/README.md → Threat model](../activity/README.md#threat-model)). Rows written before this release also keep the state a rollback restores outside any keyed hash, and rows erased before it carry a seal that leaves out their performer, time, request and project. `seal_audit_history` seals them, and the floor goes into `.env` after it; [the upgrade order](#upgrade-from-03-to-04) gives the commands and where they fall among the others.
 
-```bash
-docker compose run --rm web python manage.py restore_performer_keys --dry-run
-docker compose run --rm web python manage.py restore_performer_keys  # add --seal if the floor is already set
-docker compose run --rm web python manage.py seal_audit_history --dry-run
-docker compose run --rm web python manage.py seal_audit_history
-docker compose run --rm web python manage.py audit_unkeyed_floor
-# prints e.g. ACTIVITY_HASH_UNKEYED_THROUGH=0; add that line to .env, then
-docker compose up -d
-```
-
-Once the floor is set, a row written before this release verifies and rolls back only if `seal_audit_history` sealed it. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. With the floor set the command seals nothing. After restoring a database dump from before the upgrade, remove the floor line from `.env`, run the command, and put the line back. `restore_performer_keys` writes back the performer key that rows of an account erased or deleted before this release lost, where the row's own hash names it. Run it before `seal_audit_history`, which then seals the rows it repaired. On a deployment that already set the floor, pass `--seal` instead, which seals those rows itself under the same trust as `seal_audit_history`, so run it right after upgrading ([activity/README.md → Subject erasure](../activity/README.md#subject-erasure-gdpr-art-17)). Name an account it cannot find with `--user-id`. If the integrity run reports `audit.user_sequence_behind` after a `loaddata` or a restore, set the user table's sequence past the key it names before anyone creates an account. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal.
+Once the floor is set, a row written before this release verifies and rolls back only if `seal_audit_history` sealed it, and a row erased before it verifies only if sealed. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. With the floor set the command seals nothing, and `restore_performer_keys --seal` is refused: either would certify whatever a database writer had left in an unsealed row. Every reseal therefore takes the floor out of `.env` first, which is the step outside the database, and certifies whatever the unsealed rows then hold: on a live database, run `verify_audit_integrity` with the floor still set beforehand and account for every row it names ([upgrade order](#upgrade-from-03-to-04)). `restore_performer_keys` writes back the performer key that rows of an account erased or deleted before this release lost, where the row's own hash names it ([activity/README.md → Subject erasure](../activity/README.md#subject-erasure-gdpr-art-17)). Name an account it cannot find with `--user-id`. If the integrity run reports `audit.user_sequence_behind` after a `loaddata` or a restore, set the user table's sequence past the key it names before anyone creates an account. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal.
 
 A deployment that had `ACTIVITY_HASH_KEY_V1` from its first row prints `0`. Until the line is set, `manage.py check` warns `activity.W001` and each integrity-check run logs a warning. Leave it unchanged afterwards: no release writes an unkeyed row while a key is configured, so the value never needs to rise.
 
@@ -648,6 +638,45 @@ git pull
 git submodule update --init --recursive
 scripts/apply-changes.sh
 ```
+
+### Upgrade from 0.3 to 0.4
+
+The security fixes in 0.4 add operator steps. Several of them trust the database as it stands or change rows another step reads, so the order matters. Run them in one sitting, straight after the update and before anyone could have written to the database unobserved. Each step names what it needs from the ones before.
+
+1. **Back up, then update.** [Take a backup](#take-a-backup) and keep a copy of `.env` with it. Apply the release with [update.sh](../scripts/update.sh) (it migrates); a deployment that has never received a signed package [installs a release key first](#a-deployment-without-a-release-key). A deployment with no `ACTIVITY_HASH_KEY_V{N}` in `.env` adds one now: step 5 seals under it.
+2. **Keep the floor out of `.env`.** `ACTIVITY_HASH_UNKEYED_THROUGH` must be unset until step 6. If a rehearsal or an earlier attempt set it, remove the line and run `docker compose up -d`.
+3. **Set `DIGEST_KEY`** and restart, as [Keyed digests](#keyed-digests) shows.
+4. **Restore the performer keys, then rekey.** `restore_performer_keys` must come before `rekey_digests`: the rekey scrubs older change rows, a scrubbed row is never sealed afterwards, and a row still missing its performer fails verification until its key is back. The rekey leaves a row that does not verify alone and counts it.
+5. **Seal the history.** `seal_audit_history` seals every older row that now verifies, rows erased before the upgrade included.
+6. **Set the floor.** `audit_unkeyed_floor` prints the line; add it to `.env` and restart.
+7. **Record a clean baseline.** `verify_audit_integrity` should report no anomaly. A row it names is an integrity alarm, not an upgrade leftover.
+8. **Read the reports**, in any order. Each reads only and lists by hash or id. `lapsed_dataset_members` lists the memberships that stopped conveying with migration `library.0008`, and in a second table those that convey only through a superuser adder. `overcap_grants` lists the grants the delegation cap would refuse today; its `giver_may_not_share` rows are the delegated grants that lapsed with this release, and each comes back if its giver may share again. `weak_share_tokens` lists share links the platform did not generate. `check_stored_recordings` lists recordings an older de-identification pass left text in.
+9. **Downstream projects** move their pin to `>=0.4,<0.5` after checking each read extension's answer (a bare `True` now grants de-identified read) and the `AccessRight` rows they write, and move off the old recording lookup helper names before 0.5. The [CHANGELOG](../CHANGELOG.md) names each.
+
+```bash
+docker compose run --rm web python manage.py restore_performer_keys --dry-run
+docker compose run --rm web python manage.py restore_performer_keys
+docker compose run --rm web python manage.py rekey_digests --dry-run
+docker compose run --rm web python manage.py rekey_digests
+docker compose run --rm web python manage.py seal_audit_history --dry-run
+docker compose run --rm web python manage.py seal_audit_history
+docker compose run --rm web python manage.py audit_unkeyed_floor
+# prints e.g. ACTIVITY_HASH_UNKEYED_THROUGH=0; add that line to .env, then
+docker compose up -d
+docker compose run --rm web python manage.py verify_audit_integrity
+docker compose run --rm web python manage.py lapsed_dataset_members
+docker compose run --rm web python manage.py overcap_grants
+docker compose run --rm web python manage.py weak_share_tokens
+docker compose run --rm web python manage.py check_stored_recordings
+```
+
+During the upgrade, if `restore_performer_keys` reports rows it holds back, the floor is still set (step 2). If `rekey_digests` reports rows it left unscrubbed, run steps 4 and 5 again in order; what is left after that is an alarm, and `--scrub-unverified` removes its values once it has been looked into. Run no account erasure between steps 1 and 5: an erasure scrubs a row that fails then and leaves it unsealed for good. A row an earlier attempt scrubbed in the other order (it shows `erased_at` with an empty seal and fails `verify_audit_integrity`) cannot be repaired in place; it comes back only from the backup of step 1.
+
+Once the floor is set and the history sealed, the same symptoms mean something else. Rows `restore_performer_keys` holds back, older rows without a seal and rows `rekey_digests` leaves unscrubbed are an integrity alarm unless a restore of a dump from before the upgrade explains them, because a seal a database writer stripped looks exactly like one that was never written. A floor-off reseal is not the remedy for them: `seal_audit_history` certifies whatever an unsealed row holds. Before taking the floor out on a live database for any reason, run `verify_audit_integrity` with the floor still set and account for every row it names.
+
+#### After restoring a dump from before the upgrade
+
+A restore brings back older rows without seals and values the rekey had scrubbed. With the floor still in `.env` those rows fail verification, and a rekey would leave them unscrubbed. There is nothing to compare such rows against, so the reseal trusts the dump as it trusted the database at the upgrade. Take the floor line out of `.env` and restart, run steps 4 to 6 again (`restore_performer_keys`, `rekey_digests`, `seal_audit_history`, then the floor), and record a new baseline with step 7.
 
 ### The maintenance lock
 
