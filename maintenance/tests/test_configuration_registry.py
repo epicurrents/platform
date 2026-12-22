@@ -179,7 +179,9 @@ class TestSettingsFile:
         with pytest.raises(configuration.InvalidSettings, match="no configuration change may write"):
             configuration.load_settings([_file(tmp_path, {key: _entry()})])
 
-    @pytest.mark.parametrize("key", ["OIDC_ENABLED", "OIDC_ENTRA_CLIENT_SECRET", "EMAIL_HOST", "EMAIL_HOST_PASSWORD", "FRONTEND_URL"])
+    @pytest.mark.parametrize(
+        "key", ["OIDC_ENABLED", "OIDC_ENTRA_CLIENT_SECRET", "EMAIL_HOST", "EMAIL_HOST_PASSWORD", "FRONTEND_URL"]
+    )
     def test_a_login_or_mail_setting_is_refused_from_any_file(self, tmp_path, key):
         with pytest.raises(configuration.InvalidSettings, match="set from a shell on the host"):
             configuration.load_settings([_file(tmp_path, {key: _entry()}, name="plugin-settings.json")])

@@ -2933,7 +2933,17 @@ class TestConfigureRefusals:
             {"set": {"FUTURE_SETTING": "5m"}},
             {"set": {"email_host": "smtp.example.org"}},
         ],
-        ids=["unlisted", "unlisted-clear", "never-set", "never-cleared", "login", "mail", "public-address", "unknown-kind", "not-a-key"],
+        ids=[
+            "unlisted",
+            "unlisted-clear",
+            "never-set",
+            "never-cleared",
+            "login",
+            "mail",
+            "public-address",
+            "unknown-kind",
+            "not-a-key",
+        ],
     )
     def test_a_setting_outside_the_list_is_refused(self, fakebin, tmp_path, change):
         staged = _stage(tmp_path, fakebin)
