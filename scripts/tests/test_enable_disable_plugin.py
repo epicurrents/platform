@@ -24,10 +24,10 @@ PODMAN_AS_DOCKER = '[ "$1" = "--version" ] && echo "podman version 5.8.2"'
 COMPOSE_FILE_MUST_EXIST = 'if [ "$1" = compose ] && [ ! -f "$3" ]; then exit 1; fi'
 
 
-def _make_repo(tmp_path, *, env="", frontend_env=None, plugin="dicom"):
-    """Lay out the minimal repo skeleton the plugin scripts expect."""
+def _make_repo(tmp_path, *, env="", frontend_env=None, plugin="dicom", dev=True):
+    """Lay out the minimal repo skeleton the plugin scripts expect: a development stack unless ``dev`` is false."""
     (tmp_path / "plugins" / plugin).mkdir(parents=True)
-    (tmp_path / ".env").write_text(env)
+    (tmp_path / ".env").write_text(("DJANGO_MODE=development\n" if dev else "") + env)
     if frontend_env is not None:
         (tmp_path / "frontend").mkdir(exist_ok=True)
         (tmp_path / "frontend" / ".env").write_text(frontend_env)
@@ -158,7 +158,7 @@ class TestEnablePlugin:
         result = run_script(ENABLE, fakebin, cwd=tmp_path, args=["dicom"])
         assert result.returncode == 1
         assert "No container runtime found" in result.stderr
-        assert (tmp_path / ".env").read_text() == "SECRET_KEY=abc\n"
+        assert (tmp_path / ".env").read_text() == "DJANGO_MODE=development\nSECRET_KEY=abc\n"
         assert not (tmp_path / "frontend" / ".env").exists()
         assert not fakebin.has_call("git")
 
@@ -213,7 +213,7 @@ class TestDisablePlugin:
         _make_repo(tmp_path, env="SECRET_KEY=abc\n", frontend_env="")
         result = run_script(DISABLE, fakebin, cwd=tmp_path, args=["dicom"])
         assert result.returncode == 0, result.stderr
-        assert (tmp_path / ".env").read_text() == "SECRET_KEY=abc\n"
+        assert (tmp_path / ".env").read_text() == "DJANGO_MODE=development\nSECRET_KEY=abc\n"
 
     def test_preserves_other_entries_order(self, fakebin, tmp_path):
         _make_repo(
@@ -257,6 +257,15 @@ class TestDisablePlugin:
         assert result.returncode == 0, result.stderr
         assert "EPICURRENTS_PLUGINS=\n" in (tmp_path / ".env").read_text()
         assert f"    docker compose -f {tmp_path}/docker-compose.yml up -d" in result.stdout
+
+    def test_a_production_stack_is_named_with_its_overlays(self, fakebin, tmp_path):
+        _make_repo(tmp_path, env="EPICURRENTS_PLUGINS=dicom\n", frontend_env="VITE_PLUGINS=dicom\n", dev=False)
+        fakebin.stub("docker")
+        result = run_script(DISABLE, fakebin, cwd=tmp_path, args=["dicom"])
+        assert result.returncode == 0, result.stderr
+        compose = f"docker compose -f {tmp_path}/docker-compose.yml -f {tmp_path}/docker-compose.prod.yml"
+        assert f"    {compose} up -d" in result.stdout
+        assert "neither purged" in result.stdout
 
     def test_it_runs_no_compose_command_itself(self, fakebin, tmp_path):
         _make_repo(tmp_path, env="EPICURRENTS_PLUGINS=dicom\n", frontend_env="VITE_PLUGINS=dicom\n")

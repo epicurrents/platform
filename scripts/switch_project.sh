@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
-# Switch the active Epicurrents project.
+# Switch the active Epicurrents project on a development stack.
 #
 # Usage: scripts/switch_project.sh <new-project-name>
 #
-# The script keeps db and redis running throughout. It stops only the
-# application services, runs activate/deactivate against PostgreSQL via
-# compose run (Docker or Podman), rebuilds the frontend, and restarts everything.
+# Development only: the script refuses unless .env says DJANGO_MODE=development.
+# A deployment runs one project for its whole life. Switching archives the old
+# project's tables with their foreign keys into core tables intact, and those
+# keys then block the retention purge and account erasure (review finding
+# 5e-01), so a production stack is never switched by a script.
+#
+# The frontend is built for the new project first, while everything still
+# runs, so a failed build changes nothing. The script then keeps db and redis
+# running, stops only the application services, runs deactivate/activate
+# against PostgreSQL via compose run (Docker or Podman), writes the env files
+# only once the new project is active, and restarts everything. A run that fails
+# part-way therefore leaves .env naming the old project, and running the script
+# again picks up where it stopped instead of reporting nothing to do.
 #
 # NEVER run activate_project / deactivate_project directly on the host —
 # those commands would target the local SQLite dev database, not PostgreSQL,
@@ -92,61 +102,74 @@ if [[ "$CURRENT_PROJECT" == "$NEW_PROJECT" ]]; then
     exit 0
 fi
 
-echo "==> Switching project: ${CURRENT_PROJECT:-(none)} → $NEW_PROJECT"
-echo ""
-
-# Docker or Podman, settled by the helper every operator script shares. Array form
-# keeps a root path with a space in it one argument. Settled only here, past every
-# refusal and the no-op exit, so those run nothing; a host with no runtime is
-# refused before the first step, with nothing stopped and no env file edited.
+# Docker or Podman, settled by the helper every operator script shares, and the
+# compose files of the stack .env describes. Settled only here, past every
+# refusal and the no-op exit, so those run nothing; a host with no runtime, or a
+# production stack, is refused before the first step, with nothing stopped and
+# no env file edited.
 # shellcheck source=scripts/lib/compose.sh
 . "$SCRIPT_DIR/lib/compose.sh"
 compose_detect_runtime
 compose_require_runtime || exit 1
-COMPOSE+=(-f "$ROOT/docker-compose.yml")
+compose_add_stack_files "$ROOT"
+if [[ "$COMPOSE_STACK" != development ]]; then
+    echo "Error: switching projects is for development stacks only, and .env does not say DJANGO_MODE=development." >&2
+    echo "A deployment keeps one project: archived project tables keep foreign keys into core tables," >&2
+    echo "which block the retention purge and account erasure. See docs/getting-started.md." >&2
+    exit 1
+fi
 
-# 1. Ensure db and redis are running (idempotent)
-echo "--- Step 1/6: Ensuring database is running..."
+echo "==> Switching project: ${CURRENT_PROJECT:-(none)} → $NEW_PROJECT"
+echo ""
+
+# 1. Build the frontend for the new project while everything still runs. Vite
+# lets the process environment win over frontend/.env, so the build sees the
+# new project before the file names it.
+echo "--- Step 1/6: Building the frontend for '$NEW_PROJECT'..."
+(cd "$ROOT/frontend" && VITE_PROJECT="$NEW_PROJECT" npm run build)
+echo ""
+
+# 2. Ensure db and redis are running (idempotent)
+echo "--- Step 2/6: Ensuring database is running..."
 "${COMPOSE[@]}" up -d db redis
 echo ""
 
-# 2. Stop application services only
-echo "--- Step 2/6: Stopping application services..."
+# 3. Stop application services only
+echo "--- Step 3/6: Stopping application services..."
 "${COMPOSE[@]}" stop web celery celery-beat || true
 echo ""
 
-# 3. Deactivate current project against PostgreSQL
+# 4. Deactivate current project against PostgreSQL. A previous run that failed
+# after this step finds the tables archived already; the command says so and
+# exits cleanly, and the switch carries on.
 if [[ -n "$CURRENT_PROJECT" ]]; then
-    echo "--- Step 3/6: Deactivating project '$CURRENT_PROJECT'..."
-    "${COMPOSE[@]}" run --rm --no-deps web python manage.py deactivate_project
+    echo "--- Step 4/6: Deactivating project '$CURRENT_PROJECT'..."
+    "${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} web python manage.py deactivate_project
 else
-    echo "--- Step 3/6: No project active — nothing to deactivate."
+    echo "--- Step 4/6: No project active — nothing to deactivate."
 fi
-echo ""
-
-# 4. Update .env files
-echo "--- Step 4/6: Updating environment files..."
-set_env_key "$ENV_FILE" EPICURRENTS_PROJECT "$NEW_PROJECT"
-set_env_key "$FRONTEND_ENV" VITE_PROJECT "$NEW_PROJECT"
-echo "    .env:          EPICURRENTS_PROJECT=${NEW_PROJECT}"
-echo "    frontend/.env: VITE_PROJECT=${NEW_PROJECT}"
 echo ""
 
 # Note: DICOM is no longer a project — it migrated to a plugin. Its OHIF
 # viewer submodule is fetched by scripts/enable_plugin.sh (or by bootstrap.sh
 # when EPICURRENTS_PLUGINS contains `dicom`), not here.
 
-# 5. Activate new project against PostgreSQL (reads updated .env)
+# 5. Activate the new project against PostgreSQL. The project is passed to the
+# run rather than read from .env, which still names the old one until this has
+# succeeded.
 echo "--- Step 5/6: Activating project '$NEW_PROJECT'..."
-"${COMPOSE[@]}" run --rm --no-deps web python manage.py activate_project "$NEW_PROJECT"
+"${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} -e EPICURRENTS_PROJECT="$NEW_PROJECT" web python manage.py activate_project "$NEW_PROJECT"
 echo ""
 
-# 6. Rebuild frontend
-echo "--- Step 6/6: Rebuilding frontend..."
-(cd "$ROOT/frontend" && npm run build)
+# 6. Update .env files
+echo "--- Step 6/6: Updating environment files..."
+set_env_key "$ENV_FILE" EPICURRENTS_PROJECT "$NEW_PROJECT"
+set_env_key "$FRONTEND_ENV" VITE_PROJECT "$NEW_PROJECT"
+echo "    .env:          EPICURRENTS_PROJECT=${NEW_PROJECT}"
+echo "    frontend/.env: VITE_PROJECT=${NEW_PROJECT}"
 echo ""
 
-# 7. Start all services (recreates containers so they pick up the new .env)
+# Start all services (recreates containers so they pick up the new .env)
 echo "--- Starting all services..."
 "${COMPOSE[@]}" up -d --force-recreate
 echo ""

@@ -84,7 +84,11 @@ echo ""
 # shellcheck source=scripts/lib/compose.sh
 . "$SCRIPT_DIR/lib/compose.sh"
 compose_detect_runtime
-COMPOSE+=(-f "$ROOT/docker-compose.yml")
+compose_add_stack_files "$ROOT"
 
 echo "==> Plugin '$PLUGIN' disabled (its data was left intact). Restart the stack:"
 echo "    $(compose_command_line) up -d"
+echo ""
+echo "Its tables stay in the database with their foreign keys into core tables, which Django no"
+echo "longer knows about: a recording or account a plugin row points to can then be neither purged"
+echo "nor erased. Re-enable the plugin, or drop its tables, before relying on either."

@@ -17,6 +17,10 @@ the command completes, then restart the server.
 
 The server must not be running while this command executes.
 
+Refuses under production settings unless ``--allow-production`` is passed:
+a deployment keeps one project, and archived tables keep their foreign keys
+into core tables (see ``refuse_in_production``).
+
 Example
 -------
 ::
@@ -35,8 +39,10 @@ from django.db import connection
 
 from epicurrents.project_loader import (
     ARCHIVE_PREFIX,
+    add_allow_production_argument,
     get_active_project,
     get_project_state,
+    refuse_in_production,
     rename_db_table,
     set_project_state,
 )
@@ -45,7 +51,16 @@ from epicurrents.project_loader import (
 class Command(BaseCommand):
     help = "Archive the active project's database tables so the server can run without it."
 
+    def add_arguments(self, parser):
+        add_allow_production_argument(parser)
+
     def handle(self, *args, **options):
+        refuse_in_production(
+            "deactivate_project",
+            options["allow_production"],
+            "archived tables keep their foreign keys into core tables, which then block the retention purge and "
+            "account erasure.",
+        )
         name = get_active_project()
         if not name:
             raise CommandError(

@@ -50,7 +50,7 @@ docker compose restart web celery celery-beat
 
 Special cases:
 
-- `EPICURRENTS_PROJECT` — use [`scripts/switch_project.sh`](../scripts/switch_project.sh) instead; changing the value alone leaves the database in an inconsistent state.
+- `EPICURRENTS_PROJECT` — a deployment keeps one project. On a development stack use [`scripts/switch_project.sh`](../scripts/switch_project.sh); changing the value alone leaves the database in an inconsistent state.
 - `DB_*` — `docker compose down && docker compose up -d` so the `db` service picks up the new credentials.
 - `WEBPUSH_VAPID_*` or `FEDERATION_*` keys — restart `web` and `celery`; existing browser subscriptions and federated peers may need to re-register against the new keys. The federation app refuses to start if `FEDERATION_PUBLIC_KEY` does not match the key derived from `FEDERATION_PRIVATE_KEY` — see [troubleshooting.md](troubleshooting.md#service-wont-start-improperlyconfigured-federation_public_key-does-not-match) if the restart fails. For routine federation key rotation, prefer the two-phase overlap flow (`rotate_federation_keys --announce` → `--promote`) over editing the env vars directly; see [federation/README.md](../federation/README.md#key-rotation).
 
@@ -190,7 +190,7 @@ background-task state is covered in [docs/debugging.md](debugging.md).
 scripts/manage.sh <command> [args...]
 ```
 
-Always runs inside the Docker container so it targets PostgreSQL. See [docs/management-commands.md](management-commands.md) for the full index.
+Always runs inside the Docker container so it targets PostgreSQL, through the compose files of the stack `.env` describes: the production overlays (and the proxy and anchoring overlays where `.env` turns them on), unless `.env` says `DJANGO_MODE=development`. [scripts/logs.sh](../scripts/logs.sh), [backup.sh](../scripts/backup.sh) and [restore.sh](../scripts/restore.sh) choose their files the same way. A bare `docker compose run` without the overlays runs a deployment's command under development settings against the production database, with no boot guards. A one-off command these scripts run on a deployment mounts the checkout at `/code`, so it runs the checkout's code under production settings: update the image and the checkout together. See [docs/management-commands.md](management-commands.md) for the full index.
 
 ### Open a Django shell
 
@@ -766,7 +766,7 @@ Destroys all containers, volumes, and data. Refuses to run unless `DJANGO_MODE=d
 scripts/switch_project.sh <name>
 ```
 
-Stops application services, deactivates the current project (archives its tables), edits `.env`, activates the new project, rebuilds the frontend, restarts services. Keeps `db` and `redis` running throughout. **Not intended for production** — the project layer is designed for one active project per deployment.
+Builds the frontend for the new project, stops application services, deactivates the current project (archives its tables), activates the new project, edits `.env`, restarts services. Keeps `db` and `redis` running throughout. Development only: it refuses unless `.env` says `DJANGO_MODE=development`, and the lifecycle commands refuse a switch under production settings without `--allow-production`, because archived project tables keep foreign keys that block the retention purge and account erasure ([epicurrents/README.md](../epicurrents/README.md#project-switching)).
 
 ### Run the frontend against a mock backend
 
