@@ -11,6 +11,12 @@
       "label": "Mail delivery",
       "description": "How mail is sent. The console backend writes each message to the container log and delivers nothing; the SMTP backend sends through the relay named by the EMAIL settings."
     },
+    "RELAY_URL": {
+      "kind": "url",
+      "group": "Relay",
+      "label": "Relay page",
+      "description": "An address, without a trailing slash."
+    },
     "RELAY_HOST": {
       "kind": "hostname",
       "group": "Relay",

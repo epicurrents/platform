@@ -56,6 +56,8 @@ SHELL_ONLY = {
     # Login and mail (review finding 3b-02, ruled 2026-12-19): whoever sets them
     # decides who signs in and where password-reset links go, so a compromised
     # web tier must not be able to request a change through the spool.
+    # FRONTEND_URL is the base of every reset link, so it is one of them.
+    "FRONTEND_URL",
     "OIDC_ENABLED",
     "OIDC_ENTRA_TENANT_ID",
     "OIDC_ENTRA_CLIENT_ID",
@@ -278,7 +280,7 @@ class TestValues:
             ("RELAY_HOST", "smtp.example.com"),
             ("ALLOWED_HOSTS", "localhost,127.0.0.1,eeg.example.com,.example.org"),
             ("RELAY_FROM", "noreply@example.com"),
-            ("FRONTEND_URL", "https://eeg.example.com"),
+            ("RELAY_URL", "https://eeg.example.com"),
             ("RELAY_HOST_PASSWORD", "abcd-efgh_ijkl!1234"),
         ],
     )
@@ -298,7 +300,7 @@ class TestValues:
             ("ALLOWED_HOSTS", "eeg.example.com"),
             ("ALLOWED_HOSTS", "localhost, 127.0.0.1"),
             ("RELAY_FROM", "Sender <noreply@example.com>"),
-            ("FRONTEND_URL", "ftp://example.com"),
+            ("RELAY_URL", "ftp://example.com"),
             ("RELAY_HOST_PASSWORD", "two words"),
             ("RELAY_HOST_PASSWORD", "pa$$word"),
             ("RELAY_HOST_PASSWORD", "pass#word"),

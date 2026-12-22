@@ -8,12 +8,6 @@
       "label": "Allowed host names",
       "description": "Every host name the platform is reached by, comma-separated. A request for any other name is refused. Add a name to the list and keep localhost and 127.0.0.1 in it, since the health checks arrive over loopback."
     },
-    "FRONTEND_URL": {
-      "kind": "url",
-      "group": "Access",
-      "label": "Public address",
-      "description": "The address users reach this deployment at, without a trailing slash. Every password-reset link is built from it, and so is the default OIDC redirect address. Production refuses to start while it is the development server address."
-    },
     "SESSION_COOKIE_AGE": {
       "kind": "integer",
       "min": 300,

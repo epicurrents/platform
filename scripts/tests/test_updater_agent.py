@@ -2546,7 +2546,7 @@ KEYS_LIST = {
         "RELAY_HOST_PASSWORD": {"kind": "token", "secret": True},
         "RELAY_USE_TLS": {"kind": "boolean", "secret": False},
         "ALLOWED_HOSTS": {"kind": "hostname_list", "require": ["localhost", "127.0.0.1"], "secret": False},
-        "FRONTEND_URL": {"kind": "url", "secret": False},
+        "RELAY_URL": {"kind": "url", "secret": False},
         "DEFAULT_FROM_EMAIL": {"kind": "email", "secret": False},
         "LOG_LEVEL": {"kind": "choice", "choices": ["INFO", "DEBUG"], "secret": False},
         "SECRET_KEY": {"kind": "token", "secret": True},
@@ -2655,7 +2655,7 @@ class TestConfigure:
         _configured_to_window(
             staged,
             set={"RELAY_HOST": "smtp.example.org", "RELAY_PORT": "587", "RELAY_USE_TLS": "true"},
-            clear=["LOG_LEVEL", "FRONTEND_URL"],
+            clear=["LOG_LEVEL", "RELAY_URL"],
         )
         today = time.strftime("%Y-%m-%d", time.gmtime())
         assert _env(staged) == (
@@ -2963,8 +2963,8 @@ class TestConfigureRefusals:
             ("ALLOWED_HOSTS", "example.org"),
             ("ALLOWED_HOSTS", "example.org,localhost"),
             ("ALLOWED_HOSTS", "localhost,127.0.0.1,*"),
-            ("FRONTEND_URL", "ftp://example.org"),
-            ("FRONTEND_URL", "https://example.org/a b"),
+            ("RELAY_URL", "ftp://example.org"),
+            ("RELAY_URL", "https://example.org/a b"),
             ("DEFAULT_FROM_EMAIL", "nobody"),
             ("LOG_LEVEL", "TRACE"),
         ],
@@ -2994,7 +2994,7 @@ class TestConfigureRefusals:
             "RELAY_HOST_PASSWORD": "Aa0!%&()*+,-./:;<=>?@[]^_{|}~",
             "RELAY_USE_TLS": "True",
             "ALLOWED_HOSTS": "localhost,127.0.0.1,.example.org,eeg.example.org",
-            "FRONTEND_URL": "https://eeg.example.org:8443/app",
+            "RELAY_URL": "https://eeg.example.org:8443/app",
             "DEFAULT_FROM_EMAIL": "no-reply@example.org",
             "LOG_LEVEL": "DEBUG",
         }
@@ -3126,14 +3126,14 @@ class TestConfigurableKeys:
 
     def test_the_report_shows_values_of_settings_that_are_not_secret(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
-        _configurable(staged, env=ENV_BEFORE + '\nFRONTEND_URL="https://eeg.example.org"\nRELAY_HOST=second.example\n')
+        _configurable(staged, env=ENV_BEFORE + '\nRELAY_URL="https://eeg.example.org"\nRELAY_HOST=second.example\n')
         _run(staged)
         report = json.loads((staged.spool / "configuration.json").read_text())
         assert report["protocol"] == 1 and report["list_version"] == "0.1.0" and report["readable"] is True
         keys = report["keys"]
         assert keys["RELAY_HOST"] == {"secret": False, "set": True, "duplicated": True, "value": "old.example"}
         assert keys["RELAY_PORT"]["value"] == "25"
-        assert keys["FRONTEND_URL"]["value"] == "https://eeg.example.org"
+        assert keys["RELAY_URL"]["value"] == "https://eeg.example.org"
         assert keys["RELAY_HOST_PASSWORD"] == {"secret": True, "set": True, "duplicated": False}
         assert keys["RELAY_USE_TLS"] == {"secret": False, "set": False, "duplicated": False}
         assert "SECRET_KEY" not in keys and "HOST_PORT" not in keys

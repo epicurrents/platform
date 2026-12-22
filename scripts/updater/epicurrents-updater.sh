@@ -119,7 +119,7 @@ CONFIG_NEVER_SET='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CE
 # decides who signs in and where password-reset links go. Refused whatever the
 # list says, as CONFIG_NEVER_SET is. The same pattern as SHELL_ONLY in
 # maintenance/configuration.py, which refuses them in every settings file.
-CONFIG_SHELL_ONLY='^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*)$'
+CONFIG_SHELL_ONLY='^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$'
 CONFIG_REFUSED="$CONFIG_NEVER_SET|$CONFIG_SHELL_ONLY"
 # The state of record, root's own. The spool holds copies of some of it.
 STATE_JOBS="$STATE_DIR/jobs"

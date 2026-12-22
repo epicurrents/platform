@@ -52,10 +52,13 @@ NEVER_SET = (
 #: Login and mail settings, which no settings file may declare, the platform's,
 #: a plugin's or a project's (review finding 3b-02, ruled 2026-12-19). Whoever
 #: sets them decides who may sign in and where password-reset links are sent,
-#: so they are set from a shell on the host, never through the spool. The
+#: so they are set from a shell on the host, never through the spool.
+#: FRONTEND_URL is the base of every reset and invitation link and of the
+#: default OIDC redirect, so it is one of them: pointed elsewhere, a reset
+#: requested for another superuser hands its token to that host. The
 #: packager builds the agent's list from the same files, so the agent never
 #: holds them either.
-SHELL_ONLY = r"^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*)$"
+SHELL_ONLY = r"^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$"
 
 BOOLEAN = "boolean"
 INTEGER = "integer"
