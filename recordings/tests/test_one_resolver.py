@@ -420,3 +420,152 @@ class TestReviewFollowUps:
         assert ObjectChangeLog.objects.filter(content_type=_ct(Recording), object_id=str(failed.pk)).exists()
         items = _client(grantee).get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
         assert FAILED_HASH not in {item["object_id"] for item in items}
+
+
+TRASHED_HASH = "7A" * 16
+
+
+def _trash(recording) -> None:
+    from django.utils import timezone
+
+    with with_system_activity("recordings.recording.delete", interface="command"):
+        recording.deleted_at = timezone.now()
+        recording.save(update_fields=["deleted_at"])
+
+
+class TestChangeLogTrashAndGone:
+    """R1-07: the change log served and rolled back a trashed recording's entries for a write grantee. R1-06: an
+    entry on a recording that is gone answered 500, reading a column the change log does not have."""
+
+    def _trashed(self, people):
+        author, grantee, _stranger = people
+        recording = _recording(author, TRASHED_HASH)
+        _grant(recording, author, author, can_write=True, can_share=True)
+        _grant(recording, author, grantee, can_write=True)
+        _rename(recording)
+        _trash(recording)
+        return recording
+
+    def test_a_write_grantee_neither_lists_nor_rolls_back_a_trashed_recordings_entries(self, people):
+        _author, grantee, _stranger = people
+        recording = self._trashed(people)
+        rename = ObjectChangeLog.objects.get(
+            content_type=_ct(Recording), object_id=str(recording.pk), changes__has_key="display_name"
+        )
+        client = _client(grantee)
+        items = client.get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        assert TRASHED_HASH not in {item["object_id"] for item in items}
+        assert post_json(client, f"/api/v1/activity/rollback/{rename.pk}", {}).status_code == 404
+        recording.refresh_from_db()
+        assert recording.display_name == "changed"
+
+    def test_the_author_still_lists_a_trashed_recordings_entries(self, people):
+        author, _grantee, _stranger = people
+        self._trashed(people)
+        items = _client(author).get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        assert TRASHED_HASH in {item["object_id"] for item in items}
+
+    def test_an_entry_on_a_recording_that_is_gone_is_refused_not_a_500(self, people, make_user):
+        author, _grantee, _stranger = people
+        recording = _recording(author, READY_HASH)
+        key = recording.pk
+        with with_system_activity("recordings.recording.purge", interface="command"):
+            recording.delete()
+        entry = ObjectChangeLog.objects.filter(content_type=_ct(Recording), object_id=str(key)).order_by("pk").first()
+        client = _client(make_user())
+        client.raise_request_exception = False
+        assert post_json(client, f"/api/v1/activity/rollback/{entry.pk}", {}).status_code in (403, 404)
+
+    def test_a_gone_trashed_recordings_entries_stay_hidden(self, people):
+        _author, grantee, _stranger = people
+        recording = self._trashed(people)
+        key = recording.pk
+        with with_system_activity("recordings.recording.purge", interface="command"):
+            recording.delete()
+        client = _client(grantee)
+        items = client.get("/api/v1/activity/changes/", {"model": "recording"}).json()["items"]
+        assert TRASHED_HASH not in {item["object_id"] for item in items}
+        deletion = ObjectChangeLog.objects.get(content_type=_ct(Recording), object_id=str(key), action="delete")
+        assert post_json(client, f"/api/v1/activity/rollback/{deletion.pk}", {}).status_code == 404
+
+    def test_every_entry_of_a_purged_trashed_recording_answers_alike(self, people, make_user):
+        recording = self._trashed(people)
+        key = recording.pk
+        with with_system_activity("recordings.recording.purge", interface="command"):
+            recording.delete()
+        entries = ObjectChangeLog.objects.filter(content_type=_ct(Recording), object_id=str(key))
+        for caller in (people[1], make_user()):
+            client = _client(caller)
+            answers = {post_json(client, f"/api/v1/activity/rollback/{entry.pk}", {}).status_code for entry in entries}
+            assert answers == {404}
+
+    def test_a_bulk_rollback_of_a_trashed_recordings_entry_is_refused(self, people):
+        _author, grantee, _stranger = people
+        recording = self._trashed(people)
+        rename = ObjectChangeLog.objects.get(
+            content_type=_ct(Recording), object_id=str(recording.pk), changes__has_key="display_name"
+        )
+        response = post_json(_client(grantee), "/api/v1/activity/rollback/bulk", {"change_ids": [rename.pk]})
+        assert response.status_code in (403, 404)
+        recording.refresh_from_db()
+        assert recording.display_name == "changed"
+
+
+class TestChangeLogAnnotationsOnATrashedRecording:
+    """An entry on an annotation is judged by its target: the change log listed a write grantee's own event on a
+    trashed recording and rolled it back, where every annotation route answers 404."""
+
+    def _event_on_trashed(self, people):
+        author, grantee, _stranger = people
+        recording = _recording(author, TRASHED_HASH)
+        _grant(recording, author, author, can_write=True, can_share=True)
+        _grant(recording, author, grantee, can_write=True)
+        with with_system_activity("annotations.event.create", interface="command"):
+            event = Event.objects.create(
+                author=grantee,
+                target_content_type=_ct(Recording),
+                target_object_id=str(recording.pk),
+                object_hash="F" * 32,
+                name="mine",
+                timestamp=0.1,
+            )
+        with with_system_activity("annotations.event.update", interface="command"):
+            event.name = "edited"
+            event.save(update_fields=["name"])
+        _trash(recording)
+        return recording, event
+
+    def _entries(self, event):
+        return ObjectChangeLog.objects.filter(content_type=_ct(Event), object_id=str(event.pk))
+
+    def test_the_grantee_neither_lists_nor_rolls_back_their_event(self, people):
+        _author, grantee, _stranger = people
+        _recording_row, event = self._event_on_trashed(people)
+        client = _client(grantee)
+        listed = {item["id"] for item in client.get("/api/v1/activity/changes/").json()["items"]}
+        assert not listed & set(self._entries(event).values_list("pk", flat=True))
+        edit = self._entries(event).get(changes__has_key="name")
+        assert post_json(client, f"/api/v1/activity/rollback/{edit.pk}", {}).status_code == 404
+        bulk = post_json(client, "/api/v1/activity/rollback/bulk", {"change_ids": [edit.pk]})
+        assert bulk.status_code in (403, 404)
+        event.refresh_from_db()
+        assert event.name == "edited"
+
+    def test_a_deleted_event_on_a_trashed_recording_stays_hidden(self, people):
+        _author, grantee, _stranger = people
+        _recording_row, event = self._event_on_trashed(people)
+        key = event.pk
+        with with_system_activity("annotations.event.delete", interface="command"):
+            event.delete()
+        deletion = ObjectChangeLog.objects.get(content_type=_ct(Event), object_id=str(key), action="delete")
+        assert post_json(_client(grantee), f"/api/v1/activity/rollback/{deletion.pk}", {}).status_code == 404
+        assert not Event.objects.filter(pk=key).exists()
+
+    def test_the_event_is_listed_again_once_the_recording_is_restored(self, people):
+        _author, grantee, _stranger = people
+        recording, event = self._event_on_trashed(people)
+        with with_system_activity("recordings.recording.restore", interface="command"):
+            recording.deleted_at = None
+            recording.save(update_fields=["deleted_at"])
+        listed = {item["id"] for item in _client(grantee).get("/api/v1/activity/changes/").json()["items"]}
+        assert set(self._entries(event).values_list("pk", flat=True)) <= listed
