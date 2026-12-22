@@ -20,8 +20,8 @@ Actions::
 ``promote`` takes any active account; every other action but ``list`` takes a
 superuser, and an ordinary account is managed through the account API as
 before. ``promote`` takes the account without the credentials it had: its
-password becomes unusable, its second factor is removed and its sessions end,
-since whoever prepared the account through the API may hold them. It prints
+password becomes unusable, its second factor and external logins are removed
+and its sessions end, since whoever prepared the account through the API may hold them. It prints
 the address resets go to; set the password with ``set-password``. ``demote`` and ``deactivate`` refuse to leave the deployment with no
 active superuser. ``set-password`` prompts twice and runs the deployment's
 password validators; it refuses an account that signs in through an identity
@@ -204,18 +204,25 @@ class Command(BaseCommand):
 
     def _promote(self, account, **_):
         # The account may have been prepared through the API by a superuser who set its password or enrolled its
-        # second factor; promoted as it is, that superuser would hold a second superuser's credentials.
+        # second factor, or linked an external login by pointing the account's address at one they hold; promoted as
+        # it is, that superuser would hold a second superuser's credentials.
         account.is_superuser = True
         account.set_unusable_password()
         account.save(update_fields=["is_superuser", "password"])
         credential = getattr(account, "two_factor", None)
         if credential is not None:
             credential.delete()
+        unlinked = 0
+        for identity in account.external_identities.all():
+            # One at a time, so each removal goes through the audit signal.
+            identity.delete()
+            unlinked += 1
         ended = _end_sessions(account)
         return (
-            f"{account.username!r} is now a superuser. Its password is unusable, its second factor removed and "
-            f"{ended} session(s) ended. Resets go to {account.email or '(no address)'}: check it, or change it with "
-            "set-email, and set a password with set-password."
+            f"{account.username!r} is now a superuser. Its password is unusable, its second factor removed, "
+            f"{unlinked} external login(s) unlinked and {ended} session(s) ended. Resets go to "
+            f"{account.email or '(no address)'}: check it, or change it with set-email, and set a password with "
+            "set-password."
         )
 
     def _demote(self, account, **_):

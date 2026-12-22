@@ -564,7 +564,7 @@ onMounted(load)
                         <wa-icon name="key" slot="start"></wa-icon>
                         {{ t('Set password', SCOPE) }}
                     </wa-button>
-                    <wa-button v-if="!isSelf"
+                    <wa-button v-if="!isSelf && !isOtherSuperuser"
                         appearance="plain"
                         :disabled="!account.is_2fa_enabled"
                         variant="danger"

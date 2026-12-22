@@ -18,7 +18,7 @@ from django.utils import timezone
 
 from activity.models import Activity, ObjectChangeLog
 from conftest import patch_json, post_json
-from user.models import TwoFactorCredential
+from user.models import ExternalIdentity, TwoFactorCredential
 
 ACCOUNTS = "/api/v1/user/admin/accounts"
 SU_PASSWORD = "adminpass123"
@@ -147,6 +147,7 @@ class TestTheShellCommand:
         body = {"new_password": "Prepar3d-Passw0rd!", **STEP}
         assert post_json(api, f"{ACCOUNTS}/{user.pk}/password", body).status_code == 200
         TwoFactorCredential.objects.create(user=user, secret="JBSWY3DPEHPK3PXP", confirmed_at=timezone.now())
+        ExternalIdentity.objects.create(user=user, provider="entra", issuer="https://login.example", subject="prepared")
         client.force_login(user)
         session_key = client.session.session_key
         self._run("promote", user.username)
@@ -154,6 +155,7 @@ class TestTheShellCommand:
         assert user.is_superuser is True
         assert not user.has_usable_password()
         assert not TwoFactorCredential.objects.filter(user=user).exists()
+        assert not ExternalIdentity.objects.filter(user=user).exists()
         assert not Session.objects.filter(session_key=session_key).exists()
 
     def test_set_email_to_the_address_it_has_records_nothing(self, other, events):
