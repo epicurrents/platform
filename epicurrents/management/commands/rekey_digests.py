@@ -30,6 +30,15 @@ Dataset snapshots sealed before keyed digests name an annotation member by its o
 rewritten, because the manifest hash pins them; the snapshot route serves that identity as ``withheld`` instead.
 The command counts such snapshots.
 
+A row that holds such a value but does not verify is left unscrubbed and counted. Scrubbing it would leave it unsealed
+and failing for good, and two kinds of row fail only until the operator repairs them: a row whose performer a
+deletion nulled before the upgrade, which ``restore_performer_keys`` repairs, and an older row a restore brought back
+while the unkeyed floor was set, which ``seal_audit_history`` seals with the floor taken out (R1-02). Run both before
+this command; it scrubs the rows on its next run. Unlike an erasure, which scrubs a failing row unsealed because the
+personal data must go now, the values here were already in the trail before the upgrade. A row that still fails after
+the repair keeps its value until it verifies or until ``--scrub-unverified``, run once the alarm has been investigated,
+scrubs it unsealed as an erasure would.
+
 Idempotent: a second run recomputes nothing that changed and finds nothing to scrub. ``--dry-run`` counts both and
 writes nothing. Run it once after upgrading, and again after setting or changing ``DIGEST_KEY``.
 
@@ -58,6 +67,42 @@ def _holds_value(value) -> bool:
     return value not in (None, "", WITHHELD_SENTINEL, ERASED_SENTINEL)
 
 
+def _held_fields(row, fields) -> set[str]:
+    """The fields among *fields* whose value *row* still holds in ``before_state`` or either side of ``changes``."""
+    before = row.before_state or {}
+    changes = row.changes or {}
+    hit = set()
+    for field in fields:
+        if _holds_value(before.get(field)):
+            hit.add(field)
+        change = changes.get(field)
+        if isinstance(change, dict) and (_holds_value(change.get("from")) or _holds_value(change.get("to"))):
+            hit.add(field)
+    return hit
+
+
+def unverified_stale_rows(stale: dict[str, tuple[set[str], set[str]]]) -> dict[str, int]:
+    """Per model label, the change-log rows holding a stale value that fail verification, so a scrub would skip them.
+
+    What ``scrub_rows`` counts into ``unverified`` on a real run, for ``--dry-run``.
+    """
+    from activity.erasure import _verified_before_scrub
+    from activity.models import ObjectChangeLog
+
+    found: dict[str, int] = {}
+    for label, (ids, fields) in sorted(stale.items()):
+        content_type = ContentType.objects.get_for_model(apps.get_model(label), for_concrete_model=False)
+        ids = sorted(ids)
+        for start in range(0, len(ids), _CHUNK):
+            rows = ObjectChangeLog.objects.filter(
+                content_type=content_type, object_id__in=ids[start : start + _CHUNK]
+            ).exclude(action=ObjectChangeLog.ACTION_ERASE)
+            for row in rows.iterator(chunk_size=_CHUNK):
+                if _held_fields(row, fields) and not _verified_before_scrub(row, ()):
+                    found[label] = found.get(label, 0) + 1
+    return found
+
+
 def stale_withheld_values() -> dict[str, tuple[set[str], set[str]]]:
     """Per withheld model label, the object ids whose change-log rows still hold a withheld field, and those fields.
 
@@ -80,15 +125,7 @@ def stale_withheld_values() -> dict[str, tuple[set[str], set[str]]]:
             .only("object_id", "before_state", "changes")
         )
         for row in rows.iterator(chunk_size=_CHUNK):
-            before = row.before_state or {}
-            changes = row.changes or {}
-            hit = set()
-            for field in fields:
-                if _holds_value(before.get(field)):
-                    hit.add(field)
-                change = changes.get(field)
-                if isinstance(change, dict) and (_holds_value(change.get("from")) or _holds_value(change.get("to"))):
-                    hit.add(field)
+            hit = _held_fields(row, fields)
             if hit:
                 ids, hit_fields = found.setdefault(label, (set(), set()))
                 ids.add(str(row.object_id))
@@ -170,6 +207,11 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--dry-run", action="store_true", help="Count what would change and write nothing.")
         parser.add_argument(
+            "--scrub-unverified",
+            action="store_true",
+            help="Scrub rows that do not verify as well, leaving them unsealed; for after the alarm is investigated.",
+        )
+        parser.add_argument(
             "--no-scrub",
             action="store_true",
             help="Recompute annotation digests only; leave the change log, and its rollbacks, as they are.",
@@ -183,6 +225,7 @@ class Command(BaseCommand):
 
         dry_run = options["dry_run"]
         scrub = not options["no_scrub"]
+        scrub_unverified = options["scrub_unverified"]
         if not digest_key_configured():
             self.stdout.write(
                 self.style.WARNING(
@@ -199,11 +242,16 @@ class Command(BaseCommand):
             metadata_dropped = drop_legacy_metadata_digests(dry_run=dry_run)
             stale = stale_withheld_values() if scrub else {}
             scrubbed: dict[str, int] = {}
-            if stale and not dry_run:
+            unverified: dict[str, int] = {}
+            if stale and dry_run:
+                # Counted whatever the flags; with --scrub-unverified these are the rows a real run scrubs unsealed.
+                unverified = unverified_stale_rows(stale)
+            elif stale:
                 scrubbed = scrub_rows(
                     [RowScrub(label, sorted(ids), sorted(fields)) for label, (ids, fields) in sorted(stale.items())],
                     reason="unkeyed_mask",
                     keep=lambda value: not _holds_value(value),
+                    unverified=None if scrub_unverified else unverified,
                 )
             if activity is not None:
                 activity.metadata = {
@@ -211,6 +259,7 @@ class Command(BaseCommand):
                     "annotations_rekeyed": sum(rekeyed.values()),
                     "objects_with_stale_values": sum(len(ids) for ids, _ in stale.values()),
                     "rows_scrubbed": sum(scrubbed.values()),
+                    "rows_unverified": sum(unverified.values()),
                     "activity_digests_dropped": metadata_dropped,
                 }
                 activity.save(update_fields=["metadata"])
@@ -234,6 +283,25 @@ class Command(BaseCommand):
                 )
             else:
                 self.stdout.write(f"{label}: {scrubbed.get(label, 0)} change-log row(s) scrubbed")
+        if unverified and scrub_unverified:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"{sum(unverified.values())} change-log row(s) holding a withheld value do not verify and would "
+                    "be scrubbed unsealed (--scrub-unverified); they would fail verification for good."
+                )
+            )
+        elif unverified:
+            verb = "would be left" if dry_run else "were left"
+            self.stdout.write(
+                self.style.WARNING(
+                    f"{sum(unverified.values())} change-log row(s) holding a withheld value do not verify and {verb} "
+                    "unscrubbed, since a scrubbed row can never be sealed. Straight after the upgrade or a restore of "
+                    "a dump from before it, they wait for restore_performer_keys and seal_audit_history (with the "
+                    "unkeyed floor out of .env); run those, then this command again. Otherwise they are an integrity "
+                    "alarm: run verify_audit_integrity with the floor set and account for every row it names before "
+                    "taking the floor out for any reseal, which would seal whatever the rows now hold."
+                )
+            )
         if not scrub:
             self.stdout.write("The change log was not scrubbed (--no-scrub).")
         elif not stale:
