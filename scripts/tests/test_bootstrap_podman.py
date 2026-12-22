@@ -198,7 +198,11 @@ class TestBootstrapPodmanSharedSteps:
         (tmp_path / "projects" / "example").mkdir(parents=True)
         result = self._run(fakebin, tmp_path, EPICURRENTS_PROJECT="example")
         assert result.returncode == 0, result.stderr
-        assert fakebin.has_call("manage.py activate_project")
+        # Through the production overlay, never the base file's development settings (review finding B-05).
+        # With the checkout mounted: the command writes projects/.state.json, which the production service lacks.
+        assert fakebin.has_call(
+            f"-f docker-compose.prod.yml run --rm --no-deps -v {tmp_path}:/code web python manage.py activate_project"
+        )
 
     def test_proxy_overlay_added_when_proxy_domain_is_set(self, fakebin, tmp_path):
         result = self._run(fakebin, tmp_path, PROXY_DOMAIN="eeg.example.com")

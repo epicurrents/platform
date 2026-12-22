@@ -262,7 +262,7 @@ Project plugins extend the settings via `projects/<name>/settings.py`. The merge
 
 ## Project loader
 
-The project layer is designed for one active project per deployment. Switching projects exists to support development and onboarding new deployments — it is not intended as a runtime operation in production. Each switch stops the application services, renames live tables, runs migrations, and rebuilds the frontend; none of that is production-friendly.
+The project layer is designed for one active project per deployment. Switching projects is a development feature and is refused in production; see [project switching](#project-switching). Each switch stops the application services, renames live tables, runs migrations, and rebuilds the frontend; none of that is production-friendly.
 
 [`project_loader.py`](project_loader.py) is what makes the project-plugin system work. It exposes:
 
@@ -344,25 +344,30 @@ Generation reads and writes `LeadFieldCache`, so unlike the Pyodide vendoring it
 
 ## Management commands
 
-All commands run inside the Docker stack (`docker compose run --rm web python manage.py <command>`) so they target PostgreSQL, not the host SQLite dev DB. Running them on the host while the Docker stack is up applies migrations to the wrong database and breaks the stack.
+All commands run inside the Docker stack so they target PostgreSQL, not the host SQLite dev DB. Run them with [scripts/manage.sh](../scripts/manage.sh), which uses the compose files of the stack `.env` describes (the production overlays unless `.env` says `DJANGO_MODE=development`); a bare `docker compose run` without the overlays runs a deployment's command under development settings against its production database. Running them on the host while the Docker stack is up applies migrations to the wrong database and breaks the stack.
 
 | Command | Purpose |
 |---|---|
 | `init_env` | Fill empty values in `.env` with generated secrets — `SECRET_KEY`, `BORG_PASSPHRASE`, `ADMIN_PASSWORD`, VAPID keypair, federation Ed25519 keypair. Never overwrites a value you have already set. Creates `.env` from `.env.example` if missing. |
 | `createadmin` | Create a superuser from `ADMIN_USERNAME` / `ADMIN_PASSWORD` / `ADMIN_EMAIL`. No-op when any superuser already exists. Run automatically by [entrypoint.sh](../entrypoint.sh) on first start. |
 | `generate_vapid_keys` | Print a freshly-generated VAPID keypair to stdout for manual paste into `.env`. Use `init_env` instead for the normal bootstrap path. |
-| `activate_project <name> [--fresh]` | Restore `_archived_<name>_*` tables (default) and run `migrate`; or clear migration history and start fresh. `EPICURRENTS_PROJECT` must equal `<name>`. |
-| `deactivate_project` | Rename live tables of the currently-active project to `_archived_<name>_*`. `EPICURRENTS_PROJECT` must match the currently-active project. |
-| `remove_project_data <name>` | Irreversibly drop `_archived_<name>_*` tables. Prompts for confirmation. `EPICURRENTS_PROJECT` is not required. |
+| `activate_project <name> [--fresh] [--allow-production]` | Restore `_archived_<name>_*` tables (default) and run `migrate`; or clear migration history and start fresh. `EPICURRENTS_PROJECT` must equal `<name>`. Under production settings a [project switch](#project-switching) is refused: `--fresh`, archived project tables, or migration history of an app that is neither installed nor a plugin's. A first activation passes, on an empty database too. |
+| `deactivate_project [--allow-production]` | Rename live tables of the currently-active project to `_archived_<name>_*`. `EPICURRENTS_PROJECT` must match the currently-active project. Refused under production settings. |
+| `remove_project_data <name> [--yes] [--allow-production]` | Irreversibly drop `_archived_<name>_*` tables. Prompts for confirmation. `EPICURRENTS_PROJECT` is not required. Refused under production settings; on a deployment that was switched anyway it is the repair, since it lifts the archived tables' foreign keys off core tables. |
 | `vendor_pyodide [--check] [--update-pin] [--pyodide-version V] [--package NAME[==VERSION]] [--force]` | Download the self-hosted Pyodide runtime and the wheel closure the viewer loads into `VENDOR_DIR`, verified against [pyodide-pin.json](pyodide-pin.json), and write a pruned lock. Idempotent. Run by [bootstrap.sh](../scripts/bootstrap.sh) and, when the tree fails `--check`, by [update.sh](../scripts/update.sh), in the `vendor` service rather than `web` — see [vendored browser assets](#vendored-browser-assets). |
 | `generate_compute_static` | Regenerate the compute-side vendored assets (lead-field blobs plus their manifest); lives in [compute/](../compute/management/commands/generate_compute_static.py). Needs a migrated database. Run by both deploy scripts, in the `vendor` service rather than `web` — see [vendored browser assets](#vendored-browser-assets). |
-| `sync_prod_to_dev` | Copy data from production database to the development database via an intermediate JSON dump. Excludes contenttypes, auth.permission, admin.logentry, sessions.session by default. |
 | `rekey_digests [--dry-run]` | Recompute every annotation's `content_hash` under `DIGEST_KEY` and scrub change-log values of withheld fields that rows written before hold, as the old unkeyed mask or in the clear, with `scrub_rows` (reason `unkeyed_mask`). A change row that does not verify is left unscrubbed and counted (`rows_unverified`), since a scrubbed row is never sealed afterwards; `--scrub-unverified` scrubs it anyway. Run once after upgrading past keyed digests, after `restore_performer_keys`, and again after setting or changing the key. Idempotent; audited with counts. See [Keyed digests](#keyed-digests). |
 | `weak_share_tokens [--format json]` | List active share tokens shorter than a generated one, which [share_tokens.py](share_tokens.py) did not generate, without their values; a row the public dataset listing names a dataset by is marked. Reads only. |
 | `explain_access <model> <pk> [username] [--share-token]` | Print the read-access resolution path for an object and a caller, with the `apply_middleware` outcome and the assessment recorded on the winning row. See [Permissions](#permissions). |
 | `grant_assessments [--older-than DAYS] [--due] [--format json]` | List every active grant with the state of its contextual assessment: `none`, `current`, `stale` (older than the cut-off, half a year by default) or `reprocessed` (a recording it covers, directly or as a dataset member, was written by the de-identification pass after the assessment). `--due` keeps the last two, the list a sharer re-runs. Each grant also reports how many of the recordings it covers carry `Recording.public_source`, and the summary counts the grants covering only recordings from a published dataset, where the finding can rest on the publisher's statement. Targets are named by kind and pk. Every run opens with the currency of the platform's own assessment from [epicurrents/assessment.py](assessment.py) (the guidelines version, the last full review, the next one due, flagged when overdue), also under `assessment` in the JSON. Reads only; the run is audited with counts. Also the `epicurrents.grant_assessments` maintenance operation. |
 
-For the recommended end-to-end project-switch flow use [scripts/switch_project.sh](../scripts/switch_project.sh) — it sequences deactivate → env edits → activate → frontend rebuild → restart and keeps `db` and `redis` running throughout.
+For the recommended end-to-end project-switch flow on a development stack use [scripts/switch_project.sh](../scripts/switch_project.sh) — see [project switching](#project-switching).
+
+## Project switching
+
+Switching the active project is a development feature. `deactivate_project` renames a project's tables to `_archived_<name>_*` and leaves their foreign keys into core tables in place; Django no longer knows the tables, so it cannot cascade into them, and PostgreSQL refuses `recording.delete()` and `user.delete()`. The retention purge and account erasure then fail until `remove_project_data` drops the tables (review finding 5e-01). A plugin disabled with [scripts/disable_plugin.sh](../scripts/disable_plugin.sh) leaves its tables live with the same effect.
+
+So a deployment keeps one project. [scripts/switch_project.sh](../scripts/switch_project.sh) refuses unless `.env` says `DJANGO_MODE=development`, and the three lifecycle commands refuse a switch under production settings unless `--allow-production` is passed, which is meant for repairing a deployment after a backup. The script builds the frontend for the new project first, then deactivates the old project, activates the new one with `EPICURRENTS_PROJECT` passed to the run, and only then writes the env files, so a run that stops part-way can be run again.
 
 ## Celery tasks
 

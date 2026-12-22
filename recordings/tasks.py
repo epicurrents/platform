@@ -21,7 +21,7 @@ from pathlib import Path
 from celery import shared_task
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -874,6 +874,33 @@ def purge_deleted_recordings():
         return _purge_deleted_recordings_body(cutoff=cutoff, retention_days=retention_days)
 
 
+def _delete_purged_row(recording) -> bool:
+    """Delete one purged recording's row; on a database refusal log it and return False.
+
+    One row the database will not delete must not stop the run, or every recording after it, and the orphan reaper,
+    would wait for a fix. The refusal seen in practice is a foreign key from a
+    table Django no longer knows, left by a deactivated project or a disabled plugin (review finding 5e-01), which
+    PostgreSQL checks when ``delete()`` commits its own transaction; the run has no enclosing one. The file is
+    already unlinked by then, so the row stays behind a missing file, the half-state the contract warns of, and is
+    retried on every run until the blocking table is dropped. Each run counts it in ``errors``.
+    """
+    try:
+        recording.delete()
+    except IntegrityError as exc:
+        # The constraint's name, not the message: a refusal's text can carry row values. Any other database error
+        # (a lost connection, a lock timeout) ends the run as before, rather than unlinking more files whose rows
+        # then cannot be deleted.
+        diag = getattr(exc.__cause__, "diag", None)
+        logger.error(
+            "Could not delete purged recording %d: %s (constraint %s) — row left in place.",
+            recording.pk,
+            type(exc).__name__,
+            getattr(diag, "constraint_name", None),
+        )
+        return False
+    return True
+
+
 def _purge_deleted_recordings_body(*, cutoff, retention_days):
     """Walk both purge querysets inside an open audited scope.
 
@@ -918,7 +945,9 @@ def _purge_deleted_recordings_body(*, cutoff, retention_days):
             errors += 1
             continue
 
-        recording.delete()
+        if not _delete_purged_row(recording):
+            errors += 1
+            continue
         purged += 1
 
     # Orphaned rows: PENDING or PROCESSING recordings created before the cutoff
@@ -952,7 +981,9 @@ def _purge_deleted_recordings_body(*, cutoff, retention_days):
                 )
                 errors += 1
                 continue
-        recording.delete()
+        if not _delete_purged_row(recording):
+            errors += 1
+            continue
         orphaned_purged += 1
 
     logger.info(
