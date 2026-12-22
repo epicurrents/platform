@@ -45,9 +45,6 @@ import { stepUpBody } from '#lib/stepUp'
 
 const SCOPE = 'MaintenanceConfiguration'
 
-/** The settings the test mail checks; their group offers the test beside its heading. */
-const MAIL_PREFIX = 'EMAIL_'
-
 const props = defineProps<{
     /** Whether the caller may request a change: a superuser. */
     canWrite: boolean
@@ -57,15 +54,11 @@ const props = defineProps<{
     busy: boolean
     /** Changes whenever the job list does; the section reads the configuration again then. */
     refreshKey: string
-    /** Whether the test mail can be requested now. */
-    canTestMail: boolean
 }>()
 
 const emit = defineEmits<{
     /** A change was accepted; carries the job that applies it. */
     requested: [job: MaintenanceJob]
-    /** The reader asked for the test mail. */
-    testMail: []
 }>()
 
 const configuration = ref<MaintenanceConfiguration | null>(null)
@@ -129,14 +122,6 @@ function stopEditing () {
 
 function toggleDescription (setting: ConfigurableSetting) {
     expanded[setting.key] = !expanded[setting.key]
-}
-
-function isMailGroup (group: { settings: ConfigurableSetting[] }) {
-    return group.settings.some(setting => setting.key.startsWith(MAIL_PREFIX))
-}
-
-function requestTestMail () {
-    emit('testMail')
 }
 
 /** What the file holds for a setting, as the list shows it. Without a report the running value stands in. */
@@ -269,15 +254,6 @@ onMounted(load)
         <div v-for="group in groups" :key="group.name" class="configuration-group">
             <div class="configuration-group-header">
                 <h3>{{ serverText(group.name) }}</h3>
-                <wa-button v-if="canWrite && !editing && isMailGroup(group)"
-                    appearance="plain"
-                    :disabled="!canTestMail"
-                    size="s"
-                    @click="requestTestMail"
-                >
-                    <wa-icon name="envelope" slot="start"></wa-icon>
-                    {{ t('Send a test mail', SCOPE) }}
-                </wa-button>
             </div>
             <div class="list-rows">
                 <div v-for="setting in group.settings" :key="setting.key" class="list-row">

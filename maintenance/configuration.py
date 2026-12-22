@@ -35,17 +35,30 @@ FILE_NAME = "configurable-settings.json"
 
 #: Keys no configuration change writes, whatever a file declares: credentials
 #: the deployment generated or initialised another container with, the keys
-#: that shape the stack before any container exists, and the gates of remote
-#: maintenance itself. The host agent carries the same pattern as
-#: ``CONFIG_NEVER_SET``, ``update.sh`` and the packager as ``ENV_NEVER_ADD``;
-#: tests keep the four equal.
+#: that shape the stack before any container exists, the gates of remote
+#: maintenance itself, and the audit-trail and digest keys with the unkeyed
+#: floor, which the web tier could otherwise change to hide forged rows. The
+#: host agent carries the same pattern as ``CONFIG_NEVER_SET``, ``update.sh``
+#: and the packager as ``ENV_NEVER_ADD``; tests keep the four equal.
 NEVER_SET = (
     r"^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE"
     r"|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*"
     r"|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT"
     r"|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN"
-    r"|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED)$"
+    r"|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED"
+    r"|ACTIVITY_HASH_[A-Z0-9_]*|DIGEST_KEY|DICOM_UID_KEY)$"
 )
+
+#: Login and mail settings, which no settings file may declare, the platform's,
+#: a plugin's or a project's (review finding 3b-02, ruled 2026-12-19). Whoever
+#: sets them decides who may sign in and where password-reset links are sent,
+#: so they are set from a shell on the host, never through the spool.
+#: FRONTEND_URL is the base of every reset and invitation link and of the
+#: default OIDC redirect, so it is one of them: pointed elsewhere, a reset
+#: requested for another superuser hands its token to that host. The
+#: packager builds the agent's list from the same files, so the agent never
+#: holds them either.
+SHELL_ONLY = r"^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$"
 
 BOOLEAN = "boolean"
 INTEGER = "integer"
@@ -133,6 +146,8 @@ def _setting_problems(key, spec) -> list[str]:
         return [f"{key!r} is not a setting name"]
     if re.match(NEVER_SET, key):
         return [f"{key} is a setting no configuration change may write"]
+    if re.match(SHELL_ONLY, key):
+        return [f"{key} is a login or mail setting, which is set from a shell on the host"]
     if not isinstance(spec, dict):
         return [f"{key} is not an object"]
     problems = []
