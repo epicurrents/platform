@@ -13,7 +13,8 @@
 # already, since a root-owned caller's host may not have sudo at all.
 #
 # Who sources this and who cannot. The checkout-only operator scripts do:
-# switch_project.sh, enable_plugin.sh, disable_plugin.sh, rebuild-frontend.sh.
+# manage.sh, logs.sh, backup.sh, restore.sh, switch_project.sh,
+# enable_plugin.sh, disable_plugin.sh, rebuild-frontend.sh.
 # update.sh, the updater agent and the start.sh a package carries each keep
 # their own copy of the detection, because each runs as a single file with no
 # lib/ beside it — update.sh at a package's root and as the agent's root-owned
@@ -78,6 +79,100 @@ compose_add_production_overlays() {
         && [ -f anchor-signing-key ] && [ -f shipper-password ]; then
         COMPOSE+=(-f examples/evidence-host/docker-compose.anchor.yml)
     fi
+    return 0
+}
+
+# Append the compose files of the stack this checkout runs to COMPOSE, and set
+# COMPOSE_STACK to "production" or "development" and COMPOSE_CHECKOUT to the run
+# flags a one-off command needs. $1 is the deployment root; the files are named
+# by absolute path under it, so the command also works, and prints as a command
+# that works, from another directory. Development only when $1/.env says
+# DJANGO_MODE=development, the rule reset.sh applies before it wipes anything;
+# any other value, or none, is a deployment and gets the files
+# compose_add_production_overlays chooses. The base file alone runs web with
+# DJANGO_MODE=development and the checkout bind-mounted, so a command a script
+# runs through it on a production host reaches the production database under
+# development settings: no boot guards and the in-process cache. Prints the stack it chose to stderr, so a developer whose
+# .env still carries .env.example's DJANGO_MODE=production sees why the
+# production overlay was used.
+#
+# COMPOSE_FILE, from the environment or $1/.env, is honoured as compose itself
+# would: its files, relative ones under $1, replace the chosen list, since a
+# deployment that layers further overlays there is driven with them. The mode
+# still decides COMPOSE_STACK.
+#
+# COMPOSE_CHECKOUT holds `-v <root>:/code` on a production stack, for `run`
+# only: the production web service mounts no checkout, and the commands these
+# scripts run read and write host files under it (projects/.state.json, .env,
+# an --output path). The production settings, and the image's entrypoint, stay,
+# but the code is the checkout's, as it was through the base file: on a
+# deployment whose checkout is ahead of its image, a restore's migrate applies
+# the checkout's migrations. Update the image and the checkout together. Never
+# pass it to `up`, which would put the checkout under the serving tier.
+compose_add_stack_files() {
+    local root="$1" env_file="$1/.env" mode="" start here word previous="" files="" file
+    local separator="${COMPOSE_PATH_SEPARATOR:-}"
+    if [ -f "$env_file" ]; then
+        mode="$(grep -E '^DJANGO_MODE=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'"'"'' || true)"
+        if [ -z "$separator" ]; then
+            separator="$(grep -E '^COMPOSE_PATH_SEPARATOR=' "$env_file" | tail -n 1 | cut -d= -f2- \
+                | tr -d '[:space:]"'"'"'' || true)"
+        fi
+    fi
+    separator="${separator:-:}"
+    files="${COMPOSE_FILE:-}"
+    if [ -z "$files" ] && [ -f "$env_file" ]; then
+        files="$(grep -E '^COMPOSE_FILE=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'"'"'' || true)"
+    fi
+    if [ "$mode" = development ]; then
+        # shellcheck disable=SC2034  # read by the sourcing script.
+        COMPOSE_STACK=development
+        COMPOSE_CHECKOUT=()
+    else
+        # shellcheck disable=SC2034  # read by the sourcing script.
+        COMPOSE_STACK=production
+        # shellcheck disable=SC2034  # read by the sourcing script.
+        COMPOSE_CHECKOUT=(-v "$root:/code")
+    fi
+    if [ -n "$files" ]; then
+        while [ -n "$files" ]; do
+            file="${files%%"$separator"*}"
+            if [ "$file" = "$files" ]; then
+                files=""
+            else
+                files="${files#*"$separator"}"
+            fi
+            if [ -z "$file" ]; then
+                continue
+            fi
+            case "$file" in
+                /*) COMPOSE+=(-f "$file") ;;
+                *) COMPOSE+=(-f "$root/$file") ;;
+            esac
+        done
+        echo "Using the $COMPOSE_STACK compose stack with the files COMPOSE_FILE names (DJANGO_MODE=${mode:-<unset>} in $env_file)." >&2
+        return 0
+    fi
+    if [ "$COMPOSE_STACK" = development ]; then
+        COMPOSE+=(-f "$root/docker-compose.yml")
+    else
+        # compose_add_production_overlays names its files relative to the root,
+        # which it also checks them from; make each one absolute afterwards.
+        start=${#COMPOSE[@]}
+        here="$(pwd)"
+        cd "$root" || return 1
+        compose_add_production_overlays .env
+        cd "$here" || return 1
+        while [ "$start" -lt "${#COMPOSE[@]}" ]; do
+            word="${COMPOSE[$start]}"
+            if [ "$previous" = "-f" ]; then
+                COMPOSE[start]="$root/$word"
+            fi
+            previous="$word"
+            start=$((start + 1))
+        done
+    fi
+    echo "Using the $COMPOSE_STACK compose stack (DJANGO_MODE=${mode:-<unset>} in $env_file)." >&2
     return 0
 }
 
