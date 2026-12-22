@@ -57,13 +57,13 @@ def _enrol(user):
 
 @pytest.mark.django_db
 class TestAccountCreation:
-    def test_a_new_superuser_needs_step_up(self, su):
+    def test_a_new_superuser_is_refused_even_with_step_up(self, su):
+        """A superuser is made from a shell (``manage.py superuser promote``), review finding 3b-03."""
         client, _ = su
         body = {"username": "new_root", "email": "nr@example.com", "is_superuser": True}
         with mock.patch("user.tasks.send_welcome_email.delay"):
-            assert post_json(client, ACCOUNTS, body).status_code == 400
-            assert not get_user_model().objects.filter(username="new_root").exists()
-            assert post_json(client, ACCOUNTS, {**body, "current_password": SU_PASSWORD}).status_code == 201
+            assert post_json(client, ACCOUNTS, {**body, "current_password": SU_PASSWORD}).status_code == 403
+        assert not get_user_model().objects.filter(username="new_root").exists()
 
     def test_a_new_staff_account_needs_step_up(self, su):
         client, _ = su
@@ -99,24 +99,24 @@ class TestAccountCreation:
                 {
                     "username": "evented",
                     "email": "ev@example.com",
-                    "is_superuser": True,
+                    "is_staff": True,
                     "current_password": SU_PASSWORD,
                 },
             )
         (event,) = _events(events, "admin.account_created")
         assert event.actor_id == actor.pk
         assert event.target_id == get_user_model().objects.get(username="evented").pk
-        assert event.is_superuser is True
+        assert event.is_staff is True
 
 
 @pytest.mark.django_db
 class TestAccountUpdate:
-    def test_promotion_needs_step_up(self, su, user):
+    def test_a_staff_promotion_needs_step_up(self, su, user):
         client, _ = su
-        assert patch_json(client, f"{ACCOUNTS}/{user.pk}", {"is_superuser": True}).status_code == 400
+        assert patch_json(client, f"{ACCOUNTS}/{user.pk}", {"is_staff": True}).status_code == 400
         user.refresh_from_db()
-        assert user.is_superuser is False
-        assert patch_json(client, f"{ACCOUNTS}/{user.pk}", {"is_superuser": True, **STEP}).status_code == 200
+        assert user.is_staff is False
+        assert patch_json(client, f"{ACCOUNTS}/{user.pk}", {"is_staff": True, **STEP}).status_code == 200
 
     def test_an_email_change_needs_step_up(self, su, user):
         client, _ = su

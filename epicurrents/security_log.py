@@ -91,6 +91,10 @@ Event types in current use:
   ``is_superuser``, ``is_active``.
 - ``admin.account_email_changed`` — an operator changed an account's email
   address. ``actor_id``, ``target_id``.
+- ``admin.superuser_changed`` — ``manage.py superuser`` promoted, demoted,
+  deactivated or activated a superuser, or set its email or password, from a
+  shell; the account API refuses all of these. ``target_id``, ``action`` and
+  ``interface`` (``command``). There is no ``actor_id``: the shell is the actor.
 - ``admin.password_set`` — an operator set another account's password.
   ``actor_id``, ``target_id``.
 - ``admin.invitation_sent`` — an operator asked for an account's invitation to
