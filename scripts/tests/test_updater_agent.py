@@ -2552,6 +2552,7 @@ KEYS_LIST = {
         "SECRET_KEY": {"kind": "token", "secret": True},
         "OIDC_ENABLED": {"kind": "boolean", "secret": False},
         "EMAIL_HOST": {"kind": "hostname", "secret": False},
+        "FRONTEND_URL": {"kind": "url", "secret": False},
         "FUTURE_SETTING": {"kind": "duration", "secret": False},
     },
 }
@@ -2928,10 +2929,11 @@ class TestConfigureRefusals:
             {"clear": ["SECRET_KEY"]},
             {"set": {"OIDC_ENABLED": "true"}},
             {"set": {"EMAIL_HOST": "smtp.example.org"}},
+            {"set": {"FRONTEND_URL": "https://elsewhere.example.org"}},
             {"set": {"FUTURE_SETTING": "5m"}},
             {"set": {"email_host": "smtp.example.org"}},
         ],
-        ids=["unlisted", "unlisted-clear", "never-set", "never-cleared", "login", "mail", "unknown-kind", "not-a-key"],
+        ids=["unlisted", "unlisted-clear", "never-set", "never-cleared", "login", "mail", "public-address", "unknown-kind", "not-a-key"],
     )
     def test_a_setting_outside_the_list_is_refused(self, fakebin, tmp_path, change):
         staged = _stage(tmp_path, fakebin)
@@ -3137,7 +3139,7 @@ class TestConfigurableKeys:
         assert keys["RELAY_HOST_PASSWORD"] == {"secret": True, "set": True, "duplicated": False}
         assert keys["RELAY_USE_TLS"] == {"secret": False, "set": False, "duplicated": False}
         assert "SECRET_KEY" not in keys and "HOST_PORT" not in keys
-        assert "OIDC_ENABLED" not in keys and "EMAIL_HOST" not in keys
+        assert "OIDC_ENABLED" not in keys and "EMAIL_HOST" not in keys and "FRONTEND_URL" not in keys
         assert "hunter2" not in json.dumps(report)
 
     def test_the_report_follows_a_change_in_the_same_tick(self, fakebin, tmp_path):
