@@ -204,6 +204,12 @@ class TestReleaseSignHelper:
         (tmp_path / "tests" / "test_api.py").write_text("api = NinjaAPI()\n")
         assert _helper("docs-check", str(tmp_path), check=False).returncode == 0
 
+    def test_docs_check_reads_a_project_under_a_folder_named_tests(self, tmp_path):
+        project = tmp_path / "tests" / "proj"
+        project.mkdir(parents=True)
+        (project / "urls.py").write_text("api = NinjaAPI()\n")
+        assert _helper("docs-check", str(project), check=False).returncode == 1
+
     def test_docs_check_passes_the_shipped_project_and_plugins(self):
         roots = [
             REPO_ROOT / "projects" / "example",

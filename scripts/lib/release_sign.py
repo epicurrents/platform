@@ -321,7 +321,7 @@ def cmd_docs_check(args: argparse.Namespace) -> None:
     failed = False
     for directory in args.dirs:
         for path in sorted(Path(directory).rglob("*.py")):
-            if "tests" in path.parts:
+            if "tests" in path.relative_to(directory).parts:
                 continue
             for line in _ungated_apis(path):
                 print(
