@@ -122,6 +122,11 @@ class _RecordingEntries:
     trash, as the annotation routes answer 404 to every caller then (ruled 2026-12-20), and hidden as the recording's
     own entries are when the target is a recording hidden from the caller. Without this a write grantee listed and
     rolled back their own events on a trashed recording.
+
+    An entry on any other object that has a trash and an author (a media file, a DICOM study, a dataset, a collection)
+    is hidden from everyone but its author while the object is in it, or once it was purged from it. Only its own
+    trash counts: a live media file stays readable while the recording it hangs off is trashed (ruled 2026-12-20), and
+    so do its entries.
     """
 
     def __init__(self, user, changes):
@@ -130,6 +135,7 @@ class _RecordingEntries:
         self.user = user
         self.superuser = bool(getattr(user, "is_superuser", False))
         self.content_type_id = ContentType.objects.get_for_model(Recording, for_concrete_model=False).pk
+        self.last_states: dict[tuple[int, str], dict] = {}
         self.targets = {} if self.superuser else self._annotation_targets(changes)
         keys = {
             change.object_id
@@ -140,7 +146,7 @@ class _RecordingEntries:
         self.recordings = {str(rec.pk): rec for rec in Recording._base_manager.filter(pk__in=keys)} if keys else {}
         self.hidden = self._hidden_keys() if not self.superuser else set()
         self.trashed_targets = self._trashed_targets() if not self.superuser else set()
-        self.last_states: dict[str, dict] = {}
+        self.trashable = {} if self.superuser else self._trashable_rows(changes)
 
     @staticmethod
     def _annotation_targets(changes) -> dict[int, tuple[int, str]]:
@@ -191,9 +197,36 @@ class _RecordingEntries:
             if model is None or not any(field.name == "deleted_at" for field in model._meta.get_fields()):
                 continue
             keys = {key for key in keys if key.isdigit()}
-            rows = model._base_manager.filter(pk__in=keys, deleted_at__isnull=False).values_list("pk", flat=True)
-            trashed |= {(content_type_id, str(pk)) for pk in rows}
+            rows = dict(model._base_manager.filter(pk__in=keys).values_list("pk", "deleted_at"))
+            trashed |= {(content_type_id, str(pk)) for pk, deleted_at in rows.items() if deleted_at is not None}
+            # An annotation outlives the purge of its media file or study.
+            gone = keys - {str(pk) for pk in rows}
+            trashed |= {
+                (content_type_id, key) for key in gone if self._last_state(content_type_id, key).get("deleted_at")
+            }
         return trashed
+
+    def _trashable_rows(self, changes) -> dict[int, dict[str, tuple]]:
+        """``(author, deleted_at)`` of the live rows *changes* names, by content type and key.
+
+        Holds a content type, with whichever rows are left, for each model but the recording's that has an author and
+        a trash.
+        """
+        wanted: dict[int, set[str]] = {}
+        for change in changes:
+            if change.content_type_id != self.content_type_id:
+                wanted.setdefault(change.content_type_id, set()).add(str(change.object_id))
+        rows: dict[int, dict[str, tuple]] = {}
+        for content_type_id, keys in wanted.items():
+            model = ContentType.objects.get_for_id(content_type_id).model_class()
+            if model is None or not {"author", "deleted_at"} <= {field.name for field in model._meta.get_fields()}:
+                continue
+            found = model._base_manager.filter(pk__in=[key for key in keys if key.isdigit()])
+            rows[content_type_id] = {
+                str(pk): (author_id, deleted_at)
+                for pk, author_id, deleted_at in found.values_list("pk", "author_id", "deleted_at")
+            }
+        return rows
 
     def _hidden_keys(self) -> set[str]:
         """Keys of the recordings hidden from the caller: FAILED or trashed and not theirs, or an unreleased member."""
@@ -212,7 +245,7 @@ class _RecordingEntries:
         return hidden
 
     def is_hidden(self, change) -> bool:
-        """Whether *change* is an entry on a recording hidden from the caller.
+        """Whether *change* is an entry on a recording hidden from the caller, or on another object in the trash.
 
         A recording that is gone is judged by its stored state: FAILED or trashed and not the caller's is hidden. An
         entry on an annotation is hidden while its target is in the trash, or a recording hidden from the caller.
@@ -222,29 +255,37 @@ class _RecordingEntries:
         target = self.targets.get(change.pk)
         if target is not None:
             return target in self.trashed_targets or (target[0] == self.content_type_id and target[1] in self.hidden)
+        if change.content_type_id in self.trashable:
+            row = self.trashable[change.content_type_id].get(str(change.object_id))
+            if row is None:
+                state = self._last_state(change.content_type_id, change.object_id)
+                row = (state.get("author_id"), state.get("deleted_at"))
+            author_id, deleted_at = row
+            return bool(deleted_at) and author_id != getattr(self.user, "pk", None)
         if change.content_type_id != self.content_type_id:
             return False
         if change.object_id in self.hidden:
             return True
         if change.object_id in self.recordings:
             return False
-        state = self._last_state(change)
+        state = self._last_state(change.content_type_id, change.object_id)
         if state.get("author_id") == getattr(self.user, "pk", None):
             return False
         return state.get("status") == "failed" or bool(state.get("deleted_at"))
 
-    def _last_state(self, change) -> dict:
-        """The state a gone recording's newest entry stored, so every entry of a recording purged from the trash is
-        judged as trashed, not only the entries written after the trash."""
+    def _last_state(self, content_type_id: int, object_id: str) -> dict:
+        """The state a gone object's newest entry stored, empty when it has none, so every entry of an object purged from the trash is judged
+        as trashed, not only the entries written after the trash."""
         cache = self.last_states
-        if change.object_id not in cache:
+        key = (content_type_id, object_id)
+        if key not in cache:
             last = (
-                ObjectChangeLog.objects.filter(content_type_id=self.content_type_id, object_id=change.object_id)
+                ObjectChangeLog.objects.filter(content_type_id=content_type_id, object_id=object_id)
                 .order_by("-pk")
                 .first()
             )
-            cache[change.object_id] = _stored_state(last or change)
-        return cache[change.object_id]
+            cache[key] = _stored_state(last) if last is not None else {}
+        return cache[key]
 
     def object_id(self, change) -> str:
         """The identifier *change*'s target is served by: a recording's hash for a non-superuser, else the key."""
