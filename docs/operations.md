@@ -340,10 +340,11 @@ The header comes from Django, never from the proxy, so the two layers cannot dri
 
 ### CSRF enforcement
 
-The REST API is built on Django Ninja with the mounts running `csrf_exempt`, so cross-site request forgery protection on state-changing requests does not come from Django's middleware. It comes from two layers working together:
+The REST API is built on Django Ninja with the mounts running `csrf_exempt`, so cross-site request forgery protection on state-changing requests does not come from Django's middleware. It comes from three layers working together:
 
 - **SameSite=Lax cookies** stop the browser attaching the session cookie to cross-site requests in the first place.
 - **An explicit token check** runs for every session-authenticated unsafe request (POST/PUT/PATCH/DELETE) through `enforce_session_csrf` in [epicurrents/auth.py](../epicurrents/auth.py). The SPA reads the `csrftoken` cookie — seeded on the served `index.html` document — and echoes it back in the `X-CSRFToken` header; the backend rejects a session write that lacks a valid token with HTTP 403.
+- **A body is read only as declared JSON.** Login and password reset have no session to check a token against, so every mount's `JSONParser` ([epicurrents/parsers.py](../epicurrents/parsers.py)) answers 400 to a body whose `Content-Type` is not `application/json`. A page on another site can send a form without asking the browser's permission, but not that type. A refusal that the browser marks as sent by another site is logged as `auth.cross_site_body_refused`. The two endpoints that read the raw body themselves, `PUT /api/v1/viewer-config` and the DICOM contacts route, rely on the token check. This layer has no switch and holds in development too.
 
 Federated peers (FederatedBearer JWT) and share-token callers authenticate with credentials a browser does not send automatically, so they are not a CSRF vector and bypass the check by design.
 
