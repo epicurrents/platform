@@ -4,7 +4,7 @@ import pytest
 from django.test import override_settings
 
 from conftest import delete_json, post_json
-from notifications.models import PushSubscription
+from notifications.models import MAX_SUBSCRIPTIONS_PER_USER, PushSubscription
 
 VAPID_URL = "/api/v1/notifications/vapid-public-key"
 # POST /subscribe → subscribe; DELETE /subscribe → unsubscribe (same path, different method).
@@ -256,3 +256,29 @@ class TestNotificationsAuditTrail:
         assert activity.verb == "notifications.subscription.delete"
         assert activity.target_object_id == ""
         assert activity.metadata["row_existed"] is False
+
+
+@pytest.mark.django_db
+class TestSubscriptionLimits:
+    def _subscribe(self, client, number=0, **fields):
+        body = {"endpoint": f"https://push.example.com/{number}", "p256dh": "key", "auth": "auth", **fields}
+        return post_json(client, SUBSCRIBE_URL, body)
+
+    def test_a_further_subscription_replaces_the_oldest(self, auth_client, make_user):
+        client, user = auth_client
+        other = PushSubscription.objects.create(
+            user=make_user(), endpoint="https://push.example.com/other", p256dh="key", auth="auth"
+        )
+        for number in range(MAX_SUBSCRIPTIONS_PER_USER + 1):
+            assert self._subscribe(client, number).status_code == 200
+        kept = PushSubscription.objects.filter(user=user)
+        assert kept.count() == MAX_SUBSCRIPTIONS_PER_USER
+        assert not kept.filter(endpoint="https://push.example.com/0").exists()
+        assert PushSubscription.objects.filter(pk=other.pk).exists()
+
+    @pytest.mark.parametrize("field, length", [("endpoint", 2049), ("p256dh", 257), ("auth", 129)])
+    def test_an_oversized_field_is_refused(self, auth_client, field, length):
+        client, _ = auth_client
+        value = "https://push.example.com/".ljust(length, "x")
+        assert self._subscribe(client, **{field: value}).status_code == 422
+        assert not PushSubscription.objects.exists()

@@ -9,7 +9,7 @@ DELETE /subscribe        Remove a browser push subscription by endpoint.
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from ninja import NinjaAPI, Schema
+from ninja import Field, NinjaAPI, Schema
 from ninja.errors import HttpError
 
 from activity.audit import log_activity
@@ -27,9 +27,11 @@ api = NinjaAPI(
 class SubscribeIn(Schema):
     """Push subscription object returned by the browser's pushManager.subscribe()."""
 
-    endpoint: str
-    p256dh: str
-    auth: str
+    # Every column is unbounded text, and Postgres refuses a unique index entry much past 2.7 kB. Real values are a few
+    # hundred characters for an endpoint, 88 for the key and 24 for the secret.
+    endpoint: str = Field(max_length=2048)
+    p256dh: str = Field(max_length=256)
+    auth: str = Field(max_length=128)
 
 
 class UnsubscribeIn(Schema):
@@ -101,10 +103,11 @@ def subscribe(request, payload: SubscribeIn):
     silently replaces the old entry rather than creating a duplicate, while
     an endpoint registered by a different user cannot be reassigned — the
     request is acknowledged without touching the existing row, so the
-    response does not confirm whether the endpoint is known.
+    response does not confirm whether the endpoint is known. A user keeps the
+    newest ``MAX_SUBSCRIPTIONS_PER_USER``.
     """
     from epicurrents.security_log import log_security_event
-    from notifications.models import PushSubscription
+    from notifications.models import MAX_SUBSCRIPTIONS_PER_USER, PushSubscription
 
     user = _require_auth(request)
     _validate_push_endpoint(payload.endpoint, user)
@@ -135,6 +138,10 @@ def subscribe(request, payload: SubscribeIn):
             # between the ownership check and the upsert — same outcome as
             # the pre-checked case.
             return {"status": "ok"}
+        surplus = list(PushSubscription.objects.filter(user=user).order_by("-pk")[MAX_SUBSCRIPTIONS_PER_USER:])
+        for oldest in surplus:
+            if oldest.pk != subscription.pk:
+                oldest.delete()
         log_activity(
             verb="notifications.subscription.create",
             target=subscription,

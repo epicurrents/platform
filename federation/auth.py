@@ -670,7 +670,7 @@ def _check_url_is_safe(url: str) -> None:
     blocks the obvious cases.
 
     Does **not** defend against DNS rebinding (TOCTOU between resolution
-    here and the connection inside ``urllib.request.urlopen``).  That
+    here and the connection inside :func:`open_url`).  That
     requires pinning the resolved IP for the urllib call, which is non-
     trivial and out of scope for the initial guard.
 
@@ -765,6 +765,29 @@ def _build_tls_context() -> ssl.SSLContext:
     return ctx
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow no redirect: the 3xx answer reaches the caller as an ``HTTPError``."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Name no request to follow the redirect with."""
+        return
+
+
+def open_url(request, *, timeout: float):
+    """Open an outbound federation request under the strict TLS context, following no redirect.
+
+    ``urllib.request.urlopen`` follows a redirect to any address, so a peer that
+    passed the SSRF guard could answer with one and have the platform fetch an
+    internal address the guard refuses (3a-03). urllib also copies the
+    ``Authorization`` header to the redirect's target. A peer is addressed by
+    the URL it was registered under and has no reason to redirect.
+
+    Raises ``urllib.error.HTTPError`` for a 3xx answer, as for a 4xx.
+    """
+    opener = urllib.request.build_opener(_RefuseRedirects(), urllib.request.HTTPSHandler(context=_build_tls_context()))
+    return opener.open(request, timeout=timeout)
+
+
 def fetch_peer_public_key(instance_url: str, timeout: int | None = None) -> tuple[str, str]:
     """Fetch the peer's current and (optional) next public key.
 
@@ -802,12 +825,19 @@ def fetch_peer_public_key(instance_url: str, timeout: int | None = None) -> tupl
                 "User-Agent": "epicurrents-federation/1",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout, context=_build_tls_context()) as resp:
+        with open_url(req, timeout=timeout) as resp:
             # Read one byte past the cap so we can detect oversize responses.
             raw = resp.read(MAX_WELL_KNOWN_RESPONSE_SIZE + 1)
         if len(raw) > MAX_WELL_KNOWN_RESPONSE_SIZE:
             raise ValueError(f"Federation endpoint at {url} returned more than {MAX_WELL_KNOWN_RESPONSE_SIZE} bytes")
         data = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise ValueError(
+                f"Federation endpoint at {url} answered with a redirect ({exc.code}), which is not followed. "
+                "Register the peer under the address it answers on."
+            ) from exc
+        raise ValueError(f"Could not reach federation endpoint at {url}: {exc}") from exc
     except urllib.error.URLError as exc:
         raise ValueError(f"Could not reach federation endpoint at {url}: {exc}") from exc
     except ValueError:

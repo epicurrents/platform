@@ -8,23 +8,58 @@ handlers; this app does not decide *when* to notify anyone.
 import json
 import logging
 
+import requests
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
 
 logger = logging.getLogger(__name__)
 
+#: Seconds to wait for a push service to connect, and then for each read of its answer.
+PUSH_TIMEOUT = 5
+#: Seconds one task may spend on all of a user's subscriptions. The workers that ingest recordings run these tasks
+#: too, and an endpoint that trickles its answer never reaches ``PUSH_TIMEOUT``.
+PUSH_TASK_LIMIT = 30
+#: Bytes of an answer that are read; it is only ever logged.
+_ANSWER_LIMIT = 4096
 
-@shared_task
+
+class PushSession(requests.Session):
+    """The HTTP session pushes go out on: no redirect is followed and an answer is read only up to a limit.
+
+    The address of a subscription is whatever its owner sent, and the guard
+    checks that address alone. A followed redirect would carry the request to an
+    internal one (1-05).
+    """
+
+    def request(self, method, url, **kwargs):
+        """Send the request, leaving a 3xx as the answer and the rest of a long body unread."""
+        kwargs.update(allow_redirects=False, stream=True)
+        response = super().request(method, url, **kwargs)
+        try:
+            # requests has no public bounded read, and `iter_content` turns a failed read into its own exceptions.
+            response._content = next(response.iter_content(_ANSWER_LIMIT), b"")
+        finally:
+            response.close()
+        return response
+
+
+@shared_task(soft_time_limit=PUSH_TASK_LIMIT, time_limit=PUSH_TASK_LIMIT + 10)
 def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = None):
     """Send a web push notification to all active subscriptions for a user.
 
     Silently skips if WEBPUSH_VAPID_PRIVATE_KEY is not configured (e.g. during
     development without VAPID keys set up). Stale subscriptions that respond
     with HTTP 410 Gone are automatically deleted.
+
+    Each endpoint is put to the SSRF guard again, since what its name resolves
+    to may have changed since it subscribed. An endpoint that is refused, slow
+    or unreachable costs only its own delivery.
     """
     from django.conf import settings
     from pywebpush import WebPushException, webpush
 
-    from notifications.models import PushSubscription
+    from federation.auth import check_url_is_safe
+    from notifications.models import MAX_SUBSCRIPTIONS_PER_USER, PushSubscription
 
     private_key = getattr(settings, "WEBPUSH_VAPID_PRIVATE_KEY", "")
     if not private_key:
@@ -34,12 +69,14 @@ def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = N
     vapid_claims = {"sub": getattr(settings, "WEBPUSH_VAPID_SUBJECT", "mailto:admin@localhost")}
     payload = json.dumps({"title": title, "body": body, **(data or {})})
 
-    subscriptions = list(PushSubscription.objects.filter(user_id=user_id))
+    # Newest first: a browser that is in use answers, and an endpoint that spends the time limit costs older ones.
+    subscriptions = list(PushSubscription.objects.filter(user_id=user_id).order_by("-pk")[:MAX_SUBSCRIPTIONS_PER_USER])
     sent = 0
     stale_ids = []
 
     for sub in subscriptions:
         try:
+            check_url_is_safe(sub.endpoint)
             webpush(
                 subscription_info={
                     "endpoint": sub.endpoint,
@@ -47,9 +84,19 @@ def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = N
                 },
                 data=payload,
                 vapid_private_key=private_key,
-                vapid_claims=vapid_claims,
+                # A copy: webpush writes the endpoint's origin into the claims as their audience, and a claim made
+                # out to one push service is refused by the next.
+                vapid_claims=dict(vapid_claims),
+                timeout=PUSH_TIMEOUT,
+                requests_session=PushSession(),
             )
             sent += 1
+        except SoftTimeLimitExceeded:
+            logger.error("send_push_to_user: user=%d ran out of time at subscription %d", user_id, sub.pk)
+            break
+        except (ValueError, requests.RequestException, OSError) as exc:
+            # The type alone: the message carries the endpoint, which addresses one person's browser.
+            logger.error("send_push_to_user: subscription %d not reached (%s)", sub.pk, type(exc).__name__)
         except WebPushException as exc:
             response = getattr(exc, "response", None)
             status = response.status_code if response is not None else None
