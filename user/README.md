@@ -65,7 +65,7 @@ Mounted at `/api/v1/user/`. Full request/response detail in [api/v1/ninja.py](ap
 | `POST` | `/login` | Authenticate with username + password. Answers `{ authenticated, two_factor_required, user }`; opens a session cookie only when no second factor is owed. Rate-limited per username. |
 | `POST` | `/login/2fa/setup` | Enrol from the pending-login state, for an account that a `TWO_FACTOR_REQUIRED_*` setting obliges to hold a factor it has not got yet. |
 | `POST` | `/login/2fa` | Verify a TOTP or backup code against the login this session started, and open the session. Same envelope. |
-| `POST` | `/logout` | Destroy the current session. |
+| `POST` | `/logout` | Destroy the current session. Needs the CSRF token when there is one. |
 | `GET` | `/me/2fa` | The caller's second-factor state: `{ enabled, confirmed_at, backup_codes_remaining }`. |
 | `POST` | `/me/2fa` | Begin enrolment. Requires the caller's password; returns `{ secret, provisioning_uri }` and leaves the credential unconfirmed. |
 | `POST` | `/me/2fa/confirm` | Activate a pending enrolment with a code from the authenticator. Returns the recovery codes, the only time they are shown. |
