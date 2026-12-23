@@ -858,7 +858,7 @@ class TestFetchPeerPublicKey:
     def test_returns_public_key_on_success(self):
         pub_b64, _ = generate_keypair()
         with patch(
-            "federation.auth.urllib.request.urlopen",
+            "federation.auth.open_url",
             return_value=self._good_response(pub_b64),
         ):
             current, next_key = fetch_peer_public_key("https://peer.example.com")
@@ -870,7 +870,7 @@ class TestFetchPeerPublicKey:
         mock_resp.read.return_value = json.dumps({"other": "data"}).encode()
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
-        with patch("federation.auth.urllib.request.urlopen", return_value=mock_resp):
+        with patch("federation.auth.open_url", return_value=mock_resp):
             with pytest.raises(ValueError, match="No 'federation_public_key'"):
                 fetch_peer_public_key("https://peer.example.com")
 
@@ -879,7 +879,7 @@ class TestFetchPeerPublicKey:
 
         with (
             patch(
-                "federation.auth.urllib.request.urlopen",
+                "federation.auth.open_url",
                 side_effect=urllib.error.URLError("refused"),
             ),
             pytest.raises(ValueError, match="Could not reach"),
@@ -891,7 +891,7 @@ class TestFetchPeerPublicKey:
         mock_resp.read.return_value = json.dumps({"federation_public_key": "notavalidkey!!!"}).encode()
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
-        with patch("federation.auth.urllib.request.urlopen", return_value=mock_resp):
+        with patch("federation.auth.open_url", return_value=mock_resp):
             with pytest.raises(ValueError, match="Invalid public key"):
                 fetch_peer_public_key("https://peer.example.com")
 
@@ -900,7 +900,7 @@ class TestFetchPeerPublicKey:
         settings.FEDERATION_KEY_FETCH_TIMEOUT = 3
         pub_b64, _ = generate_keypair()
         with patch(
-            "federation.auth.urllib.request.urlopen",
+            "federation.auth.open_url",
             return_value=self._good_response(pub_b64),
         ) as urlopen:
             fetch_peer_public_key("https://peer.example.com")
@@ -912,7 +912,7 @@ class TestFetchPeerPublicKey:
         settings.FEDERATION_KEY_FETCH_TIMEOUT = 3
         pub_b64, _ = generate_keypair()
         with patch(
-            "federation.auth.urllib.request.urlopen",
+            "federation.auth.open_url",
             return_value=self._good_response(pub_b64),
         ) as urlopen:
             fetch_peer_public_key("https://peer.example.com", timeout=11)
@@ -934,21 +934,22 @@ class TestFetchPeerPublicKey:
         assert ctx.verify_mode == ssl.CERT_REQUIRED
         assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
 
-    def test_fetch_passes_strict_context_to_urlopen(self):
-        """``fetch_peer_public_key`` must actually use ``_build_tls_context``.
+    def test_open_url_uses_the_strict_context(self):
+        """``open_url`` must actually use ``_build_tls_context``.
 
-        Builder + invariant test together would pass even if a callsite
-        forgot to use the builder; this test closes that gap.
+        Builder + invariant test together would pass even if the opener was
+        built without it; this test closes that gap.
         """
         import ssl
+        import urllib.request
 
-        pub_b64, _ = generate_keypair()
-        with patch(
-            "federation.auth.urllib.request.urlopen",
-            return_value=self._good_response(pub_b64),
-        ) as mock_urlopen:
-            fetch_peer_public_key("https://peer.example.com")
-        passed_context = mock_urlopen.call_args.kwargs.get("context")
+        from federation.auth import open_url
+
+        with patch("urllib.request.OpenerDirector.open", autospec=True) as opened:
+            open_url("https://peer.example.com", timeout=1)
+        opener = opened.call_args.args[0]
+        (handler,) = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+        passed_context = handler._context
         assert isinstance(passed_context, ssl.SSLContext)
         assert passed_context.check_hostname is True
         assert passed_context.verify_mode == ssl.CERT_REQUIRED
@@ -966,7 +967,7 @@ class TestFetchPeerPublicKey:
         mock_resp.read.side_effect = fake_read
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
-        with patch("federation.auth.urllib.request.urlopen", return_value=mock_resp):
+        with patch("federation.auth.open_url", return_value=mock_resp):
             with pytest.raises(ValueError, match="returned more than"):
                 fetch_peer_public_key("https://peer.example.com")
         # Sanity: the function asked for cap + 1 bytes.
@@ -992,6 +993,30 @@ class TestSsrfGuard:
         # SSRF tests run with that override disabled so they exercise the
         # real guard.
         pass
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://127.0.0.1\\@public.example/x",
+            "https://public.example\\.internal/x",
+            "https://user:pw@public.example/x",
+            "https://public.example/a b",
+            "https://public.example/\r\nHost: internal",
+            "https://\u0440ublic.example/x",
+            "https://%31%32%37.0.0.1/x",
+            "https://public%2Eexample/x",
+        ],
+    )
+    def test_rejects_a_url_two_parsers_can_read_differently(self, settings, url):
+        settings.FEDERATION_ALLOW_PRIVATE_PEER_URLS = False
+        with patch("federation.auth.socket.getaddrinfo") as resolve, pytest.raises(ValueError, match="SSRF guard"):
+            _check_url_is_safe(url)
+        resolve.assert_not_called()
+
+    def test_a_percent_sign_outside_the_host_is_allowed(self, settings):
+        settings.FEDERATION_ALLOW_PRIVATE_PEER_URLS = False
+        with patch("federation.auth.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 0))]):
+            _check_url_is_safe("https://push.example/send/a%3Db?k=%20")
 
     def test_rejects_loopback_ipv4(self, settings):
         settings.FEDERATION_ALLOW_PRIVATE_PEER_URLS = False

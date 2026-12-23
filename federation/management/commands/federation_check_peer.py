@@ -16,13 +16,13 @@ import urllib.request
 from django.core.management.base import BaseCommand, CommandError
 
 from federation.auth import (
-    _build_tls_context,
     check_url_is_safe,
     create_jwt,
     fetch_peer_public_key,
     get_local_instance_url,
     get_local_private_key,
     is_federation_configured,
+    open_url,
 )
 from federation.management.commands._cli import resolve_peer
 from federation.services import key_fingerprint
@@ -90,7 +90,7 @@ class Command(BaseCommand):
         )
         request = urllib.request.Request(probe_url, headers={"Authorization": f"FederatedBearer {token}"})
         try:
-            urllib.request.urlopen(request, timeout=timeout, context=_build_tls_context())
+            open_url(request, timeout=timeout)
             status = 200
         except urllib.error.HTTPError as exc:
             status = exc.code
@@ -105,6 +105,13 @@ class Command(BaseCommand):
             self.stdout.write(
                 self.style.ERROR(
                     "  [fail] peer returned 401 — it has not registered/trusted us, or our key is stale there"
+                )
+            )
+        elif 300 <= status < 400:
+            self.stdout.write(
+                self.style.ERROR(
+                    f"  [fail] peer answered with a redirect ({status}), which is not followed — register it under the "
+                    "address it answers on"
                 )
             )
         elif status == 429:

@@ -307,6 +307,16 @@ class TestRequest:
                 anchoring._request("GET", "http://h/anchors/heads", password="pw")
         assert raised.value.reason == "refused"
 
+    def test_a_redirect_is_refused_and_the_password_goes_nowhere(self, httpserver):
+        httpserver.expect_request("/elsewhere").respond_with_data("{}")
+        httpserver.expect_request("/anchors/heads").respond_with_data(
+            "", status=302, headers={"Location": httpserver.url_for("/elsewhere")}
+        )
+        with pytest.raises(anchoring.AnchorError) as raised:
+            anchoring._request("GET", httpserver.url_for("/anchors/heads"), password="pw")
+        assert raised.value.reason == "refused"
+        assert [request.path for request, _ in httpserver.log] == ["/anchors/heads"]
+
     def test_a_server_error_is_the_receiver_failing(self):
         import urllib.error
 

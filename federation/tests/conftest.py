@@ -8,7 +8,7 @@ peer: it serves a real ``.well-known/epicurrents-federation.json`` document
 and can be extended with additional endpoint stubs by individual tests.
 
 The key distinction from the older mock-based tests in this directory
-(which patch ``urllib.request.urlopen``) is that this fixture exercises
+(which patch ``federation.auth.open_url``) is that this fixture exercises
 the *real* outbound HTTP stack — URL parsing, the SSRF guard, the TLS
 context builder, the size/timeout limits, response decoding — none of
 which a mock can faithfully reproduce.

@@ -86,7 +86,7 @@ def _peer_ct():
 def test_load_catalogue_writes_real_access_activity(acting_user, peer):
     with (
         patch("federation.fuse_fs._make_jwt", return_value="jwt"),
-        patch("urllib.request.urlopen", return_value=_mock_urlopen(_recording_list_payload(3))),
+        patch("federation.fuse_fs.open_url", return_value=_mock_urlopen(_recording_list_payload(3))),
     ):
         load_catalogue(str(acting_user.pk))
 
@@ -107,7 +107,7 @@ def test_load_catalogue_unresolvable_user_records_unattributed(peer):
     null actor — the audit is never silently dropped for a missing user."""
     with (
         patch("federation.fuse_fs._make_jwt", return_value="jwt"),
-        patch("urllib.request.urlopen", return_value=_mock_urlopen(_recording_list_payload(1))),
+        patch("federation.fuse_fs.open_url", return_value=_mock_urlopen(_recording_list_payload(1))),
     ):
         load_catalogue("2147483000")  # no such user
 

@@ -123,6 +123,7 @@ import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, NamedTuple
 
+from federation.auth import open_url
 from federation.middleware import HeaderNotDeidentifiable
 
 if TYPE_CHECKING:
@@ -222,16 +223,14 @@ def _http_range(
     Accepts both 206 Partial Content and 200 OK (some HTTP servers return 200
     when the range covers the entire file).
 
-    Uses the strict TLS context from :func:`federation.auth._build_tls_context`
-    so the security posture is the same as ``fetch_peer_public_key``: a single
-    explicit helper rather than relying on Python's default.
+    Goes out through :func:`federation.auth.open_url`, as
+    ``fetch_peer_public_key`` does: strict TLS, and no redirect followed, since
+    the request carries a token.
 
     Raises urllib.error.URLError / urllib.error.HTTPError on network or
     authorization failures, and ``ValueError`` when this instance has no usable
     signing key.
     """
-    from federation.auth import _build_tls_context
-
     range_header = f"bytes={start}-{end}"
     jwt = _make_jwt(
         peer_url,
@@ -248,7 +247,7 @@ def _http_range(
             "User-Agent": "epicurrents-fuse/1",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=_build_tls_context()) as resp:
+    with open_url(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -509,10 +508,7 @@ def load_catalogue(
     """
     import json
 
-    from federation.auth import _build_tls_context
     from federation.models import FederatedPeer
-
-    tls_context = _build_tls_context()
 
     dirs: dict[str, _PeerDir] = {}
     files: dict[str, _RecordingFile] = {}
@@ -549,7 +545,7 @@ def load_catalogue(
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=15, context=tls_context) as resp:
+            with open_url(req, timeout=15) as resp:
                 recordings: list[dict] = json.loads(resp.read())
         except Exception as exc:
             logger.warning("Could not fetch recording list from %s: %s", peer.url, exc)

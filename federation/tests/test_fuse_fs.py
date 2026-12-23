@@ -10,7 +10,7 @@ Coverage:
 - _peer_slug — URL-to-slug conversion
 - _edf_header_size — header byte calculation
 - _TransformCache — lazy fetch, in-memory caching, pipeline application, error handling
-- DeidentifyEDFHeader — PHI stripping, parse-error fallback
+- DeidentifyEDFHeader — PHI stripping, parse-error refusal
 - load_catalogue — DB + HTTP interaction, error handling
 - FederationOperations.getattr / readdir — virtual path resolution
 - FederationOperations.read — EDF header substitution, data proxy, boundary spanning,
@@ -39,7 +39,7 @@ from federation.fuse_fs import (
     _TransformCache,
     load_catalogue,
 )
-from federation.middleware import DeidentifyEDFHeader, MiddlewarePipeline
+from federation.middleware import DeidentifyEDFHeader, HeaderNotDeidentifiable, MiddlewarePipeline
 
 pytestmark = pytest.mark.require_fuse
 
@@ -233,12 +233,10 @@ class TestTransformCache:
 
         assert result == raw_header + raw_signals[:256]
 
-    def test_deidentify_edf_header_returns_raw_on_parse_error(self):
-        """Garbage bytes must be returned unchanged rather than raising."""
-        anon = DeidentifyEDFHeader()
-        raw = b"\x00" * 256  # not a valid EDF header
-        result = anon.transform_header(raw)
-        assert result == raw
+    def test_deidentify_edf_header_refuses_an_unreadable_header(self):
+        """Bytes no header can be read from cannot be cleaned, so they are not served."""
+        with pytest.raises(HeaderNotDeidentifiable):
+            DeidentifyEDFHeader().transform_header(b"\x00" * 256)
 
     def test_deidentify_edf_header_strips_phi_from_valid_edf_header(self):
         """Patient name injected into the patient field must be erased."""
@@ -347,7 +345,7 @@ def test_load_catalogue_creates_dir_and_files(trusted_peer, db):
     with (
         patch("federation.fuse_fs._make_jwt", return_value="test-jwt"),
         patch(
-            "urllib.request.urlopen",
+            "federation.fuse_fs.open_url",
             return_value=_mock_urlopen(_recording_list_payload()),
         ),
     ):
@@ -389,7 +387,7 @@ def test_load_catalogue_with_pipeline_pre_computes_file_size(trusted_peer, db):
     with (
         patch("federation.fuse_fs._make_jwt", return_value="test-jwt"),
         patch(
-            "urllib.request.urlopen",
+            "federation.fuse_fs.open_url",
             return_value=_mock_urlopen(_recording_list_payload()),
         ),
     ):
@@ -410,7 +408,7 @@ def test_load_catalogue_uses_download_size_when_present(trusted_peer, db):
 
     with (
         patch("federation.fuse_fs._make_jwt", return_value="test-jwt"),
-        patch("urllib.request.urlopen", return_value=_mock_urlopen(payload)),
+        patch("federation.fuse_fs.open_url", return_value=_mock_urlopen(payload)),
     ):
         _, files, _ = load_catalogue("1")  # no local pipeline
 
@@ -427,7 +425,7 @@ def test_load_catalogue_falls_back_to_file_size_without_download_size(trusted_pe
 
     with (
         patch("federation.fuse_fs._make_jwt", return_value="test-jwt"),
-        patch("urllib.request.urlopen", return_value=_mock_urlopen(payload)),
+        patch("federation.fuse_fs.open_url", return_value=_mock_urlopen(payload)),
     ):
         _, files, _ = load_catalogue("1")
 
@@ -439,7 +437,7 @@ def test_load_catalogue_skips_unreachable_peer(trusted_peer, db):
     with (
         patch("federation.fuse_fs._make_jwt", return_value="test-jwt"),
         patch(
-            "urllib.request.urlopen",
+            "federation.fuse_fs.open_url",
             side_effect=urllib.error.URLError("connection refused"),
         ),
     ):
@@ -485,7 +483,7 @@ def test_load_catalogue_bdf_detected_as_edf(trusted_peer, db):
     ]
     with (
         patch("federation.fuse_fs._make_jwt", return_value="jwt"),
-        patch("urllib.request.urlopen", return_value=_mock_urlopen(payload)),
+        patch("federation.fuse_fs.open_url", return_value=_mock_urlopen(payload)),
     ):
         _, files, _ = load_catalogue("1")
 
@@ -1027,7 +1025,7 @@ class TestLoadCatalogueSignalPipeline:
 
         with (
             patch("federation.fuse_fs._make_jwt", return_value="jwt"),
-            patch("urllib.request.urlopen", return_value=_mock_urlopen(payload)),
+            patch("federation.fuse_fs.open_url", return_value=_mock_urlopen(payload)),
             patch("federation.fuse_fs._http_range") as mock_range,
         ):
             _, files, signal_contexts = load_catalogue("1", pipeline=pipeline)
@@ -1076,7 +1074,7 @@ class TestLoadCatalogueSignalPipeline:
 
         with (
             patch("federation.fuse_fs._make_jwt", return_value="jwt"),
-            patch("urllib.request.urlopen", return_value=_mock_urlopen(payload)),
+            patch("federation.fuse_fs.open_url", return_value=_mock_urlopen(payload)),
             patch(
                 "federation.fuse_fs._reconstruct_edf_header_from_catalogue",
                 side_effect=RuntimeError("simulated failure"),
