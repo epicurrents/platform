@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { t } from '#i18n'
-import { authGuard } from './guard'
+import { authGuard, staleDocumentGuard } from './guard'
 import { publicPageRoutes } from './publicPage'
 import { syncRouteTheme } from './theme'
 import { plugin } from '#projects/active'
@@ -298,6 +298,7 @@ export const router = createRouter({
 })
 
 router.beforeEach(authGuard)
+router.beforeEach(to => staleDocumentGuard(router.resolve(to).href))
 
 /**
  * Set the browser tab title to `"<label> - Epicurrents"`, or just
