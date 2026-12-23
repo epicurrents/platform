@@ -230,7 +230,7 @@ class TestTrashRule:
         assert not can_rollback_change(grantee, trash_row)
         assert trash_row.pk not in rollbackable_change_ids(grantee, [trash_row])
         client.force_login(grantee)
-        assert client.post(ROLLBACK_URL.format(trash_row.pk)).status_code == 400
+        assert client.post(ROLLBACK_URL.format(trash_row.pk)).status_code == 404
         assert Dataset.objects.get(pk=dataset.pk).deleted_at is not None
 
     def test_the_author_can(self, make_user):
@@ -258,6 +258,79 @@ class TestTrashRule:
         dataset = Dataset.objects.get(pk=dataset.pk)
         assert dataset.name == "first"
         assert dataset.deleted_at is not None
+
+
+CHANGES_URL = "/api/v1/activity/changes/"
+
+
+@pytest.mark.django_db
+class TestTrashedObjectsInTheChangeLog:
+    """The entries of an object in the trash are its author's, as a trashed recording's are."""
+
+    NAMES = {"media.MediaFile": "display_name", "library.Dataset": "name", "library.Collection": "name"}
+
+    @pytest.fixture
+    def people(self, make_user):
+        return make_user(), make_user()
+
+    def _renamed(self, label, owner, grantee, **fields):
+        name = self.NAMES[label]
+        with _scope(actor=owner):
+            obj = baker.make(label, author=owner, **{name: "first"}, **fields)
+            _grant_write(owner, grantee, obj)
+            setattr(obj, name, "second")
+            obj.save()
+        return obj
+
+    def _trash(self, obj):
+        with _scope():
+            obj.deleted_at = timezone.now()
+            obj.save()
+
+    def _listed(self, client, caller):
+        client.force_login(caller)
+        return {item["id"] for item in client.get(CHANGES_URL).json()["items"]}
+
+    @pytest.mark.parametrize("label", list(NAMES))
+    def test_only_the_author_sees_the_entries_of_a_trashed_object(self, client, people, label):
+        owner, grantee = people
+        obj = self._renamed(label, owner, grantee)
+        rename = _rows(obj, action="modify").get()
+        assert rename.pk in self._listed(client, grantee)
+
+        self._trash(obj)
+        entries = set(_rows(obj).values_list("pk", flat=True))
+        assert not entries & self._listed(client, grantee)
+        assert client.post(ROLLBACK_URL.format(rename.pk)).status_code == 404
+        bulk = client.post(ROLLBACK_URL.format("bulk"), {"change_ids": [rename.pk]}, content_type="application/json")
+        assert bulk.status_code == 404
+        assert rename.pk in self._listed(client, owner)
+
+    @pytest.mark.parametrize("label", list(NAMES))
+    def test_the_entries_stay_hidden_once_the_object_is_purged(self, client, people, label):
+        owner, grantee = people
+        obj = self._renamed(label, owner, grantee)
+        self._trash(obj)
+        entries = list(_rows(obj).values_list("pk", flat=True))
+        with _scope():
+            obj.delete()
+        assert not set(entries) & self._listed(client, grantee)
+        assert {client.post(ROLLBACK_URL.format(entry)).status_code for entry in entries} == {404}
+
+    def test_a_live_file_on_a_trashed_recording_keeps_its_entries(self, client, people):
+        # Ruled 2026-12-20: media is its own entity, readable while the recording it hangs off is in the trash.
+        owner, grantee = people
+        recording = baker.make("recordings.Recording", author=owner)
+        content_type = ContentType.objects.get_for_model(recording)
+        media = self._renamed(
+            "media.MediaFile",
+            owner,
+            grantee,
+            attachment_content_type=content_type,
+            attachment_object_id=str(recording.pk),
+        )
+        self._trash(recording)
+        assert _rows(media, action="modify").get().pk in self._listed(client, grantee)
 
 
 @pytest.mark.django_db
