@@ -22,7 +22,7 @@ import { createAccount, listAccounts, type Account } from '#api/admin'
 import { useDialog } from '#composables/useDialog'
 import { t } from '#i18n'
 import { errorDetail } from '#lib/http'
-import { accountCreateNeedsStepUp, stepUpBody } from '#lib/stepUp'
+import { stepUpBody } from '#lib/stepUp'
 import { showToast } from '#lib/toast'
 import { useAuthStore } from '#stores/auth'
 
@@ -63,12 +63,6 @@ const canWrite = computed(() => authStore.isSuperuser)
 const hasNextPage = computed(() => accounts.value.length === PAGE_SIZE)
 
 const hasPrevPage = computed(() => offset.value > 0)
-
-/** Whether this creation asks for the operator's credentials: a chosen password or a staff tier. */
-const createNeedsStepUp = computed(() => accountCreateNeedsStepUp({
-    password: createForm.setPassword ? createForm.password : '',
-    is_staff: createForm.isStaff,
-}))
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 /**
@@ -133,7 +127,7 @@ function openCreate () {
 }
 
 async function confirmCreate () {
-    const confirmed = createNeedsStepUp.value ? stepUpBody(credentials) : {}
+    const confirmed = stepUpBody(credentials)
     const account = await createDialog.run(
         () => createAccount({
             username: createForm.username.trim(),
@@ -316,7 +310,7 @@ onUnmounted(() => clearTimeout(searchTimer))
             <p class="form-hint">
                 {{ t('Superusers are made from a shell on the host, with the superuser command.', SCOPE) }}
             </p>
-            <StepUpFields v-if="createNeedsStepUp" :credentials="credentials" :step-up="authStore.stepUp" />
+            <StepUpFields :credentials="credentials" :step-up="authStore.stepUp" />
         </div>
         <div slot="footer" class="form-actions">
             <wa-button
@@ -329,7 +323,7 @@ onUnmounted(() => clearTimeout(searchTimer))
             </wa-button>
             <wa-button
                 appearance="filled-outlined"
-                :disabled="createNeedsStepUp && !authStore.stepUp.available"
+                :disabled="!authStore.stepUp.available"
                 :loading="createDialog.busy.value"
                 variant="brand"
                 @click="confirmCreate"
