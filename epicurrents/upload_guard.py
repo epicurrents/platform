@@ -36,9 +36,9 @@ class AnonymousUploadMiddleware:
     Reads ``request.user``, so it runs after ``AuthenticationMiddleware``. A
     route that authenticates by something else, a token in a header for one,
     counts as anonymous here. It runs after the throttle, which counts the
-    refusal against the caller's IP on an API path. It
-    runs before anything that may read the body, and before the audit
-    middleware, so a flood writes no ``Activity`` rows.
+    refusal against the caller's IP on an API path, and before anything that may
+    read the body and before the audit middleware, so a flood writes no
+    ``Activity`` rows.
     """
 
     def __init__(self, get_response):
