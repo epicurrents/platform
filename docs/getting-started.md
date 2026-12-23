@@ -355,10 +355,10 @@ See [`projects/example/models.py`](../projects/example/models.py) for the full c
 
 ### 4. (Optional) Edit `settings.py`
 
-If your project needs settings overrides — for example, a shorter recording retention window or a custom institution name — edit `projects/<yourname>/settings.py`. The merge rules are in [epicurrents/README.md](../epicurrents/README.md#settings-architecture):
+If your project needs settings overrides — for example, a custom institution name — edit `projects/<yourname>/settings.py`. The merge rules are in [epicurrents/README.md](../epicurrents/README.md#settings-architecture):
 
-- List settings (`INSTALLED_APPS`, `MIDDLEWARE`, etc.) are appended.
-- `CELERY_BEAT_SCHEDULE` is merged.
+- The list settings the loader names (`INSTALLED_APPS`, `MIDDLEWARE`, `AUTH_PASSWORD_VALIDATORS`, `AUTHENTICATION_BACKENDS`, `PASSWORD_HASHERS`, `RECORDING_CHANNEL_RULES`) are appended, skipping entries the base list already has. A project cannot remove or reorder a base entry: a middleware listed here runs after the platform's.
+- The dict settings it names (`CELERY_BEAT_SCHEDULE`, `RECORDING_CONVERTERS`, `TEXT_HYGIENE_PATTERNS`) are merged.
 - Everything else is replaced.
 
 Delete the file entirely if you don't need overrides.
@@ -366,6 +366,11 @@ Delete the file entirely if you don't need overrides.
 ### 5. (Optional) Add API endpoints in `urls.py`
 
 If your project needs HTTP endpoints, edit `projects/<yourname>/urls.py`. The `api` object is mounted at `/project/api/v1/` automatically. See [`projects/example/urls.py`](../projects/example/urls.py) for the patterns to follow (auth checks, atomicity, response schemas).
+
+Two of those patterns protect data, so keep them in every endpoint you write:
+
+- **A de-identifying grant.** A reader whose grant carries `apply_middleware` is promised a de-identified view of the recording. An endpoint that serves text or identifiers about the recording's subject, such as the template's note, resolves the caller's terms with `get_read_access_result` rather than the boolean `can_read_object`, and withholds that content from such a caller, as `get_note` does. A write to a row other writers share refuses that content from such a caller too, as `upsert_note` does, since they would overwrite text they cannot read and its author could not see what was lost. Serve no integer primary key, and a timestamp to the month for anyone but the recording's author.
+- **The API docs.** Build the `NinjaAPI` with `docs_url=settings.API_DOCS_URL` and `openapi_url=settings.API_OPENAPI_URL`, which keep the schema off in production. `manage.py check` refuses a mount that serves it with `DEBUG` off.
 
 Delete the file entirely if you don't need endpoints.
 

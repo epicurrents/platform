@@ -19,6 +19,7 @@ def merged(monkeypatch):
         "INSTALLED_APPS": ["django.contrib.auth", "recordings"],
         "MIDDLEWARE": ["django.middleware.security.SecurityMiddleware"],
         "RECORDINGS_TRASH_RETENTION_DAYS": 30,
+        "EXAMPLE_INSTITUTION_NAME": "a base value",
     }
     apply_project_settings(globs)
     return globs
@@ -34,8 +35,11 @@ class TestSettingsMerge:
         assert len(middleware) == len(set(middleware))
 
     def test_scalar_settings_replace_the_base_value(self, merged):
-        # settings.py overrides the 30-day default down to 7.
-        assert merged["RECORDINGS_TRASH_RETENTION_DAYS"] == 7
+        assert merged["EXAMPLE_INSTITUTION_NAME"] == "Example Clinic"
+
+    def test_the_template_leaves_the_trash_window_alone(self, merged):
+        # 5e-10: a template that shortened it taught every project copied from it to purge sooner.
+        assert merged["RECORDINGS_TRASH_RETENTION_DAYS"] == 30
 
     def test_project_specific_settings_arrive(self, merged):
         assert merged["EXAMPLE_INSTITUTION_NAME"] == "Example Clinic"

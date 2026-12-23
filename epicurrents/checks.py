@@ -1,5 +1,5 @@
 """Django system checks: the platform pin, the text-hygiene patterns, the anonymisation assessment's age, the backup
-horizon, the read extensions a listing cannot narrow by and the digest key.
+horizon, the read extensions a listing cannot narrow by, the digest key and the API docs on every mounted Ninja API.
 
 A project lives in its own repository now, and nothing keeps it in step with the
 platform it is checked out beside. The failure that follows is rarely a clean
@@ -291,3 +291,42 @@ def check_digest_key(app_configs, **kwargs):
             )
         ]
     return []
+
+
+#: The names Ninja gives the schema and the interactive docs routes of a ``NinjaAPI`` mount.
+_NINJA_DOCS_ROUTES = frozenset({"openapi-json", "openapi-view"})
+
+
+def _docs_routes(patterns, prefix=""):
+    """Yield ``(route, api title)`` for every Ninja docs or schema route under *patterns*."""
+    from django.urls import URLPattern, URLResolver
+
+    for entry in patterns:
+        if isinstance(entry, URLResolver):
+            yield from _docs_routes(entry.url_patterns, prefix + str(entry.pattern))
+        elif isinstance(entry, URLPattern) and entry.name in _NINJA_DOCS_ROUTES:
+            api = getattr(entry.callback, "keywords", {}).get("api")
+            yield prefix + str(entry.pattern), getattr(api, "title", "a Ninja API")
+
+
+@register(Tags.security, Tags.urls)
+def check_api_docs_mounts(app_configs, **kwargs):
+    """Refuse a mounted ``NinjaAPI`` that serves its schema or interactive docs with ``DEBUG`` off.
+
+    The schema lists every route and field of an API to an anonymous caller. The platform's mounts pass
+    ``docs_url=settings.API_DOCS_URL`` and ``openapi_url=settings.API_OPENAPI_URL``, which are ``None`` outside
+    ``DEBUG``. A project's or plugin's API must take them too (review findings 0a-07, 5e-08, 5d-07), and the
+    route-authentication sweep cannot see the docs routes, since they are plain URL patterns, so this check does.
+    """
+    if settings.DEBUG:
+        return []
+    from django.urls import get_resolver
+
+    return [
+        Error(
+            f"{title} serves its schema or docs at /{route} with DEBUG off.",
+            hint="Build the NinjaAPI with docs_url=settings.API_DOCS_URL and openapi_url=settings.API_OPENAPI_URL.",
+            id="epicurrents.E060",
+        )
+        for route, title in _docs_routes(get_resolver().url_patterns)
+    ]

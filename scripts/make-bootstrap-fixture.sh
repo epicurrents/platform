@@ -542,6 +542,19 @@ if [ "$TARBALL" = true ]; then
             || die "A bundled project or plugin pins a platform range that excludes $("$PYTHON" "$RELEASE_SIGN" version); move its requires_platform after testing it against this version."
     fi
 fi
+# A bundled API that serves its schema in production fails manage.py check
+# (epicurrents.E060), which a deployment first meets at migrate; refuse it here.
+_api_dirs=()
+for p in ${PROJECTS[@]+"${PROJECTS[@]}"}; do
+    [ ! -d "$REPO_ROOT/projects/$p" ] || _api_dirs+=("$REPO_ROOT/projects/$p")
+done
+for p in ${PLUGINS[@]+"${PLUGINS[@]}"}; do
+    [ ! -d "$REPO_ROOT/plugins/$p" ] || _api_dirs+=("$REPO_ROOT/plugins/$p")
+done
+if [ ${#_api_dirs[@]} -gt 0 ]; then
+    "$PYTHON" "$RELEASE_SIGN" docs-check "${_api_dirs[@]}" \
+        || die "A bundled project or plugin builds a NinjaAPI that serves its docs in production; pass docs_url=settings.API_DOCS_URL and openapi_url=settings.API_OPENAPI_URL."
+fi
 if [ "$DEMO" = true ]; then
     [ ${#PROJECTS[@]} -eq 0 ] \
         || die "--demo builds the base platform with no project; use --dist --with-project NAME for a project distributable."
