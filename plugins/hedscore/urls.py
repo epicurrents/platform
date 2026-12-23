@@ -16,6 +16,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.parsers import JSONParser
 from plugins.hedscore.schema import SCHEMA_PIN, load_schema
 
 api = NinjaAPI(
@@ -24,6 +25,7 @@ api = NinjaAPI(
     urls_namespace="hedscore-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 

@@ -20,9 +20,10 @@ contract test guard against.
 automatically are not a CSRF vector and are exempt — the FederatedBearer
 JWT (federation) and the ``?share_token=`` query param both authenticate
 *outside* the session chokepoint, so they never reach this check. Pre-auth
-POST endpoints (login, password-reset request/confirm) also do not call a
-session helper and so are not covered here; SameSite=Lax and the existing
-per-endpoint rate limits remain their defence.
+POST endpoints (login, password-reset request/confirm) have no session user
+to check and so are not covered here; every Ninja mount's
+:class:`epicurrents.parsers.JSONParser` is their defence, since it refuses a
+body a cross-site form could send.
 
 Gated by ``settings.SESSION_CSRF_ENFORCED`` (default True; off in
 development, where the Vite-served SPA and local tooling would otherwise
