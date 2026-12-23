@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # are visible on the page and would only add noise to a phone.
 ATTENTION_STATES = frozenset(
     {
+        "awaiting_approval",
         "awaiting_verification",
         "succeeded",
         "failed",
@@ -69,6 +70,15 @@ def _message(job, state: str) -> tuple[str, str]:
         if message is not None:
             return message
     match state:
+        case "awaiting_approval":
+            return (
+                "A database rollback needs a second superuser",
+                (
+                    "A superuser asked for the platform to be restored from a snapshot, its database included. "
+                    "Everything written since the snapshot would be lost, the audit trail included. Another superuser "
+                    "approves or cancels the request in the Maintenance tab; it lapses after 24 hours."
+                ),
+            )
         case "awaiting_verification":
             return (
                 f"Update{version} needs your confirmation",

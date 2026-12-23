@@ -192,6 +192,9 @@ class JobOut(Schema):
     step: str
     in_flight: bool
     requested_by: str | None
+    approved_by: str | None
+    approved_at: str | None
+    approval_deadline: str | None
     package_sha256: str | None
     args: dict
     arg_labels: dict[str, str]
@@ -508,6 +511,9 @@ def _serialize_job(job, *, for_superuser: bool) -> dict:
         "step": job.step,
         "in_flight": job.in_flight,
         "requested_by": job.requested_by.username if job.requested_by is not None else None,
+        "approved_by": job.approved_by.username if job.approved_by is not None else None,
+        "approved_at": _iso(job.approved_at),
+        "approval_deadline": _iso(job.approval_deadline),
         "package_sha256": job.package.sha256 if job.package is not None else None,
         "args": args,
         "arg_labels": arg_labels,
@@ -532,7 +538,7 @@ def _get_job(job_id: str):
         parsed = uuid.UUID(job_id)
     except ValueError:
         raise HttpError(404, "No such job") from None
-    job = MaintenanceJob.objects.select_related("requested_by", "package").filter(job_id=parsed).first()
+    job = MaintenanceJob.objects.select_related("requested_by", "approved_by", "package").filter(job_id=parsed).first()
     if job is None:
         raise HttpError(404, "No such job")
     return job
@@ -605,6 +611,12 @@ def _second_superuser_rule() -> bool:
     return bool(getattr(settings, "REMOTE_UPDATE_SECOND_SUPERUSER", False))
 
 
+def _other_superuser_exists(user) -> bool:
+    """Whether another active superuser exists, so that an operation asking for two people can have them."""
+    others = get_user_model().objects.filter(is_active=True, is_superuser=True).exclude(pk=user.pk)
+    return others.exists()
+
+
 def _held_from(user) -> int | None:
     """The id of *user* when the packages they uploaded are held from them, else ``None``.
 
@@ -615,8 +627,7 @@ def _held_from(user) -> int | None:
     """
     if not _second_superuser_rule() or not user.is_superuser:
         return None
-    others = get_user_model().objects.filter(is_active=True, is_superuser=True).exclude(pk=user.pk)
-    return user.pk if others.exists() else None
+    return user.pk if _other_superuser_exists(user) else None
 
 
 def _get_package(sha256: str):
@@ -724,7 +735,7 @@ def get_changes(request, job: str | None = None):
     user = _require_staff(request)
     synced = _sync_for_read()
     followed = _get_job(job) if job is not None else None
-    jobs = list(MaintenanceJob.objects.select_related("requested_by", "package")[:JOB_LIST_LIMIT])
+    jobs = list(MaintenanceJob.objects.select_related("requested_by", "approved_by", "package")[:JOB_LIST_LIMIT])
     if followed is not None:
         jobs = [row for row in jobs if row.pk != followed.pk] + [followed]
     if not synced:
@@ -789,7 +800,7 @@ def list_jobs(request):
     _gate_enabled(request)
     user = _require_staff(request)
     synced = _sync_for_read()
-    jobs = list(MaintenanceJob.objects.select_related("requested_by", "package")[:JOB_LIST_LIMIT])
+    jobs = list(MaintenanceJob.objects.select_related("requested_by", "approved_by", "package")[:JOB_LIST_LIMIT])
     if not synced:
         spool.overlay(jobs)
     log_activity(verb="maintenance.job.list")
@@ -887,7 +898,9 @@ def create_job(request, payload: JobCreateIn):
     requested through ``POST /configuration``, which carries the values, and
     answers 400 here. A ``platform.rollback`` that restores the database
     answers 409 with ``reason: erasures_since_snapshot`` while accounts were
-    erased after its snapshot, until the body carries ``acknowledge_erasures``.
+    erased after its snapshot, until the body carries ``acknowledge_erasures``,
+    and takes a second superuser: while another active one exists the job waits
+    in ``awaiting_approval`` for ``POST /jobs/{job_id}/approve``.
     Step-up comes last, after every check that could refuse, so a refused
     request spends no one-time code.
 
@@ -914,6 +927,7 @@ def create_job(request, payload: JobCreateIn):
 
     package = None
     sole_superuser = False
+    needs_approval = False
     target_version = ""
     request_args = args.model_dump(exclude_none=True)
     conflict = None
@@ -953,12 +967,21 @@ def create_job(request, payload: JobCreateIn):
                 raise HttpError(400, "The host agent reports no snapshot by that name.")
             target_version = (known.get(snapshot) or {}).get("version") or ""
             if operation.key == RESTORE_OPERATION and request_args.get("restore_database", True):
+                # The database holds the audit trail, so restoring an older one is how a superuser would remove
+                # the record of what they did since. Not subject to REMOTE_UPDATE_SECOND_SUPERUSER.
+                needs_approval = _other_superuser_exists(user)
+                sole_superuser = not needs_approval
                 conflict = _erasure_conflict(_snapshot_taken_at(snapshot), acknowledged=payload.acknowledge_erasures)
         # The agent reads the window from the request, and a request that
         # leaves it out means the deployment's default, not the agent's.
         if "verify_window_minutes" in type(args).model_fields and request_args.get("verify_window_minutes") is None:
             request_args["verify_window_minutes"] = int(getattr(settings, "REMOTE_UPDATE_VERIFY_WINDOW_MINUTES", 30))
     _refuse_while_blocked(operation)
+    waiting = MaintenanceJob.objects.filter(state=MaintenanceJob.State.AWAITING_APPROVAL)
+    if needs_approval and waiting.exists():
+        raise HttpError(
+            409, "A rollback already waits for a second superuser; it has to be approved or cancelled first."
+        )
     if conflict is not None:
         return 409, conflict
     if operation.requires_step_up:
@@ -982,6 +1005,7 @@ def create_job(request, payload: JobCreateIn):
         target_version=target_version,
         before_save=_hold_package,
         sole_superuser=sole_superuser,
+        needs_approval=needs_approval,
     )
     return 202, _serialize_job(job, for_superuser=True)
 
@@ -1005,15 +1029,21 @@ def _commit_job(
     delta=None,
     before_save=None,
     sole_superuser=False,
+    needs_approval=False,
 ):
     """Commit the job row, record the request and engage the executor; returns the row as the executor left it.
 
     The one place a job comes into being, for both request endpoints. The
     caller has made every check that can refuse, the step-up last;
     ``before_save`` runs inside the transaction for a check that has to hold
-    until the commit. ``sole_superuser`` marks an update its uploader applied
-    because no other superuser exists, in the audit row and the security event.
+    until the commit. ``sole_superuser`` marks an operation that takes two
+    superusers and was carried by one because no other exists, in the audit row
+    and the security event. ``needs_approval`` leaves the job waiting for the
+    second superuser, with every superuser notified and no executor engaged.
     """
+    from maintenance.notify import dispatch_notice
+
+    state = MaintenanceJob.State.AWAITING_APPROVAL if needs_approval else MaintenanceJob.State.REQUESTED
     job = MaintenanceJob(
         operation=operation.key,
         executor=operation.executor,
@@ -1021,6 +1051,9 @@ def _commit_job(
         package=package,
         args=request_args,
         target_version=target_version,
+        state=state,
+        in_flight=not needs_approval,
+        last_notified_state=state if needs_approval else "",
     )
     try:
         with transaction.atomic():
@@ -1029,12 +1062,14 @@ def _commit_job(
             job.save()
             # The row carries the operation, executor and target version; only
             # the cross-model reference is worth repeating.
-            metadata = None
+            metadata = {}
             if package is not None:
-                metadata = {"package_sha256": package.sha256}
-                if sole_superuser:
-                    metadata["sole_superuser"] = True
-            log_activity(verb="maintenance.job.create", target=job, metadata=metadata)
+                metadata["package_sha256"] = package.sha256
+            if sole_superuser:
+                metadata["sole_superuser"] = True
+            log_activity(verb="maintenance.job.create", target=job, metadata=metadata or None)
+            if needs_approval:
+                dispatch_notice(job, state)
     except IntegrityError:
         raise HttpError(409, "Another maintenance job is in flight.") from None
     log_security_event(
@@ -1045,15 +1080,101 @@ def _commit_job(
         operation=job.operation,
         executor=job.executor,
         **({"sole_superuser": True} if sole_superuser else {}),
+        **({"awaiting_approval": True} if needs_approval else {}),
     )
+    if needs_approval:
+        return job
     _engage(job, operation, delta=delta)
     job.refresh_from_db()
     return job
 
 
+@api.post("/jobs/{job_id}/approve", response={200: JobOut, 409: ConflictOut})
+def approve_job(request, job_id: str, payload: ConfirmIn):
+    """Approve another superuser's request, which hands it to the executor.
+
+    Every check of the request is made again, because the approval may come a
+    day later: the snapshot is still there, nothing is in flight, and the
+    accounts erased since the snapshot are acknowledged by the approver too. An
+    update, a restore or a configuration change requested in the meantime makes
+    the request stale, since its requester did not know of it. So does a
+    requester who is no longer an active superuser.
+    """
+    _gate_enabled(request)
+    user = _require_superuser(request)
+    _refuse_while_locked()
+    spool.sync()
+    job = _get_job(job_id)
+    waiting = MaintenanceJob.State.AWAITING_APPROVAL
+    if job.state != waiting:
+        raise HttpError(409, f"A job in state {job.state!r} is not awaiting approval.")
+    if job.requested_by_id == user.pk:
+        _deny(request, "maintenance.second_superuser", user)
+        raise HttpError(403, "You requested this rollback. Ask another superuser to approve it.")
+    if timezone.now() >= job.approval_deadline:
+        raise HttpError(409, "The request has lapsed; it has to be made again.")
+    requester = job.requested_by
+    if requester is None or not (requester.is_active and requester.is_superuser):
+        raise HttpError(409, "The account that made the request is no longer an active superuser. Cancel the request.")
+    operation = get_operation(job.operation)
+    if operation is None:
+        raise HttpError(409, "The operation is no longer available. Cancel the request.")
+    _require_host_tier(operation)
+    later = MaintenanceJob.objects.filter(
+        operation__in=[UPDATE_OPERATION, RESTORE_OPERATION, CONFIGURE_OPERATION],
+        created_at__gt=job.created_at,
+    ).exclude(state=MaintenanceJob.State.CANCELLED)
+    if later.exists():
+        raise HttpError(409, "The deployment has changed since the request was made. Cancel it and request it again.")
+    snapshot = job.args.get("snapshot")
+    agent = spool.agent_summary()
+    if agent["installed"] and snapshot not in {row["name"] for row in agent["snapshots"]}:
+        raise HttpError(409, "The host no longer holds the snapshot. Cancel the request.")
+    _refuse_while_blocked(operation)
+    taken_at = _snapshot_taken_at(snapshot)
+    conflict = _erasure_conflict(taken_at, acknowledged=payload.acknowledge_erasures)
+    if conflict is not None:
+        return 409, conflict
+    confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
+    try:
+        with transaction.atomic():
+            approved = job.transition(
+                expect=[waiting],
+                actor=user,
+                state=MaintenanceJob.State.REQUESTED,
+                approved_by=user,
+                approved_at=timezone.now(),
+            )
+            if approved:
+                log_activity(
+                    verb="maintenance.job.approve",
+                    target=job,
+                    metadata={"erasures_acknowledged": erasures.erasures_since(taken_at)},
+                )
+    except IntegrityError:
+        raise HttpError(409, "Another maintenance job is in flight.") from None
+    if not approved:
+        raise HttpError(409, "The job changed state while approving it.")
+    # In the security log because the restore replaces the activity row above.
+    log_security_event(
+        "maintenance.job_approved",
+        ip=get_client_ip(request),
+        actor_id=user.pk,
+        job_id=str(job.job_id),
+        operation=job.operation,
+        requested_by_id=job.requested_by_id,
+    )
+    _engage(job, operation)
+    job.refresh_from_db()
+    return 200, _serialize_job(job, for_superuser=True)
+
+
 @api.post("/jobs/{job_id}/cancel", response=JobOut)
 def cancel_job(request, job_id: str):
     """Withdraw a request the executor has not yet picked up.
+
+    A request that awaits approval may be cancelled by any superuser, which is
+    also how the second one declines it.
 
     A celery-tier job past ``requested`` is already running and cannot be
     stopped from here. A host-tier request is withdrawn by unlinking its file,
@@ -1065,13 +1186,15 @@ def cancel_job(request, job_id: str):
     user = _require_superuser(request)
     spool.sync()
     job = _get_job(job_id)
-    if job.state != MaintenanceJob.State.REQUESTED:
-        raise HttpError(409, f"A job in state {job.state!r} cannot be cancelled.")
-    if job.executor == MaintenanceJob.Executor.HOST and not spool.remove_request(job):
+    before = job.state
+    if before not in (MaintenanceJob.State.REQUESTED, MaintenanceJob.State.AWAITING_APPROVAL):
+        raise HttpError(409, f"A job in state {before!r} cannot be cancelled.")
+    handed_over = before == MaintenanceJob.State.REQUESTED
+    if handed_over and job.executor == MaintenanceJob.Executor.HOST and not spool.remove_request(job):
         raise HttpError(409, "The host agent has already picked this request up.")
     # The agent never saw the request, so it will not remove the values either.
     spool.remove_delta(job.job_id)
-    if not job.mark_finished(state=MaintenanceJob.State.CANCELLED, actor=user, expect=["requested"]):
+    if not job.mark_finished(state=MaintenanceJob.State.CANCELLED, actor=user, expect=[before]):
         raise HttpError(409, "The job changed state while cancelling.")
     log_activity(verb="maintenance.job.cancel", target=job)
     return _serialize_job(job, for_superuser=True)
@@ -1144,7 +1267,10 @@ def rollback_job(request, job_id: str, payload: ConfirmIn):
     succeeded for as long as its pre-update snapshot exists, nothing is in
     flight and no later update, restore or configuration change has succeeded:
     rolling back an older update would put its snapshot over everything since.
-    The agent makes the same checks. Once per job, and not after the job was
+    The agent makes the same checks. After the update was confirmed, a rollback
+    that restores the database is a restore like any other and takes two
+    superusers, so while another active one exists it answers 409 and names the
+    snapshot to request. Once per job, and not after the job was
     confirmed while it awaited verification. A confirmed configuration change
     has no rollback; the settings are changed back with another change.
 
@@ -1194,6 +1320,14 @@ def rollback_job(request, job_id: str, payload: ConfirmIn):
                 "rolled back.",
             )
     restores_database = _rollback_restores_database(job)
+    late = job.state != MaintenanceJob.State.AWAITING_VERIFICATION
+    if late and restores_database and _other_superuser_exists(user):
+        raise HttpError(
+            409,
+            "The update was confirmed, so restoring the database from before it takes a second superuser. Request "
+            f"the roll-back to snapshot {job.snapshot} on the Maintenance page, for another superuser to approve.",
+        )
+    sole_superuser = late and restores_database
     erasures_undone = 0
     if restores_database:
         taken_at = _snapshot_taken_at(job.snapshot) or job.started_at or job.created_at
@@ -1216,7 +1350,11 @@ def rollback_job(request, job_id: str, payload: ConfirmIn):
     log_activity(
         verb="maintenance.job.rollback",
         target=job,
-        metadata={"restores_database": restores_database, "erasures_acknowledged": erasures_undone},
+        metadata={
+            "restores_database": restores_database,
+            "erasures_acknowledged": erasures_undone,
+            **({"sole_superuser": True} if sole_superuser else {}),
+        },
     )
     log_security_event(
         "maintenance.rollback_requested",
@@ -1224,6 +1362,7 @@ def rollback_job(request, job_id: str, payload: ConfirmIn):
         actor_id=user.pk,
         job_id=str(job.job_id),
         reason=job.state,
+        **({"sole_superuser": True} if sole_superuser else {}),
     )
     return 200, _serialize_job(job, for_superuser=True)
 

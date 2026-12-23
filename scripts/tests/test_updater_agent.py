@@ -1621,6 +1621,22 @@ class TestStandaloneRollback:
         assert fakebin.has_call("stop celery-beat") and fakebin.has_call("up -d celery-beat")
         assert not staged.active_lock.exists()
 
+    def test_a_young_safety_snapshot_outlives_the_newest_two(self, fakebin, tmp_path):
+        # They hold the audit trail the restore replaced; a few rollbacks in a row must not rotate it out.
+        from datetime import UTC, datetime, timedelta
+
+        staged = _stage(tmp_path, fakebin)
+        _snapshot(staged, "backup-20260901-000000")
+        now = datetime.now(UTC)
+        ages = {days: f"pre-rollback-{now - timedelta(days=days):%Y%m%d-%H%M%S}" for days in (1, 2, 13, 20)}
+        for name in ages.values():
+            _snapshot(staged, name)
+        job_id = self._rollback(staged, "backup-20260901-000000")
+        _run(staged)
+        assert staged.status(job_id)["state"] == "succeeded"
+        left = {path.name for path in (staged.root / "backups").glob("pre-rollback-*")}
+        assert {ages[1], ages[2], ages[13]} <= left and ages[20] not in left
+
     def test_keeps_the_database_when_asked(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _snapshot(staged, "pre-update-20260901-000000")

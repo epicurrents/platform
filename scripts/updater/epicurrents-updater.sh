@@ -2650,7 +2650,7 @@ run_standalone_rollback() {
         settle_rollback_failed
         return
     fi
-    prune_labelled_snapshots pre-rollback "$KEEP_POST_SNAPSHOTS"
+    prune_labelled_snapshots pre-rollback "$KEEP_POST_SNAPSHOTS" "$KEEP_ROLLBACK_DAYS"
     remove_flag
     start_beat
     JOB_STEP=""
@@ -2807,16 +2807,22 @@ rollback() {
 # Of the backups a superuser asked for, the newest three.
 KEEP_POST_SNAPSHOTS=2
 KEEP_BACKUP_SNAPSHOTS=3
+# A pre-rollback snapshot holds the audit trail the restore replaced, so a few
+# rollbacks in a row must not rotate it out: any younger than this is kept.
+KEEP_ROLLBACK_DAYS=14
 
 prune_labelled_snapshots() {
-    # $1 = label, $2 = how many to keep. The names carry a UTC stamp, so the
-    # glob's order is chronological.
-    local label="$1" keep="$2" dirs i
+    # $1 = label, $2 = how many to keep, $3 = keep any younger than this many
+    # days as well. The names carry a UTC stamp, so the glob's order is
+    # chronological.
+    local label="$1" keep="$2" days="${3:-0}" dirs i cutoff
+    cutoff="$(date -u -d "$days days ago" +%Y%m%d-%H%M%S)"
     dirs=("$DEPLOY_ROOT"/backups/"$label"-*)
     [ -d "${dirs[0]}" ] || return 0
     for ((i = 0; i < ${#dirs[@]} - keep; i++)); do
         valid_snapshot "$(basename "${dirs[i]}")" || continue
         [ ! -L "${dirs[i]}" ] || continue
+        [[ "$days" -eq 0 || "${dirs[i]: -15}" < "$cutoff" ]] || continue
         job_note "pruning old $label snapshot $(basename "${dirs[i]}")"
         rm -rf "${dirs[i]}"
     done

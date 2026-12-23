@@ -60,6 +60,12 @@ class MaintenanceConfig(AppConfig):
             title="Maintenance jobs you requested",
         )
         register_export_relation(
+            "maintenance.maintenancejob",
+            "approved_by",
+            fields=("job_id", "operation", "state", "approved_at"),
+            title="Maintenance jobs you approved",
+        )
+        register_export_relation(
             "maintenance.maintenancepackage",
             "uploaded_by",
             fields=("sha256", "version", "uploaded_at"),

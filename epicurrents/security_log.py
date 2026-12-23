@@ -216,12 +216,18 @@ are named here so that no application event takes either.
   failures with the login lockouts.
 - ``maintenance.job_requested`` — a superuser requested a maintenance
   operation. Fields: ``job_id``, ``operation``, ``executor``, ``actor_id``, and
-  ``sole_superuser`` (true, and present only then) when the deployment asks
-  for a second superuser to apply an update and the only superuser applied a
-  package they uploaded themselves.
+  ``sole_superuser`` (true, and present only then) when the operation takes
+  two superusers and the only one carried it alone: a restore of the database,
+  or, with ``REMOTE_UPDATE_SECOND_SUPERUSER`` on, an update they uploaded
+  themselves. ``awaiting_approval`` (true, present only then) when the job
+  waits for a second superuser.
+- ``maintenance.job_approved`` — a second superuser approved a restore of the
+  database, which then went to the host agent. Fields: ``job_id``,
+  ``operation``, ``actor_id``, ``requested_by_id``.
 - ``maintenance.rollback_requested`` — a superuser asked for an update to be
   rolled back; ``reason`` carries the job's state at the time
-  (``awaiting_verification`` or ``succeeded``). Fields: ``job_id``, ``actor_id``.
+  (``awaiting_verification`` or ``succeeded``). Fields: ``job_id``,
+  ``actor_id``, and ``sole_superuser`` as above for a confirmed update.
 - ``maintenance.job_state`` — a job changed state as reported by its executor:
   the celery tier at completion, the host agent through the spool. Recorded
   here because a rollback restores the database dump and erases the audit rows
