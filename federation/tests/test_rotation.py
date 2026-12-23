@@ -79,7 +79,7 @@ class TestFetchPublicKeyOverlap:
     def test_returns_empty_next_when_peer_not_rotating(self):
         cur, _ = generate_keypair()
         with patch(
-            "federation.auth.urllib.request.urlopen",
+            "federation.auth.open_url",
             return_value=_well_known_response(cur),
         ):
             current, next_key = fetch_peer_public_key("https://peer.example.com")
@@ -90,7 +90,7 @@ class TestFetchPublicKeyOverlap:
         cur, _ = generate_keypair()
         nxt, _ = generate_keypair()
         with patch(
-            "federation.auth.urllib.request.urlopen",
+            "federation.auth.open_url",
             return_value=_well_known_response(cur, nxt),
         ):
             current, next_key = fetch_peer_public_key("https://peer.example.com")
@@ -102,7 +102,7 @@ class TestFetchPublicKeyOverlap:
         cur, _ = generate_keypair()
         with (
             patch(
-                "federation.auth.urllib.request.urlopen",
+                "federation.auth.open_url",
                 return_value=_well_known_response(cur, "not-a-valid-key"),
             ),
             pytest.raises(ValueError, match="Invalid 'federation_public_key_next'"),

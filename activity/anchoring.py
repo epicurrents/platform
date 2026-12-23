@@ -34,6 +34,7 @@ from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import Max, Q
 
+from epicurrents.outbound import RefuseRedirects
 from epicurrents.security_log import log_security_event
 
 from .models import ObjectChangeLog
@@ -214,9 +215,12 @@ def _request(method: str, url: str, *, password: str, body: dict | None = None):
     """One call to the receiver as the shipper, through ``ACTIVITY_ANCHOR_PROXY_URL`` when one is set.
 
     An empty proxy map is passed when none is, so a proxy variable in the worker's environment is not picked up.
+    A redirect is an error: following it would hand the shipper's password to its target.
     """
     proxy = getattr(settings, "ACTIVITY_ANCHOR_PROXY_URL", "")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}), RefuseRedirects()
+    )
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method)
     token = base64.b64encode(f"{SHIPPER_USER}:{password}".encode()).decode()
