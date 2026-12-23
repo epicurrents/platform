@@ -1354,22 +1354,29 @@ report_orphan_candidates() {
 # snapshot that holds the previous .env, so a rollback takes it back out. An
 # entry introduced at or before that release is left alone: its absence is the
 # operator's doing. Nothing in this file ever replaces a value .env holds, and the
-# keys ENV_NEVER_ADD names are never written whatever a package declares; the
-# packager refuses them too, from the same pattern in scripts/lib/release_sign.py.
+# keys ENV_NEVER_ADD and ENV_SHELL_ONLY name are never written whatever a package
+# declares; the packager refuses them too, from the same patterns in
+# scripts/lib/release_sign.py.
 
 ENV_ADDITIONS_FILE="env-additions"
 ENV_NEVER_ADD='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED|ACTIVITY_HASH_[A-Z0-9_]*|DIGEST_KEY|DICOM_UID_KEY)$'
+# Login, mail and the address reset links carry are set from a shell only, so a
+# package does not add one either, not even one .env lacks. The same pattern as
+# SHELL_ONLY in maintenance/configuration.py.
+ENV_SHELL_ONLY='^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$'
 
 env_has_key() {
     # $1 = key. A commented-out line does not count: that is how .env.example
-    # documents a key it leaves unset.
-    grep -qE "^[[:space:]]*(export[[:space:]]+)?$1=" .env 2>/dev/null
+    # documents a key it leaves unset. Space before the = counts, as the
+    # settings reader takes it.
+    grep -qE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" .env 2>/dev/null
 }
 
 env_additions_due() {
     # stdin = an env-additions file; $1 = the version being replaced. Prints
-    # KEY<TAB>value<TAB>since<TAB>comment for each entry due. Warnings go to
-    # stderr, because callers capture the output.
+    # KEY, value, since and comment for each entry due, separated by \x1f: read
+    # folds a run of tabs into one, which would shift the fields after an empty
+    # value. Warnings go to stderr, because callers capture the output.
     local installed="$1" since key value comment
     if [ -z "$installed" ]; then
         warn "The installed version is unknown, so no setting is added to .env." >&2
@@ -1386,10 +1393,15 @@ env_additions_due() {
             warn "Ignoring $key in env-additions: an update never writes that key." >&2
             continue
         fi
+        if [[ "$key" =~ $ENV_SHELL_ONLY ]]; then
+            env_has_key "$key" \
+                || warn "Ignoring $key in env-additions: it is set from a shell only. Add it to .env by hand if you need it." >&2
+            continue
+        fi
         version_gt "$since" "$installed" || continue
         env_has_key "$key" && continue
         comment="$(printf '%s' "$comment" | tr -d '\000-\037\177' | cut -c1-200)"
-        printf '%s\t%s\t%s\t%s\n' "$key" "$value" "$since" "$comment"
+        printf '%s\x1f%s\x1f%s\x1f%s\n' "$key" "$value" "$since" "$comment"
     done
 }
 
@@ -1398,7 +1410,7 @@ report_env_additions() {
     local due key value since comment keys=()
     due="$(archive_member "$ENV_ADDITIONS_FILE" | env_additions_due "$INSTALLED_VERSION")"
     [ -n "$due" ] || return 0
-    while IFS=$'\t' read -r key value since comment; do
+    while IFS=$'\x1f' read -r key value since comment; do
         ok "The update adds $key=$value to .env (introduced in $since)"
         keys+=("$key")
     done <<< "$due"
@@ -1419,7 +1431,7 @@ apply_env_additions() {
         printf '\n' >> .env
     fi
     printf '\n# Added by the update to %s on %s.\n' "${PKG_VERSION:-a new release}" "$(date -u +%Y-%m-%d)" >> .env
-    while IFS=$'\t' read -r key value since comment; do
+    while IFS=$'\x1f' read -r key value since comment; do
         # Checked again: a package declaring a key twice must not write it twice.
         env_has_key "$key" && continue
         [ -z "$comment" ] || printf '# %s\n' "$comment" >> .env
