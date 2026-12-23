@@ -19,7 +19,7 @@ vi.mock('#lib/webpush', () => ({
     unsubscribeFromPush: vi.fn(),
 }))
 
-import { authGuard } from './guard'
+import { authGuard, staleDocumentGuard } from './guard'
 import { useAuthStore } from '#stores/auth'
 import { fetchMe, type AuthUser } from '#api/user'
 
@@ -125,5 +125,24 @@ describe('authGuard', () => {
         mockFetchMe.mockResolvedValue({ ...STUDENT, agreement_required: false })
         const result = await authGuard(route({ requiresAuth: true }))
         expect(result).toBe(true)
+    })
+})
+
+describe('staleDocumentGuard', () => {
+    beforeEach(() => {
+        setActivePinia(createPinia())
+    })
+
+    it('lets a navigation through while the document belongs to the session', () => {
+        const load = vi.fn()
+        expect(staleDocumentGuard('/target', load)).toBe(true)
+        expect(load).not.toHaveBeenCalled()
+    })
+
+    it('loads the target as a new document after a logout', async () => {
+        const load = vi.fn()
+        await useAuthStore().logout()
+        expect(staleDocumentGuard('/base/login', load)).toBe(false)
+        expect(load).toHaveBeenCalledExactlyOnceWith('/base/login')
     })
 })

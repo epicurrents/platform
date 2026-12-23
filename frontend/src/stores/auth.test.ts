@@ -24,7 +24,7 @@ vi.mock('#lib/webpush', () => ({
 }))
 
 import { useAuthStore } from '#stores/auth'
-import { fetchMe, type AuthUser } from '#api/user'
+import { fetchMe, login, type AuthUser } from '#api/user'
 
 const mockFetchMe = vi.mocked(fetchMe)
 
@@ -98,5 +98,60 @@ describe('auth store', () => {
         mockFetchMe.mockRejectedValueOnce(httpError(500))
         expect(await store.refresh()).toBe(false)
         expect(store.isAuthenticated).toBe(false)
+    })
+
+    describe('a document left over from another session', () => {
+        const OTHER: AuthUser = { ...STUDENT, id: 2, username: 'other' }
+
+        async function signedIn () {
+            mockFetchMe.mockResolvedValueOnce(STUDENT)
+            const store = useAuthStore()
+            await store.init()
+            expect(store.documentStale).toBe(false)
+            return store
+        }
+
+        it('is marked on logout', async () => {
+            const store = await signedIn()
+            await store.logout()
+            expect(store.documentStale).toBe(true)
+        })
+
+        it('is marked when someone else signs in after the session ended', async () => {
+            const store = await signedIn()
+            mockFetchMe.mockResolvedValueOnce(null)
+            await store.refresh()
+            vi.mocked(login).mockResolvedValueOnce({ authenticated: true, user: OTHER } as never)
+            await store.login('other', 'pw')
+            expect(store.documentStale).toBe(true)
+        })
+
+        it('is not marked when the same person signs in again', async () => {
+            const store = await signedIn()
+            mockFetchMe.mockResolvedValueOnce(null)
+            await store.refresh()
+            vi.mocked(login).mockResolvedValueOnce({ authenticated: true, user: { ...STUDENT } } as never)
+            await store.login('student', 'pw')
+            expect(store.documentStale).toBe(false)
+        })
+
+        it('is found when another tab changed the session', async () => {
+            const store = await signedIn()
+            mockFetchMe.mockResolvedValueOnce(OTHER)
+            expect(await store.sessionChangedUser()).toBe(true)
+            expect(store.documentStale).toBe(true)
+            // Answered once: a page that declined to reload is not asked again on every focus.
+            mockFetchMe.mockResolvedValueOnce(OTHER)
+            expect(await store.sessionChangedUser()).toBe(false)
+        })
+
+        it('is not suspected of a session that ended or a request that failed', async () => {
+            const store = await signedIn()
+            mockFetchMe.mockResolvedValueOnce(null)
+            expect(await store.sessionChangedUser()).toBe(false)
+            mockFetchMe.mockRejectedValueOnce(httpError(503))
+            expect(await store.sessionChangedUser()).toBe(false)
+            expect(store.user).toEqual(STUDENT)
+        })
     })
 })

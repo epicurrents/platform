@@ -1,8 +1,8 @@
 /**
- * Navigation guard for auth- and staff-restricted routes.
+ * Navigation guards: auth- and staff-restricted routes, and a document left over from another session.
  *
- * Extracted from the router so it can be unit-tested without instantiating the
- * full route table. Registered via `router.beforeEach(authGuard)`.
+ * Extracted from the router so they can be unit-tested without instantiating the
+ * full route table. Registered via `router.beforeEach`, `authGuard` first.
  *
  * @package    epicurrents-platform
  */
@@ -61,4 +61,22 @@ export async function authGuard (to: RouteLocationNormalized): Promise<true | { 
     }
 
     return true
+}
+
+/**
+ * Turn a navigation into a page load when the document still holds another session's data.
+ *
+ * Runs after `authGuard`, which may be what finds that the account changed. Leaving the current view was confirmed
+ * by its own leave guard before this, so an open viewer's unload prompt is waived rather than asked a second time.
+ *
+ * @param href - the target as the address bar spells it, with the deployment's base path.
+ * @param load - loads a document; a seam for tests, which cannot navigate jsdom.
+ */
+export function staleDocumentGuard (href: string, load = (url: string) => window.location.assign(url)): boolean {
+    if (!useAuthStore().documentStale) {
+        return true
+    }
+    window.__EPICURRENTS__?.APP?.allowUnload?.()
+    load(href)
+    return false
 }

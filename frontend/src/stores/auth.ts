@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import {
     acceptAgreement as apiAcceptAgreement,
     fetchMe,
@@ -25,6 +25,24 @@ function notifyViewerSessionRestored () {
 export const useAuthStore = defineStore('auth', () => {
     const user = ref<AuthUser | null>(null)
     const initialized = ref(false)
+    /**
+     * Whether this document holds data loaded for a session that is over. The other stores, the viewer and running
+     * uploads keep what they loaded, and a view may show it before its own request answers, so the next navigation
+     * loads a fresh document instead (`staleDocumentGuard`). Never set back: only a new document clears it.
+     */
+    const documentStale = ref(false)
+    /** The account this document last held, kept through a signed-out spell so the next sign-in can be compared. */
+    let documentUserId: number | null = null
+
+    watch(user, (current) => {
+        if (current === null) {
+            return
+        }
+        if (documentUserId !== null && documentUserId !== current.id) {
+            documentStale.value = true
+        }
+        documentUserId = current.id
+    }, { flush: 'sync' })
 
     const isAuthenticated = computed(() => user.value !== null)
     const isStaff = computed(() => user.value?.is_staff === true || user.value?.is_superuser === true)
@@ -146,11 +164,31 @@ export const useAuthStore = defineStore('auth', () => {
         await unsubscribeFromPush()
         await apiLogout()
         user.value = null
+        documentStale.value = true
+    }
+
+    /**
+     * Ask the server whether the browser's session now belongs to another account, as after a sign-in in another
+     * tab, and answer true when it does. The document would otherwise show one account's data and write as the
+     * other. A session that ended, or a request that failed, changes nothing here: the next request or navigation
+     * meets it and lets the same person sign in again without losing the page.
+     */
+    async function sessionChangedUser(): Promise<boolean> {
+        if (user.value === null) {
+            return false
+        }
+        const current = await fetchMe().catch(() => null)
+        if (current === null || user.value === null || current.id === user.value.id) {
+            return false
+        }
+        user.value = current
+        return true
     }
 
     return {
         user,
         initialized,
+        documentStale,
         isAuthenticated,
         isStaff,
         isSuperuser,
@@ -158,6 +196,7 @@ export const useAuthStore = defineStore('auth', () => {
         stepUp,
         init,
         refresh,
+        sessionChangedUser,
         login,
         completeTwoFactor,
         startEnrolment,
