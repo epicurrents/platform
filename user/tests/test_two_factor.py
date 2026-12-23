@@ -397,9 +397,16 @@ class TestBackupCodeManagement:
         assert post_json(client, TFA_BACKUP_URL, {"password": "wrong"}).status_code == 400
         assert TwoFactorCredential.objects.get(user=user).backup_codes == [tf.hash_backup_code(code) for code in codes]
 
+    def test_regenerating_requires_the_factor(self, enrolled):
+        client, user, _, codes = enrolled
+        assert post_json(client, TFA_BACKUP_URL, {"password": PASSWORD}).status_code == 400
+        assert post_json(client, TFA_BACKUP_URL, {"password": PASSWORD, "totp_code": "000000"}).status_code == 400
+        assert TwoFactorCredential.objects.get(user=user).backup_codes == [tf.hash_backup_code(code) for code in codes]
+
     def test_regenerating_invalidates_the_old_codes(self, enrolled):
         client, user, _, old_codes = enrolled
-        fresh = post_json(client, TFA_BACKUP_URL, {"password": PASSWORD}).json()["backup_codes"]
+        body = {"password": PASSWORD, "totp_code": old_codes[1]}
+        fresh = post_json(client, TFA_BACKUP_URL, body).json()["backup_codes"]
         assert set(fresh) & set(old_codes) == set()
         credential = TwoFactorCredential.objects.get(user=user)
         assert tf.consume_backup_code(credential, old_codes[0]) is False
@@ -424,14 +431,23 @@ class TestDisable:
         assert post_json(client, TFA_DISABLE_URL, {"password": "wrong"}).status_code == 400
         assert TwoFactorCredential.objects.filter(user=user).exists()
 
-    def test_removes_the_credential(self, enrolled):
+    def test_requires_the_factor(self, enrolled):
+        """Otherwise a session and a password would drop the factor and pass every later step-up without it (1-03)."""
         client, user, _, _ = enrolled
-        assert post_json(client, TFA_DISABLE_URL, {"password": PASSWORD}).status_code == 200
+        assert post_json(client, TFA_DISABLE_URL, {"password": PASSWORD}).status_code == 400
+        assert post_json(client, TFA_DISABLE_URL, {"password": PASSWORD, "totp_code": "000000"}).status_code == 400
+        assert TwoFactorCredential.objects.filter(user=user).exists()
+
+    def test_removes_the_credential(self, enrolled):
+        client, user, secret, _ = enrolled
+        # The enrolment spent the current step, so the next one's code is the first that counts.
+        code = tf.code_at(secret, int(time.time()) + 30)
+        assert post_json(client, TFA_DISABLE_URL, {"password": PASSWORD, "totp_code": code}).status_code == 200
         assert not TwoFactorCredential.objects.filter(user=user).exists()
 
     def test_login_is_single_step_again(self, enrolled):
-        client, user, _, _ = enrolled
-        post_json(client, TFA_DISABLE_URL, {"password": PASSWORD})
+        client, user, _, codes = enrolled
+        post_json(client, TFA_DISABLE_URL, {"password": PASSWORD, "totp_code": codes[0]})
         client.logout()
         body = post_json(client, LOGIN_URL, {"username": user.username, "password": PASSWORD}).json()
         assert body["authenticated"] is True
