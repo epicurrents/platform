@@ -23,6 +23,7 @@ GET  /jobs                   recent jobs                                        
 POST /jobs                   request an operation                                     (superuser, step-up)
 GET  /jobs/{job_id}          one job                                                  (staff)
 GET  /jobs/{job_id}/log      the host agent's log tail, or the command output          (superuser)
+POST /jobs/{job_id}/approve  approve another superuser's restore of the database       (superuser, step-up)
 POST /jobs/{job_id}/cancel   withdraw a request the executor has not picked up        (superuser)
 POST /jobs/{job_id}/verify   confirm an update or a configuration change               (superuser, password)
 POST /jobs/{job_id}/rollback ask for a rollback                                       (superuser, step-up)
@@ -46,6 +47,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from ninja import NinjaAPI, Schema
 from ninja.errors import HttpError
@@ -1071,6 +1073,8 @@ def _commit_job(
             if needs_approval:
                 dispatch_notice(job, state)
     except IntegrityError:
+        if needs_approval:
+            raise HttpError(409, "A rollback already waits for a second superuser.") from None
         raise HttpError(409, "Another maintenance job is in flight.") from None
     log_security_event(
         "maintenance.job_requested",
@@ -1121,8 +1125,9 @@ def approve_job(request, job_id: str, payload: ConfirmIn):
         raise HttpError(409, "The operation is no longer available. Cancel the request.")
     _require_host_tier(operation)
     later = MaintenanceJob.objects.filter(
+        # A late rollback of an older update makes no job of its own.
+        Q(created_at__gt=job.created_at) | Q(rollback_requested_at__gt=job.created_at),
         operation__in=[UPDATE_OPERATION, RESTORE_OPERATION, CONFIGURE_OPERATION],
-        created_at__gt=job.created_at,
     ).exclude(state=MaintenanceJob.State.CANCELLED)
     if later.exists():
         raise HttpError(409, "The deployment has changed since the request was made. Cancel it and request it again.")
@@ -1197,6 +1202,8 @@ def cancel_job(request, job_id: str):
     if not job.mark_finished(state=MaintenanceJob.State.CANCELLED, actor=user, expect=[before]):
         raise HttpError(409, "The job changed state while cancelling.")
     log_activity(verb="maintenance.job.cancel", target=job)
+    if not handed_over:
+        _log_state(job)
     return _serialize_job(job, for_superuser=True)
 
 

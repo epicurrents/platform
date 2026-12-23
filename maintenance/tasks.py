@@ -207,6 +207,13 @@ def expire_approvals(now=None) -> int:
         for job in lapsed:
             if job.mark_finished(state=MaintenanceJob.State.CANCELLED, reason="approval_expired", expect=[waiting]):
                 expired += 1
+                log_security_event(
+                    "maintenance.job_state",
+                    job_id=str(job.job_id),
+                    operation=job.operation,
+                    state=job.state,
+                    reason=job.reason,
+                )
     return expired
 
 

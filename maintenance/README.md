@@ -17,7 +17,7 @@ One requested operation. `job_id` (a UUID) is the identifier on the wire and in 
 | `operation`, `executor` | The registry key and the tier it runs on, copied from the registration at request time. |
 | `state`, `reason`, `step` | The state machine below; `reason` qualifies a terminal state (`command_failed`, `timeout`, `interrupted`, `maintenance_lock`, `stale`, `abandoned`, `spool_write_failed`, `dispatch_failed`, `orphaned`, `refused_signature`, …), `step` follows the agent's progress. |
 | `in_flight` | Derived from `state`. A partial unique constraint allows one true value per tier; the rule across the tiers is the request endpoints', through `MaintenanceJob.blocking_job`. A host-tier job starts only when nothing is in flight, since it stops the worker under a celery-tier job. A celery-tier job starts beside a host-tier job only while that job awaits verification, because the check a superuser makes before confirming a relay change is `mail.send_test`. |
-| `requested_by`, `package` | `SET_NULL` foreign keys; both registered for the Art. 15 export. |
+| `requested_by`, `approved_by`, `package` | `SET_NULL` foreign keys; the two accounts registered for the Art. 15 export. `approved_by` and `approved_at` are set only on [a restore a second superuser approved](#a-second-superuser-for-a-restore). |
 | `args` | The validated arguments. Identifiers and hashes only, never a name or a path. A configuration change carries the names of its settings and the digest of the file that holds their values. |
 | `created_at`, `started_at`, `finished_at`, `verify_deadline`, `verify_requested_at`, `rollback_requested_at`, `spool_updated_at` | Timestamps. `created_at` is a default rather than `auto_now_add`, so a row re-created from the spool keeps the time the request was made. |
 | `output` | Celery tier: the command's captured output, tail-bounded by `MAINTENANCE_JOB_OUTPUT_LIMIT`, masked out of the audit trail with `register_masked_fields`, returned to superusers only. |
@@ -182,9 +182,10 @@ The approval repeats the request's checks, since it can come a day later, and is
 
 - **One active superuser** needs no approval, and the restore carries `sole_superuser: true` in its activity row and its security event.
 - **A confirmed update** cannot be rolled back alone either when that restores the database: `POST /jobs/{job_id}/rollback` answers 409 and names the snapshot to request. Rejecting an update inside its window, and the agent's own rollback of a failed or unconfirmed one, stay with one superuser and with none.
-- **Keeping the database** (`restore_database: false`) takes one superuser. The agent refuses it when a migration was applied since the snapshot.
+- **Keeping the database** takes one superuser, as `restore_database: false` or as the late rollback of an update that applied no migration. When the database turns out not to be keepable, the agent changes nothing and the job says `refused_code_only`; for the late rollback the update stays `succeeded`.
+- **An account that cannot confirm** still counts as the second superuser: one promoted but without a password yet, or one that signs in externally without a second factor. A deployment whose only other superuser is such an account restores from a shell until the account is set up.
 
-The agent does not check the approval, as it authenticates no request ([What the host trusts the web tier with](#what-the-host-trusts-the-web-tier-with)). It keeps every `pre-rollback` safety snapshot for 14 days, so repeated rollbacks do not rotate out the audit trail the first one replaced.
+The agent does not check the approval, as it authenticates no request ([What the host trusts the web tier with](#what-the-host-trusts-the-web-tier-with)). It keeps every `pre-rollback` and `post-update` safety snapshot for 14 days, or for `BACKUP_SNAPSHOT_MAX_AGE_DAYS` when that is shorter, so repeated rollbacks do not rotate out the audit trail the first one replaced.
 
 ## Erasures and rollbacks
 

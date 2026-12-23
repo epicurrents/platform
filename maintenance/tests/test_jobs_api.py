@@ -908,12 +908,14 @@ class TestSecondSuperuserForARestore:
         assert response.json()["state"] == "requested" and response.json()["approved_by"] == user.username
         request = spool.read_request(waiting.job_id)
         assert request["requested_by_id"] == superuser_client[1].pk and request["approved_by_id"] == user.pk
+        requested_at = waiting.created_at
         assert Activity.objects.filter(verb="maintenance.job.approve").count() == 1
         # The restore erases the row; the one built from the request file names both people again.
         MaintenanceJob.objects.all().delete()
         spool.sync(force=True)
         job = MaintenanceJob.objects.get(job_id=waiting.job_id)
-        assert (job.requested_by, job.approved_by) == (superuser_client[1], user) and job.approved_at
+        assert (job.requested_by, job.approved_by) == (superuser_client[1], user)
+        assert job.created_at == requested_at and job.approved_at > requested_at
 
     def test_the_requester_cannot_approve(self, waiting, superuser_client):
         client, _ = superuser_client
@@ -948,6 +950,16 @@ class TestSecondSuperuserForARestore:
 
     def test_a_request_made_before_a_later_update_is_stale(self, waiting, second):
         _succeeded_update(second[1])
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 409 and "has changed" in response.json()["detail"]
+
+    def test_a_late_rollback_after_the_request_makes_it_stale(self, waiting, second):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        before = waiting.created_at - timedelta(days=1)
+        _succeeded_update(second[1], created_at=before, rollback_requested_at=timezone.now())
         response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
         assert response.status_code == 409 and "has changed" in response.json()["detail"]
 

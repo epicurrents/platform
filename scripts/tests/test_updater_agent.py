@@ -1348,6 +1348,24 @@ class TestCodeOnlyRollback:
         assert len(restore) == 2 and "--code-only" in restore[0] and "--code-only" not in restore[1], restore
         assert "declined to keep the database" in staged.log(job_id)
 
+    def test_a_late_rollback_never_falls_back_to_the_database(self, fakebin, tmp_path):
+        # One superuser asked for it because it would keep the database; a restore takes two.
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("no-migrations")
+        staged.mark("decline-code-only")
+        job_id = _to_window(staged)
+        (staged.jobs / f"{job_id}.verify").write_text('{"protocol": 1, "by_user_id": 1}')
+        _run(staged)
+        assert staged.status(job_id)["state"] == "succeeded"
+        (staged.jobs / f"{job_id}.rollback").write_text('{"protocol": 1, "by_user_id": 1}')
+        _run(staged)
+        status = staged.status(job_id)
+        assert (status["state"], status["reason"]) == ("succeeded", "refused_code_only")
+        restore = [c for c in staged.update_sh_calls() if "--rollback" in c]
+        assert len(restore) == 1 and "--code-only" in restore[0], restore
+        assert staged.flag() is None and not staged.active_lock.exists()
+        assert not (staged.jobs / f"{job_id}.rollback").exists()
+
     def test_an_update_that_migrated_restores_the_database(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         job_id = _to_window(staged)

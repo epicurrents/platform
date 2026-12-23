@@ -203,8 +203,12 @@ def write_request(job) -> Path:
             "job_id": str(job.job_id),
             "operation": job.operation,
             "requested_by_id": job.requested_by_id,
-            **({"approved_by_id": job.approved_by_id} if job.approved_by_id is not None else {}),
-            "requested_at": now_iso(),
+            **(
+                {"approved_by_id": job.approved_by_id, "approved_at": job.approved_at.isoformat()}
+                if job.approved_at is not None
+                else {}
+            ),
+            "requested_at": now_iso() if job.approved_at is None else job.created_at.isoformat(),
             "args": job.args,
         },
     )
@@ -646,9 +650,7 @@ def _row_from_request(job_id, request: dict, status: dict | None):
     requested_at = parse_timestamp(request.get("requested_at"))
     if requested_at is not None:
         job.created_at = requested_at
-        # The file is written on the approval, so its time is that of the approval.
-        if isinstance(request.get("approved_by_id"), int):
-            job.approved_at = requested_at
+    job.approved_at = parse_timestamp(request.get("approved_at"))
     # What the request endpoint had worked out at the time: a package's
     # version, or the version the snapshot to restore was taken at. A status
     # file that names a target overrides it below; a rollback's names none.

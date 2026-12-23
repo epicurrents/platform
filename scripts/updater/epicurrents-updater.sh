@@ -2776,9 +2776,16 @@ rollback() {
         job_note "the update applied no migration; restoring the code and keeping the database"
         run_update_sh --rollback --snapshot "$JOB_SNAPSHOT" --code-only --yes --skip-beat --keep-lock && rc=0 || rc=$?
         if [ "$rc" -ne 0 ] && [ "$(fact refused)" = code_only ]; then
+            if [ "$reason" = late ]; then
+                decline_late_rollback "$(fact failed)"
+                return
+            fi
             job_note "update.sh declined to keep the database ($(fact failed)); restoring it too"
             run_update_sh --rollback --snapshot "$JOB_SNAPSHOT" --yes --skip-beat --keep-lock && rc=0 || rc=$?
         fi
+    elif [ "$JOB_MIGRATIONS" = none ] && [ "$reason" = late ]; then
+        decline_late_rollback "the agent's update.sh cannot keep it"
+        return
     else
         run_update_sh --rollback --snapshot "$JOB_SNAPSHOT" --yes --skip-beat --keep-lock && rc=0 || rc=$?
     fi
@@ -2792,12 +2799,23 @@ rollback() {
         settle_rollback_failed
         return
     fi
-    prune_labelled_snapshots post-update "$KEEP_POST_SNAPSHOTS"
+    prune_labelled_snapshots post-update "$KEEP_POST_SNAPSHOTS" "$KEEP_ROLLBACK_DAYS"
     remove_flag
     start_beat
     rm -rf "${STATE_DIR:?}/work/$JOB_ID"
     JOB_STEP=""
     settle rolled_back "$reason"
+}
+
+decline_late_rollback() {
+    # $1 = why the database cannot be kept. The platform took this request
+    # from one superuser because it would keep the database; restoring one
+    # takes two, so the update stands and the restore is asked for by name.
+    job_note "the database cannot be kept ($1); nothing was changed. Request a roll-back to $JOB_SNAPSHOT to restore it"
+    remove_flag
+    start_beat
+    JOB_STEP=""
+    settle succeeded refused_code_only
 }
 
 # Snapshots update.sh names for their purpose are never pruned by update.sh
@@ -2807,8 +2825,9 @@ rollback() {
 # Of the backups a superuser asked for, the newest three.
 KEEP_POST_SNAPSHOTS=2
 KEEP_BACKUP_SNAPSHOTS=3
-# A pre-rollback snapshot holds the audit trail the restore replaced, so a few
-# rollbacks in a row must not rotate it out: any younger than this is kept.
+# Both hold the audit trail that a restore replaced, so a few rollbacks in a
+# row must not rotate it out: any younger than this is kept as well. The age
+# limit of update.sh applies on top, whatever the label.
 KEEP_ROLLBACK_DAYS=14
 
 prune_labelled_snapshots() {

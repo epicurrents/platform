@@ -2661,7 +2661,12 @@ export async function handleMock(
                     erasures: MOCK_ERASURES_SINCE_SNAPSHOT,
                 })
             }
-            if (restoresDatabase && _state.jobs.some(other => other.state === 'awaiting_approval')) {
+            const waiting = _state.jobs.find(other => other.state === 'awaiting_approval')
+            // The seeded request gives way, so that a restore can be requested without settling it first.
+            if (restoresDatabase && waiting?.requested_by === MOCK_SECOND_SUPERUSER) {
+                waiting.state = 'cancelled'
+                waiting.finished_at = ago(0)
+            } else if (restoresDatabase && waiting) {
                 return conflict(res, 'A rollback already waits for a second superuser; it has to be approved or cancelled first.')
             }
             if (operation.requires_step_up && refuseStepUp(res, body)) return true

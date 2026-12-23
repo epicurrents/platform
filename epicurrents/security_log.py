@@ -229,7 +229,8 @@ are named here so that no application event takes either.
   (``awaiting_verification`` or ``succeeded``). Fields: ``job_id``,
   ``actor_id``, and ``sole_superuser`` as above for a confirmed update.
 - ``maintenance.job_state`` — a job changed state as reported by its executor:
-  the celery tier at completion, the host agent through the spool. Recorded
+  the celery tier at completion, the host agent through the spool. Also when a
+  request that waited for approval was cancelled or lapsed. Recorded
   here because a rollback restores the database dump and erases the audit rows
   written since the update's snapshot; the log stream survives. Fields:
   ``job_id``, ``operation``, ``state``, ``reason``.

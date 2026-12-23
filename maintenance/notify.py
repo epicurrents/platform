@@ -87,6 +87,14 @@ def _message(job, state: str) -> tuple[str, str]:
                     "closes, or it is rolled back."
                 ),
             )
+        case "succeeded" if job.reason == "refused_code_only":
+            return (
+                "Rollback refused",
+                (
+                    f"The update{version} stays in place: rolling it back would have restored the database, which "
+                    "takes a second superuser. Request a roll-back to its snapshot in the Maintenance tab instead."
+                ),
+            )
         case "succeeded":
             return f"{label} succeeded", f"The maintenance job {label} finished successfully."
         case "failed":

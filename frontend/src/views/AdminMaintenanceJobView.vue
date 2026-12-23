@@ -108,11 +108,16 @@ const verifyPending = computed(() => {
 })
 const rollbackPending = computed(() => {
     const current = job.value
-    if (!current || current.rollback_requested_at === null) {
+    if (!current || current.rollback_requested_at === null || rollbackRefused(current)) {
         return false
     }
     return current.state === 'awaiting_verification' || current.state === 'succeeded'
 })
+/** Whether the agent refused a rollback of this confirmed update, because it could not keep the database. */
+function rollbackRefused (current: MaintenanceJob) {
+    return current.state === 'succeeded' && current.reason === 'refused_code_only'
+}
+
 const canVerify = computed(() => {
     const current = job.value
     if (!hasWindow.value || !current || current.state !== 'awaiting_verification') {
@@ -325,7 +330,7 @@ function stillMoving (current: MaintenanceJob) {
     if (current.in_flight || current.state === 'awaiting_approval') {
         return true
     }
-    return current.rollback_requested_at !== null && current.state === 'succeeded'
+    return current.rollback_requested_at !== null && current.state === 'succeeded' && !rollbackRefused(current)
 }
 
 /** The change token as of the last full read of this job; the poll reads the job again only once it has moved. */

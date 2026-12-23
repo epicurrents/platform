@@ -177,6 +177,11 @@ class MaintenanceJob(models.Model):
                 condition=models.Q(in_flight=True),
                 name="maintenance_one_job_in_flight_per_tier",
             ),
+            models.UniqueConstraint(
+                fields=["state"],
+                condition=models.Q(state="awaiting_approval"),
+                name="maintenance_one_job_awaiting_approval",
+            ),
         ]
 
     def __str__(self):
