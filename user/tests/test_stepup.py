@@ -116,21 +116,6 @@ class TestConfirm:
         with pytest.raises(HttpError):
             confirm_step_up(request_, user, password=PASSWORD, totp_code=code)
 
-    def test_the_second_factor_can_be_waived(self, make_user, request_):
-        user = make_user(password=PASSWORD)
-        _enrol(user)
-        assert confirm_step_up(request_, user, password=PASSWORD, second_factor=False) == "password+totp"
-
-    def test_waiving_the_factor_does_not_waive_an_external_account_s_only_credential(self, make_user, request_):
-        user = make_user()
-        user.set_unusable_password()
-        user.save()
-        credential = _enrol(user)
-        with pytest.raises(HttpError) as excinfo:
-            confirm_step_up(request_, user, second_factor=False)
-        assert excinfo.value.status_code == 400
-        assert confirm_step_up(request_, user, totp_code=_code(credential), second_factor=False) == "totp"
-
     def test_an_external_account_confirms_with_its_factor_alone(self, make_user, request_):
         user = make_user()
         user.set_unusable_password()
@@ -233,19 +218,6 @@ class TestSharedFailureBudget:
             confirm_step_up(request_, user, password="nope")
         with pytest.raises(HttpError) as excinfo:
             confirm_step_up(request_, user, password=PASSWORD)
-        assert excinfo.value.status_code == 429
-
-    def test_a_waived_factor_does_not_reset_the_count_of_guessed_codes(self, make_user, request_):
-        user = make_user(password=PASSWORD)
-        _enrol(user)
-        for _ in range(MAX_FAILURES - 1):
-            with pytest.raises(HttpError):
-                confirm_step_up(request_, user, password=PASSWORD, totp_code="000000")
-        confirm_step_up(request_, user, password=PASSWORD, second_factor=False)
-        with pytest.raises(HttpError):
-            confirm_step_up(request_, user, password=PASSWORD, totp_code="000000")
-        with pytest.raises(HttpError) as excinfo:
-            confirm_step_up(request_, user, password=PASSWORD, totp_code="000000")
         assert excinfo.value.status_code == 429
 
     def test_the_password_rechecks_draw_on_the_same_budget(self, make_user, client):

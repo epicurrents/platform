@@ -666,7 +666,7 @@ onBeforeUnmount(() => {
             <p v-else class="dialog-text">
                 {{ t('Confirming keeps the new release. The pre-update snapshot stays available for a later rollback for as long as snapshots are kept.', SCOPE) }}
             </p>
-            <StepUpFields :credentials="credentials" password-only :step-up="stepUp" />
+            <StepUpFields :credentials="credentials" :step-up="stepUp" />
         </div>
         <div slot="footer" class="form-actions">
             <wa-button
