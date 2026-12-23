@@ -63,6 +63,7 @@ from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
+from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
     can_read_object,
     ensure_can_write_object,
@@ -83,6 +84,7 @@ api = NinjaAPI(
     urls_namespace="media-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 
