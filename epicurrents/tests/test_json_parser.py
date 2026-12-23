@@ -6,8 +6,11 @@ import json
 import pytest
 from django.conf import settings
 from django.contrib.sessions.models import Session
-from django.test import Client
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, RequestFactory
 from django.urls import get_resolver
+from ninja import File, Form, NinjaAPI, Schema
+from ninja.files import UploadedFile
 
 from epicurrents.checks import _root_routes, check_api_parsers
 from epicurrents.parsers import JSONParser
@@ -31,7 +34,7 @@ def test_every_mount_uses_the_json_parser():
 def test_the_check_names_a_mount_without_the_parser(settings):
     settings.ROOT_URLCONF = "epicurrents.tests.ungated_docs_urls"
     warnings = check_api_parsers(None)
-    assert {warning.id for warning in warnings} == {"epicurrents.W060"}
+    assert {warning.id for warning in warnings} == {"epicurrents.W061"}
 
 
 @pytest.mark.parametrize("path", ["projects/example/urls.py", "plugins/dicom/urls.py", "plugins/hedscore/urls.py"])
@@ -42,6 +45,32 @@ def test_a_bundled_api_that_is_not_mounted_here_passes_the_parser(path):
     for call in calls:
         parser = next(keyword.value for keyword in call.keywords if keyword.arg == "parser")
         assert ast.unparse(parser) == "JSONParser()"
+
+
+class Details(Schema):
+    name: str
+
+
+def test_fields_beside_a_file_are_form_fields_not_a_schema_body():
+    api = NinjaAPI(parser=JSONParser(), urls_namespace="parser-probe")
+
+    @api.post("/form")
+    def form(request, name: str = Form(...), file: UploadedFile = File(...)):
+        return name
+
+    @api.post("/schema")
+    def schema(request, details: Details, file: UploadedFile = File(...)):
+        return details.name
+
+    def post(view, **fields):
+        request = RequestFactory().post("/", {**fields, "file": SimpleUploadedFile("a.txt", b"a")})
+        return view(request)
+
+    form_view, schema_view = (pattern.callback for pattern in api.urls[0] if pattern.name in ("form", "schema"))
+    assert post(form_view, name="x").status_code == 200
+    refused = post(schema_view, details='{"name": "x"}')
+    assert refused.status_code == 400
+    assert b"Cannot parse request body" in refused.content
 
 
 @pytest.mark.django_db
@@ -62,12 +91,18 @@ class TestCrossSiteLogin:
             "",
         ],
     )
-    def test_a_body_not_declared_json_opens_no_session(self, browser, content_type):
+    def test_a_body_not_declared_json_opens_no_session(self, browser, content_type, caplog):
         body = '{"username":"page-author","password":"author-pass-123","x":"="}'
         response = browser.generic("POST", LOGIN, body, content_type=content_type, **CROSS_SITE)
         assert response.status_code == 400
         assert "sessionid" not in response.cookies
         assert Session.objects.count() == 0
+        events = [getattr(record, "security_event_type", None) for record in caplog.records]
+        assert events.count("auth.cross_site_body_refused") == 1
+
+    def test_a_client_that_forgot_the_header_is_not_logged_as_an_attack(self, browser, caplog):
+        assert browser.generic("POST", LOGIN, "{}", content_type="text/plain").status_code == 400
+        assert not [r for r in caplog.records if hasattr(r, "security_event_type")]
 
     @pytest.mark.parametrize(
         "content_type", ["application/json", "application/json; charset=utf-8", "Application/JSON"]

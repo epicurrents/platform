@@ -371,7 +371,7 @@ Three of those patterns protect data, so keep them in every API you write:
 
 - **A de-identifying grant.** A reader whose grant carries `apply_middleware` is promised a de-identified view of the recording. An endpoint that serves text or identifiers about the recording's subject, such as the template's note, resolves the caller's terms with `get_read_access_result` rather than the boolean `can_read_object`, and withholds that content from such a caller, as `get_note` does. A write to a row other writers share refuses that content from such a caller too, as `upsert_note` does, since they would overwrite text they cannot read and its author could not see what was lost. Serve no integer primary key, and a timestamp to the month for anyone but the recording's author.
 - **The API docs.** Build the `NinjaAPI` with `docs_url=settings.API_DOCS_URL` and `openapi_url=settings.API_OPENAPI_URL`, which keep the schema off in production. `manage.py check` refuses a mount that serves it with `DEBUG` off.
-- **The parser.** Pass `parser=JSONParser()` from `epicurrents.parsers`. Ninja's own parser reads any body as JSON, a form posted from another site included, which matters for an endpoint that acts before a session exists.
+- **The parser.** Pass `parser=JSONParser()` from `epicurrents.parsers`. Ninja's own parser reads any body as JSON, a form posted from another site included, which matters for an endpoint that acts before a session exists. An endpoint that takes a file declares its other fields as `Form(...)`: with this parser, a file beside a schema body answers 400 to every request.
 
 Delete the file entirely if you don't need endpoints.
 

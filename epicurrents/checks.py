@@ -360,7 +360,7 @@ def check_api_parsers(app_configs, **kwargs):
         Warning(
             f"{getattr(api, 'title', 'A Ninja API')} at /{prefix} reads a request body whatever its Content-Type.",
             hint="Build the NinjaAPI with parser=JSONParser() from epicurrents.parsers.",
-            id="epicurrents.W060",
+            id="epicurrents.W061",
         )
         for prefix, api in _root_routes(get_resolver().url_patterns)
         if not isinstance(api.parser, JSONParser)
