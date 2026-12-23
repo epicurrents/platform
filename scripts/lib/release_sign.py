@@ -361,8 +361,8 @@ def cmd_env_additions(args: argparse.Namespace) -> None:
     A line is ``since|KEY|value|comment``: the platform version that introduced the setting, the key, the value an
     update appends when ``.env`` lacks it, and one line of explanation written above it. ``#`` lines and blank
     lines are skipped. Refused: a malformed line, a version above the one being packaged, a key declared twice, and
-    a key an update must never write or that is set from a shell only. The value's alphabet leaves out whitespace, quotes, ``$`` and ``#``, which
-    compose interpolates or a reader misreads.
+    a key an update must never write or that is set from a shell only. The value's alphabet leaves out whitespace,
+    quotes, ``$`` and ``#``, which compose interpolates or a reader misreads.
     """
     module = _version_module()
     version = module["parse_version"](module["__version__"])

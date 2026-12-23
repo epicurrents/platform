@@ -2326,6 +2326,20 @@ class TestEnvAdditions:
         env = (tmp_path / ".env").read_text()
         assert "NEW_LIMIT_DAYS=7" in env and "NEW_LIMIT_DAYS=30" not in env
 
+    def test_a_value_written_with_spaces_is_left_alone(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        with (tmp_path / ".env").open("a") as env:
+            env.write("NEW_LIMIT_DAYS = 7\n")
+        _, result = self._apply(fakebin, tmp_path, "0.2.0|NEW_LIMIT_DAYS|30|c\n")
+        assert result.returncode == 0, result.stderr
+        assert "NEW_LIMIT_DAYS=30" not in (tmp_path / ".env").read_text()
+
+    def test_an_empty_value_is_written_empty(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        _, result = self._apply(fakebin, tmp_path, "0.2.0|NEW_LIMIT_DAYS||Why.\n")
+        assert result.returncode == 0, result.stderr
+        assert "# Why.\nNEW_LIMIT_DAYS=\n" in (tmp_path / ".env").read_text()
+
     def test_a_commented_out_key_counts_as_absent(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         with (tmp_path / ".env").open("a") as env:
