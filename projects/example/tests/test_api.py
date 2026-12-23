@@ -199,8 +199,21 @@ class TestDeidentifiedReader:
         _grant(recording, user, writer, can_write=True, apply_middleware=True)
         c = Client()
         c.force_login(writer)
-        data = _put(c, note_url, {"notes": "seen by a writer"}).json()
-        assert data["withheld"] is True and data["notes"] == ""
+        data = _put(c, note_url, {"reviewed": True}).json()
+        assert data["withheld"] is True and data["notes"] == "" and data["reviewed_by_me"] is True
+
+    @pytest.mark.parametrize("body", [{"notes": ""}, {"site_id": ""}, {"notes": "x", "reviewed": True}])
+    def test_a_de_identified_writer_cannot_overwrite_text_they_cannot_read(
+        self, recording, note_url, make_user, user, body
+    ):
+        RecordingNote.objects.create(recording=recording, site_id="MRN-123", notes="Patient Jane Doe")
+        writer = make_user()
+        _grant(recording, user, writer, can_write=True, apply_middleware=True)
+        c = Client()
+        c.force_login(writer)
+        assert _put(c, note_url, body).status_code == 403
+        note = RecordingNote.objects.get(recording=recording)
+        assert (note.site_id, note.notes, note.reviewed_at) == ("MRN-123", "Patient Jane Doe", None)
 
 
 @pytest.mark.django_db

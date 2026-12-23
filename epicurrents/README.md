@@ -393,7 +393,7 @@ The endpoints owned by this app:
 
 All other `/api/v1/*` mounts are owned by other apps — see [urls.py](urls.py) for the full list.
 
-Every `NinjaAPI`, a project's and a plugin's included, takes `docs_url=settings.API_DOCS_URL` and `openapi_url=settings.API_OPENAPI_URL`, which are `None` in production: the schema lists every route and field to an anonymous caller. `manage.py check` refuses a mount that serves either with `DEBUG` off (`epicurrents.E060`, [checks.py](checks.py)); the route-authentication sweep cannot catch one, since Ninja's docs routes are plain URL patterns.
+Every `NinjaAPI`, a project's and a plugin's included, takes `docs_url=settings.API_DOCS_URL` and `openapi_url=settings.API_OPENAPI_URL`, which are `None` in production: the schema lists every route and field to an anonymous caller. `manage.py check` refuses a mount that serves either with `DEBUG` off (`epicurrents.E060`, [checks.py](checks.py)); the route-authentication sweep cannot catch one, since Ninja's docs routes are plain URL patterns. The check keys on the docs route names, so a mount that guards its docs with Ninja's `docs_decorator` is refused like an open one; there is no opt-out. `make-bootstrap-fixture.sh` refuses a bundled project or plugin whose source builds a `NinjaAPI` without both arguments (`release_sign.py docs-check`), so the owner meets it before a deployment does.
 
 ## System user
 

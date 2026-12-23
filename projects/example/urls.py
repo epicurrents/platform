@@ -273,6 +273,11 @@ def upsert_note(request, recording_hash: str, payload: NoteIn):
     404 if they may not, so the answer tells nobody that a recording exists
     who could not see it anyway.
 
+    A writer whose grant carries ``apply_middleware`` cannot read ``site_id``
+    or ``notes``, so a payload that sets either answers 403: the note is one row
+    shared by every writer, and a blind overwrite would erase text its author
+    wrote and the writer never saw. Such a writer may still set ``reviewed``.
+
     ``notes`` length is validated against ``EXAMPLE_NOTE_MAX_LENGTH`` (set in
     ``projects/example/settings.py``).
     """
@@ -283,6 +288,12 @@ def upsert_note(request, recording_hash: str, payload: NoteIn):
         if can_read_object(user, recording):
             raise HttpError(403, "You do not have write access to this recording.")
         raise HttpError(404, "Recording not found")
+
+    # A writer reads the recording too, on the terms their grant carries.
+    access = get_read_access_result(user, recording)
+    withheld = bool(access.apply_middleware) and recording.author_id != user.pk
+    if withheld and (payload.site_id is not None or payload.notes is not None):
+        raise HttpError(403, "Your access to this recording is de-identified; site_id and notes cannot be changed.")
 
     # Validate note length using the project-specific setting.
     max_length = getattr(settings, "EXAMPLE_NOTE_MAX_LENGTH", 2000)
@@ -311,8 +322,6 @@ def upsert_note(request, recording_hash: str, payload: NoteIn):
             metadata={"created": created},
         )
 
-    # A writer reads the recording too, on the terms their grant carries.
-    access = get_read_access_result(user, recording)
     return _note_out(note, user, withheld=bool(access.apply_middleware))
 
 

@@ -191,6 +191,26 @@ class TestReleaseSignHelper:
         path.write_text(body)
         return str(path)
 
+    def test_docs_check_refuses_an_api_that_serves_its_docs(self, tmp_path):
+        (tmp_path / "api.py").write_text('from ninja import NinjaAPI\napi = NinjaAPI(urls_namespace="x")\n')
+        result = _helper("docs-check", str(tmp_path), check=False)
+        assert result.returncode == 1 and "api.py:2" in result.stderr
+
+    def test_docs_check_passes_a_gated_api_and_skips_tests(self, tmp_path):
+        (tmp_path / "api.py").write_text(
+            "import ninja\napi = ninja.NinjaAPI(docs_url=settings.API_DOCS_URL, openapi_url=settings.API_OPENAPI_URL)\n"
+        )
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_api.py").write_text("api = NinjaAPI()\n")
+        assert _helper("docs-check", str(tmp_path), check=False).returncode == 0
+
+    def test_docs_check_passes_the_shipped_project_and_plugins(self):
+        roots = [
+            REPO_ROOT / "projects" / "example",
+            *sorted(p for p in (REPO_ROOT / "plugins").iterdir() if p.is_dir()),
+        ]
+        assert _helper("docs-check", *map(str, roots), check=False).returncode == 0
+
     def test_pin_check_passes_a_bundled_pin_admitting_the_version(self, tmp_path):
         compatible = _helper("compatible").stdout.strip()
         apps = self._apps(tmp_path, "good", f'class Config:\n    requires_platform = "{compatible}"\n')

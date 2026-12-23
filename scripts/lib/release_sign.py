@@ -15,8 +15,8 @@ in one place: keys sorted, one key per line, lists on one line. ``update.sh``
 reads it with ``sed``, and that only works while the shape holds.
 
 Subcommands that touch a key need ``cryptography``; ``manifest`` (without
-``--successor-key``), ``version``, ``compatible``, ``vercmp``, ``pin-check`` and
-``env-additions`` run on any Python 3.
+``--successor-key``), ``version``, ``compatible``, ``vercmp``, ``pin-check``,
+``docs-check`` and ``env-additions`` run on any Python 3.
 """
 
 from __future__ import annotations
@@ -289,6 +289,51 @@ def cmd_pin_check(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _ungated_apis(path: Path) -> list[int]:
+    """The lines of ``NinjaAPI(...)`` calls in *path* that leave out ``docs_url=`` or ``openapi_url=``."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (SyntaxError, UnicodeDecodeError):
+        return []
+    lines = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+        if name != "NinjaAPI":
+            continue
+        keywords = {keyword.arg for keyword in node.keywords}
+        if None in keywords:
+            continue  # **kwargs: the arguments cannot be read here; manage.py check decides it.
+        if not {"docs_url", "openapi_url"} <= keywords:
+            lines.append(node.lineno)
+    return lines
+
+
+def cmd_docs_check(args: argparse.Namespace) -> None:
+    """Exit non-zero when a bundled project or plugin builds a ``NinjaAPI`` without ``docs_url`` and ``openapi_url``.
+
+    Such an API serves its schema in production, which ``manage.py check`` refuses (``epicurrents.E060``); a
+    deployment would first meet it at ``migrate``, after the update. Read from the source without importing it, so a
+    call that passes ``**kwargs`` is left to the check.
+    """
+    failed = False
+    for directory in args.dirs:
+        for path in sorted(Path(directory).rglob("*.py")):
+            if "tests" in path.parts:
+                continue
+            for line in _ungated_apis(path):
+                print(
+                    f"{path}:{line}: NinjaAPI without docs_url=settings.API_DOCS_URL and "
+                    "openapi_url=settings.API_OPENAPI_URL serves its schema in production (epicurrents.E060)",
+                    file=sys.stderr,
+                )
+                failed = True
+    if failed:
+        sys.exit(1)
+
+
 #: Keys an update never writes into ``.env``, whatever a package declares: credentials the deployment generated or
 #: initialised another container with, the keys that shape the stack before any container exists, the gates of
 #: remote maintenance itself, and the audit-trail and digest keys with the unkeyed floor. ``update.sh`` carries the
@@ -443,6 +488,10 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("pin-check", help="check bundled apps.py pins against the platform version")
     p.add_argument("apps", nargs="+")
     p.set_defaults(func=cmd_pin_check)
+
+    p = sub.add_parser("docs-check", help="refuse bundled NinjaAPIs that serve their docs in production")
+    p.add_argument("dirs", nargs="+")
+    p.set_defaults(func=cmd_docs_check)
 
     p = sub.add_parser("env-additions", help="validate and merge env-additions files, printing KEY=value")
     p.add_argument("sources", nargs="+")
