@@ -44,7 +44,7 @@ Later, when an event happens:
 
 ### `PushSubscription`
 
-One row per (user, browser, device) combination. A user can have many: desktop Chrome, mobile Firefox, etc. The `endpoint` is unique across the whole table. Re-subscribing with the same endpoint updates the row's keys via the ownership-scoped `update_or_create`; a fresh endpoint (e.g. after clearing browser data) creates a new row, and the stale one is reaped on its next failed send.
+One row per (user, browser, device) combination. A user can have many: desktop Chrome, mobile Firefox, etc. The `endpoint` is unique across the whole table. Re-subscribing with the same endpoint updates the row's keys via the ownership-scoped `update_or_create`; a fresh endpoint (e.g. after clearing browser data) creates a new row, and the stale one is reaped on its next failed send. A user keeps the newest `MAX_SUBSCRIPTIONS_PER_USER` (10); subscribing a further browser deletes the oldest row. The SPA subscribes again on every page load, so a browser in use that lost its row gets a new one there.
 
 | Field | Notes |
 |---|---|
@@ -62,7 +62,7 @@ Mounted at `/api/v1/notifications/`. Full request/response detail in [api/v1/nin
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/vapid-public-key` | None | Returns `{"vapid_public_key": "..."}`. The browser needs this to set up the subscription. Intentionally unauthenticated — VAPID public keys are designed to be public. |
-| `POST` | `/subscribe` | Required | Save or upsert a subscription. Body is the `pushManager.subscribe()` result (`endpoint`, `p256dh`, `auth`). The endpoint URL must be `https` and pass the SSRF guard (`federation.auth.check_url_is_safe`); rejections return 400 and emit a `notifications.subscription_rejected` security event. Upsert is keyed on `(user, endpoint)` — re-subscribing after a browser-side rotation silently replaces the caller's previous row, while an endpoint registered by a different user is acknowledged with 200 but left untouched (the response must not confirm the endpoint is known). |
+| `POST` | `/subscribe` | Required | Save or upsert a subscription. Body is the `pushManager.subscribe()` result (`endpoint`, `p256dh`, `auth`). The endpoint URL must be `https`, at most 2048 characters, and pass the SSRF guard (`federation.auth.check_url_is_safe`); rejections return 400 and emit a `notifications.subscription_rejected` security event. Upsert is keyed on `(user, endpoint)` — re-subscribing after a browser-side rotation silently replaces the caller's previous row, while an endpoint registered by a different user is acknowledged with 200 but left untouched (the response must not confirm the endpoint is known). |
 | `DELETE` | `/subscribe` | Required | Remove a subscription. Body carries the `endpoint` to remove. Scoped to the authenticated user (you can only delete your own). |
 
 ## Sending a notification
@@ -83,10 +83,11 @@ send_push_to_user.delay(
 The task:
 
 1. Reads `WEBPUSH_VAPID_PRIVATE_KEY` from settings. If unset (e.g. during local development without VAPID configured) the task logs at DEBUG level and returns `{"sent": 0, "stale": 0}` — never raises. Apps can call it unconditionally without checking whether push is configured.
-2. Fetches every `PushSubscription` for the user.
-3. Calls `pywebpush.webpush` for each, with VAPID claims built from `WEBPUSH_VAPID_SUBJECT`.
-4. On `WebPushException` with status `404` or `410`, marks the subscription as stale; deletes them all in one query after the loop.
-5. Returns `{"sent": int, "stale": int}`.
+2. Fetches the user's subscriptions, newest first, up to `MAX_SUBSCRIPTIONS_PER_USER`.
+3. For each, puts the endpoint to the SSRF guard again and calls `pywebpush.webpush` with VAPID claims built from `WEBPUSH_VAPID_SUBJECT`. The request goes out on `PushSession`, which follows no redirect and reads at most 4 kB of the answer, with a 5 second timeout. An endpoint that is refused (`notifications.endpoint_refused` in the security log), unreachable or malformed is skipped; its row stays.
+4. On `WebPushException` with status `404` or `410`, marks the subscription as stale; deletes them after the loop.
+5. Stops at `PUSH_TASK_LIMIT` (30 seconds) for all endpoints together, since the workers that ingest recordings also run this task and the user chooses the endpoints.
+6. Returns `{"sent": int, "stale": int}`.
 
 `data` is merged into the payload JSON alongside `title` and `body`. By convention every payload carries a `type` key (`"recording_ready"`, `"recording_failed"`, `"your_event"`) that the service worker uses to route click handling.
 
