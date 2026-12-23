@@ -62,7 +62,11 @@ class TestOnePattern:
 
     def test_the_agent_refuses_the_login_and_mail_settings_the_registry_does(self):
         agent = re.search(r"^CONFIG_SHELL_ONLY='([^']*)'$", AGENT.read_text(), re.MULTILINE).group(1)
-        assert agent == configuration.SHELL_ONLY
+        update_sh = re.search(
+            r"^ENV_SHELL_ONLY='([^']*)'$", (SCRIPTS_DIR / "update.sh").read_text(), re.MULTILINE
+        ).group(1)
+        packager = runpy.run_path(str(RELEASE_SIGN))["ENV_SHELL_ONLY"]
+        assert agent == update_sh == packager == configuration.SHELL_ONLY
 
 
 VALUES = [
