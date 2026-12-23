@@ -77,7 +77,7 @@ superuser browser ──► Django (web, uid 1000)          host agent (root, sy
 | Phase | Non-superuser | Superuser | Always exempt |
 |---|---|---|---|
 | `updating`, `rolling_back` | every request 503 (`web` is down for part of it anyway) | safe methods pass, so progress and the log stay visible; unsafe methods 503 | `/api/v1/health`, `/api/v1/ready`, `/.well-known/`, the SPA document, and the asset paths Django serves without the proxy overlay (`/static/`, `/viewer/`, `/vendor/`), so the login page renders and shows the message and federation peers keep the key document |
-| `verifying` | safe methods pass; unsafe methods 503 except `POST /api/v1/user/login` and `logout` | fully exempt, and the UI says their writes are lost on rollback | as above, plus `/api/v1/maintenance/*` |
+| `verifying` | 503 except what signing in and out takes (safe methods passed until 2026-12-23; a rollback discarded the audit rows of those reads, 3b-04) | fully exempt, and the UI says their writes are lost on rollback | as above, plus `/api/v1/maintenance/*` |
 
 Federated peers receive the same 503 with `Retry-After`; the federation client must treat it as transient rather than as a suspended grant, which is a point to verify during implementation.
 
@@ -271,7 +271,7 @@ The shape follows `platform.update` closely enough that most of the machinery is
 ## Decisions taken, open to revision before implementation
 
 1. ~~Rollback always restores the DB dump in v1, even when the release applied no migrations.~~ Revised in phase 4: a release that applied no migration is rolled back with the database kept, decided by comparing the migrations the database records as applied with the snapshot's record.
-2. Lock policy: full suspension while updating or rolling back; read-only for non-superusers while verifying, with login allowed; superusers exempt while verifying. The alternatives are full suspension until verified (simplest, but the superuser cannot test a write) or read-only for superusers too.
+2. Lock policy: full suspension while updating or rolling back; closed to non-superusers while verifying, with login allowed (read-only until 2026-12-23); superusers exempt while verifying. The alternatives are full suspension until verified (simplest, but the superuser cannot test a write) or read-only for superusers too.
 3. Window length is per job, clamped 5–1440 minutes, default 30.
 4. Staff see the Maintenance tab read-only; superusers get the buttons.
 5. Verification is an explicit click, never inferred from a login. A rollback may still be requested after verification for as long as the job's pre-update snapshot exists, with the same data-loss warning — changed from the first draft, which refused it, because a release that passes the superuser's check and fails for everyone else is exactly the case a shell-less host cannot otherwise recover from.

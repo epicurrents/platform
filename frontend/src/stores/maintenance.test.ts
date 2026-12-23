@@ -175,9 +175,18 @@ describe('maintenance store', () => {
         expect(reloads).toBe(1)
     })
 
-    it('a lifted verifying lock is announced, not reloaded, and only once the probe says so', async () => {
+    it('a lifted verifying lock reloads the page it refused', async () => {
         recordMaintenanceNotice(notice('verifying'))
         await nextTick()
+        mockLock.mockResolvedValueOnce(probe(null))
+        await vi.advanceTimersByTimeAsync(VERIFYING_POLL_MS)
+        expect(store.locked).toBe(false)
+        expect(reloads).toBe(1)
+    })
+
+    it('a lifted verifying lock is announced to a superuser, not reloaded, and only once the probe says so', async () => {
+        mockStatus.mockResolvedValueOnce(statusWithLock('verifying'))
+        await store.refreshStatus()
         mockToast.mockClear()
         mockLock.mockResolvedValueOnce(probe('verifying'))
         await vi.advanceTimersByTimeAsync(VERIFYING_POLL_MS)

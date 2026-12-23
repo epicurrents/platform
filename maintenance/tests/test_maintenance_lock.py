@@ -4,7 +4,7 @@ import json
 
 import pytest
 from django.conf import settings
-from django.test import override_settings
+from django.test import Client, override_settings
 
 from activity.models import Activity
 from maintenance import lock
@@ -104,11 +104,43 @@ class TestLockMiddlewarePolicy:
         assert client.get(ME).status_code == 200
         assert _post(client, WRITE).status_code == 503
 
-    def test_while_verifying_reads_pass_and_writes_are_refused(self, write_flag, auth_client):
+    def test_while_verifying_the_session_probe_passes_and_writes_are_refused(self, write_flag, auth_client):
         write_flag("verifying")
         client, _ = auth_client
         assert client.get(ME).status_code == 200
         assert _post(client, WRITE).status_code == 503
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/recordings/api/v1/",
+            "/recordings/api/v1/ABC/download?token=abc",
+            "/api/v1/library/datasets/",
+            "/api/v1/user/search?q=a",
+            "/api/v1/user/me/anything",
+            "/plugin/dicom/api/v1/studies",
+        ],
+    )
+    def test_while_verifying_reads_are_refused_and_leave_no_row(self, write_flag, auth_client, client, path):
+        """A rollback would discard the audit row of the read, so there is no read (3b-04)."""
+        from activity.models import Activity
+
+        write_flag("verifying")
+        signed_in, _ = auth_client
+        before = Activity.objects.count()
+        assert signed_in.get(path).status_code == 503
+        assert Client().get(path).status_code == 503
+        assert Activity.objects.count() == before
+
+    def test_while_verifying_a_superuser_reads(self, write_flag, superuser_client):
+        write_flag("verifying")
+        assert superuser_client[0].get("/api/v1/library/datasets/").status_code == 200
+
+    @pytest.mark.parametrize("path", ["/api/v1/user/auth-config", "/api/v1/user/oidc/unknown/start"])
+    def test_while_verifying_the_sign_in_page_works(self, write_flag, client, path):
+        """A superuser signs in to confirm, through an external provider too."""
+        write_flag("verifying")
+        assert client.get(path).status_code != 503
 
     def test_while_verifying_login_and_logout_pass(self, write_flag, client, user):
         write_flag("verifying")

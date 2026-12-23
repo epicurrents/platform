@@ -17,8 +17,10 @@
  * The reload is deliberate. Leaving `updating` or `rolling_back` — for
  * `verifying` or for no lock at all — means the server is running a different
  * release from this bundle; a superuser testing the new API through stale
- * code would verify the wrong thing. A lifted `verifying` lock, and the step
- * from `verifying` to `rolling_back`, change nothing yet and only announce.
+ * code would verify the wrong thing. The step from `verifying` to
+ * `rolling_back` changes nothing yet and only announces, and so does a lifted
+ * `verifying` lock, unless it refused this page a request: only a superuser is
+ * served in that phase, so anyone else's page has nothing loaded and reloads.
  * `window.location.reload()` is wrapped so tests can stub it, and carries the
  * view area's scroll position across (`lib/viewScroll`).
  *
@@ -105,6 +107,8 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
     /** Guards against an older probe answer landing after a newer one. */
     let probeSeq = 0
     let lastPhase: string | null = null
+    /** Whether the verification window refused this page something, which it does to everyone but a superuser. */
+    let refusedWhileVerifying = false
     let phaseToast: number | null = null
     let reload: () => void = reloadPage
 
@@ -212,7 +216,8 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
     /**
      * The probe says the lock is gone. A lock that was changing code means
      * this bundle is stale, so reload; a lifted `verifying` lock is a
-     * confirmed update the page already runs against.
+     * confirmed update the page already runs against, and reloads only a page
+     * it was refusing.
      */
     function released() {
         const wasPhase = lastPhase
@@ -221,7 +226,9 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
         dismissPhaseToast()
         lock.value = null
         lastPhase = null
-        if (codeChanged(wasPhase, null)) {
+        const refused = refusedWhileVerifying
+        refusedWhileVerifying = false
+        if (codeChanged(wasPhase, null) || refused) {
             reload()
             return
         }
@@ -237,6 +244,7 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
             if (current === null) {
                 return
             }
+            refusedWhileVerifying ||= current.phase === 'verifying'
             if (observe(current)) {
                 ensurePolling()
             }
