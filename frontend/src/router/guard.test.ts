@@ -19,7 +19,7 @@ vi.mock('#lib/webpush', () => ({
     unsubscribeFromPush: vi.fn(),
 }))
 
-import { authGuard } from './guard'
+import { authGuard, loadDocument, staleDocumentGuard } from './guard'
 import { useAuthStore } from '#stores/auth'
 import { fetchMe, type AuthUser } from '#api/user'
 
@@ -125,5 +125,45 @@ describe('authGuard', () => {
         mockFetchMe.mockResolvedValue({ ...STUDENT, agreement_required: false })
         const result = await authGuard(route({ requiresAuth: true }))
         expect(result).toBe(true)
+    })
+})
+
+describe('loadDocument', () => {
+    function at (href: string) {
+        const { pathname, search } = new URL(href)
+        return { href, pathname, search, assign: vi.fn(), reload: vi.fn() }
+    }
+
+    it.each([
+        ['/library#tags', 1],
+        ['/library', 0],
+        ['/library?page=2#tags', 0],
+        ['/datasets#tags', 0],
+    ])('loads %s from /library, reloading %i times', (url, reloads) => {
+        const location = at('https://site.example/library')
+        loadDocument(url, location as unknown as Location)
+        expect(location.assign).toHaveBeenCalledExactlyOnceWith(url)
+        expect(location.reload).toHaveBeenCalledTimes(reloads)
+    })
+})
+
+describe('staleDocumentGuard', () => {
+    beforeEach(() => {
+        setActivePinia(createPinia())
+    })
+
+    it('lets a navigation through while the document belongs to the session', () => {
+        const load = vi.fn()
+        expect(staleDocumentGuard('/target', load)).toBe(true)
+        expect(load).not.toHaveBeenCalled()
+    })
+
+    it('loads the target as a new document after a logout', async () => {
+        const load = vi.fn()
+        await useAuthStore().logout()
+        const outcome = staleDocumentGuard('/base/login', load)
+        // Pending rather than `false`, which the router answers to Back by going forward again and cancelling the load.
+        expect(await Promise.race([outcome, Promise.resolve('pending')])).toBe('pending')
+        expect(load).toHaveBeenCalledExactlyOnceWith('/base/login')
     })
 })

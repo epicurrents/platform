@@ -3,13 +3,38 @@
  * a body that is not a sentence (a validation array, a network error) must fall back rather than print as an object.
  */
 
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { errorDetail, settledFailure } from '#lib/http'
+import { errorDetail, http, settledFailure } from '#lib/http'
+import { markSessionTaken, resetSessionTaken } from '#lib/sessionTaken'
 
 function refusal (data: unknown) {
     return { response: { status: 409, data } }
 }
+
+describe('writes after another account took the session', () => {
+    const adapter = vi.fn(async config => ({ config, data: {}, headers: {}, status: 200, statusText: 'OK' }))
+
+    afterEach(() => {
+        resetSessionTaken()
+        adapter.mockClear()
+    })
+
+    it('are refused before they are sent, with a reason a view can show', async () => {
+        await http.post('/x', {}, { adapter })
+        expect(adapter).toHaveBeenCalledTimes(1)
+        markSessionTaken()
+        const refused = await http.post('/x', {}, { adapter }).catch((error: unknown) => error)
+        expect(errorDetail(refused, 'fallback')).toContain('Another account signed in')
+        expect(adapter).toHaveBeenCalledTimes(1)
+    })
+
+    it('leave reads alone', async () => {
+        markSessionTaken()
+        await http.get('/x', { adapter })
+        expect(adapter).toHaveBeenCalledTimes(1)
+    })
+})
 
 describe('errorDetail', () => {
     it('returns the server detail string', () => {
