@@ -84,11 +84,19 @@ class TestAccountCreation:
         assert post_json(client, ACCOUNTS, body).status_code == 400
         assert not get_user_model().objects.filter(username="known_pw2").exists()
 
-    def test_an_invited_ordinary_account_needs_none(self, su):
+    def test_an_invited_ordinary_account_needs_it_too(self, su, django_capture_on_commit_callbacks):
+        """The caller types the address the link goes to, so an invitation is a lasting way in as well (1-02)."""
         client, _ = su
+        body = {"username": "invitee", "email": "inv@example.com"}
+        with (
+            mock.patch("user.tasks.send_welcome_email.delay") as send,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            assert post_json(client, ACCOUNTS, body).status_code == 400
+        assert not send.called
+        assert not get_user_model().objects.filter(username="invitee").exists()
         with mock.patch("user.tasks.send_welcome_email.delay"):
-            response = post_json(client, ACCOUNTS, {"username": "invitee", "email": "inv@example.com"})
-        assert response.status_code == 201
+            assert post_json(client, ACCOUNTS, {**body, "current_password": SU_PASSWORD}).status_code == 201
 
     def test_the_creation_is_a_security_event(self, su, events):
         client, actor = su
@@ -251,7 +259,9 @@ class TestInvitationDelivery:
         settings.EMAIL_BACKEND = CONSOLE
         settings.DEBUG = False
         with mock.patch("user.tasks.send_welcome_email.delay") as delay:
-            response = post_json(client, ACCOUNTS, {"username": "unmailed", "email": "um@example.com"})
+            response = post_json(
+                client, ACCOUNTS, {"username": "unmailed", "email": "um@example.com", "current_password": SU_PASSWORD}
+            )
         assert response.status_code == 201
         assert response.json()["invitation_sent"] is False
         delay.assert_not_called()
@@ -260,7 +270,9 @@ class TestInvitationDelivery:
         client, _ = su
         with mock.patch("user.tasks.send_welcome_email.delay"):
             with django_capture_on_commit_callbacks(execute=True):
-                response = post_json(client, ACCOUNTS, {"username": "mailed", "email": "m@example.com"})
+                response = post_json(
+                    client, ACCOUNTS, {"username": "mailed", "email": "m@example.com", "current_password": SU_PASSWORD}
+                )
         assert response.json()["invitation_sent"] is True
 
     def _invited(self, make_user):

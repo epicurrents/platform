@@ -22,19 +22,10 @@ const props = defineProps<{
     credentials: { password: string, totp_code: string }
     /** How the caller confirms, from the maintenance status. */
     stepUp: StepUpInfo
-    /** Ask for the password only, for an action the server confirms without the second factor. */
-    passwordOnly?: boolean
 }>()
 
 const asksPassword = computed(() => props.stepUp.method !== null && props.stepUp.method.includes('password'))
-/** The code is waived with `passwordOnly` unless it is the account's only credential, which the server also insists on. */
-const asksCode = computed(() => {
-    const method = props.stepUp.method
-    if (method === null || !method.includes('totp')) {
-        return false
-    }
-    return !props.passwordOnly || method === 'totp'
-})
+const asksCode = computed(() => props.stepUp.method !== null && props.stepUp.method.includes('totp'))
 </script>
 
 <template>
@@ -55,7 +46,6 @@ const asksCode = computed(() => {
         ></wa-input>
         <wa-input v-if="asksCode"
             autocomplete="one-time-code"
-            inputmode="numeric"
             :label="t('Authenticator or recovery code', SCOPE)"
             required
             v-wa="[credentials, 'totp_code']"
