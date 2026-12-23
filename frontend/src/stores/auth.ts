@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import {
     acceptAgreement as apiAcceptAgreement,
     fetchMe,
@@ -9,6 +9,7 @@ import {
     submitTwoFactorCode as apiSubmitTwoFactorCode,
     type AuthUser,
 } from '#api/user'
+import { markSessionTaken, sessionTaken } from '#lib/sessionTaken'
 import { stepUpInfoFor } from '#lib/stepUp'
 import { isPushSupported, subscribeToPush, unsubscribeFromPush } from '#lib/webpush'
 
@@ -25,6 +26,24 @@ function notifyViewerSessionRestored () {
 export const useAuthStore = defineStore('auth', () => {
     const user = ref<AuthUser | null>(null)
     const initialized = ref(false)
+    /**
+     * Whether this document holds data loaded for a session that is over. The other stores, the viewer and running
+     * uploads keep what they loaded, and a view may show it before its own request answers, so the next navigation
+     * loads a fresh document instead (`staleDocumentGuard`). Never set back: only a new document clears it.
+     */
+    const documentStale = ref(false)
+    /** The account this document last held, kept through a signed-out spell so the next sign-in can be compared. */
+    let documentUserId: number | null = null
+
+    watch(user, (current) => {
+        if (current === null) {
+            return
+        }
+        if (documentUserId !== null && documentUserId !== current.id) {
+            documentStale.value = true
+        }
+        documentUserId = current.id
+    }, { flush: 'sync' })
 
     const isAuthenticated = computed(() => user.value !== null)
     const isStaff = computed(() => user.value?.is_staff === true || user.value?.is_superuser === true)
@@ -143,14 +162,41 @@ export const useAuthStore = defineStore('auth', () => {
     async function logout() {
         // Remove subscription before clearing the session so the DELETE request
         // is still authenticated.
-        await unsubscribeFromPush()
-        await apiLogout()
+        // A page whose session another account took over has none of its own to end.
+        if (!sessionTaken()) {
+            await unsubscribeFromPush()
+            await apiLogout()
+        }
         user.value = null
+        documentStale.value = true
+    }
+
+    /**
+     * Ask the server whether the browser's session now belongs to another account, as after a sign-in in another
+     * tab, and answer true when it does. The document would otherwise show one account's data and write as the
+     * other. A session that ended, or a request that failed, changes nothing here: the next request or navigation
+     * meets it and lets the same person sign in again without losing the page.
+     */
+    async function sessionChangedUser(): Promise<boolean> {
+        // Not `user`, which a failed refresh clears while the account's data stays on the page.
+        if (documentUserId === null || sessionTaken()) {
+            return false
+        }
+        const current = await fetchMe().catch(() => null)
+        if (current === null || current.id === documentUserId) {
+            return false
+        }
+        // `user` keeps naming the account whose data the page shows. A page that declines the reload writes nothing
+        // more, and is not asked again on every focus.
+        documentStale.value = true
+        markSessionTaken()
+        return true
     }
 
     return {
         user,
         initialized,
+        documentStale,
         isAuthenticated,
         isStaff,
         isSuperuser,
@@ -158,6 +204,7 @@ export const useAuthStore = defineStore('auth', () => {
         stepUp,
         init,
         refresh,
+        sessionChangedUser,
         login,
         completeTwoFactor,
         startEnrolment,
