@@ -83,6 +83,7 @@ from epicurrents.granting import (
 )
 from epicurrents.listings import iter_readable, narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
+from epicurrents.parsers import JSONParser
 from epicurrents.permissions import can_modify_object
 from epicurrents.security_log import log_security_event
 from epicurrents.share_tokens import CLIENT_TOKEN_REFUSED, new_share_token
@@ -114,6 +115,7 @@ api = NinjaAPI(
     urls_namespace="library-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 

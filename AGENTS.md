@@ -226,7 +226,7 @@ Each row is a rule that holds across the repository, with its reasoning, its hel
 | An access tier on an endpoint or view | `is_staff` is the admin tier and `is_superuser` is for destructive actions; use `_require_staff` / `_require_superuser`, not a project role model. | [rule](docs/agent-rules/cross-cutting-rules.md#staff-vs-superuser-tier) |
 | Reading `AccessRight` rows to decide what a caller may do | A delegate's row stands only while its giver may still share the object; settle rows with `settle_rows` (or use the resolvers) instead of trusting an active row's own flags. | [rule](docs/agent-rules/cross-cutting-rules.md#a-grant-lasts-only-as-long-as-its-givers-right) |
 | Serialising `Event`, `Label` or `Annotation` rows, or a read extension | A caller whose read terms carry `apply_middleware` receives no annotation text they did not write; pass `withhold_text` and keep the access result, not a boolean. A read extension states `apply_middleware` in the terms it returns, and an attachment returns its parent's. | [rule](docs/agent-rules/cross-cutting-rules.md#annotation-text-follows-apply_middleware) |
-| A POST, PUT, PATCH or DELETE endpoint | Obtain the caller through the app's `_require_auth*` helper, which is the only CSRF check on session writes. | [rule](docs/agent-rules/cross-cutting-rules.md#session-authenticated-write-csrf) |
+| A POST, PUT, PATCH or DELETE endpoint | Obtain the caller through the app's `_require_auth*` helper, which is the only CSRF check on session writes; a new `NinjaAPI` takes `parser=JSONParser()`. | [rule](docs/agent-rules/cross-cutting-rules.md#session-authenticated-write-csrf) |
 | An endpoint with two or more database writes | Wrap them in `transaction.atomic()` and dispatch side effects with `transaction.on_commit()`. | [rule](docs/agent-rules/cross-cutting-rules.md#multi-step-write-atomicity) |
 | A listing endpoint | Narrow with `narrow_to_candidates`, decide in chunks with `read_page`, and cut the page after the check; a read extension registers `candidate_ids=` and `batch=`. | [rule](docs/agent-rules/cross-cutting-rules.md#listings-narrow-before-the-per-object-check) |
 | A Celery task or management command that writes | Open the audited scope with `with_system_activity`, a verb and the right `interface`. | [rule](docs/agent-rules/cross-cutting-rules.md#audited-scope-for-non-request-callers) |
@@ -269,6 +269,7 @@ The registry, with the feature each file upholds and the contract test that back
 - [maintenance/lock.py](maintenance/lock.py) and `MaintenanceLockMiddleware` / `maintenance_verdict` in [epicurrents/middleware.py](epicurrents/middleware.py): the maintenance lock on writes
 - [epicurrents/permissions.py](epicurrents/permissions.py): object-level access control and its batch forms
 - [epicurrents/auth.py](epicurrents/auth.py): the session CSRF chokepoint
+- [epicurrents/parsers.py](epicurrents/parsers.py): the JSON-only body rule that stops login CSRF
 - [activity/signals.py](activity/signals.py): which model writes are audited
 - [activity/audit.py](activity/audit.py): the audit hash chain and the rollback guards
 - [epicurrents/offload.py](epicurrents/offload.py): proxy byte serving and its middleware interlock
