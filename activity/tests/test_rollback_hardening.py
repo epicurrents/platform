@@ -317,6 +317,24 @@ class TestTrashedObjectsInTheChangeLog:
         assert not set(entries) & self._listed(client, grantee)
         assert {client.post(ROLLBACK_URL.format(entry)).status_code for entry in entries} == {404}
 
+    def test_an_annotation_on_a_file_stays_hidden_once_the_file_is_purged(self, client, people):
+        owner, grantee = people
+        media = self._renamed("media.MediaFile", owner, grantee)
+        with _scope(actor=grantee):
+            event = baker.make(
+                "annotations.Event",
+                author=grantee,
+                target_content_type=ContentType.objects.get_for_model(media),
+                target_object_id=str(media.pk),
+            )
+        entry = _rows(event, action="create").get().pk
+        assert entry in self._listed(client, grantee)
+        self._trash(media)
+        assert entry not in self._listed(client, grantee)
+        with _scope():
+            media.delete()
+        assert entry not in self._listed(client, grantee)
+
     def test_a_live_file_on_a_trashed_recording_keeps_its_entries(self, client, people):
         # Ruled 2026-12-20: media is its own entity, readable while the recording it hangs off is in the trash.
         owner, grantee = people
