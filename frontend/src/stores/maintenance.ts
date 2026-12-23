@@ -19,8 +19,8 @@
  * release from this bundle; a superuser testing the new API through stale
  * code would verify the wrong thing. The step from `verifying` to
  * `rolling_back` changes nothing yet and only announces, and so does a lifted
- * `verifying` lock, unless it refused this page a request: only a superuser is
- * served in that phase, so anyone else's page has nothing loaded and reloads.
+ * `verifying` lock. A page that lock refused something is told to reload rather
+ * than reloaded, since it may hold work its user could not save.
  * `window.location.reload()` is wrapped so tests can stub it, and carries the
  * view area's scroll position across (`lib/viewScroll`).
  *
@@ -216,8 +216,7 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
     /**
      * The probe says the lock is gone. A lock that was changing code means
      * this bundle is stale, so reload; a lifted `verifying` lock is a
-     * confirmed update the page already runs against, and reloads only a page
-     * it was refusing.
+     * confirmed update the page already runs against.
      */
     function released() {
         const wasPhase = lastPhase
@@ -228,12 +227,18 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
         lastPhase = null
         const refused = refusedWhileVerifying
         refusedWhileVerifying = false
-        if (codeChanged(wasPhase, null) || refused) {
+        if (codeChanged(wasPhase, null)) {
             reload()
             return
         }
         if (wasPhase !== null) {
-            showToast(t('The platform is back.', SCOPE), 'brand')
+            showToast(
+                refused
+                    ? t('The platform is back. Save your work again if it was refused, and reload the page if something is missing.', SCOPE)
+                    : t('The platform is back.', SCOPE),
+                'brand',
+                refused ? 0 : undefined,
+            )
         }
     }
 

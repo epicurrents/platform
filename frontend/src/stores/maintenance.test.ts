@@ -175,13 +175,14 @@ describe('maintenance store', () => {
         expect(reloads).toBe(1)
     })
 
-    it('a lifted verifying lock reloads the page it refused', async () => {
+    it('a lifted verifying lock tells a page it refused, and does not reload it over unsaved work', async () => {
         recordMaintenanceNotice(notice('verifying'))
         await nextTick()
         mockLock.mockResolvedValueOnce(probe(null))
         await vi.advanceTimersByTimeAsync(VERIFYING_POLL_MS)
         expect(store.locked).toBe(false)
-        expect(reloads).toBe(1)
+        expect(reloads).toBe(0)
+        expect(mockToast.mock.lastCall?.[0]).toContain('reload the page')
     })
 
     it('a lifted verifying lock is announced to a superuser, not reloaded, and only once the probe says so', async () => {

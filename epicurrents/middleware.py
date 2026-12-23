@@ -28,7 +28,9 @@ See :data:`_API_PATH_RE` for the recognised mount shape.
 writes off the database while ``update.sh`` or a remote update is between
 its pre-update dump and the recreate. A verdict that lets an unsafe API
 request through while the phase is ``updating`` or ``rolling_back`` accepts
-writes the next rollback silently discards; one that refuses the probes or
+writes the next rollback silently discards; one that lets anyone but a
+superuser read a recording while it is ``verifying`` serves it with an audit
+row the rollback discards; one that refuses the probes or
 the SPA document turns the maintenance message into a blank page. Contract
 test ``maintenance/tests/test_maintenance_lock.py``; see AGENTS.md →
 *Load-bearing files*.
