@@ -82,6 +82,11 @@ MIDDLEWARE = [
     # audit middleware so a throttled flood creates no Activity rows. Fails open;
     # gated by API_THROTTLE_ENABLED. See epicurrents/throttle.py.
     "epicurrents.middleware.ApiThrottleMiddleware",
+    # Answers 401 to a large multipart body from a caller with no session, before
+    # anything parses it to disk. Reads request.user, so it stays below
+    # AuthenticationMiddleware; above whatever may read the body. See
+    # epicurrents/upload_guard.py.
+    "epicurrents.upload_guard.AnonymousUploadMiddleware",
     # Answers 403 to an API request from an account that has not accepted the
     # deployment's user agreement; inert until one is published. After
     # AuthenticationMiddleware, which it reads, and before the audit middleware,

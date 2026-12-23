@@ -252,7 +252,11 @@ are named here so that no application event takes either.
   ``path``. The raw identity (user PK, hashed token, session key, IP)
   is deliberately not logged here — only its kind — so the stream
   carries no per-subject identifier.
-
+- ``upload.anonymous_refused`` — a caller with no session sent a multipart
+  body over ``DATA_UPLOAD_MAX_MEMORY_SIZE`` and was answered 401 before it
+  was read. Field: ``declared_bytes``. A signed-in user whose session
+  expired mid-work causes one; a run of them from one address is somebody
+  trying to fill the disk.
 - ``system.heartbeat`` — periodic liveness signal, emitted by
   ``epicurrents.tasks.emit_security_heartbeat`` on a schedule. Alone among
   these it reports that nothing is wrong, and it exists because an
