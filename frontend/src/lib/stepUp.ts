@@ -86,11 +86,6 @@ export function accountUpdateNeedsStepUp(current: AccountFlags, next: Partial<Ac
     return next.is_active === true && !current.is_active
 }
 
-/** `POST /admin/accounts` asks for confirmation when a password is supplied or the staff tier is set. */
-export function accountCreateNeedsStepUp(next: { password?: string, is_staff?: boolean }) {
-    return Boolean(next.password) || next.is_staff === true
-}
-
 /** A membership replacement asks for confirmation when it adds anyone; removals need nothing. */
 export function membershipAddsAny(before: Iterable<number>, after: Iterable<number>): boolean {
     const held = new Set(before)

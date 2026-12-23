@@ -516,11 +516,9 @@ def create_account(request, payload: AccountCreateIn):
     A supplied password is validated against ``AUTH_PASSWORD_VALIDATORS`` before
     anything is written, so a rejected password leaves no half-made account.
 
-    Step-up (``current_password``, ``totp_code``) is required when a password is
-    supplied or ``is_staff`` is set. Both leave the caller holding a way in
-    that outlives their session: a staff account is one directly, and so is any
-    account whose password they chose. An invited ordinary account needs none,
-    since its credential reaches only the invited address. ``is_superuser``
+    Step-up (``current_password``, ``totp_code``) is always required. A new
+    account is a way in that outlives the caller's session, an invited one
+    included: the caller types the address its link goes to. ``is_superuser``
     answers 403: a superuser is made from a shell.
     """
     actor = _require_superuser(request)
@@ -542,8 +540,7 @@ def create_account(request, payload: AccountCreateIn):
         # An unsaved instance is enough context for UserAttributeSimilarityValidator,
         # which is what stops "alice" from setting her password to "alice".
         _validated_password(payload.password, user=User(username=username, email=email))
-    if not invite or payload.is_staff or payload.is_superuser:
-        _step_up(request, actor, password=payload.current_password, totp_code=payload.totp_code)
+    _step_up(request, actor, password=payload.current_password, totp_code=payload.totp_code)
 
     account = User(
         username=username,

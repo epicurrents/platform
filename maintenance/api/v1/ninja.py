@@ -1104,7 +1104,7 @@ def verify_job(request, job_id: str, payload: ConfirmIn):
         raise HttpError(409, f"This {noun} has already been confirmed.")
     if job.rollback_requested_at is not None:
         raise HttpError(409, f"A rollback of this {noun} has already been asked for.")
-    confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code, second_factor=False)
+    confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
     now = timezone.now()
     if not job.transition(
         expect=["awaiting_verification"],

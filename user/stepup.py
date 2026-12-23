@@ -67,18 +67,13 @@ def record_password_recheck_failure(user) -> None:
     lockout.record_stepup_failure(user, second_factor=False)
 
 
-def confirm_step_up(
-    request, user, *, password: str | None = None, totp_code: str | None = None, second_factor: bool = True
-):
+def confirm_step_up(request, user, *, password: str | None = None, totp_code: str | None = None):
     """Confirm the caller's credentials or raise.
 
     ``password`` is required for an account that has one; ``totp_code`` (a TOTP
-    or a backup code) is required when the account has a confirmed second factor
-    and ``second_factor`` is on, and regardless of ``second_factor`` for an
-    account whose factor is its only credential. An account with neither
-    answers 409, since the state of the account rather than the request is the
-    problem. A wrong or
-    missing credential answers 400 without saying which, counts toward the
+    or a backup code) is required when the account has a confirmed second
+    factor. An account with neither answers 409, since the state of the account
+    rather than the request is the problem. A wrong or missing credential answers 400 without saying which, counts toward the
     lockout — and toward the login lockout guarding the same credential — and is
     logged; five failures lock the account out of step-up for five minutes and
     answer 429.
@@ -95,11 +90,7 @@ def confirm_step_up(
         _fail(request, user, "password")
 
     credential = active_credential(user)
-    # An account without a password has only its factor to confirm with, so a
-    # caller waiving the second factor still gets the code checked there;
-    # otherwise the waiver would confirm with nothing at all.
-    factor_checked = credential is not None and (second_factor or not user.has_usable_password())
-    if factor_checked:
+    if credential is not None:
         # The login code prompt guards the same factor, so its lockout holds
         # here too; otherwise its ten guesses would come on top of these five.
         if lockout.login_2fa_locked(user.pk):
@@ -109,14 +100,10 @@ def confirm_step_up(
         if not code or not (consume_totp(credential, code) or consume_backup_code(credential, code)):
             _fail(request, user, "second_factor")
 
-    # Clear only what was proven. A confirmation that waived an enrolled second
-    # factor proved the password alone, and the step-up counter also holds
-    # failed codes: resetting it there would let a caller who knows the
-    # password interleave waived confirmations with guessed codes indefinitely.
-    if credential is None or factor_checked:
-        lockout.clear_stepup(user.pk)
+    # Clear only what was proven.
+    lockout.clear_stepup(user.pk)
     if user.has_usable_password():
         lockout.clear_login(user.get_username())
-    if factor_checked:
+    if credential is not None:
         lockout.clear_login_2fa(user.pk)
     return method

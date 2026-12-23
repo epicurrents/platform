@@ -1,6 +1,7 @@
 """The jobs endpoints: requesting, listing, cancelling, confirming and rolling back."""
 
 import json
+import time
 
 import pytest
 from django.conf import settings
@@ -403,14 +404,19 @@ class TestVerifyAndRollback:
         job.refresh_from_db()
         assert job.verify_requested_at is not None and job.state == "awaiting_verification"
 
-    def test_verify_needs_no_second_factor(self, host_enabled, superuser_client):
+    def test_verify_needs_the_second_factor_of_an_account_that_has_one(self, host_enabled, superuser_client):
         from user import two_factor as tf
         from user.models import TwoFactorCredential
 
         client, user = superuser_client
-        TwoFactorCredential.objects.create(user=user, secret=tf.generate_secret(), confirmed_at="2026-01-01T00:00:00Z")
+        secret = tf.generate_secret()
+        TwoFactorCredential.objects.create(user=user, secret=secret, confirmed_at="2026-01-01T00:00:00Z")
         job = _host_job(user)
-        assert _post(client, f"{BASE}/jobs/{job.job_id}/verify", {"password": PASSWORD}).status_code == 200
+        url = f"{BASE}/jobs/{job.job_id}/verify"
+        assert _post(client, url, {"password": PASSWORD}).status_code == 400
+        assert not spool.marker_path(job.job_id, "verify").exists()
+        body = {"password": PASSWORD, "totp_code": tf.code_at(secret, int(time.time()))}
+        assert _post(client, url, body).status_code == 200
 
     @pytest.mark.parametrize("state", ["requested", "running", "succeeded", "rolled_back"])
     def test_verify_outside_the_window_is_409(self, host_enabled, superuser_client, state):
