@@ -42,7 +42,7 @@ export function stepUpInfoFor(user: AuthUser | null): StepUpInfo {
     return {
         method: null,
         available: false,
-        reason: t('This account signs in through an external provider and has no second factor, so it cannot confirm sensitive changes. Set up two-step verification on your profile first.', SCOPE),
+        reason: t('This account signs in through an external provider and has no second factor, so it cannot confirm sensitive changes. Use an account with a password on this platform.', SCOPE),
     }
 }
 

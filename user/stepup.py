@@ -73,10 +73,10 @@ def confirm_step_up(request, user, *, password: str | None = None, totp_code: st
     ``password`` is required for an account that has one; ``totp_code`` (a TOTP
     or a backup code) is required when the account has a confirmed second
     factor. An account with neither answers 409, since the state of the account
-    rather than the request is the problem. A wrong or missing credential answers 400 without saying which, counts toward the
-    lockout — and toward the login lockout guarding the same credential — and is
-    logged; five failures lock the account out of step-up for five minutes and
-    answer 429.
+    rather than the request is the problem. A wrong or missing credential
+    answers 400 without saying which, counts toward the lockout — and toward the
+    login lockout guarding the same credential — and is logged; five failures
+    lock the account out of step-up for five minutes and answer 429.
     """
     method = step_up_method(user)
     if method is None:

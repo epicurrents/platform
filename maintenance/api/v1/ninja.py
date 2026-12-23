@@ -24,7 +24,7 @@ POST /jobs                   request an operation                               
 GET  /jobs/{job_id}          one job                                                  (staff)
 GET  /jobs/{job_id}/log      the host agent's log tail, or the command output          (superuser)
 POST /jobs/{job_id}/cancel   withdraw a request the executor has not picked up        (superuser)
-POST /jobs/{job_id}/verify   confirm an update or a configuration change               (superuser, password)
+POST /jobs/{job_id}/verify   confirm an update or a configuration change               (superuser, step-up)
 POST /jobs/{job_id}/rollback ask for a rollback                                       (superuser, step-up)
 POST /jobs/{job_id}/abandon  fail a job whose executor is gone                         (superuser, step-up)
 GET  /packages               uploaded update packages                                 (staff)
@@ -994,6 +994,12 @@ def _refuse_while_blocked(operation) -> None:
         raise HttpError(409, "The maintenance spool is not writable by the platform; an operator needs to fix it.")
 
 
+def _require_writable_spool() -> None:
+    """503 before the caller's one-time code is spent on a marker that cannot be written."""
+    if not spool.is_writable():
+        raise HttpError(503, "The maintenance spool is not writable by the platform; an operator needs to fix it.")
+
+
 def _commit_job(
     request,
     user,
@@ -1104,6 +1110,7 @@ def verify_job(request, job_id: str, payload: ConfirmIn):
         raise HttpError(409, f"This {noun} has already been confirmed.")
     if job.rollback_requested_at is not None:
         raise HttpError(409, f"A rollback of this {noun} has already been asked for.")
+    _require_writable_spool()
     confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
     now = timezone.now()
     if not job.transition(
@@ -1201,6 +1208,7 @@ def rollback_job(request, job_id: str, payload: ConfirmIn):
         if conflict is not None:
             return 409, conflict
         erasures_undone = erasures.erasures_since(taken_at)
+    _require_writable_spool()
     confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
     now = timezone.now()
     if not job.transition(expect=[job.state], actor=user, unset=unset, rollback_requested_at=now):

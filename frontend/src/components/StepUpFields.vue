@@ -46,7 +46,6 @@ const asksCode = computed(() => props.stepUp.method !== null && props.stepUp.met
         ></wa-input>
         <wa-input v-if="asksCode"
             autocomplete="one-time-code"
-            inputmode="numeric"
             :label="t('Authenticator or recovery code', SCOPE)"
             required
             v-wa="[credentials, 'totp_code']"

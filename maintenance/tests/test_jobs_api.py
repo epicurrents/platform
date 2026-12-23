@@ -628,6 +628,18 @@ class TestVerifyRollbackExclusion:
         job.refresh_from_db()
         assert job.verify_requested_at is None
 
+    @pytest.mark.parametrize("action", ["verify", "rollback"])
+    def test_an_unwritable_spool_spends_no_code(self, host_enabled, superuser_client, monkeypatch, action):
+        from maintenance.api.v1 import ninja
+
+        client, user = superuser_client
+        job = _host_job(user)
+        calls = []
+        monkeypatch.setattr(ninja, "confirm_step_up", lambda *args, **kwargs: calls.append(args))
+        monkeypatch.setattr(spool, "is_writable", lambda: False)
+        assert _post(client, f"{BASE}/jobs/{job.job_id}/{action}", {"password": PASSWORD}).status_code == 503
+        assert calls == []
+
 
 @pytest.mark.django_db
 class TestStepUpComesLast:

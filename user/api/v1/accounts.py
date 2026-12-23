@@ -31,8 +31,7 @@ The resulting membership rides on the row's hash as a recomputable digest; see
 user/audit_digests.py.
 
 Every write that could hand someone a way in asks the caller for step-up
-confirmation (user/stepup.py) first: creating an account with a password or a
-staff tier, changing an account's tier, activation or email, setting a
+confirmation (user/stepup.py) first: creating an account, changing an account's tier, activation or email, setting a
 password, removing a second factor, adding group members, and giving a group a
 project role. A superuser session cookie is otherwise enough to create a staff
 account, or to strip the caller's own second factor and set a new password,
@@ -138,8 +137,9 @@ class AccountCreateIn(Schema):
     an operator holding a credential they have to convey out of band.
 
     ``password`` here is the new account's. The caller's step-up credentials are
-    ``current_password`` and ``totp_code``, required when ``password`` is
-    supplied or ``is_staff`` is set. ``is_superuser`` set answers 403.
+    ``current_password`` and ``totp_code``, always required: an invitation is as
+    much a way in as a password, since the caller types the address it goes to.
+    ``is_superuser`` set answers 403.
     """
 
     username: str
@@ -789,13 +789,13 @@ def reset_account_two_factor(request, account_id: int, payload: StepUpIn | None 
     The counterpart risk is that this is a way to strip a second factor off an
     account, so it emits a security event as well as the audit row: an operator
     session used to disarm accounts is exactly what an alert rule should see.
-    Deliberately not self-service — the account's own disable endpoint requires
-    the password, which someone who has lost only their phone still has.
+    The account's own disable endpoint takes a recovery code in place of the
+    authenticator's, so this is for someone who has neither.
 
     Needs step-up (``password``, ``totp_code`` in the request body), and is
     refused with 409 on the caller's own account: stripping one's own factor
     here is exactly the first step of turning a stolen session into a stolen
-    account, and the self-service disable endpoint asks for the password.
+    account, and the self-service disable endpoint asks for the factor itself.
     Another superuser's factor answers 403: ``manage.py superuser reset-2fa``.
     """
     actor = _require_superuser(request)
