@@ -55,6 +55,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.parsers import JSONParser
 from epicurrents.permissions import can_read_object, can_write_object, get_read_access_result
 from library.release import release_month_for
 from projects.example.models import RecordingNote
@@ -70,6 +71,8 @@ api = NinjaAPI(
     # platform's settings, which are None in production; the system check epicurrents.E060 refuses one without them.
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    # Reads a body only when it declares itself JSON, which a form on another site cannot do unasked.
+    parser=JSONParser(),
 )
 
 
