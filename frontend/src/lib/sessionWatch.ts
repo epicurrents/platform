@@ -23,9 +23,19 @@ export function watchForSessionChange (
 ) {
     let checking = false
     let last = -Infinity
+    let owed: ReturnType<typeof setTimeout> | undefined
 
     async function check () {
-        if (checking || document.visibilityState !== 'visible' || Date.now() - last < SESSION_CHECK_GAP_MS) {
+        if (checking || document.visibilityState !== 'visible') {
+            return
+        }
+        const wait = last + SESSION_CHECK_GAP_MS - Date.now()
+        if (wait > 0) {
+            // The other tab may have signed in since the last check, and a tab that keeps the focus asks no more.
+            owed ??= setTimeout(() => {
+                owed = undefined
+                check()
+            }, wait)
             return
         }
         checking = true
@@ -50,6 +60,7 @@ export function watchForSessionChange (
     window.addEventListener('pageshow', onPageShow)
     window.addEventListener('focus', check)
     return () => {
+        clearTimeout(owed)
         document.removeEventListener('visibilitychange', check)
         window.removeEventListener('focus', check)
         window.removeEventListener('pageshow', onPageShow)

@@ -88,7 +88,7 @@ The mock handler lives in [mocks.ts](mocks.ts) (project root, compiled by Vite a
 
 Stores, the viewer and running uploads keep what they loaded for as long as the document lives, so a document never serves two accounts. `documentStale` in [src/stores/auth.ts](src/stores/auth.ts) is set by a logout and by a sign-in as someone else, and `staleDocumentGuard` in [src/router/guard.ts](src/router/guard.ts) then makes the next navigation a page load. The same person signing in again after their session expired keeps the page and an open viewer. A store therefore needs no reset of its own, and code that signs a user out calls `authStore.logout()` and navigates through the router.
 
-Tabs share the session cookie. `watchForSessionChange` in [src/lib/sessionWatch.ts](src/lib/sessionWatch.ts) reads `/me` when a tab is shown or focused and reloads the page if it names another account. A page that declines the reload, over unsaved work, stops writing: [src/lib/http.ts](src/lib/http.ts) refuses every request but a read.
+Tabs share the session cookie. `watchForSessionChange` in [src/lib/sessionWatch.ts](src/lib/sessionWatch.ts) reads `/me` when a tab is shown or focused, at most every 10 seconds with a skipped check made up at the end of the gap, and reloads the page if it names another account. A page that declines the reload, over unsaved work, stops writing: [src/lib/http.ts](src/lib/http.ts) refuses every request but a read. Until the check has answered, a write still goes out as whoever holds the session: the click that focuses a window can send one.
 
 ## App Wiring
 

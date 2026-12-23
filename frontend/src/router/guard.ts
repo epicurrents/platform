@@ -64,6 +64,22 @@ export async function authGuard (to: RouteLocationNormalized): Promise<true | { 
 }
 
 /**
+ * Load `url` as a new document, also when it differs from the current address by its fragment alone, which the browser
+ * would answer by scrolling.
+ *
+ * @param url - the target, with the deployment's base path.
+ * @param location - the window's location; a seam for tests, which cannot navigate jsdom.
+ */
+export function loadDocument (url: string, location: Location = window.location) {
+    const target = new URL(url, location.href)
+    const samePage = target.pathname === location.pathname && target.search === location.search
+    location.assign(url)
+    if (samePage && target.hash) {
+        location.reload()
+    }
+}
+
+/**
  * Turn a navigation into a page load when the document still holds another session's data.
  *
  * Runs after `authGuard`, which may be what finds that the account changed. Leaving the current view was confirmed
@@ -72,7 +88,7 @@ export async function authGuard (to: RouteLocationNormalized): Promise<true | { 
  * @param href - the target as the address bar spells it, with the deployment's base path.
  * @param load - loads a document; a seam for tests, which cannot navigate jsdom.
  */
-export function staleDocumentGuard (href: string, load = (url: string) => window.location.assign(url)): true | Promise<never> {
+export function staleDocumentGuard (href: string, load: (url: string) => void = loadDocument): true | Promise<never> {
     if (!useAuthStore().documentStale) {
         return true
     }

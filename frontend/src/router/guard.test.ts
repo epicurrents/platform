@@ -19,7 +19,7 @@ vi.mock('#lib/webpush', () => ({
     unsubscribeFromPush: vi.fn(),
 }))
 
-import { authGuard, staleDocumentGuard } from './guard'
+import { authGuard, loadDocument, staleDocumentGuard } from './guard'
 import { useAuthStore } from '#stores/auth'
 import { fetchMe, type AuthUser } from '#api/user'
 
@@ -125,6 +125,25 @@ describe('authGuard', () => {
         mockFetchMe.mockResolvedValue({ ...STUDENT, agreement_required: false })
         const result = await authGuard(route({ requiresAuth: true }))
         expect(result).toBe(true)
+    })
+})
+
+describe('loadDocument', () => {
+    function at (href: string) {
+        const { pathname, search } = new URL(href)
+        return { href, pathname, search, assign: vi.fn(), reload: vi.fn() }
+    }
+
+    it.each([
+        ['/library#tags', 1],
+        ['/library', 0],
+        ['/library?page=2#tags', 0],
+        ['/datasets#tags', 0],
+    ])('loads %s from /library, reloading %i times', (url, reloads) => {
+        const location = at('https://site.example/library')
+        loadDocument(url, location as unknown as Location)
+        expect(location.assign).toHaveBeenCalledExactlyOnceWith(url)
+        expect(location.reload).toHaveBeenCalledTimes(reloads)
     })
 })
 
