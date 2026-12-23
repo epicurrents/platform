@@ -7,4 +7,4 @@
 # booting or leave it wrong in a way a later edit cannot repair, and only with a value every deployment can take;
 # a value that needs a judgement belongs in the release notes. An entry stays here once released: a deployment that
 # skips releases needs every entry introduced after its own version. scripts/lib/release_sign.py validates the file
-# and names the keys an update never writes.
+# and names the keys an update never writes, login (OIDC_*), mail (EMAIL_*) and FRONTEND_URL among them.
