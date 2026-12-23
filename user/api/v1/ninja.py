@@ -486,15 +486,11 @@ def login_two_factor_setup_endpoint(request):
     would be a way to enrol without the password re-confirmation that
     ``POST /me/2fa`` demands, which is a weaker path to the same credential.
 
-    **This one enforces session CSRF, unlike its two neighbours**, and the
-    difference is where the authority comes from rather than whether a session
-    user exists. ``POST /login`` and ``POST /login/2fa`` both carry an
-    unguessable value in the body — a password, a TOTP code — so a forged
-    cross-site request cannot produce a meaningful one. This endpoint takes no
-    body at all: the account it acts on is decided entirely by session-cookie
-    state, which is ambient authority and exactly what the chokepoint exists to
-    protect. Reasoning it into the same class as ``/login`` was a
-    reclassification, and it was wrong.
+    **This one enforces session CSRF although no user is signed in yet**, as
+    ``POST /login/2fa`` does. The account it acts on is decided entirely by
+    session-cookie state, which is ambient authority and exactly what the
+    chokepoint exists to protect. ``POST /login`` has no such state to check a
+    token against; ``JSONParser`` keeps a cross-site form from reaching it.
 
     The harm it would otherwise allow is worse than losing an enrolment. This
     endpoint shares its lockout keys with the code step, so a forged call timed

@@ -268,6 +268,7 @@ The registry, with the feature each file upholds and the contract test that back
 - [maintenance/lock.py](maintenance/lock.py) and `MaintenanceLockMiddleware` / `maintenance_verdict` in [epicurrents/middleware.py](epicurrents/middleware.py): the maintenance lock on writes
 - [epicurrents/permissions.py](epicurrents/permissions.py): object-level access control and its batch forms
 - [epicurrents/auth.py](epicurrents/auth.py): the session CSRF chokepoint
+- [epicurrents/parsers.py](epicurrents/parsers.py): the JSON-only body rule that stops login CSRF
 - [activity/signals.py](activity/signals.py): which model writes are audited
 - [activity/audit.py](activity/audit.py): the audit hash chain and the rollback guards
 - [epicurrents/offload.py](epicurrents/offload.py): proxy byte serving and its middleware interlock

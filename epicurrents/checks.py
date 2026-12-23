@@ -330,3 +330,38 @@ def check_api_docs_mounts(app_configs, **kwargs):
         )
         for route, title in _docs_routes(get_resolver().url_patterns)
     ]
+
+
+def _root_routes(patterns, prefix=""):
+    """Yield ``(prefix, api)`` for every mounted ``NinjaAPI``, through the root route Ninja always registers."""
+    from django.urls import URLPattern, URLResolver
+
+    for entry in patterns:
+        if isinstance(entry, URLResolver):
+            yield from _root_routes(entry.url_patterns, prefix + str(entry.pattern))
+        elif isinstance(entry, URLPattern) and entry.name == "api-root":
+            api = getattr(entry.callback, "keywords", {}).get("api")
+            if api is not None:
+                yield prefix, api
+
+
+@register(Tags.security, Tags.urls)
+def check_api_parsers(app_configs, **kwargs):
+    """Warn about a mounted ``NinjaAPI`` whose parser reads a body a form on another site could send.
+
+    A warning, not an error: an API whose every write goes through a session helper is covered by the CSRF token,
+    and ``migrate`` runs the errors.
+    """
+    from django.urls import get_resolver
+
+    from epicurrents.parsers import JSONParser
+
+    return [
+        Warning(
+            f"{getattr(api, 'title', 'A Ninja API')} at /{prefix} reads a request body whatever its Content-Type.",
+            hint="Build the NinjaAPI with parser=JSONParser() from epicurrents.parsers.",
+            id="epicurrents.W060",
+        )
+        for prefix, api in _root_routes(get_resolver().url_patterns)
+        if not isinstance(api.parser, JSONParser)
+    ]

@@ -1,12 +1,15 @@
 """Contract tests for ``epicurrents.parsers``: no Ninja mount reads a body a cross-site form could send."""
 
+import ast
 import json
 
 import pytest
+from django.conf import settings
 from django.contrib.sessions.models import Session
 from django.test import Client
-from django.urls import URLPattern, URLResolver, get_resolver
+from django.urls import get_resolver
 
+from epicurrents.checks import _root_routes, check_api_parsers
 from epicurrents.parsers import JSONParser
 
 LOGIN = "/api/v1/user/login"
@@ -17,20 +20,28 @@ CROSS_SITE = {
 }
 
 
-def _mounted_apis(patterns, prefix=""):
-    """Yield ``(prefix, NinjaAPI)`` for every mount, through the root route Ninja always registers."""
-    for entry in patterns:
-        if isinstance(entry, URLResolver):
-            yield from _mounted_apis(entry.url_patterns, prefix + str(entry.pattern))
-        elif isinstance(entry, URLPattern) and entry.name == "api-root":
-            yield prefix, entry.callback.keywords["api"]
-
-
 def test_every_mount_uses_the_json_parser():
-    mounts = dict(_mounted_apis(get_resolver().url_patterns))
+    mounts = dict(_root_routes(get_resolver().url_patterns))
     assert "api/v1/user/" in mounts
     assert len(mounts) >= 11
     assert [prefix for prefix, api in mounts.items() if not isinstance(api.parser, JSONParser)] == []
+    assert check_api_parsers(None) == []
+
+
+def test_the_check_names_a_mount_without_the_parser(settings):
+    settings.ROOT_URLCONF = "epicurrents.tests.ungated_docs_urls"
+    warnings = check_api_parsers(None)
+    assert {warning.id for warning in warnings} == {"epicurrents.W060"}
+
+
+@pytest.mark.parametrize("path", ["projects/example/urls.py", "plugins/dicom/urls.py", "plugins/hedscore/urls.py"])
+def test_a_bundled_api_that_is_not_mounted_here_passes_the_parser(path):
+    tree = ast.parse((settings.BASE_DIR / path).read_text(encoding="utf-8"))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "NinjaAPI"]
+    assert calls
+    for call in calls:
+        parser = next(keyword.value for keyword in call.keywords if keyword.arg == "parser")
+        assert ast.unparse(parser) == "JSONParser()"
 
 
 @pytest.mark.django_db
@@ -58,7 +69,9 @@ class TestCrossSiteLogin:
         assert "sessionid" not in response.cookies
         assert Session.objects.count() == 0
 
-    @pytest.mark.parametrize("content_type", ["application/json", "application/json; charset=utf-8", "Application/JSON"])
+    @pytest.mark.parametrize(
+        "content_type", ["application/json", "application/json; charset=utf-8", "Application/JSON"]
+    )
     def test_a_json_login_still_works(self, browser, content_type):
         body = json.dumps({"username": "page-author", "password": "author-pass-123"})
         response = browser.generic("POST", LOGIN, body, content_type=content_type)
