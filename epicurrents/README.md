@@ -168,6 +168,8 @@ The middleware also populates `Activity.project` from `EPICURRENTS_PROJECT` when
 
 `ApiThrottleMiddleware` runs just before the audit middleware (and after `AuthenticationMiddleware` / `SessionMiddleware`, whose state it reads) and rejects API requests that exceed a per-identity request-rate ceiling. The logic lives in [throttle.py](throttle.py): a signed-in caller is counted per account alone, so a NAT'd shared-egress group is throttled per identity rather than per address; anyone else is counted against the client IP always, and in addition against the `share_token` they present and the session they hold where the server holds it. The token and a cookie are values the caller picks, so keying on them alone gave a fresh budget per request (0a-02). The path matcher is the audit middleware's `_API_PATH_RE`, so plugin mounts are throttled too (0a-03). It runs before the audit middleware so a throttled flood creates no `Activity` rows, and it [fails open](#gotchas) — a cache outage lets requests through rather than erroring the API. See [docs/operations.md → API rate limiting](../docs/operations.md#api-rate-limiting) for the operator-facing tuning.
 
+`AnonymousUploadMiddleware` in [upload_guard.py](upload_guard.py) answers 401 to a multipart body over `DATA_UPLOAD_MAX_MEMORY_SIZE` from a caller without a session, before anything reads it. Ninja resolves a view's `File(...)` parameters before the view authenticates the caller, so an upload route would otherwise write the body to disk first. It covers every path, so a project's upload route needs nothing of its own; a smaller anonymous body still reaches the route. A route that authenticates by a token rather than a session is anonymous to the middleware, so it takes uploads up to that size only.
+
 ## Versioning and the platform pin
 
 The platform version lives in [version.py](version.py) as `__version__`, re-exported as `epicurrents.__version__`. It is [semantic](https://semver.org): a release tags that exact value as `v<version>`. Releases are plain `MAJOR.MINOR.PATCH` — pre-release and build metadata are part of semver but are rejected rather than half-supported, because their precedence rules are subtle and nothing needs them yet.
@@ -240,7 +242,7 @@ Three modules under [settings/](settings/):
 | `EPICURRENTS_PROJECT` | `""` | Active project name. Read by `apply_project_settings` and the middleware. Must be set *before* the Django process starts. |
 | `RECORDINGS_TRASH_RETENTION_DAYS` | `30` | Days before soft-deleted recordings are purged. |
 | `RECORDINGS_MAX_UPLOAD_SIZE` | `2 GiB` | Hard cap on an uploaded recording, enforced by the upload view as it streams chunks to disk. |
-| `DATA_UPLOAD_MAX_MEMORY_SIZE` | `10 MiB` | Django's ceiling on non-file request data held in memory. Unrelated to the recording cap despite the name — the multipart parser applies it to form fields only. |
+| `DATA_UPLOAD_MAX_MEMORY_SIZE` | `10 MiB` | Django's ceiling on non-file request data held in memory. Unrelated to the recording cap despite the name — the multipart parser applies it to form fields only. Also the most a caller without a session may send as a multipart body; see [Middleware](#middleware). |
 | `ACTIVITY_ARCHIVE_AFTER_DAYS` | `90` | `0` disables archive. |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` / `ADMIN_EMAIL` | `admin` / `admin` / `admin@epicurrents.local` | Bootstrap admin credentials used by `createadmin`. |
 | `RECORDING_PIPELINES` | `{}` | Override / extend named ingest pipelines. See [recordings/README.md](../recordings/README.md). |
@@ -451,6 +453,7 @@ pytest epicurrents/tests/
 | `test_tasks.py` | `purge_expired_access_rights` + `clear_expired_sessions` Celery tasks. |
 | `test_middleware_path_recognition.py` | Contract — every API mount in `urlpatterns` is matched by `_API_PATH_RE`. Backstop against the 2026-05-29 audit-trail middleware regression. |
 | `test_middleware_audit_trail.py` | End-to-end — one GET per API mount creates an `Activity` row. |
+| `test_upload_guard.py` | A large anonymous multipart body is refused on every path before a part of it is stored, and the guard's place in `MIDDLEWARE`. |
 | `test_middleware_failure_modes.py` | MIDDLEWARE ordering, `transaction.on_commit` runs inside request context, Activity-insert failure degrades gracefully, federated inbound carries `actor=None`. |
 | `test_route_matrix.py` | Contract — every mounted operation × 14 caller classes × 6 object states against `route_matrix/expected/`, with known-wrong cells as strict expected failures. Marked `route_matrix`, deselected by default; CI runs it in its own job. |
 | `test_security_log_taxonomy.py` | Contract — every `log_security_event(...)` call site uses a documented event-type, and every documented event-type has at least one call site. |
