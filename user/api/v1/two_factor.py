@@ -12,12 +12,15 @@ holds the same secret. A one-step enrolment would let a mistyped or unscanned
 secret lock the account out of its own login, which is the failure this flow
 exists to prevent.
 
-Three of the four writes here re-check the password. A session cookie is enough
-to read data the account already owns; it should not be enough to *remove* the
-control that protects the account, or to mint fresh recovery codes that would
-serve as a lasting key. Confirming an enrolment is the exception — the code
-itself is the proof, and the password was checked moments earlier when the
-enrolment started.
+A session cookie is enough to read data the account already owns; it should not
+be enough to change how the account is protected. Starting an enrolment
+re-checks the password. Removing the factor and minting fresh recovery codes
+take full step-up, the factor included: with the password alone, whoever held a
+session and the password could drop the factor and then pass every step-up on
+the platform without it. A recovery code counts, and an account that has
+neither the authenticator nor a code goes through the operator reset.
+Confirming an enrolment needs neither, since the code itself is the proof and
+the password was checked moments earlier.
 """
 
 from django.utils import timezone
@@ -28,7 +31,7 @@ from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.security_log import get_client_ip, log_security_event
 from user.models import TwoFactorCredential
-from user.stepup import check_stepup_lockout, record_password_recheck_failure
+from user.stepup import check_stepup_lockout, confirm_step_up, record_password_recheck_failure
 from user.two_factor import (
     active_credential,
     build_provisioning_uri,
@@ -66,9 +69,16 @@ class BackupCodesOut(Schema):
 
 
 class PasswordIn(Schema):
-    """Password re-confirmation for a change to the second factor itself."""
+    """Password re-confirmation for starting an enrolment."""
 
     password: str
+
+
+class StepUpIn(Schema):
+    """The caller's credentials, for removing the factor or replacing its recovery codes."""
+
+    password: str
+    totp_code: str | None = None
 
 
 class ConfirmIn(Schema):
@@ -90,20 +100,27 @@ def _require_auth(request):
     return user
 
 
-def _confirm_password(request, user, password: str) -> None:
-    """Re-check the caller's password, or raise.
+def _require_local_password(user) -> None:
+    """Refuse an account with no usable password, which cannot manage a local second factor.
 
-    An account with no usable password — provisioned through OIDC, where the
-    provider owns authentication — cannot satisfy this and cannot manage a local
-    second factor. Refusing with 409 rather than 400 says the state of the
-    account is the problem, not the payload. A wrong password counts toward the
-    shared lockout in user/lockout.py, and a locked-out account answers 429.
+    Such an account was provisioned through OIDC, where the provider owns
+    authentication. 409 rather than 400 says the state of the account is the
+    problem, not the payload.
     """
     if not user.has_usable_password():
         raise HttpError(
             409,
             "This account signs in through an external provider, which owns its second factor.",
         )
+
+
+def _confirm_password(request, user, password: str) -> None:
+    """Re-check the caller's password, or raise.
+
+    A wrong password counts toward the
+    shared lockout in user/lockout.py, and a locked-out account answers 429.
+    """
+    _require_local_password(user)
     # Draws on the step-up budget: a re-check with no lockout of its own would be
     # an unlimited password oracle for anyone holding the session.
     check_stepup_lockout(request, user)
@@ -203,10 +220,11 @@ def confirm_enrolment(request, payload: ConfirmIn):
 
 
 @router.post("/backup-codes", response=BackupCodesOut)
-def regenerate_backup_codes(request, payload: PasswordIn):
-    """Discard the caller's unused recovery codes and issue a fresh set."""
+def regenerate_backup_codes(request, payload: StepUpIn):
+    """Discard the caller's unused recovery codes and issue a fresh set, after step-up."""
     user = _require_auth(request)
-    _confirm_password(request, user, payload.password)
+    _require_local_password(user)
+    confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
     credential = active_credential(user)
     if credential is None:
         raise HttpError(409, "Two-factor authentication is not enabled.")
@@ -219,10 +237,11 @@ def regenerate_backup_codes(request, payload: PasswordIn):
 
 
 @router.post("/disable", response=dict)
-def disable(request, payload: PasswordIn):
-    """Remove the caller's second factor, live or half-enrolled."""
+def disable(request, payload: StepUpIn):
+    """Remove the caller's second factor after step-up; a half-enrolled one takes the password alone."""
     user = _require_auth(request)
-    _confirm_password(request, user, payload.password)
+    _require_local_password(user)
+    confirm_step_up(request, user, password=payload.password, totp_code=payload.totp_code)
     credential = getattr(user, "two_factor", None)
     if credential is None:
         raise HttpError(409, "Two-factor authentication is not enabled.")

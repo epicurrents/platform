@@ -1293,10 +1293,9 @@ function stepUpMethod(): 'password' | 'password+totp' | 'totp' | null {
 
 /**
  * Check step-up credentials the way `confirm_step_up` does: the password is `password`, the code `123456`.
- * `secondFactor: false` waives the code for an account that has a password, as verify does.
  * Answers the refusal and returns true when the credentials do not hold.
  */
-function refuseStepUp(res: ServerResponse, body: Record<string, unknown>, secondFactor = true): boolean {
+function refuseStepUp(res: ServerResponse, body: Record<string, unknown>): boolean {
     const method = stepUpMethod()
     if (method === null) {
         send(res, 409, {
@@ -1305,7 +1304,7 @@ function refuseStepUp(res: ServerResponse, body: Record<string, unknown>, second
         return true
     }
     const passwordOk = !method.includes('password') || body.password === 'password'
-    const codeNeeded = method === 'totp' || (secondFactor && method.includes('totp'))
+    const codeNeeded = method.includes('totp')
     const codeOk = !codeNeeded || String(body.totp_code ?? '').trim() === MOCK_TOTP_CODE
     if (passwordOk && codeOk) return false
     send(res, 400, { detail: 'Confirmation failed.' })
@@ -2156,10 +2155,8 @@ export async function handleMock(
             if (body.is_superuser === true) {
                 return send(res, 403, { detail: SUPERUSER_SHELL_ONLY })
             }
-            if (password || body.is_staff === true) {
-                // The caller's own password arrives as `current_password`; `password` is the new account's.
-                if (refuseStepUp(res, { password: body.current_password, totp_code: body.totp_code })) return true
-            }
+            // The caller's own password arrives as `current_password`; `password` is the new account's.
+            if (refuseStepUp(res, { password: body.current_password, totp_code: body.totp_code })) return true
             const account: MockAccount = {
                 id: _state.seq.account++,
                 username,
@@ -2710,8 +2707,7 @@ export async function handleMock(
                 }
                 if (job.verify_requested_at) return conflict(res, 'This update has already been confirmed.')
                 if (job.rollback_requested_at) return conflict(res, 'A rollback of this update has already been asked for.')
-                // Verify waives the second factor for an account that has a password.
-                if (refuseStepUp(res, body, false)) return true
+                if (refuseStepUp(res, body)) return true
                 job.verify_requested_at = ago(0)
                 later(2000, () => {
                     if (job.state !== 'awaiting_verification') return
