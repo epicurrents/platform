@@ -23,6 +23,7 @@ from activity.models import ObjectChangeLog
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.cursors import InvalidCursor, cut_page, resume_newest_first
 from epicurrents.listings import iter_readable
+from epicurrents.parsers import JSONParser
 
 #: The listing a change-log cursor is issued for; see epicurrents/cursors.py.
 _CHANGES_CURSOR = "activity.changes"
@@ -33,6 +34,7 @@ api = NinjaAPI(
     urls_namespace="activity-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 

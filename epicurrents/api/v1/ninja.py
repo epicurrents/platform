@@ -13,6 +13,7 @@ from ninja.errors import HttpError
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.models import ViewerConfigOverride
+from epicurrents.parsers import JSONParser
 from epicurrents.project_loader import get_active_project
 from epicurrents.viewer_config import (
     get_effective_viewer_config,
@@ -29,6 +30,7 @@ api = NinjaAPI(
     urls_namespace="epicurrents-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 
