@@ -90,6 +90,7 @@ from epicurrents.granting import conferrable_rights, ensure_can_revoke, held_gra
 from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
+from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
     ROW_FIELDS,
     ReadAccessTerms,
@@ -148,6 +149,7 @@ api = NinjaAPI(
     urls_namespace="recordings-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 

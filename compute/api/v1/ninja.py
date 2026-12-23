@@ -53,6 +53,7 @@ from ninja.errors import HttpError
 from pydantic import BeforeValidator, Field
 
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.parsers import JSONParser
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,7 @@ api = NinjaAPI(
     urls_namespace="compute-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 # Number of orientations per source point in a lead field.
