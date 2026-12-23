@@ -133,14 +133,58 @@ def send_notice(job, state: str) -> int:
     mail relay.
     """
     title, body = _message(job, state)
+    data = {"type": "maintenance", "job_id": str(job.job_id)}
+    return _deliver(title, body, data=data, context=f"maintenance.notify[{state}] job {job.job_id}")
+
+
+def restore_report(result: dict) -> str:
+    """What a restore's replay did (``closures.reapply_all``), in words; empty when there is nothing to say.
+
+    Accounts are named by primary key, as in the audit trail: the text goes to a mail relay and a job's log.
+    """
+    from django.apps import apps
+
+    erased, closed = result["erasures"], result["closures"]
+    lines = []
+    if erased["erased"]:
+        lines.append(f"Accounts erased again: {erased['erased']}.")
+    for label, count in sorted(closed["closed"].items()):
+        lines.append(f"Revoked, trashed or deleted again, {apps.get_model(label)._meta.verbose_name}: {count}.")
+    if closed["files"]:
+        lines.append(f"Files of deleted items removed again: {closed['files']}.")
+    failed = erased["failed"] + closed["failed"]
+    if failed:
+        lines.append(f"Could not be applied again: {failed}. See the log, then run manage.py reapply_closures.")
+    if closed["credentials"]:
+        accounts = ", ".join(str(pk) for pk in closed["credentials"])
+        lines.append(
+            "These accounts changed their password or second factor after the backup was taken, and the earlier one "
+            f"works again: {accounts}. Have them change it once more, or deactivate them until they have."
+        )
+    if lines and not get_user_model().objects.filter(is_active=True, is_superuser=True).exists():
+        lines.append("No active superuser is left. Promote one from a shell with manage.py superuser promote.")
+    return "\n".join(lines)
+
+
+def send_restore_report(result: dict) -> int:
+    """Tell every active superuser what a restore undid and the replay put back; nothing when it undid nothing."""
+    report = restore_report(result)
+    if not report:
+        return 0
+    title = "The database was restored: check what came back"
+    return _deliver(title, report, data={"type": "maintenance"}, context="maintenance.notify[restore]")
+
+
+def _deliver(title: str, body: str, *, data: dict, context: str) -> int:
+    """Push and mail *title* and *body* to every active superuser, one message each; returns the mails sent."""
     recipients = list(get_user_model().objects.filter(is_active=True, is_superuser=True))
     try:
         from notifications.tasks import send_push_to_user
 
         for user in recipients:
-            send_push_to_user.delay(user.pk, title, body, data={"type": "maintenance", "job_id": str(job.job_id)})
+            send_push_to_user.delay(user.pk, title, body, data=data)
     except Exception:
-        logger.exception("Push notification for maintenance job %s could not be dispatched", job.job_id)
+        logger.exception("Push notification could not be dispatched (%s)", context)
     delivered = 0
     if mail_configured():
         from epicurrents.mail import send_mail
@@ -154,7 +198,7 @@ def send_notice(job, state: str) -> int:
                     message=body,
                     from_email=None,
                     recipient_list=[user.email],
-                    context=f"maintenance.notify[{state}]",
+                    context=context,
                 )
                 delivered += 1
             except Exception:
@@ -165,5 +209,5 @@ def send_notice(job, state: str) -> int:
                 # with nothing recorded anywhere — the one message whose absence
                 # decides an outcome, since an update nobody confirms is rolled
                 # back when the window closes.
-                logger.warning("Mail notification for maintenance job %s was not delivered", job.job_id)
+                logger.warning("Mail notification was not delivered (%s)", context)
     return delivered

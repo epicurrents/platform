@@ -31,6 +31,11 @@ class FederationConfig(AppConfig):
             ),
         )
 
+        # A peer removed or no longer trusted stays so across a database restore.
+        from maintenance import closures
+
+        closures.register_closure("federation.federatedpeer", fields={"is_trusted": closures.CLOSES_WHEN_FALSE})
+
 
 def refuse_audit_log_rollback(change, existing_obj) -> str:
     """The rollback guard for ``federation.federationauditlog``: every rollback is refused."""

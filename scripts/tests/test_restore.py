@@ -94,6 +94,49 @@ class TestRestoreSequencing:
         start_idx = next(i for i, c in enumerate(calls) if " start web celery celery-beat" in c)
         assert restore_idx < migrate_idx < start_idx
 
+    def test_closures_are_applied_again_before_the_application_starts(self, fakebin, tmp_path):
+        """Whoever was locked out since the backup must not find the restored platform open to them."""
+        result = _run_restore(fakebin, tmp_path, replies="y\ny\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        calls = fakebin.calls()
+        extract_idx = next(i for i, c in enumerate(calls) if "data/recordings" in c)
+        migrate_idx = next(i for i, c in enumerate(calls) if "manage.py migrate" in c)
+        replay_idx = next(i for i, c in enumerate(calls) if "manage.py reapply_closures" in c)
+        start_idx = next(i for i, c in enumerate(calls) if " start web celery celery-beat" in c)
+        assert extract_idx < migrate_idx < replay_idx < start_idx
+
+    def test_a_failed_replay_leaves_the_application_stopped(self, fakebin, tmp_path):
+        fakebin.stub("docker", body='case "$*" in *reapply_closures*) exit 1 ;; esac')
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode != 0
+        assert "stays stopped" in result.stderr
+        assert not fakebin.has_call(" start web")
+
+    def test_a_replacement_host_takes_the_records_from_the_newest_archive(self, fakebin, tmp_path):
+        fakebin.stub(
+            "docker",
+            body=r"""
+case "$*" in
+    *"borg list --short --last 1"*) echo "epicurrents-newest" ;;
+    *"epicurrents-newest data/update/closures.jsonl"*) echo '{"line": 1}' ;;
+    *"data/update/erasures.jsonl"*) exit 1 ;;
+esac
+""",
+        )
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "update" / "closures.jsonl").read_text() == '{"line": 1}\n'
+        assert sorted(path.name for path in (tmp_path / "update").iterdir()) == ["closures.jsonl"]
+
+    def test_records_on_this_host_are_never_replaced(self, fakebin, tmp_path):
+        (tmp_path / "update").mkdir()
+        for name in ("erasures.jsonl", "closures.jsonl"):
+            (tmp_path / "update" / name).write_text("here\n")
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        assert not fakebin.has_call("data/update/")
+        assert (tmp_path / "update" / "closures.jsonl").read_text() == "here\n"
+
     def test_the_schema_is_cleared_before_the_db_restore(self, fakebin, tmp_path):
         # pg_restore --clean drops only what the dump holds, so a table a later
         # migration created would survive and fail the migrate that follows.

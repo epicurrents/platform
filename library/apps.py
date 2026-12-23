@@ -80,6 +80,15 @@ class LibraryConfig(AppConfig):
 
         register_masked_fields("library.datasetitemsubject", {"values"}, withhold=True)
 
+        # Trash, and a dataset's lost members, stay so across a database restore: membership is a way to a recording.
+        from maintenance import closures
+
+        trash = {"deleted_at": closures.CLOSES_WHEN_SET}
+        closures.register_closure("library.collection", fields=trash)
+        closures.register_closure("library.collectionitem", stamp="added_at", fields=trash)
+        closures.register_closure("library.dataset", fields=trash)
+        closures.register_closure("library.datasetitem", stamp="added_at")
+
         # A submission pool's group exists for the pool alone: registering it as
         # dedicated makes the grant, role and group-delete endpoints refuse it.
         from library.pools import POOL_GROUP_KIND, resolve_pool_groups

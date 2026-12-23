@@ -79,6 +79,22 @@ class TestPurgeDeletedDicomStudiesContract:
             action=ObjectChangeLog.ACTION_DELETE,
         ).exists()
 
+    def test_a_purge_undone_by_a_restore_of_the_files_is_done_again(
+        self, user, make_study, dicom_dirs, tmp_path, settings, django_capture_on_commit_callbacks
+    ):
+        """The closure record names each purged instance's file, so its restored bytes do not stay behind."""
+        from maintenance import closures
+
+        settings.MAINTENANCE_SPOOL_PATH = str(tmp_path)
+        upload_dir, _ = dicom_dirs
+        study = make_study(user, deleted_at=timezone.now() - timedelta(days=31))
+        stored = DicomInstance.objects.get(series__study=study).stored_name
+        with django_capture_on_commit_callbacks(execute=True):
+            purge_deleted_dicom_studies()
+        (upload_dir / stored).write_bytes(b"restored")
+        assert closures.reapply(interface="command")["files"] == 1
+        assert not (upload_dir / stored).exists()
+
     def test_orphan_reaper_removes_stale_pending(self, user, make_study, dicom_dirs):
         upload_dir, staging_dir = dicom_dirs
         study = make_study(user)

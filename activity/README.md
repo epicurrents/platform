@@ -609,6 +609,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 
 | Verb | Emitted by |
 |---|---|
+| `maintenance.closures.reapply` | `closures.reapply` † |
 | `maintenance.configuration.read` | `get_configuration` |
 | `maintenance.job.abandon` | `abandon_job` |
 | `maintenance.job.cancel` | `cancel_job` |

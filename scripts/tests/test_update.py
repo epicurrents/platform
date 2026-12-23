@@ -713,7 +713,7 @@ class TestRollback:
         _deploy(fakebin, tmp_path)
         self._seed_snapshot(tmp_path)
         capture = tmp_path / "restore-stdin.sql"
-        fakebin.stub("docker", body=_docker_stub(f'*" exec "*) cat > "{capture}" ;;'))
+        fakebin.stub("docker", body=_docker_stub(f'*" exec "*psql*) cat > "{capture}" ;;'))
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
         assert result.returncode == 0, result.stderr
         stream = capture.read_text()
@@ -749,7 +749,7 @@ class TestRollback:
         _deploy(fakebin, tmp_path)
         self._seed_snapshot(tmp_path)
         capture = tmp_path / "restore-stdin.sql"
-        fakebin.stub("docker", body=_docker_stub(f'*" exec "*) cat > "{capture}" ;;'))
+        fakebin.stub("docker", body=_docker_stub(f'*" exec "*psql*) cat > "{capture}" ;;'))
         run_script(
             "update.sh",
             fakebin,
@@ -785,6 +785,24 @@ class TestRollback:
         order = [restore_i, build_i, static_i, viewer_i, pyodide_i, leadfield_i, recreate_i, health_i]
         assert all(i > -1 for i in order), f"a rollback step is missing: {order}"
         assert order == sorted(order), f"expected restore → build → static → vendor → recreate → health, got {order}"
+
+    def test_a_rollback_closes_again_what_the_restore_opened(self, fakebin, tmp_path):
+        """The restored database holds every grant revoked and recording purged since the snapshot; the command that
+        applies them again needs the restored release running."""
+        _deploy(fakebin, tmp_path)
+        self._seed_snapshot(tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        calls = fakebin.calls()
+        assert _index_of(calls, "/api/v1/health") < _index_of(calls, "manage.py reapply_closures --notify")
+
+    def test_a_release_without_the_replay_is_still_rolled_back_to(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._seed_snapshot(tmp_path)
+        fakebin.stub("docker", body=_docker_stub('*reapply_closures*) echo "Unknown command" >&2; exit 1 ;;'))
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        assert "Could not re-apply" in result.stdout + result.stderr
 
     def test_rollback_builds_the_vendor_profile_too(self, fakebin, tmp_path):
         # The vendoring steps run from the `vendor` service's image, which a bare
@@ -2658,7 +2676,7 @@ class TestNamedSnapshots:
             fh.write("-- the named one\n")
         (named / ".env").write_text("DJANGO_MODE=production\nHOST_PORT=8000\nNAMED=1\n")
         capture = tmp_path / "restore-stdin.sql"
-        fakebin.stub("docker", body=_docker_stub(f'*" exec "*) cat > "{capture}" ;;'))
+        fakebin.stub("docker", body=_docker_stub(f'*" exec "*psql*) cat > "{capture}" ;;'))
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes", "--snapshot", named.name])
         assert result.returncode == 0, result.stderr
         assert "-- the named one" in capture.read_text()

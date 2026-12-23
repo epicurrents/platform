@@ -1,5 +1,7 @@
 """Django app configuration for the media app."""
 
+from pathlib import Path
+
 from django.apps import AppConfig
 
 
@@ -55,3 +57,21 @@ class MediaConfig(AppConfig):
         from activity.audit import register_masked_fields
 
         register_masked_fields("media.mediafile", {"original_name"}, withhold=True)
+
+        # A file trashed or purged stays so across a database restore, its restored bytes included.
+        from django.conf import settings
+
+        from maintenance import closures
+
+        closures.register_closure(
+            "media.mediafile",
+            fields={"deleted_at": closures.CLOSES_WHEN_SET},
+            remove=_remove_media,
+            file_root=lambda: settings.MEDIA_UPLOAD_PATH,
+        )
+
+
+def _remove_media(media) -> None:
+    """Delete a media file's bytes, then its row; a failed unlink raises and keeps the row."""
+    Path(media.file_path).unlink(missing_ok=True)
+    media.delete()

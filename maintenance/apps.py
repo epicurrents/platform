@@ -32,13 +32,16 @@ class MaintenanceConfig(AppConfig):
         and past the spool the rows mirror, so it is refused for both models.
         """
         from django.conf import settings
+        from django.db.models.signals import post_save
 
         from activity.audit import register_masked_fields, register_rollback_guard
+        from activity.models import ObjectChangeLog
         from epicurrents.plugin_loader import get_active_plugins
         from epicurrents.project_loader import get_active_project
         from user.export import register_export_relation
 
         from . import checks  # noqa: F401
+        from .closures import record_change
         from .configuration import load_registry, settings_paths
         from .operations import register_core_operations
 
@@ -50,6 +53,8 @@ class MaintenanceConfig(AppConfig):
         load_registry(settings_paths(settings.BASE_DIR, get_active_project(), get_active_plugins()))
         # A job's output is free text a command printed, so a mask of it could be confirmed against a guess. Rollback
         # of a job is refused anyway, so the trail needs only that it changed.
+        # What a database restore would bring back is recorded outside the database, from the audit rows.
+        post_save.connect(record_change, sender=ObjectChangeLog, dispatch_uid="maintenance.closures")
         register_masked_fields("maintenance.maintenancejob", {"output"}, withhold=True)
         register_rollback_guard("maintenance.maintenancejob", refuse_job_rollback)
         register_rollback_guard("maintenance.maintenancepackage", refuse_package_rollback)

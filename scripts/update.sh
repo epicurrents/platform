@@ -1672,6 +1672,20 @@ recreate_stack() {
     fi
 }
 
+reapply_closures() {
+    # The restored database holds what was erased, revoked, trashed and purged
+    # since the snapshot. The spool's record says what that was; this puts it
+    # back before the maintenance flag is lifted. Not fatal: the platform is up,
+    # and a release older than the command cannot run it.
+    info "Closing again what the restore opened"
+    if "${COMPOSE[@]}" exec -T web python manage.py reapply_closures --notify </dev/null; then
+        ok "Erasures, revocations and deletions since the snapshot are in force again"
+    else
+        warn "Could not re-apply everything erased, revoked or deleted since the snapshot. If this release"
+        warn "has the command, run: ${COMPOSE[*]} exec web python manage.py reapply_closures"
+    fi
+}
+
 wait_for_health() {
     local port ready asset domain spa_served
     port="$(env_value HOST_PORT)"
@@ -2307,6 +2321,9 @@ if [ "$ROLLBACK" = true ]; then
     refresh_vendored_assets
     recreate_stack
     wait_for_health
+    if [ "$CODE_ONLY" = false ]; then
+        reapply_closures
+    fi
     report_vendor_failures
     # Rolled back: whatever update was left unfinished is settled.
     rm -f "$UNFINISHED_MARKER"

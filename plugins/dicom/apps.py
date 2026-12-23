@@ -169,6 +169,14 @@ class DicomConfig(PluginConfig):
         # that original, so it is withheld.
         register_masked_fields("dicom.dicominstance", {"source_hash"}, withhold=True)
 
+        # A study trashed or purged stays so across a database restore; deleting an instance unlinks its file.
+        from django.conf import settings
+
+        from maintenance import closures
+
+        closures.register_closure("dicom.dicomstudy", fields={"deleted_at": closures.CLOSES_WHEN_SET})
+        closures.register_closure("dicom.dicominstance", file_root=lambda: settings.DICOM_UPLOAD_PATH)
+
         # Account erasure lists a DICOM author's preserved originals for the
         # operator. A file the pass refused, or whose instance was purged, has
         # no row; its manifest names the author_id, and the listing ends with a

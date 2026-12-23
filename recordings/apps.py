@@ -84,6 +84,18 @@ class RecordingsConfig(AppConfig):
                 "A recording's processing status is set by its pipeline, never by rollback.",
             ),
         )
+        # A recording trashed or purged stays so across a database restore, its restored file included.
+        from django.conf import settings
+
+        from maintenance import closures
+        from recordings.linked import remove_recording
+
+        closures.register_closure(
+            "recordings.recording",
+            fields={"deleted_at": closures.CLOSES_WHEN_SET},
+            remove=remove_recording,
+            file_root=lambda: settings.RECORDINGS_UPLOAD_PATH,
+        )
         register_rollback_delete_barrier("recordings.importjobfile")
         register_rollback_delete_barrier("recordings.submissionfile")
         # The bulk-import rows carry the same class of data under different

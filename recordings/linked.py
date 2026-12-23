@@ -175,3 +175,10 @@ def unlink_recording_file(recording, *, missing_ok: bool = False) -> bool:
         return False
     path.unlink()
     return True
+
+
+def remove_recording(recording) -> None:
+    """Delete a recording whole: its file, unless linked, then its rows. A failed unlink raises and keeps the rows."""
+    if recording.file_path:
+        unlink_recording_file(recording, missing_ok=True)
+    recording.delete()

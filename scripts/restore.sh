@@ -145,7 +145,43 @@ info "Applying any pending migrations"
 "${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} --entrypoint python web manage.py migrate
 ok "Migrations applied"
 
-# ── 7. Restart application containers ────────────────────────────────────────
+# ── 7. Close again what the restore opened ───────────────────────────────────
+# The restored database and files hold every account erased, grant revoked and
+# recording purged since the archive was made. The maintenance spool's records
+# say what those were, and they are applied before anyone can sign in. On a
+# replacement host the records are gone with the old one; the newest archive
+# has the latest copy, whichever archive is being restored.
+
+info "Closing again what was erased, revoked or deleted since the backup"
+mkdir -p update
+newest=""
+for record in erasures.jsonl closures.jsonl; do
+    [ -e "update/$record" ] && continue
+    if [ -z "$newest" ]; then
+        newest="$("${COMPOSE[@]}" run --rm -T borg borg list --short --last 1 "$BORG_REPO_TARGET" 2>/dev/null | tail -1)" || true
+        [ -n "$newest" ] || break
+    fi
+    # Borg warns (exit 1) when an archive has no such file, as one made before
+    # the records were backed up; there is then nothing to bring back.
+    "${COMPOSE[@]}" run --rm -T borg \
+        borg extract --stdout "${BORG_REPO_TARGET}::$newest" "data/update/$record" \
+        > "update/$record.part" 2>/dev/null || true
+    if [ -s "update/$record.part" ]; then
+        chmod 640 "update/$record.part"
+        # Root on a fresh host: the containers must still be able to append.
+        [ "$(id -u)" -ne 0 ] || chown --reference=update "update/$record.part"
+        mv "update/$record.part" "update/$record"
+        ok "update/$record recovered from archive $newest"
+    else
+        rm -f "update/$record.part"
+        warn "No update/$record here or in archive $newest"
+    fi
+done
+"${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} --entrypoint python web manage.py reapply_closures \
+    || die "Not everything erased, revoked or deleted since the backup could be applied again, so the application stays stopped. Resolve what the output names and run the command again: ${COMPOSE[*]} run --rm --no-deps --entrypoint python web manage.py reapply_closures. Then start it: ${COMPOSE[*]} start $APP_SERVICES"
+ok "Erasures, revocations and deletions are in force again"
+
+# ── 8. Restart application containers ────────────────────────────────────────
 
 info "Restarting application containers"
 # shellcheck disable=SC2086
