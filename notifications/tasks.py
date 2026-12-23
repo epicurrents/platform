@@ -42,6 +42,10 @@ class PushSession(requests.Session):
             response.close()
         return response
 
+    def get_redirect_target(self, resp):
+        """Name no target: with one, requests reads the whole answer to prepare a next request it will not send."""
+        return
+
 
 @shared_task(soft_time_limit=PUSH_TASK_LIMIT, time_limit=PUSH_TASK_LIMIT + 10)
 def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = None):
@@ -58,6 +62,7 @@ def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = N
     from django.conf import settings
     from pywebpush import WebPushException, webpush
 
+    from epicurrents.security_log import log_security_event
     from federation.auth import check_url_is_safe
     from notifications.models import MAX_SUBSCRIPTIONS_PER_USER, PushSubscription
 
@@ -76,7 +81,11 @@ def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = N
 
     for sub in subscriptions:
         try:
-            check_url_is_safe(sub.endpoint)
+            try:
+                check_url_is_safe(sub.endpoint)
+            except ValueError:
+                log_security_event("notifications.endpoint_refused", actor_id=user_id, subscription_id=sub.pk)
+                continue
             webpush(
                 subscription_info={
                     "endpoint": sub.endpoint,
@@ -94,9 +103,6 @@ def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = N
         except SoftTimeLimitExceeded:
             logger.error("send_push_to_user: user=%d ran out of time at subscription %d", user_id, sub.pk)
             break
-        except (ValueError, requests.RequestException, OSError) as exc:
-            # The type alone: the message carries the endpoint, which addresses one person's browser.
-            logger.error("send_push_to_user: subscription %d not reached (%s)", sub.pk, type(exc).__name__)
         except WebPushException as exc:
             response = getattr(exc, "response", None)
             status = response.status_code if response is not None else None
@@ -104,12 +110,12 @@ def send_push_to_user(user_id: int, title: str, body: str, data: dict | None = N
                 # Subscription has expired or been revoked by the push service.
                 stale_ids.append(sub.pk)
             else:
-                logger.error(
-                    "send_push_to_user: delivery failed for subscription %d (status=%s): %s",
-                    sub.pk,
-                    status,
-                    exc,
-                )
+                # The status alone: the message quotes the answer, whose text the endpoint chooses.
+                logger.error("send_push_to_user: delivery failed for subscription %d (status=%s)", sub.pk, status)
+        except Exception as exc:
+            # Whatever a stored row or an endpoint makes the libraries raise, the user's other browsers still get
+            # theirs. The type alone: the message can carry the endpoint, which addresses one person's browser.
+            logger.error("send_push_to_user: subscription %d not reached (%s)", sub.pk, type(exc).__name__)
 
     if stale_ids:
         # Audit attribution: only the stale-cleanup branch opens an

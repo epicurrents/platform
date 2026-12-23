@@ -132,6 +132,10 @@ Event types in current use:
   ``endpoint_owned_by_other_user`` (an attempt to re-register an endpoint
   already bound to another account; the request is acknowledged but the
   existing row is left untouched). ``actor_id`` identifies the caller.
+- ``notifications.endpoint_refused`` — a stored push endpoint failed the SSRF
+  guard when a notification was about to go to it, so its name resolves
+  elsewhere than when it was registered, or not at all. ``actor_id`` is the
+  subscription's owner, ``subscription_id`` the row.
 - ``audit.hash_verification_failed`` — an ``ObjectChangeLog`` row's stored
   ``after_hash`` does not match a fresh recompute of its contents. Emitted
   from the rollback path when refusing to restore a tampered (or corrupted)

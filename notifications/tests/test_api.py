@@ -276,6 +276,17 @@ class TestSubscriptionLimits:
         assert not kept.filter(endpoint="https://push.example.com/0").exists()
         assert PushSubscription.objects.filter(pk=other.pk).exists()
 
+    def test_a_browser_that_subscribes_again_is_among_those_kept(self, auth_client):
+        client, user = auth_client
+        for number in range(MAX_SUBSCRIPTIONS_PER_USER + 2):
+            PushSubscription.objects.create(
+                user=user, endpoint=f"https://push.example.com/{number}", p256dh="key", auth="auth"
+            )
+        assert self._subscribe(client, 0).status_code == 200
+        kept = PushSubscription.objects.filter(user=user)
+        assert kept.count() == MAX_SUBSCRIPTIONS_PER_USER
+        assert kept.filter(endpoint="https://push.example.com/0").exists()
+
     @pytest.mark.parametrize("field, length", [("endpoint", 2049), ("p256dh", 257), ("auth", 129)])
     def test_an_oversized_field_is_refused(self, auth_client, field, length):
         client, _ = auth_client

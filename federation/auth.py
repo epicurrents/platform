@@ -108,6 +108,8 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
+from epicurrents.outbound import RefuseRedirects
+
 if TYPE_CHECKING:
     from federation.models import FederatedPeer
 
@@ -679,15 +681,23 @@ def _check_url_is_safe(url: str) -> None:
     production.
 
     Raises:
-        ValueError: hostname missing, DNS lookup failed, or any resolved
-            address is not globally routable.
+        ValueError: the URL is one two parsers can read differently, its
+            hostname is missing, DNS lookup failed, or any resolved address is
+            not globally routable.
     """
     from django.conf import settings
 
     if getattr(settings, "FEDERATION_ALLOW_PRIVATE_PEER_URLS", False):
         return
 
-    host = urllib.parse.urlparse(url).hostname
+    # The HTTP client parses the URL again. Where the two readings can differ, the host checked here is not the one
+    # connected to: urllib3 ends the authority at a backslash, so ``https://127.0.0.1\\@public.example/`` is
+    # public.example to urlparse and 127.0.0.1 to it. No legitimate address needs any of this.
+    parts = urllib.parse.urlparse(url)
+    if "\\" in url or "@" in parts.netloc or not url.isascii() or any(c <= " " or c == "\x7f" for c in url):
+        raise ValueError("URL carries userinfo, a backslash, a space or a non-ASCII character (SSRF guard).")
+
+    host = parts.hostname
     if not host:
         raise ValueError(f"URL has no hostname: {url}")
 
@@ -765,14 +775,6 @@ def _build_tls_context() -> ssl.SSLContext:
     return ctx
 
 
-class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
-    """Follow no redirect: the 3xx answer reaches the caller as an ``HTTPError``."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        """Name no request to follow the redirect with."""
-        return
-
-
 def open_url(request, *, timeout: float):
     """Open an outbound federation request under the strict TLS context, following no redirect.
 
@@ -784,7 +786,7 @@ def open_url(request, *, timeout: float):
 
     Raises ``urllib.error.HTTPError`` for a 3xx answer, as for a 4xx.
     """
-    opener = urllib.request.build_opener(_RefuseRedirects(), urllib.request.HTTPSHandler(context=_build_tls_context()))
+    opener = urllib.request.build_opener(RefuseRedirects(), urllib.request.HTTPSHandler(context=_build_tls_context()))
     return opener.open(request, timeout=timeout)
 
 

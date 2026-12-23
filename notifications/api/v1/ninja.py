@@ -30,8 +30,8 @@ class SubscribeIn(Schema):
     # Every column is unbounded text, and Postgres refuses a unique index entry much past 2.7 kB. Real values are a few
     # hundred characters for an endpoint, 88 for the key and 24 for the secret.
     endpoint: str = Field(max_length=2048)
-    p256dh: str = Field(max_length=256)
-    auth: str = Field(max_length=128)
+    p256dh: str = Field(min_length=1, max_length=256)
+    auth: str = Field(min_length=1, max_length=128)
 
 
 class UnsubscribeIn(Schema):
@@ -138,14 +138,16 @@ def subscribe(request, payload: SubscribeIn):
             # between the ownership check and the upsert — same outcome as
             # the pre-checked case.
             return {"status": "ok"}
-        surplus = list(PushSubscription.objects.filter(user=user).order_by("-pk")[MAX_SUBSCRIPTIONS_PER_USER:])
+        # This one and the newest others. A browser in use that loses its row makes a new one on its next page load,
+        # so what goes for good is a browser nobody opens.
+        others = PushSubscription.objects.filter(user=user).exclude(pk=subscription.pk).order_by("-pk")
+        surplus = list(others[MAX_SUBSCRIPTIONS_PER_USER - 1 :])
         for oldest in surplus:
-            if oldest.pk != subscription.pk:
-                oldest.delete()
+            oldest.delete()
         log_activity(
             verb="notifications.subscription.create",
             target=subscription,
-            metadata={"upserted": not created},
+            metadata={"upserted": not created, "evicted": len(surplus)},
         )
     return {"status": "ok"}
 

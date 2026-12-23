@@ -90,9 +90,11 @@ The two settings compose the way their names suggest: the boolean short-circuits
 
 One thing the name understates: `check_url_is_safe` is the shared entry point for outbound URLs anywhere in the platform, so a carve-out made for federation applies to every caller of it, not only to peer fetches.
 
+**A URL two parsers can read differently is refused.** The guard reads the host with `urllib.parse`, and the client that connects reads it again; one with userinfo, a backslash, a space or a non-ASCII character is refused before it is resolved. An internationalised host is given in its `xn--` form.
+
 **Redirects are not followed.** The guard checks the address a peer was registered under, so a followed redirect would reach an address it never saw, with the `Authorization` token copied along. Every outbound request goes through `federation.auth.open_url`, which answers a 3xx as an error: registration and `federation_check_peer` report it, and a mount skips the peer. A peer behind a redirecting host is registered under the address it answers on. Use `open_url` for any new outbound call.
 
-**Known limitation.** The guard does not defend against DNS rebinding (TOCTOU between the resolution here and the connection made by `federation.auth.open_url`).  Closing that gap requires pinning the resolved IP for the urllib call, which is non-trivial — see [Future enhancements](#future-enhancements).
+**Known limitation.** The guard does not defend against DNS rebinding (TOCTOU between the resolution here and the connection made by `federation.auth.open_url`, or by the push task). Closing that gap requires pinning the resolved IP for the urllib call, which is non-trivial — see [Future enhancements](#future-enhancements).
 
 ## Peer deletion
 

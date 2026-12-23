@@ -994,6 +994,23 @@ class TestSsrfGuard:
         # real guard.
         pass
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://127.0.0.1\\@public.example/x",
+            "https://public.example\\.internal/x",
+            "https://user:pw@public.example/x",
+            "https://public.example/a b",
+            "https://public.example/\r\nHost: internal",
+            "https://\u0440ublic.example/x",
+        ],
+    )
+    def test_rejects_a_url_two_parsers_can_read_differently(self, settings, url):
+        settings.FEDERATION_ALLOW_PRIVATE_PEER_URLS = False
+        with patch("federation.auth.socket.getaddrinfo") as resolve, pytest.raises(ValueError, match="SSRF guard"):
+            _check_url_is_safe(url)
+        resolve.assert_not_called()
+
     def test_rejects_loopback_ipv4(self, settings):
         settings.FEDERATION_ALLOW_PRIVATE_PEER_URLS = False
         with pytest.raises(ValueError, match="non-public address"):

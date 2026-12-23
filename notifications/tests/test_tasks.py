@@ -1,6 +1,7 @@
 """Tests for notifications.tasks — send_push_to_user."""
 
 import base64
+import gzip
 import http.server
 import json
 import socket
@@ -242,6 +243,13 @@ class _Endpoint(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path == "/broken-redirect":
+            self.send_response(302)
+            self.send_header("Location", "/internal")
+            self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            self.wfile.write(gzip.compress(b"x" * 100_000)[:50])
+            return
         if self.path == "/large":
             self.send_response(500)
             self.end_headers()
@@ -287,16 +295,34 @@ class TestDelivery:
         assert send_push_to_user(user.pk, "T", "B") == {"sent": 0, "stale": 0}
         assert [path for path, _ in _Endpoint.hits] == ["/redirect"]
 
+    def test_the_body_of_a_redirect_is_not_read_whole(self, user, endpoint):
+        self._subscribe(user, f"{endpoint}/a")
+        self._subscribe(user, f"{endpoint}/broken-redirect")
+        assert send_push_to_user(user.pk, "T", "B")["sent"] == 1
+
+    @pytest.mark.parametrize("p256dh", ["", "bm90IGEga2V5"])
+    def test_a_malformed_row_costs_only_its_own_delivery(self, user, endpoint, p256dh):
+        self._subscribe(user, f"{endpoint}/a")
+        PushSubscription.objects.create(user=user, endpoint=f"{endpoint}/b", p256dh=p256dh, auth="")
+        assert send_push_to_user(user.pk, "T", "B")["sent"] == 1
+
+    def test_the_answer_of_an_endpoint_is_not_logged(self, user, endpoint, caplog):
+        self._subscribe(user, f"{endpoint}/large")
+        send_push_to_user(user.pk, "T", "B")
+        assert "status=500" in caplog.text
+        assert "xxx" not in caplog.text
+
     def test_a_long_answer_is_read_up_to_the_limit(self, endpoint):
         response = PushSession().post(f"{endpoint}/large", data=b"", timeout=5)
         assert response.status_code == 500
         assert len(response.content) == 4096
 
-    def test_an_endpoint_the_guard_refuses_at_send_time_is_skipped(self, user, endpoint, settings):
+    def test_an_endpoint_the_guard_refuses_at_send_time_is_skipped(self, user, endpoint, settings, caplog):
         self._subscribe(user, f"{endpoint}/a")
         settings.FEDERATION_ALLOWED_PEER_CIDRS = []
         assert send_push_to_user(user.pk, "T", "B")["sent"] == 0
         assert _Endpoint.hits == []
+        assert "notifications.endpoint_refused" in caplog.text
 
     def test_an_unreachable_endpoint_costs_only_its_own_delivery(self, user, endpoint, caplog):
         self._subscribe(user, f"{endpoint}/a")

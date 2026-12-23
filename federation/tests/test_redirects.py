@@ -42,7 +42,7 @@ def test_a_request_with_a_token_stops_at_a_redirect(redirecting_peer):
 
 
 def test_no_federation_code_opens_a_url_around_the_helper():
-    """``urlopen`` follows redirects, so a call that returns to it reopens the hole without failing anything."""
+    """``urlopen`` follows redirects, so so does requests, and a call that uses either reopens the hole without failing anything."""
     from pathlib import Path
 
     import federation
@@ -51,6 +51,7 @@ def test_no_federation_code_opens_a_url_around_the_helper():
     calls = [
         path.name
         for path in root.rglob("*.py")
-        if "tests" not in path.parts and "urlopen(" in path.read_text(encoding="utf-8")
+        if "tests" not in path.parts
+        and any(name in path.read_text(encoding="utf-8") for name in ("urlopen(", "import requests"))
     ]
     assert calls == []
