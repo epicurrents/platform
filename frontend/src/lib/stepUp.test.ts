@@ -9,7 +9,6 @@ vi.mock('#i18n', () => ({ t: (key: string) => key }))
 
 import type { AuthUser } from '#api/user'
 import {
-    accountCreateNeedsStepUp,
     accountUpdateNeedsStepUp,
     changedRoles,
     isStepUpRefusal,
@@ -70,14 +69,6 @@ describe('accountUpdateNeedsStepUp', () => {
 
     it('a deactivation or a demotion back to what it was needs nothing beyond the tier rule', () => {
         expect(accountUpdateNeedsStepUp(account, { ...account, is_active: false })).toBe(false)
-    })
-})
-
-describe('accountCreateNeedsStepUp', () => {
-    it('an invited ordinary account needs nothing; a password or a tier does', () => {
-        expect(accountCreateNeedsStepUp({})).toBe(false)
-        expect(accountCreateNeedsStepUp({ password: 'long enough' })).toBe(true)
-        expect(accountCreateNeedsStepUp({ is_staff: true })).toBe(true)
     })
 })
 

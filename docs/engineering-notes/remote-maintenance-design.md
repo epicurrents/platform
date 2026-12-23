@@ -171,7 +171,7 @@ In-flight set: `requested, accepted, running, awaiting_verification, rolling_bac
 | `GET /jobs/{job_id}/log` | superuser | tail of the spool log, byte-bounded |
 | `POST /jobs` | superuser + step-up | 202; 409 when in flight; celery tier dispatches on commit, host tier writes the request file on commit |
 | `POST /jobs/{job_id}/cancel` | superuser | `requested` only |
-| `POST /jobs/{job_id}/verify` | superuser + password | `.verify`; `awaiting_verification` only |
+| `POST /jobs/{job_id}/verify` | superuser + step-up | `.verify`; `awaiting_verification` only |
 | `POST /jobs/{job_id}/rollback` | superuser + step-up | `.rollback`; `awaiting_verification` only |
 | `GET/POST /packages`, `DELETE /packages/{sha256}` | staff / superuser | three multipart parts; signature and manifest verified first, then the tarball streamed with a cap and incremental sha256 into `.incoming-<token>/` and renamed into `<sha256>/`; older packages beyond `REMOTE_UPDATE_KEEP_PACKAGES` pruned; rows re-created from the directories after a restore |
 

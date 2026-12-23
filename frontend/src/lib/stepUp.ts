@@ -42,7 +42,7 @@ export function stepUpInfoFor(user: AuthUser | null): StepUpInfo {
     return {
         method: null,
         available: false,
-        reason: t('This account signs in through an external provider and has no second factor, so it cannot confirm sensitive changes. Set up two-step verification on your profile first.', SCOPE),
+        reason: t('This account signs in through an external provider and has no second factor, so it cannot confirm sensitive changes. Use an account with a password on this platform.', SCOPE),
     }
 }
 
@@ -84,11 +84,6 @@ export function accountUpdateNeedsStepUp(current: AccountFlags, next: Partial<Ac
         return true
     }
     return next.is_active === true && !current.is_active
-}
-
-/** `POST /admin/accounts` asks for confirmation when a password is supplied or the staff tier is set. */
-export function accountCreateNeedsStepUp(next: { password?: string, is_staff?: boolean }) {
-    return Boolean(next.password) || next.is_staff === true
 }
 
 /** A membership replacement asks for confirmation when it adds anyone; removals need nothing. */
