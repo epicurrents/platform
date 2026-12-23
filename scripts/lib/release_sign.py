@@ -347,6 +347,9 @@ ENV_NEVER_ADD = (
     r"|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED"
     r"|ACTIVITY_HASH_[A-Z0-9_]*|DIGEST_KEY|DICOM_UID_KEY)$"
 )
+#: Login, mail and the base of every reset link: set from a shell only, so a package may not declare one. The same
+#: pattern as ``ENV_SHELL_ONLY`` in ``update.sh`` and ``SHELL_ONLY`` in the settings registry; a test keeps them equal.
+ENV_SHELL_ONLY = r"^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$"
 _ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _ENV_VALUE = re.compile(r"^[A-Za-z0-9_.,:/@+-]{0,200}$")
 _ENV_COMMENT = re.compile(r"^[^\x00-\x1f\x7f|]{0,200}$")
@@ -358,12 +361,13 @@ def cmd_env_additions(args: argparse.Namespace) -> None:
     A line is ``since|KEY|value|comment``: the platform version that introduced the setting, the key, the value an
     update appends when ``.env`` lacks it, and one line of explanation written above it. ``#`` lines and blank
     lines are skipped. Refused: a malformed line, a version above the one being packaged, a key declared twice, and
-    a key an update must never write. The value's alphabet leaves out whitespace, quotes, ``$`` and ``#``, which
-    compose interpolates or a reader misreads.
+    a key an update must never write or that is set from a shell only. The value's alphabet leaves out whitespace,
+    quotes, ``$`` and ``#``, which compose interpolates or a reader misreads.
     """
     module = _version_module()
     version = module["parse_version"](module["__version__"])
     never = re.compile(ENV_NEVER_ADD)
+    shell_only = re.compile(ENV_SHELL_ONLY)
     seen: dict[str, str] = {}
     entries: list[str] = []
     errors: list[str] = []
@@ -387,6 +391,8 @@ def cmd_env_additions(args: argparse.Namespace) -> None:
                 errors.append(f"{where}: {key} is introduced in {since}, after the version being packaged")
             if not _ENV_KEY.match(key) or never.match(key):
                 errors.append(f"{where}: {key!r} is not a key an update may write")
+            elif shell_only.match(key):
+                errors.append(f"{where}: {key!r} is set from a shell only; name it in the release notes instead")
             if not _ENV_VALUE.match(value):
                 errors.append(f"{where}: the value of {key} uses characters an update does not write")
             if not _ENV_COMMENT.match(comment):
