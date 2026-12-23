@@ -3,7 +3,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { watchForSessionChange } from './sessionWatch'
+import { SESSION_CHECK_GAP_MS, watchForSessionChange } from './sessionWatch'
 
 let stop: (() => void) | null = null
 
@@ -18,6 +18,7 @@ describe('watchForSessionChange', () => {
     afterEach(() => {
         stop?.()
         stop = null
+        vi.useRealTimers()
     })
 
     it('acts when the session changed hands, asking once for a tab that is shown and focused together', async () => {
@@ -28,10 +29,14 @@ describe('watchForSessionChange', () => {
         expect(changed).toHaveBeenCalledTimes(1)
     })
 
-    it('does nothing while the session is the same, and asks again the next time', async () => {
+    it('does nothing while the session is the same, and asks again after a while', async () => {
+        vi.useFakeTimers()
         const { changed, onChanged } = watching(false)
         window.dispatchEvent(new Event('focus'))
-        await new Promise(resolve => setTimeout(resolve))
+        await vi.advanceTimersByTimeAsync(1)
+        window.dispatchEvent(new Event('focus'))
+        expect(changed).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(SESSION_CHECK_GAP_MS)
         window.dispatchEvent(new Event('focus'))
         expect(changed).toHaveBeenCalledTimes(2)
         expect(onChanged).not.toHaveBeenCalled()

@@ -9,6 +9,7 @@ import {
     submitTwoFactorCode as apiSubmitTwoFactorCode,
     type AuthUser,
 } from '#api/user'
+import { markSessionTaken, sessionTaken } from '#lib/sessionTaken'
 import { stepUpInfoFor } from '#lib/stepUp'
 import { isPushSupported, subscribeToPush, unsubscribeFromPush } from '#lib/webpush'
 
@@ -161,8 +162,11 @@ export const useAuthStore = defineStore('auth', () => {
     async function logout() {
         // Remove subscription before clearing the session so the DELETE request
         // is still authenticated.
-        await unsubscribeFromPush()
-        await apiLogout()
+        // A page whose session another account took over has none of its own to end.
+        if (!sessionTaken()) {
+            await unsubscribeFromPush()
+            await apiLogout()
+        }
         user.value = null
         documentStale.value = true
     }
@@ -174,14 +178,18 @@ export const useAuthStore = defineStore('auth', () => {
      * meets it and lets the same person sign in again without losing the page.
      */
     async function sessionChangedUser(): Promise<boolean> {
-        if (user.value === null) {
+        // Not `user`, which a failed refresh clears while the account's data stays on the page.
+        if (documentUserId === null || sessionTaken()) {
             return false
         }
         const current = await fetchMe().catch(() => null)
-        if (current === null || user.value === null || current.id === user.value.id) {
+        if (current === null || current.id === documentUserId) {
             return false
         }
-        user.value = current
+        // `user` keeps naming the account whose data the page shows. A page that declines the reload writes nothing
+        // more, and is not asked again on every focus.
+        documentStale.value = true
+        markSessionTaken()
         return true
     }
 

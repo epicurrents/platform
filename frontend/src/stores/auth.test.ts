@@ -23,6 +23,7 @@ vi.mock('#lib/webpush', () => ({
     unsubscribeFromPush: vi.fn(),
 }))
 
+import { resetSessionTaken, sessionTaken } from '#lib/sessionTaken'
 import { useAuthStore } from '#stores/auth'
 import { fetchMe, login, type AuthUser } from '#api/user'
 
@@ -46,6 +47,7 @@ function httpError (status: number) {
 
 describe('auth store', () => {
     beforeEach(() => {
+        resetSessionTaken()
         setActivePinia(createPinia())
         vi.clearAllMocks()
     })
@@ -140,9 +142,19 @@ describe('auth store', () => {
             mockFetchMe.mockResolvedValueOnce(OTHER)
             expect(await store.sessionChangedUser()).toBe(true)
             expect(store.documentStale).toBe(true)
+            // The page still shows the first account's data, so it still names that account and may not write.
+            expect(store.user).toEqual(STUDENT)
+            expect(sessionTaken()).toBe(true)
             // Answered once: a page that declined to reload is not asked again on every focus.
-            mockFetchMe.mockResolvedValueOnce(OTHER)
             expect(await store.sessionChangedUser()).toBe(false)
+        })
+
+        it('is found after a failed refresh cleared the user', async () => {
+            const store = await signedIn()
+            mockFetchMe.mockRejectedValueOnce(httpError(503))
+            await store.refresh()
+            mockFetchMe.mockResolvedValueOnce(OTHER)
+            expect(await store.sessionChangedUser()).toBe(true)
         })
 
         it('is not suspected of a session that ended or a request that failed', async () => {

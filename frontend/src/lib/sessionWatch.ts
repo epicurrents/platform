@@ -8,6 +8,9 @@
  * @package    epicurrents-platform
  */
 
+/** The least time between two checks, in milliseconds; each one is a request the audit trail records. */
+export const SESSION_CHECK_GAP_MS = 10_000
+
 /**
  * Call `onChanged` when `changed` answers true after the tab is shown or focused. Returns a function that stops it.
  *
@@ -19,12 +22,14 @@ export function watchForSessionChange (
     onChanged: () => void = () => window.location.reload(),
 ) {
     let checking = false
+    let last = -Infinity
 
     async function check () {
-        if (checking || document.visibilityState !== 'visible') {
+        if (checking || document.visibilityState !== 'visible' || Date.now() - last < SESSION_CHECK_GAP_MS) {
             return
         }
         checking = true
+        last = Date.now()
         try {
             if (await changed()) {
                 onChanged()

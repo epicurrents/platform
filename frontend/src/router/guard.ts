@@ -72,11 +72,13 @@ export async function authGuard (to: RouteLocationNormalized): Promise<true | { 
  * @param href - the target as the address bar spells it, with the deployment's base path.
  * @param load - loads a document; a seam for tests, which cannot navigate jsdom.
  */
-export function staleDocumentGuard (href: string, load = (url: string) => window.location.assign(url)): boolean {
+export function staleDocumentGuard (href: string, load = (url: string) => window.location.assign(url)): true | Promise<never> {
     if (!useAuthStore().documentStale) {
         return true
     }
     window.__EPICURRENTS__?.APP?.allowUnload?.()
     load(href)
-    return false
+    // Never settles: answering `false` would have the router undo a Back or Forward, which cancels the load. If the
+    // page declines the load, the next navigation supersedes this one.
+    return new Promise<never>(() => {})
 }

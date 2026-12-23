@@ -142,7 +142,9 @@ describe('staleDocumentGuard', () => {
     it('loads the target as a new document after a logout', async () => {
         const load = vi.fn()
         await useAuthStore().logout()
-        expect(staleDocumentGuard('/base/login', load)).toBe(false)
+        const outcome = staleDocumentGuard('/base/login', load)
+        // Pending rather than `false`, which the router answers to Back by going forward again and cancelling the load.
+        expect(await Promise.race([outcome, Promise.resolve('pending')])).toBe('pending')
         expect(load).toHaveBeenCalledExactlyOnceWith('/base/login')
     })
 })
