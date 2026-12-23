@@ -2353,6 +2353,17 @@ class TestEnvAdditions:
         assert "SECRET_KEY=x" not in env and "evil.example" not in env and "SPACED" not in env
         assert "an update never writes that key" in result.stdout + result.stderr
 
+    @pytest.mark.parametrize("key", ["OIDC_ENABLED", "EMAIL_HOST", "FRONTEND_URL"])
+    def test_a_shell_only_key_env_lacks_is_not_added(self, fakebin, tmp_path, key):
+        _deploy(fakebin, tmp_path)
+        assert f"{key}=" not in (tmp_path / ".env").read_text()
+        _, result = self._apply(fakebin, tmp_path, f"0.2.0|{key}|planted|c\n0.2.0|GOOD|1|c\n")
+        assert result.returncode == 0, result.stderr
+        env = (tmp_path / ".env").read_text()
+        assert "GOOD=1" in env and key not in env
+        assert f"Ignoring {key} in env-additions: it is set from a shell only" in result.stdout + result.stderr
+        assert "env_added=GOOD" in _progress(result)
+
     def test_a_key_declared_twice_is_written_once(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         _, result = self._apply(fakebin, tmp_path, "0.2.0|TWICE|1|c\n0.2.0|TWICE|2|c\n")

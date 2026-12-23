@@ -1354,11 +1354,16 @@ report_orphan_candidates() {
 # snapshot that holds the previous .env, so a rollback takes it back out. An
 # entry introduced at or before that release is left alone: its absence is the
 # operator's doing. Nothing in this file ever replaces a value .env holds, and the
-# keys ENV_NEVER_ADD names are never written whatever a package declares; the
-# packager refuses them too, from the same pattern in scripts/lib/release_sign.py.
+# keys ENV_NEVER_ADD and ENV_SHELL_ONLY name are never written whatever a package
+# declares; the packager refuses them too, from the same patterns in
+# scripts/lib/release_sign.py.
 
 ENV_ADDITIONS_FILE="env-additions"
 ENV_NEVER_ADD='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CELERY_RESULT_BACKEND|BORG_PASSPHRASE|ADMIN_[A-Z0-9_]*|VAPID_[A-Z0-9_]*|FEDERATION_[A-Z0-9_]*KEY[A-Z0-9_]*|[A-Z0-9_]*_PRIVATE_KEY|DJANGO_MODE|DEBUG|EPICURRENTS_PROJECT|EPICURRENTS_PLUGINS|EPICURRENTS_NETWORK_NAME|EPICURRENTS_UID|EPICURRENTS_GID|HOST_PORT|PROXY_DOMAIN|TS_[A-Z0-9_]*|REMOTE_MAINTENANCE_ENABLED|REMOTE_UPDATE_ENABLED|ACTIVITY_HASH_[A-Z0-9_]*|DIGEST_KEY|DICOM_UID_KEY)$'
+# Login, mail and the address reset links carry are set from a shell only, so a
+# package does not add one either, not even one .env lacks. The same pattern as
+# SHELL_ONLY in maintenance/configuration.py.
+ENV_SHELL_ONLY='^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$'
 
 env_has_key() {
     # $1 = key. A commented-out line does not count: that is how .env.example
@@ -1384,6 +1389,11 @@ env_additions_due() {
         fi
         if [[ "$key" =~ $ENV_NEVER_ADD ]]; then
             warn "Ignoring $key in env-additions: an update never writes that key." >&2
+            continue
+        fi
+        if [[ "$key" =~ $ENV_SHELL_ONLY ]]; then
+            env_has_key "$key" \
+                || warn "Ignoring $key in env-additions: it is set from a shell only. Add it to .env by hand if you need it." >&2
             continue
         fi
         version_gt "$since" "$installed" || continue
