@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import axios from 'axios'
 import { withStepUp } from '#composables/useStepUpPrompt'
 import { t } from '#i18n'
-import { profileNeedsStepUp } from '#lib/stepUp'
+import { profileNeedsStepUp, stepUpBody } from '#lib/stepUp'
 import { useAuthStore } from '#stores/auth'
 import {
     updateProfile,
@@ -115,6 +115,11 @@ async function loadTwoFactorStatus () {
     }
 }
 
+/** What removing the factor or replacing its recovery codes is confirmed with. */
+function twoFactorCredentials () {
+    return stepUpBody({ password: input.twoFactorPassword, totp_code: input.twoFactorCode })
+}
+
 function clearTwoFactorInputs () {
     input.twoFactorPassword = ''
     input.twoFactorCode = ''
@@ -189,13 +194,13 @@ async function newBackupCodes () {
     twoFactorLoading.value = true
     twoFactorError.value = null
     try {
-        backupCodes.value = await regenerateBackupCodes(input.twoFactorPassword)
+        backupCodes.value = await regenerateBackupCodes(twoFactorCredentials())
         clearTwoFactorInputs()
         await loadTwoFactorStatus()
     } catch (err) {
         twoFactorError.value = twoFactorErrorFrom(
             err,
-            t('Could not issue new recovery codes. Check your password and try again.', SCOPE),
+            t('Could not issue new recovery codes. Check your password and code and try again.', SCOPE),
         )
     } finally {
         twoFactorLoading.value = false
@@ -206,7 +211,7 @@ async function turnOffTwoFactor () {
     twoFactorLoading.value = true
     twoFactorError.value = null
     try {
-        await disableTwoFactor(input.twoFactorPassword)
+        await disableTwoFactor(twoFactorCredentials())
         backupCodes.value = null
         clearTwoFactorInputs()
         await loadTwoFactorStatus()
@@ -214,7 +219,7 @@ async function turnOffTwoFactor () {
     } catch (err) {
         twoFactorError.value = twoFactorErrorFrom(
             err,
-            t('Could not turn off two-step verification. Check your password and try again.', SCOPE),
+            t('Could not turn off two-step verification. Check your password and code and try again.', SCOPE),
         )
     } finally {
         twoFactorLoading.value = false
@@ -427,6 +432,14 @@ async function submitPassword () {
                                 size="s"
                                 type="password"
                                 v-wa="[input, 'twoFactorPassword']"
+                            ></wa-input>
+                            <wa-input
+                                autocomplete="one-time-code"
+                                :label="t('Authenticator or recovery code', SCOPE)"
+                                required
+                                size="s"
+                                type="text"
+                                v-wa="[input, 'twoFactorCode']"
                             ></wa-input>
                             <wa-button appearance="plain" :loading="twoFactorLoading" type="submit" variant="brand">
                                 {{ t('Issue new recovery codes', SCOPE) }}

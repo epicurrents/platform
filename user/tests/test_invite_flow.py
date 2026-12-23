@@ -26,6 +26,7 @@ from activity.models import Activity
 from conftest import post_json
 
 ACCOUNTS = "/api/v1/user/admin/accounts"
+SU_PASSWORD = "adminpass123"
 
 
 @pytest.fixture
@@ -40,7 +41,11 @@ class TestCreationByInvitation:
     ):
         with mock.patch("user.tasks.send_welcome_email.delay") as delay:
             with django_capture_on_commit_callbacks(execute=True):
-                response = post_json(su_client, ACCOUNTS, {"username": "invitee", "email": "invitee@example.com"})
+                response = post_json(
+                    su_client,
+                    ACCOUNTS,
+                    {"username": "invitee", "email": "invitee@example.com", "current_password": SU_PASSWORD},
+                )
         assert response.status_code == 201
         account = get_user_model().objects.get(username="invitee")
         assert not account.has_usable_password()
@@ -48,13 +53,17 @@ class TestCreationByInvitation:
 
     def test_the_response_says_the_invitation_is_outstanding(self, su_client):
         with mock.patch("user.tasks.send_welcome_email.delay"):
-            body = post_json(su_client, ACCOUNTS, {"username": "pending", "email": "pending@example.com"}).json()
+            body = post_json(
+                su_client,
+                ACCOUNTS,
+                {"username": "pending", "email": "pending@example.com", "current_password": SU_PASSWORD},
+            ).json()
         assert body["is_invite_pending"] is True
         assert body["external_provider"] is None
 
     def test_an_invitation_needs_somewhere_to_go(self, su_client):
         with mock.patch("user.tasks.send_welcome_email.delay") as delay:
-            response = post_json(su_client, ACCOUNTS, {"username": "nowhere"})
+            response = post_json(su_client, ACCOUNTS, {"username": "nowhere", "current_password": SU_PASSWORD})
         assert response.status_code == 400
         assert not get_user_model().objects.filter(username="nowhere").exists()
         delay.assert_not_called()
@@ -68,7 +77,7 @@ class TestCreationByInvitation:
                     "username": "self_served",
                     "password": "Str0ng-Passphrase-42",
                     "email": "s@example.com",
-                    "current_password": "adminpass123",
+                    "current_password": SU_PASSWORD,
                 },
             )
         assert response.status_code == 201
@@ -80,7 +89,11 @@ class TestCreationByInvitation:
         """An operator asking later how an account came to exist is asking
         exactly this: whether anyone else ever knew its password."""
         with mock.patch("user.tasks.send_welcome_email.delay"):
-            post_json(su_client, ACCOUNTS, {"username": "audited_invite", "email": "ai@example.com"})
+            post_json(
+                su_client,
+                ACCOUNTS,
+                {"username": "audited_invite", "email": "ai@example.com", "current_password": SU_PASSWORD},
+            )
         activity = Activity.objects.filter(verb="user.account.create").latest("id")
         assert activity.metadata["invited"] is True
         assert activity.metadata["invitation_sent"] is True
@@ -91,7 +104,14 @@ class TestCreationByInvitation:
         with mock.patch("user.tasks.send_welcome_email.delay") as delay:
             with django_capture_on_commit_callbacks(execute=True):
                 response = post_json(
-                    su_client, ACCOUNTS, {"username": "not_yet", "email": "ny@example.com", "is_active": False}
+                    su_client,
+                    ACCOUNTS,
+                    {
+                        "username": "not_yet",
+                        "email": "ny@example.com",
+                        "is_active": False,
+                        "current_password": SU_PASSWORD,
+                    },
                 )
         assert response.status_code == 201
         assert response.json()["is_invite_pending"] is True
@@ -105,7 +125,11 @@ class TestCreationByInvitation:
         still mail a link for an account that does not exist."""
         with mock.patch("user.tasks.send_welcome_email.delay") as delay:
             with django_capture_on_commit_callbacks(execute=True):
-                response = post_json(su_client, ACCOUNTS, {"username": user.username, "email": "d@example.com"})
+                response = post_json(
+                    su_client,
+                    ACCOUNTS,
+                    {"username": user.username, "email": "d@example.com", "current_password": SU_PASSWORD},
+                )
         assert response.status_code == 409
         delay.assert_not_called()
 
@@ -115,14 +139,26 @@ class TestBrokerPayload:
     def test_only_the_primary_key_is_queued(self, su_client, django_capture_on_commit_callbacks):
         with mock.patch("user.tasks.send_welcome_email.delay") as delay:
             with django_capture_on_commit_callbacks(execute=True):
-                post_json(su_client, ACCOUNTS, {"username": "payload_invite", "email": "payload_invite@example.com"})
+                post_json(
+                    su_client,
+                    ACCOUNTS,
+                    {
+                        "username": "payload_invite",
+                        "email": "payload_invite@example.com",
+                        "current_password": SU_PASSWORD,
+                    },
+                )
         account = get_user_model().objects.get(username="payload_invite")
         delay.assert_called_once_with(account.pk)
 
     def test_no_link_or_address_reaches_the_payload(self, su_client, django_capture_on_commit_callbacks):
         with mock.patch("user.tasks.send_welcome_email.delay") as delay:
             with django_capture_on_commit_callbacks(execute=True):
-                post_json(su_client, ACCOUNTS, {"username": "leak_invite", "email": "leak_invite@example.com"})
+                post_json(
+                    su_client,
+                    ACCOUNTS,
+                    {"username": "leak_invite", "email": "leak_invite@example.com", "current_password": SU_PASSWORD},
+                )
         serialized = repr(delay.call_args)
         assert "leak_invite@example.com" not in serialized
         assert "uid=" not in serialized
