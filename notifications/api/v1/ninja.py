@@ -14,6 +14,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.parsers import JSONParser
 
 api = NinjaAPI(
     title="Notifications API",
@@ -21,6 +22,7 @@ api = NinjaAPI(
     urls_namespace="notifications-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 

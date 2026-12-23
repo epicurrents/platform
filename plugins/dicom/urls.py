@@ -62,6 +62,7 @@ from epicurrents.granting import (
     share_refusal,
 )
 from epicurrents.models import AccessRight
+from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
     can_read_object,
     can_write_object,
@@ -94,6 +95,7 @@ api = NinjaAPI(
     urls_namespace="dicom-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 

@@ -52,6 +52,7 @@ from ninja.errors import HttpError
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.digests import keyed_digest
+from epicurrents.parsers import JSONParser
 from epicurrents.security_log import get_client_ip, log_security_event
 from user import agreement as user_agreement
 from user import lockout
@@ -93,6 +94,7 @@ api = NinjaAPI(
     urls_namespace="user-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 # Account and group administration. Imported here rather than in urls.py so the
@@ -652,10 +654,15 @@ def login_two_factor_endpoint(request, payload: TwoFactorCodeIn):
 
 @api.post("/logout")
 def logout_endpoint(request):
-    """Destroy the current session."""
+    """Destroy the current session.
+
+    A caller with no session is answered the same way and needs no CSRF token.
+    """
 
     user = getattr(request, "user", None)
     target = user if (user and user.is_authenticated) else None
+    if target is not None:
+        enforce_session_csrf(request)
     logout(request)
     log_activity(verb="user.logout", target=target)
     return {"status": "ok"}
