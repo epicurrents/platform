@@ -66,6 +66,13 @@ def test_a_signed_in_upload_is_not_held_to_the_limit(auth_client, spooled):
 
 
 @pytest.mark.django_db
+def test_a_project_that_lifts_the_form_field_cap_still_holds_the_anonymous_caller(client, settings):
+    settings.DATA_UPLOAD_MAX_MEMORY_SIZE = None
+    assert client.post("/", {"file": _file(1000)}).status_code != 401
+    assert client.post("/", {"file": _file(10 * 1024 * 1024)}).status_code == 401
+
+
+@pytest.mark.django_db
 def test_an_unreadable_length_stores_nothing(client, spooled):
     client.post("/recordings/api/v1/upload", {"file": _file(LIMIT + 1)}, CONTENT_LENGTH="many")
     assert spooled == []
