@@ -1,3 +1,4 @@
+import type { StepUpCredentials } from '#api/maintenance'
 import { http } from '#lib/http'
 
 export interface AuthUser {
@@ -185,13 +186,15 @@ export async function confirmTwoFactorEnrolment(code: string): Promise<string[]>
     return response.data.backup_codes
 }
 
-export async function regenerateBackupCodes(password: string): Promise<string[]> {
-    const response = await http.post<{ backup_codes: string[] }>('/api/v1/user/me/2fa/backup-codes', { password })
+/** Replace the recovery codes. Needs the password and a code; resolves to the new ones, shown once. */
+export async function regenerateBackupCodes(credentials: StepUpCredentials): Promise<string[]> {
+    const response = await http.post<{ backup_codes: string[] }>('/api/v1/user/me/2fa/backup-codes', credentials)
     return response.data.backup_codes
 }
 
-export async function disableTwoFactor(password: string): Promise<void> {
-    await http.post('/api/v1/user/me/2fa/disable', { password })
+/** Remove the second factor. Needs the password and a code. */
+export async function disableTwoFactor(credentials: StepUpCredentials): Promise<void> {
+    await http.post('/api/v1/user/me/2fa/disable', credentials)
 }
 
 export interface UserSearchResult {

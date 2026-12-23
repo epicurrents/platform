@@ -372,8 +372,7 @@ export async function cancelJob(jobId: string): Promise<MaintenanceJob> {
 }
 
 /**
- * Confirm an update. The server waives the second factor for an account with a password, but an account whose
- * factor is its only credential confirms with the code, so send whatever the form collected.
+ * Confirm an update or a configuration change, with the same credentials as requesting one.
  */
 export async function verifyJob(jobId: string, credentials: StepUpCredentials): Promise<MaintenanceJob> {
     const response = await http.post<MaintenanceJob>(`${BASE}/jobs/${encodeURIComponent(jobId)}/verify`, credentials)
