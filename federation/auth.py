@@ -692,10 +692,14 @@ def _check_url_is_safe(url: str) -> None:
 
     # The HTTP client parses the URL again. Where the two readings can differ, the host checked here is not the one
     # connected to: urllib3 ends the authority at a backslash, so ``https://127.0.0.1\\@public.example/`` is
-    # public.example to urlparse and 127.0.0.1 to it. No legitimate address needs any of this.
+    # public.example to urlparse and 127.0.0.1 to it, and both clients decode a percent-encoded host that urlparse
+    # leaves as written. No legitimate address needs any of this.
     parts = urllib.parse.urlparse(url)
-    if "\\" in url or "@" in parts.netloc or not url.isascii() or any(c <= " " or c == "\x7f" for c in url):
-        raise ValueError("URL carries userinfo, a backslash, a space or a non-ASCII character (SSRF guard).")
+    unreadable = "\\" in url or not url.isascii() or any(c <= " " or c == "\x7f" for c in url)
+    if unreadable or "@" in parts.netloc or "%" in parts.netloc:
+        raise ValueError(
+            "URL carries userinfo, a backslash, a space, a non-ASCII character or a percent-encoded host (SSRF guard)."
+        )
 
     host = parts.hostname
     if not host:

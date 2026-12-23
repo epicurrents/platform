@@ -1003,6 +1003,8 @@ class TestSsrfGuard:
             "https://public.example/a b",
             "https://public.example/\r\nHost: internal",
             "https://\u0440ublic.example/x",
+            "https://%31%32%37.0.0.1/x",
+            "https://public%2Eexample/x",
         ],
     )
     def test_rejects_a_url_two_parsers_can_read_differently(self, settings, url):
@@ -1010,6 +1012,11 @@ class TestSsrfGuard:
         with patch("federation.auth.socket.getaddrinfo") as resolve, pytest.raises(ValueError, match="SSRF guard"):
             _check_url_is_safe(url)
         resolve.assert_not_called()
+
+    def test_a_percent_sign_outside_the_host_is_allowed(self, settings):
+        settings.FEDERATION_ALLOW_PRIVATE_PEER_URLS = False
+        with patch("federation.auth.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 0))]):
+            _check_url_is_safe("https://push.example/send/a%3Db?k=%20")
 
     def test_rejects_loopback_ipv4(self, settings):
         settings.FEDERATION_ALLOW_PRIVATE_PEER_URLS = False
