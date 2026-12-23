@@ -448,7 +448,11 @@ function isUploading () {
     return stage.value === 'uploading'
 }
 
+/** Set by the dialog's Leave, so a navigation that becomes a page load does not ask a second time. */
+let leaveConfirmed = false
+
 function confirmLeave () {
+    leaveConfirmed = true
     pendingLeaveResolver.value?.(true)
     pendingLeaveResolver.value = null
     showLeavePrompt.value = false
@@ -465,7 +469,7 @@ function cancelLeave () {
 // but still required for Safari / older Chrome — `preventDefault()` alone
 // is enough on current Chrome, both together is the cross-browser pattern.
 function onBeforeUnload (event: BeforeUnloadEvent) {
-    if (isUploading()) {
+    if (isUploading() && !leaveConfirmed) {
         event.preventDefault()
         event.returnValue = ''
     }

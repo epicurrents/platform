@@ -1,6 +1,8 @@
-import axios from 'axios'
+import axios, { AxiosError } from 'axios'
+import { t } from '#i18n'
 import { isAgreementRefusal, reportAgreementRefusal } from '#lib/agreementGate'
 import { isMaintenanceNotice, parseRetryAfter, recordMaintenanceNotice } from '#lib/maintenanceLock'
+import { sessionTaken } from '#lib/sessionTaken'
 
 /**
  * API base URL for all frontend HTTP calls.
@@ -19,6 +21,21 @@ export const http = axios.create({
     baseURL,
     xsrfCookieName: 'csrftoken',
     xsrfHeaderName: 'X-CSRFToken',
+})
+
+const SCOPE = 'http'
+
+/**
+ * Refuse a write once another account holds the session, with an answer shaped like the server's own refusals so that
+ * each view shows its reason.
+ */
+http.interceptors.request.use((config) => {
+    if (!sessionTaken() || ['get', 'head', 'options'].includes((config.method ?? 'get').toLowerCase())) {
+        return config
+    }
+    const detail = t('Another account signed in to this browser. Reload the page to continue.', SCOPE)
+    const response = { config, data: { detail }, headers: {}, status: 409, statusText: '' }
+    return Promise.reject(new AxiosError(detail, AxiosError.ERR_BAD_REQUEST, config, undefined, response))
 })
 
 /**

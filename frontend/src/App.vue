@@ -6,6 +6,7 @@ import AppLogo from '#components/AppLogo.vue'
 import StepUpDialog from '#components/StepUpDialog.vue'
 import { t } from '#i18n'
 import { setAgreementRefusalHandler } from '#lib/agreementGate'
+import { watchForSessionChange } from '#lib/sessionWatch'
 import { showToast } from '#lib/toast'
 import { registerViewScroller, restoreViewScroll } from '#lib/viewScroll'
 import { getViewerSetup, setViewerSetup } from '#lib/viewerGlobal'
@@ -30,6 +31,8 @@ const router = useRouter()
 
 /** Set while a refusal is being handled, so the refusals of a view's parallel requests move to the page once. */
 let agreementRedirectPending = false
+/** Stops the check for another account having signed in through another tab. */
+let stopSessionWatch: (() => void) | null = null
 
 /**
  * Take an account the API refused for want of an accepted user agreement to the agreement page. The guard does this
@@ -67,6 +70,7 @@ const viewArea = ref<HTMLElement | null>(null)
 
 onMounted(() => {
     setAgreementRefusalHandler(onAgreementRefused)
+    stopSessionWatch = watchForSessionChange(authStore.sessionChangedUser)
     registerViewScroller(viewArea.value)
     restoreViewScroll()
     deploymentStore.init()
@@ -103,6 +107,7 @@ onMounted(() => {
 
 onUnmounted(() => {
     setAgreementRefusalHandler(null)
+    stopSessionWatch?.()
     registerViewScroller(null)
     // Clear the slot on hot-reload / teardown so a stale closure can't leak
     // a reference to a destroyed component instance.
