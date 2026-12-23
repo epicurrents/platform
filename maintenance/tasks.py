@@ -238,6 +238,8 @@ def reapply_erasures():
 
     result = closures.reapply_all(interface=Activity.Interface.CELERY)
     send_restore_report(result)
+    if result["closures"]["credentials"]:
+        closures.mark_credentials_reported()
     return result
 
 

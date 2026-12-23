@@ -27,6 +27,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from django.apps import apps
@@ -201,16 +202,21 @@ def _credential_line(label: str, change) -> dict | None:
     return {"credentials": user.pk, "stamp": user.date_joined.isoformat()}
 
 
-def _append(text: str) -> None:
+def _write(text: str) -> None:
     """Append *text* in one ``write``, never through a symlink. The spool root is not created: see ``erasures``."""
-    global _unwritable_reported
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(record_path(), flags, 0o640)
     try:
-        fd = os.open(record_path(), flags, 0o640)
-        try:
-            os.write(fd, text.encode("utf-8"))
-        finally:
-            os.close(fd)
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _append(text: str) -> None:
+    """:func:`_write` for a change already committed: a failure is logged, never raised."""
+    global _unwritable_reported
+    try:
+        _write(text)
     except OSError as exc:
         # Once per process: a deployment without a spool would log it for every grant changed.
         if not _unwritable_reported:
@@ -225,8 +231,22 @@ def _append(text: str) -> None:
 # ── Reading ──────────────────────────────────────────────────────────────────
 
 
+def discard_after(moment: datetime) -> None:
+    """Have every later replay leave alone what was closed after *moment*, for a restore meant to undo it.
+
+    A line rather than an edit: the record stays append-only, and a copy of it carries the decision. Raises
+    ``OSError`` when it cannot be written, since the replay that follows would then close what was to stay open.
+    """
+    _write(json.dumps({"at": timezone.now().isoformat(), "discard_after": moment.isoformat()}) + "\n")
+
+
+def mark_credentials_reported() -> None:
+    """Record that the accounts :func:`reapply` named were reported, so that the next replay does not name them."""
+    _append(json.dumps({"at": timezone.now().isoformat(), "credentials_reported": True}) + "\n")
+
+
 def read_records() -> list[dict]:
-    """Every well-formed line, oldest first; one that does not parse is skipped with a warning."""
+    """Every well-formed line still in force, oldest first; one that does not parse is skipped with a warning."""
     try:
         with open(record_path(), encoding="utf-8", errors="replace") as handle:
             lines = handle.readlines()
@@ -240,6 +260,13 @@ def read_records() -> list[dict]:
             data = json.loads(line) if len(line) <= _LINE_LIMIT else None
         except ValueError:
             data = None
+        if isinstance(data, dict) and data.get("credentials_reported") is True:
+            records = [record for record in records if "credentials" not in record]
+            continue
+        cut = parse_timestamp(data.get("discard_after")) if isinstance(data, dict) else None
+        if cut is not None:
+            records = [record for record in records if parse_timestamp(record["at"]) <= cut]
+            continue
         if not _well_formed(data):
             logger.warning("Line %d of the closure record is not a record; skipped", number)
             continue
@@ -249,6 +276,8 @@ def read_records() -> list[dict]:
 
 def _well_formed(data) -> bool:
     if not isinstance(data, dict) or parse_timestamp(data.get("stamp")) is None:
+        return False
+    if parse_timestamp(data.get("at")) is None:
         return False
     if type(data.get("change")) is not int or not isinstance(data.get("hash"), str):
         return False
@@ -290,24 +319,29 @@ def replaying():
         _replaying.reset(token)
 
 
-def reapply(*, interface: str) -> dict:
+def reapply(*, interface: str, dry_run: bool = False) -> dict:
     """Close again what a restore opened, and report the accounts whose earlier credentials came back.
 
-    Returns ``{"closed": {model: count}, "files": n, "failed": n, "credentials": [user pk, …]}``. Nothing undone means
-    nothing done, so a call after no restore changes nothing, and a second call finds everything closed. A row that
-    fails is logged and the rest still go; the next call tries it again.
+    Returns ``{"closed": {model: count}, "files": n, "failed": n, "credentials": [user pk, …]}``; with *dry_run* what
+    it would do, having done nothing. Nothing undone means nothing done, so a call after no restore changes nothing,
+    and a second call finds everything closed. A row that fails is logged, trashed where it can be, and the rest
+    still go; the next call tries it again.
     """
     counts = {"closed": {}, "files": 0, "failed": 0, "credentials": []}
     records = read_records()
     undone = _undone(records)
     counts["credentials"] = _returned_credentials(records, undone)
     last = _last_states(records)
-    affected = {_key(record): last[_key(record)] for record in undone if "model" in record}
-    if affected:
+    affected = [last[key] for key in dict.fromkeys(_key(record) for record in undone if "model" in record)]
+    if dry_run:
+        for record in affected:
+            if _plan(record):
+                counts["closed"][record["model"]] = counts["closed"].get(record["model"], 0) + 1
+    elif affected:
         _close_all(affected, counts, interface=interface)
     # Every deleted row's file, not only the undone ones': files can be restored without the database.
-    _remove_files(last.values(), counts)
-    if counts["closed"] or counts["files"] or counts["failed"]:
+    _remove_files(last.values(), counts, dry_run=dry_run)
+    if not dry_run and (counts["closed"] or counts["files"] or counts["failed"]):
         logger.warning(
             "Closures re-applied after a database restore: %s closed again, %d file(s) removed, %d failed",
             counts["closed"],
@@ -318,20 +352,27 @@ def reapply(*, interface: str) -> dict:
 
 
 def _last_states(records: list[dict]) -> dict[tuple, dict]:
-    """The last record of each row, by :func:`_key`."""
+    """The last record of each row, by :func:`_key`.
+
+    A row recreated under its key by an activity rollback gets a new creation time, while the restored one has the
+    old. What happens to either is therefore recorded for both.
+    """
     last: dict[tuple, dict] = {}
-    earlier: dict[tuple, set] = {}
+    aliases: dict[tuple, set] = {}
+    newest: dict[tuple, tuple] = {}
     for record in records:
         if "model" not in record:
             continue
-        stamps = earlier.setdefault((record["model"], record["id"]), set())
-        # A row recreated under its key gets a new creation time, while the restored one has the old.
-        for stamp in stamps | {record["stamp"]} if record.get("recreated") else {record["stamp"]}:
-            key = (record["model"], record["id"], stamp)
+        key, row = _key(record), (record["model"], record["id"])
+        if record.get("recreated") and row in newest:
+            aliases[key] = aliases[newest[row]]
+        names = aliases.setdefault(key, set())
+        names.add(key)
+        newest[row] = key
+        for name in names:
             # A membership is on the line only when it changed, so the latest one is carried forward.
-            carried = {"members": last[key]["members"]} if "members" in last.get(key, {}) else {}
-            last[key] = carried | record | {"stamp": stamp}
-        stamps.add(record["stamp"])
+            carried = {"members": last[name]["members"]} if "members" in last.get(name, {}) else {}
+            last[name] = carried | record | {"stamp": name[2]}
     return last
 
 
@@ -339,99 +380,130 @@ def _key(record: dict) -> tuple[str, str, str]:
     return record["model"], record["id"], record["stamp"]
 
 
-def _close_all(affected: dict[tuple, dict], counts: dict, *, interface: str) -> None:
+def _close_all(affected: list[dict], counts: dict, *, interface: str) -> None:
     from activity.system_activity import with_system_activity
 
     with (
         replaying(),
         with_system_activity("maintenance.closures.reapply", interface=interface, metadata={"rows": len(affected)}),
     ):
-        for (label, object_id, _stamp), record in affected.items():
+        for record in affected:
+            label = record["model"]
             try:
                 with transaction.atomic():
-                    changed = _close(label, object_id, record)
+                    plan = _plan(record)
+                    if not plan:
+                        continue
+                    _apply(plan)
             except Exception:
-                logger.exception("Closing %s %s again after a restore failed", label, object_id)
+                logger.exception("Closing %s %s again after a restore failed", label, record["id"])
                 counts["failed"] += 1
+                try:
+                    with transaction.atomic():
+                        _trash(record)
+                except Exception:
+                    logger.exception("%s %s could not be moved to the trash either", label, record["id"])
                 continue
-            if changed:
-                counts["closed"][label] = counts["closed"].get(label, 0) + 1
+            counts["closed"][label] = counts["closed"].get(label, 0) + 1
 
 
-def _close(label: str, object_id: str, record: dict) -> bool:
-    """Close one row as *record* says it stood; whether that changed it."""
-    closure = _CLOSURES.get(label)
+@dataclass(frozen=True)
+class _Plan:
+    """What closing one row again takes."""
+
+    row: object
+    closure: Closure
+    delete: bool = False
+    fields: dict = field(default_factory=dict)
+    members: list = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        return bool(self.delete or self.fields or self.members)
+
+
+def _plan(record: dict) -> _Plan | None:
+    """What closes the record's row as it last stood, or ``None`` when the row is not there."""
+    closure = _CLOSURES.get(record["model"])
     if closure is None:
         # A plugin or a project that is no longer active; its tables are not served either.
-        return False
-    model = apps.get_model(label)
-    row = model._base_manager.select_for_update().filter(pk=object_id).first()
+        return None
+    row = apps.get_model(record["model"])._base_manager.filter(pk=record["id"]).first()
     if row is None or getattr(row, closure.stamp) != parse_timestamp(record["stamp"]):
-        return False
+        return None
     state = record["state"]
     if state is None and not closure.deletion_closes:
+        return _Plan(row, closure, delete=True)
+    fields = {}
+    for name, how in closure.fields.items():
+        closes, value = _closed_value(how, getattr(row, name), state, name)
+        if closes:
+            fields[name] = value
+    members = []
+    if closure.members is not None and "members" in record:
+        members = list(getattr(row, closure.members.field).exclude(pk__in=record["members"]))
+    return _Plan(row, closure, fields=fields, members=members)
+
+
+def _closed_value(how: str, current, state: dict | None, name: str) -> tuple[bool, object]:
+    """Whether the recorded state had the field closed, or closed further than *current*, and the value it held."""
+    if how in (CLOSES_WHEN_FALSE, CLOSES_WHEN_TRUE):
+        closed = how == CLOSES_WHEN_TRUE
+        return current is not closed and (state is None or state.get(name) is closed), closed
+    moment = parse_timestamp((state or {}).get(name))
+    if moment is None or (current is not None and (how == CLOSES_WHEN_SET or current <= moment)):
+        return False, None
+    return True, moment
+
+
+def _apply(plan: _Plan) -> None:
+    row, closure = plan.row, plan.closure
+    if plan.delete:
         (closure.remove or _delete)(row)
-        return True
-    changed = [name for name, how in closure.fields.items() if _close_field(model, row, name, how, state)]
-    if changed:
-        row.save(update_fields=changed)
-    removed = _remove_members(row, closure, record)
-    return bool(changed) or removed
+        return
+    if plan.fields:
+        for name, value in plan.fields.items():
+            setattr(row, name, value)
+        row.save(update_fields=list(plan.fields))
+    if plan.members:
+        from activity.audit import record_modify_change, serialize_instance
+
+        before_state = serialize_instance(row)
+        getattr(row, closure.members.field).remove(*plan.members)
+        digest = {closure.members.key: closure.members.digest(row)}
+        record_modify_change(actor=None, obj=row, before_state=before_state, extra_payload=digest)
 
 
 def _delete(row) -> None:
     row.delete()
 
 
-def _close_field(model, row, name: str, how: str, state: dict | None) -> bool:
-    """Close *name* on *row* if the recorded state had it closed, or closed further; whether it changed."""
-    current = getattr(row, name)
-    recorded = None if state is None else state.get(name)
-    if how in (CLOSES_WHEN_FALSE, CLOSES_WHEN_TRUE):
-        closed = how == CLOSES_WHEN_TRUE
-        if current is closed or (state is not None and recorded is not closed):
-            return False
-        setattr(row, name, closed)
-        return True
-    moment = parse_timestamp(recorded)
-    if moment is None or (how == CLOSES_WHEN_SET and current is not None):
-        return False
-    if how == CLOSES_EARLIER and current is not None and current <= moment:
-        return False
-    setattr(row, name, moment)
-    return True
+def _trash(record: dict) -> None:
+    """Put a row that could not be deleted again in the trash, so that nobody reads it and the purge retries it."""
+    plan = _plan(record)
+    if plan is None:
+        return
+    dates = [name for name, how in plan.closure.fields.items() if how == CLOSES_WHEN_SET]
+    fields = {name: timezone.now() for name in dates if getattr(plan.row, name) is None}
+    if plan.delete and fields:
+        _apply(_Plan(plan.row, plan.closure, fields=fields))
 
 
-def _remove_members(row, closure: Closure, record: dict) -> bool:
-    if closure.members is None or "members" not in record or record["state"] is None:
-        return False
-    from activity.audit import record_modify_change, serialize_instance
-
-    members = getattr(row, closure.members.field)
-    returned = list(members.exclude(pk__in=record["members"]))
-    if not returned:
-        return False
-    before_state = serialize_instance(row)
-    members.remove(*returned)
-    digest = {closure.members.key: closure.members.digest(row)}
-    record_modify_change(actor=None, obj=row, before_state=before_state, extra_payload=digest)
-    return True
-
-
-def _remove_files(records, counts: dict) -> None:
+def _remove_files(records, counts: dict, *, dry_run: bool) -> None:
     """Unlink each deleted row's file that a restore of the files put back without its row."""
+    names = set()
     for record in records:
         closure = _CLOSURES.get(record["model"])
         name = record.get("file")
-        if closure is None or closure.file_root is None or not name or Path(name).name != name:
+        if closure is None or closure.file_root is None or not name or Path(name).name != name or name in names:
             continue
-        if apps.get_model(record["model"])._base_manager.filter(stored_name=name).exists():
-            continue
+        names.add(name)
         path = Path(closure.file_root()) / name
         try:
-            if path.is_file():
+            if not path.is_file() or apps.get_model(record["model"])._base_manager.filter(stored_name=name).exists():
+                continue
+            if not dry_run:
                 path.unlink()
-                counts["files"] += 1
+            counts["files"] += 1
         except OSError as exc:
             logger.error("A purged file a restore put back could not be removed: %s: %s", path, exc)
             counts["failed"] += 1
@@ -448,10 +520,13 @@ def _returned_credentials(records: list[dict], undone: list[dict]) -> list[int]:
     return sorted(user.pk for user in users if user.date_joined == stamps[user.pk])
 
 
-def reapply_all(*, interface: str) -> dict:
+def reapply_all(*, interface: str, dry_run: bool = False) -> dict:
     """Everything a restore undid: accounts erased again first, then the closures. Returns both counts."""
     from maintenance import erasures
 
+    if dry_run:
+        erased = {"erased": len(erasures.resurrected()), "scrubbed": 0, "failed": 0}
+        return {"erasures": erased, "closures": reapply(interface=interface, dry_run=True)}
     with replaying():
         erased = erasures.reapply()
     return {"erasures": erased, "closures": reapply(interface=interface)}

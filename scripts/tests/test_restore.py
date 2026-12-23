@@ -40,7 +40,7 @@ class TestRestoreFileExtraction:
         """File restore must run in borg-restore (rw mounts), not borg (ro)."""
         result = _run_restore(fakebin, tmp_path, replies="y\ny\n", args=["archive-2026-06-11"])
         assert result.returncode == 0, result.stderr
-        extract_calls = [c for c in fakebin.calls() if "borg extract" in c]
+        extract_calls = [c for c in fakebin.calls() if "data/recordings" in c]
         assert extract_calls, "borg extract was never invoked"
         assert all("borg-restore" in c for c in extract_calls)
 
@@ -80,7 +80,7 @@ esac
     def test_declining_file_restore_skips_extraction(self, fakebin, tmp_path):
         result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
         assert result.returncode == 0, result.stderr
-        assert not fakebin.has_call("borg extract")
+        assert not fakebin.has_call("data/recordings")
         assert fakebin.has_call("manage.py migrate")
 
 
@@ -106,36 +106,72 @@ class TestRestoreSequencing:
         assert extract_idx < migrate_idx < replay_idx < start_idx
 
     def test_a_failed_replay_leaves_the_application_stopped(self, fakebin, tmp_path):
-        fakebin.stub("docker", body='case "$*" in *reapply_closures*) exit 1 ;; esac')
-        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        fakebin.stub("docker", body='case "$*" in *"reapply_closures") exit 1 ;; esac')
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\nn\n", args=["archive-2026-06-11"])
         assert result.returncode != 0
         assert "stays stopped" in result.stderr
         assert not fakebin.has_call(" start web")
 
-    def test_a_replacement_host_takes_the_records_from_the_newest_archive(self, fakebin, tmp_path):
+    def test_the_operator_can_start_after_a_failed_replay(self, fakebin, tmp_path):
+        """One row that cannot be deleted must not keep the platform down for good."""
+        fakebin.stub("docker", body='case "$*" in *"reapply_closures") exit 1 ;; esac')
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\ny\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        assert "in force again" not in result.stdout
+        assert fakebin.has_call(" start web")
+
+    def test_what_would_be_closed_is_shown_and_can_be_declined(self, fakebin, tmp_path):
+        """A restore made to undo a deletion must not delete it again without asking."""
+        fakebin.stub("docker", body='case "$*" in *--dry-run*) echo "Deleted again: 40." ;; esac')
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode != 0
+        assert "Deleted again: 40." in result.stdout
+        assert "--discard-after TIME" in result.stderr
+        assert not any(call.endswith("reapply_closures") for call in fakebin.calls())
+        assert not fakebin.has_call(" start web")
+
+    def test_closures_after_a_time_can_be_discarded(self, fakebin, tmp_path):
+        arguments = ["archive-2026-06-11", "--discard-closures-after", "2026-06-12T08:00"]
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=arguments)
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("manage.py reapply_closures --discard-after 2026-06-12T08:00")
+        assert fakebin.has_call("borgmatic restore --archive archive-2026-06-11")
+
+    def _stub_archive(self, fakebin):
         fakebin.stub(
             "docker",
             body=r"""
 case "$*" in
-    *"borg list --short --last 1"*) echo "epicurrents-newest" ;;
-    *"epicurrents-newest data/update/closures.jsonl"*) echo '{"line": 1}' ;;
+    *"list --short --last 1"*) echo "epicurrents-newest" ;;
+    *"epicurrents-newest data/update/closures.jsonl"*) printf 'archived 1\narchived 2\n' ;;
     *"data/update/erasures.jsonl"*) exit 1 ;;
 esac
 """,
         )
-        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
-        assert result.returncode == 0, result.stderr
-        assert (tmp_path / "update" / "closures.jsonl").read_text() == '{"line": 1}\n'
-        assert sorted(path.name for path in (tmp_path / "update").iterdir()) == ["closures.jsonl"]
 
-    def test_records_on_this_host_are_never_replaced(self, fakebin, tmp_path):
-        (tmp_path / "update").mkdir()
-        for name in ("erasures.jsonl", "closures.jsonl"):
-            (tmp_path / "update" / name).write_text("here\n")
+    def test_a_replacement_host_takes_the_records_from_the_newest_archive(self, fakebin, tmp_path):
+        self._stub_archive(fakebin)
         result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
         assert result.returncode == 0, result.stderr
-        assert not fakebin.has_call("data/update/")
-        assert (tmp_path / "update" / "closures.jsonl").read_text() == "here\n"
+        assert (tmp_path / "update" / "closures.jsonl").read_text() == "archived 1\narchived 2\n"
+        assert [path.name for path in (tmp_path / "update").iterdir()] == ["closures.jsonl"]
+        assert "No erasures.jsonl" in result.stdout + result.stderr
+
+    def test_records_on_this_host_are_added_to_and_stay_last(self, fakebin, tmp_path):
+        """The last line about a row decides, and a new host may have a line or two before it is restored."""
+        self._stub_archive(fakebin)
+        (tmp_path / "update").mkdir()
+        (tmp_path / "update" / "closures.jsonl").write_text("archived 2\nhere 3\n")
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "update" / "closures.jsonl").read_text() == "archived 1\narchived 2\nhere 3\n"
+
+    def test_a_repository_that_cannot_be_read_stops_the_restore_before_it_starts(self, fakebin, tmp_path):
+        fakebin.stub("docker", body='case "$*" in *"data/update/closures.jsonl"*) exit 2 ;; esac')
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
+        assert result.returncode != 0
+        assert not fakebin.has_call("DROP SCHEMA")
+        assert list((tmp_path / "update").iterdir()) == []
 
     def test_the_schema_is_cleared_before_the_db_restore(self, fakebin, tmp_path):
         # pg_restore --clean drops only what the dump holds, so a table a later

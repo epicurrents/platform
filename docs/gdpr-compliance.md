@@ -133,7 +133,7 @@ Operator runbook for an Art. 17 request from an account holder:
 3. If preservation is enabled, reconcile the write-only originals volume
    using the stored names the command prints (the platform never reads or
    deletes there).
-4. **Backups:** erased data is not removed from backups at erasure. It is put beyond use until the backups expire: the archives are encrypted, every recorded erasure and deletion is applied again after a restore (below), and the copies expire on the retention schedule, which for the remote repository depends on its compaction schedule (below). The answer to the requester says that copies remain in encrypted backups until then, and for how long. `erase_user` records every erasure in `update/erasures.jsonl` (pk and timestamps only).
+4. **Backups:** erased data is not removed from backups at erasure. It is put beyond use until the backups expire: the archives are encrypted, every account erasure, and every deletion in the closure record, is applied again after a restore (below), and the copies expire on the retention schedule, which for the remote repository depends on its compaction schedule (below). The answer to the requester says that copies remain in encrypted backups until then, and for how long. `erase_user` records every erasure in `update/erasures.jsonl` (pk and timestamps only).
    - **Expiry.** The local Borg repository drops erased data once its archives rotate out, within about six months at default retention. The update snapshots under `backups/` go as the update keep-count prunes them, which is a count rather than an age, unless `BACKUP_SNAPSHOT_MAX_AGE_DAYS` sets one: `update.sh` then removes every snapshot past it when it updates, and the host agent once a day ([operations.md → The backup horizon](operations.md#the-backup-horizon)). The append-only remote repository expires nothing on its own: the host's prune only records the deletion, and the data stays until someone with full access compacts the repository, which the host cannot do by design. Without a compaction schedule the remote keeps erased data indefinitely and the retention stated in the [data inventory](#data-inventory) is untrue for it. The schedule is set up outside the deployment ([operations.md → Expire the remote repository](operations.md#expire-the-remote-repository)) and recorded with the deployment's records of processing.
    - **A database restore from the Maintenance tab** (an update rollback that
      restores the database, or `platform.rollback`) is refused with a 409
@@ -142,9 +142,11 @@ Operator runbook for an Art. 17 request from an account holder:
      and `date_joined` is erased again before the job finishes. No manual step
      is needed, but check the job's outcome.
    - **`scripts/restore.sh` and `update.sh --rollback`** apply the records again
-     themselves, `restore.sh` before the application starts. Check that the
-     output says so: a rollback to a release older than the command
-     `reapply_closures` cannot run it, and warns.
+     themselves before the application starts. Check that the output says so.
+     A rollback to a release older than the command `reapply_closures` erases
+     the accounts only, and warns. `restore.sh --discard-closures-after` leaves
+     out what was closed after a time: repeat by hand any deletion a request
+     asked for since then.
    - **Any other restore** — `pg_restore` by hand, a copied volume, a virtual
      machine snapshot — applies nothing on its own. Run
      `manage.py reapply_closures` immediately after it, before users return. A

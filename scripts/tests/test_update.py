@@ -786,23 +786,44 @@ class TestRollback:
         assert all(i > -1 for i in order), f"a rollback step is missing: {order}"
         assert order == sorted(order), f"expected restore → build → static → vendor → recreate → health, got {order}"
 
+    def _add_replay(self, tmp_path):
+        command = tmp_path / "maintenance" / "management" / "commands" / "reapply_closures.py"
+        command.parent.mkdir(parents=True)
+        command.write_text("")
+
     def test_a_rollback_closes_again_what_the_restore_opened(self, fakebin, tmp_path):
-        """The restored database holds every grant revoked and recording purged since the snapshot; the command that
-        applies them again needs the restored release running."""
+        """The restored database holds every grant revoked and recording purged since the snapshot, so nothing may
+        serve it until they are applied again."""
         _deploy(fakebin, tmp_path)
         self._seed_snapshot(tmp_path)
+        self._add_replay(tmp_path)
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
         assert result.returncode == 0, result.stderr
         calls = fakebin.calls()
-        assert _index_of(calls, "/api/v1/health") < _index_of(calls, "manage.py reapply_closures --notify")
+        restore_i = _index_of(calls, "psql -v ON_ERROR_STOP=1 -U")
+        replay_i = _index_of(calls, "manage.py reapply_closures --notify")
+        recreate_i = _index_of(calls, "--force-recreate web")
+        assert -1 < restore_i < replay_i < recreate_i
 
-    def test_a_release_without_the_replay_is_still_rolled_back_to(self, fakebin, tmp_path):
+    def test_a_failed_replay_is_reported_and_the_rollback_completes(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         self._seed_snapshot(tmp_path)
-        fakebin.stub("docker", body=_docker_stub('*reapply_closures*) echo "Unknown command" >&2; exit 1 ;;'))
+        self._add_replay(tmp_path)
+        fakebin.stub("docker", body=_docker_stub("*reapply_closures*) exit 1 ;;"))
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
         assert result.returncode == 0, result.stderr
-        assert "Could not re-apply" in result.stdout + result.stderr
+        assert "could be applied again" in result.stdout + result.stderr
+
+    def test_a_release_without_the_replay_still_erases_accounts_again(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._seed_snapshot(tmp_path)
+        (tmp_path / "maintenance").mkdir()
+        (tmp_path / "maintenance" / "erasures.py").write_text("")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        assert not fakebin.has_call("manage.py reapply_closures")
+        assert fakebin.has_call("from maintenance.erasures import reapply")
+        assert "Review those by hand" in result.stdout + result.stderr
 
     def test_rollback_builds_the_vendor_profile_too(self, fakebin, tmp_path):
         # The vendoring steps run from the `vendor` service's image, which a bare

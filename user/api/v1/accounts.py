@@ -1031,7 +1031,7 @@ def delete_group(request, group_id: int):
     operator would not be able to see afterwards what had been revoked. Refuse,
     and report the count so the decision can be made deliberately.
     """
-    _require_superuser(request)
+    actor = _require_superuser(request)
     group = Group.objects.filter(pk=group_id).first()
     if group is None:
         raise HttpError(404, "Group not found.")
@@ -1052,7 +1052,16 @@ def delete_group(request, group_id: int):
         # Targeted before the delete, while the row is there to target. The name stays out of the metadata: it is a
         # label the operator typed, and an affiliation's is an organisation's; the row's own delete record carries it.
         log_activity(verb="user.group.delete", target=group, metadata={"member_count": member_count})
+        members = [(member, serialize_instance(member)) for member in group.user_set.all()]
         group.delete()
+        # Each member lost a membership, recorded as `set_group_members` does: the rows go with no signal.
+        for account, before_state in members:
+            record_modify_change(
+                actor=actor,
+                obj=account,
+                before_state=before_state,
+                extra_payload={GROUP_MEMBERSHIP_DIGEST_KEY: compute_group_membership_digest(account)},
+            )
     return {"status": "deleted"}
 
 

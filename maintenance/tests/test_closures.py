@@ -425,6 +425,16 @@ class TestCommand:
         assert erasures.read_records() == []
 
 
+def test_every_model_with_a_trash_date_is_registered():
+    """A trashed row a restore untrashes is one its owner deleted and nobody will delete again."""
+    trashable = {
+        model._meta.label_lower
+        for model in apps.get_models()
+        if any(field.name == "deleted_at" for field in model._meta.concrete_fields)
+    }
+    assert trashable <= closures._CLOSURES.keys()
+
+
 def test_every_registration_names_fields_the_model_has():
     """A misspelt field would be read as never closed, silently."""
     for label, closure in closures._CLOSURES.items():
@@ -434,3 +444,91 @@ def test_every_registration_names_fields_the_model_has():
     for label, source in closures._CREDENTIALS.items():
         names = {field.attname for field in apps.get_model(label)._meta.concrete_fields}
         assert {source.user_field, *source.fields} <= names, label
+
+
+class TestAliasesAndMarkers:
+    def test_a_grant_recreated_and_revoked_again_stays_revoked(
+        self, spool_dir, audited, snapshot, recording, superuser, make_user, django_capture_on_commit_callbacks
+    ):
+        """The recreated row has a new creation time; what happened to it holds for the restored one too."""
+        from activity.audit import rollback_change
+
+        right = _grant(recording, superuser, make_user())
+        restore = snapshot()
+        audited(right.delete)
+        with django_capture_on_commit_callbacks(execute=True):
+            rollback_change(user=superuser, change_id=ObjectChangeLog.objects.latest("pk").pk)
+        audited(AccessRight.objects.get().delete)
+        restore()
+        assert _reapply()["closed"] == {"epicurrents.accessright": 1}
+        assert not AccessRight.objects.exists()
+
+    def test_a_deleted_groups_membership_is_removed_again(
+        self, spool_dir, snapshot, superuser_client, make_user, django_capture_on_commit_callbacks
+    ):
+        account, group = make_user(), Group.objects.create(name="left")
+        account.groups.set([group])
+        restore = snapshot()
+        client, _superuser = superuser_client
+        with django_capture_on_commit_callbacks(execute=True):
+            assert client.delete(f"/api/v1/user/admin/groups/{group.pk}").status_code == 200
+        restore()
+        assert _reapply()["closed"] == {"user.user": 1}
+        assert not account.groups.exists()
+
+    def test_what_was_closed_after_a_time_can_be_left_open_for_good(self, spool_dir, audited, snapshot, make_user):
+        early, late = make_user(), make_user()
+        restore = snapshot()
+        early.is_active = False
+        audited(early.save)
+        cut = timezone.now()
+        late.is_active = False
+        audited(late.save)
+        restore()
+        call_command("reapply_closures", discard_after=cut.isoformat())
+        call_command("reapply_closures")
+        early.refresh_from_db()
+        late.refresh_from_db()
+        assert (early.is_active, late.is_active) == (False, True)
+
+    def test_a_dry_run_reports_and_changes_nothing(self, spool_dir, audited, snapshot, recording, capsys):
+        from pathlib import Path
+
+        from recordings.linked import remove_recording
+
+        restore = snapshot()
+        audited(lambda: remove_recording(recording))
+        restore()
+        path = Path(Recording.objects.get().file_path)
+        path.write_bytes(b"signal")
+        text = closures.record_path().read_text()
+        call_command("reapply_closures", dry_run=True)
+        assert "recording: 1" in capsys.readouterr().out
+        assert path.exists() and Recording.objects.exists()
+        assert closures.record_path().read_text() == text
+
+    def test_an_account_is_reported_once_per_change(self, spool_dir, audited, snapshot, user, capsys):
+        restore = snapshot()
+        user.set_password("a new password")
+        audited(user.save)
+        restore()
+        call_command("reapply_closures")
+        assert "works again" in capsys.readouterr().out
+        call_command("reapply_closures")
+        assert "Nothing to re-apply" in capsys.readouterr().out
+
+    def test_a_row_that_cannot_be_deleted_goes_to_the_trash(self, spool_dir, audited, snapshot, recording, monkeypatch):
+        from recordings.linked import remove_recording
+
+        restore = snapshot()
+        audited(lambda: remove_recording(recording))
+        restore()
+        monkeypatch.setattr(Recording, "delete", lambda row: 1 / 0)
+        assert _reapply()["failed"] == 1
+        assert Recording.objects.get().deleted_at is not None
+
+    @pytest.mark.parametrize("arguments", [{"discard_after": "soon"}, {"discard_after": "2026-01-01", "dry_run": True}])
+    def test_bad_arguments_are_refused(self, spool_dir, arguments):
+        with pytest.raises(CommandError):
+            call_command("reapply_closures", **arguments)
+        assert not closures.record_path().exists()

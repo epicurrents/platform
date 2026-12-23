@@ -143,7 +143,7 @@ class UserConfig(AppConfig):
         closures.register_closure("user.externalidentity")
         closures.register_credential_source("user.user", fields={"password"}, user_field="id")
         closures.register_credential_source(
-            "user.twofactorcredential", fields={"secret", "confirmed_at"}, user_field="user_id"
+            "user.twofactorcredential", fields={"secret", "confirmed_at", "backup_codes"}, user_field="user_id"
         )
 
         from activity.audit import register_rollback_guard

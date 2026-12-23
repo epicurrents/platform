@@ -1675,14 +1675,26 @@ recreate_stack() {
 reapply_closures() {
     # The restored database holds what was erased, revoked, trashed and purged
     # since the snapshot. The spool's record says what that was; this puts it
-    # back before the maintenance flag is lifted. Not fatal: the platform is up,
-    # and a release older than the command cannot run it.
+    # back before anything serves the restored database. Not fatal: a rollback
+    # that stops here leaves the platform down for one row. The command tells
+    # the superusers what it could not do, and the maintenance sync tries again
+    # after a rollback it requested.
     info "Closing again what the restore opened"
-    if "${COMPOSE[@]}" exec -T web python manage.py reapply_closures --notify </dev/null; then
-        ok "Erasures, revocations and deletions since the snapshot are in force again"
-    else
-        warn "Could not re-apply everything erased, revoked or deleted since the snapshot. If this release"
-        warn "has the command, run: ${COMPOSE[*]} exec web python manage.py reapply_closures"
+    local erasures_only="from maintenance.erasures import reapply; print(reapply())"
+    if [ -f maintenance/management/commands/reapply_closures.py ]; then
+        if "${COMPOSE[@]}" run --rm --no-deps -T web python manage.py reapply_closures --notify </dev/null; then
+            ok "Erasures, revocations and deletions since the snapshot are in force again"
+        else
+            warn "Not everything erased, revoked or deleted since the snapshot could be applied again. Resolve what"
+            warn "the output names, then run: ${COMPOSE[*]} exec web python manage.py reapply_closures"
+        fi
+        return 0
+    fi
+    warn "The restored release cannot close again what was revoked, deactivated, trashed or deleted since the"
+    warn "snapshot. Review those by hand: update/closures.jsonl lists them by primary key."
+    if [ -f maintenance/erasures.py ]; then
+        "${COMPOSE[@]}" run --rm --no-deps -T web python manage.py shell -c "$erasures_only" </dev/null \
+            || warn "Accounts erased since the snapshot could not be erased again either."
     fi
 }
 
@@ -2319,11 +2331,11 @@ if [ "$ROLLBACK" = true ]; then
     # failed release would otherwise sit under the restored viewer.
     collect_static
     refresh_vendored_assets
-    recreate_stack
-    wait_for_health
     if [ "$CODE_ONLY" = false ]; then
         reapply_closures
     fi
+    recreate_stack
+    wait_for_health
     report_vendor_failures
     # Rolled back: whatever update was left unfinished is settled.
     rm -f "$UNFINISHED_MARKER"
