@@ -50,7 +50,7 @@ def test_load_catalogue_records_one_access_per_peer():
         ],
     }
 
-    def fake_urlopen(req, timeout=None, context=None):
+    def fake_open_url(req, *, timeout):
         for url, recs in catalogue.items():
             if req.full_url.startswith(url):
                 return _fake_urlopen(recs)
@@ -59,7 +59,7 @@ def test_load_catalogue_records_one_access_per_peer():
     with (
         mock.patch("federation.models.FederatedPeer") as FP,
         mock.patch("federation.fuse_fs._make_jwt", return_value="jwt-token"),
-        mock.patch("federation.fuse_fs.urllib.request.urlopen", side_effect=fake_urlopen),
+        mock.patch("federation.fuse_fs.open_url", side_effect=fake_open_url),
         mock.patch("federation.fuse_fs._record_federation_access") as rec,
         mock.patch("django.contrib.auth.get_user_model") as gum,
     ):

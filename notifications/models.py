@@ -3,6 +3,9 @@
 from django.conf import settings
 from django.db import models
 
+#: How many subscriptions one user keeps; a browser makes one per device. A further one replaces the oldest.
+MAX_SUBSCRIPTIONS_PER_USER = 10
+
 
 class PushSubscription(models.Model):
     """Browser push subscription for a single user/device pair.

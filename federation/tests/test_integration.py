@@ -3,7 +3,7 @@
 These tests differ from the rest of the federation test suite by exercising
 the *outbound* HTTP path through Python's real ``urllib.request`` stack
 against a running HTTP server (``pytest-httpserver``), rather than mocking
-``urllib.request.urlopen`` to a stub response. The fixture and the broader
+``federation.auth.open_url`` to a stub response. The fixture and the broader
 strategy are documented in ``federation/tests/conftest.py`` and in the
 ROADMAP item "Testing — federation integration test harness".
 
@@ -71,7 +71,7 @@ def _make_recording_with_grant(mock_peer, make_user, *, remote_user_id="remote-u
 class TestFetchPeerPublicKeyIntegration:
     """``fetch_peer_public_key`` against a real HTTP server.
 
-    Complements the existing ``urlopen``-mocked tests in ``test_auth.py``
+    Complements the existing ``open_url``-mocked tests in ``test_auth.py``
     by validating the real outbound network path — URL parsing, SSRF
     guard with ``FEDERATION_ALLOW_PRIVATE_PEER_URLS`` opt-in, response
     body decoding — none of which the mock-based tests exercise.
