@@ -52,6 +52,7 @@ from ninja.errors import HttpError
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.digests import keyed_digest
+from epicurrents.parsers import JSONParser
 from epicurrents.security_log import get_client_ip, log_security_event
 from user import agreement as user_agreement
 from user import lockout
@@ -93,6 +94,7 @@ api = NinjaAPI(
     urls_namespace="user-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 # Account and group administration. Imported here rather than in urls.py so the
@@ -484,15 +486,11 @@ def login_two_factor_setup_endpoint(request):
     would be a way to enrol without the password re-confirmation that
     ``POST /me/2fa`` demands, which is a weaker path to the same credential.
 
-    **This one enforces session CSRF, unlike its two neighbours**, and the
-    difference is where the authority comes from rather than whether a session
-    user exists. ``POST /login`` and ``POST /login/2fa`` both carry an
-    unguessable value in the body — a password, a TOTP code — so a forged
-    cross-site request cannot produce a meaningful one. This endpoint takes no
-    body at all: the account it acts on is decided entirely by session-cookie
-    state, which is ambient authority and exactly what the chokepoint exists to
-    protect. Reasoning it into the same class as ``/login`` was a
-    reclassification, and it was wrong.
+    **This one enforces session CSRF although no user is signed in yet**, as
+    ``POST /login/2fa`` does. The account it acts on is decided entirely by
+    session-cookie state, which is ambient authority and exactly what the
+    chokepoint exists to protect. ``POST /login`` has no such state to check a
+    token against; ``JSONParser`` keeps a cross-site form from reaching it.
 
     The harm it would otherwise allow is worse than losing an enrolment. This
     endpoint shares its lockout keys with the code step, so a forged call timed
@@ -652,10 +650,15 @@ def login_two_factor_endpoint(request, payload: TwoFactorCodeIn):
 
 @api.post("/logout")
 def logout_endpoint(request):
-    """Destroy the current session."""
+    """Destroy the current session.
+
+    A caller with no session is answered the same way and needs no CSRF token.
+    """
 
     user = getattr(request, "user", None)
     target = user if (user and user.is_authenticated) else None
+    if target is not None:
+        enforce_session_csrf(request)
     logout(request)
     log_activity(verb="user.logout", target=target)
     return {"status": "ok"}

@@ -34,6 +34,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.parsers import JSONParser
 from epicurrents.permissions import get_federated_read_access_result
 from epicurrents.security_log import get_client_ip
 from federation import services
@@ -51,6 +52,7 @@ api = NinjaAPI(
     urls_namespace="federation-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 

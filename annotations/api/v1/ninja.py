@@ -57,6 +57,7 @@ from annotations.redaction import withheld_row_ids
 from annotations.vocabularies import registered_vocabularies, validate_code
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.cursors import InvalidCursor, cut_page, resume_newest_first
+from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
     can_annotate_object,
     can_modify_object,
@@ -70,6 +71,7 @@ api = NinjaAPI(
     urls_namespace="annotations-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 annotations_router = Router()

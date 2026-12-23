@@ -78,6 +78,11 @@ Event types in current use:
   no actor) and ``provider`` names the provider. A run of these against one
   account is someone testing whether the external accounts have a second way
   in.
+- ``auth.cross_site_body_refused`` — a request body not declared as JSON was
+  refused, and the browser said that another site sent it
+  (``Sec-Fetch-Site: cross-site``): the shape of a forged login. No account is
+  named, since the body is not read. ``ip`` is the visitor whose browser was
+  used, not the page's author. Fields: ``ip``, ``path``, ``method``.
 - ``auth.email_changed`` — an account changed its own email address through
   ``PATCH /me``, having passed step-up. ``actor_id`` identifies it. The address
   is where a reset link goes, so a change followed shortly by a reset request

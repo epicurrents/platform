@@ -55,6 +55,7 @@ from pydantic import ValidationError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.parsers import JSONParser
 from epicurrents.security_log import get_client_ip, log_security_event
 from epicurrents.version import VERSION_INFO, __version__
 from maintenance import configuration, erasures, packaging, spool
@@ -69,6 +70,7 @@ api = NinjaAPI(
     urls_namespace="maintenance-api-v1",
     docs_url=settings.API_DOCS_URL,
     openapi_url=settings.API_OPENAPI_URL,
+    parser=JSONParser(),
 )
 
 logger = logging.getLogger(__name__)
