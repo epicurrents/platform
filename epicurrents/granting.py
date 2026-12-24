@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
 from ninja.errors import HttpError
@@ -59,6 +60,7 @@ from epicurrents.permissions import (
     _groups_reaching,
     can_modify_object,
     object_authors,
+    reads_raw_without_rows,
     settle_rows,
     terms_by_rows,
 )
@@ -341,43 +343,107 @@ def lock_object_rows(content_type_id: int, object_id: Any) -> list[int]:
 def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) -> bool:
     """Whether removing *right* could widen somebody's read terms on *obj*, now or when another row expires.
 
-    Asked of *user*, of whoever *right* targets, and of everyone whose own terms cap what others read: the givers of
-    the object's rows and the accounts that added it to a dataset. It widens where the rows serve one of them
-    de-identified with *right* and raw without it. For *user* it also does where the rows no longer read at all: their
-    terms would then come from whatever else reaches them, a dataset included, which the rows do not say, and for
-    anyone else losing the read is what a revocation is for. Both sides are settled on what the rows convey
-    (``epicurrents.permissions.settle_rows``), so a row given raw by someone who now reads de-identified counts as
-    de-identified, and a row that would lapse with *right* counts for nothing.
+    Asked of *user*, of everyone whose own terms cap what others read (the givers of the object's rows and the accounts
+    that added it to a dataset), and of everyone a row reaches that could change with *right*: *right* itself, the rows
+    given by anyone it reaches, the rows given by anyone those reach, and so on. It widens where the rows serve one of
+    them de-identified with *right*, and without it either serve them raw or leave them none, and they then read raw
+    some other way (``epicurrents.permissions.reads_raw_without_rows``). Losing the read altogether is what a
+    revocation is for, except for *user*, for whom having no row left always counts: what else reaches them may change.
+    Both sides are settled on what the rows convey (``epicurrents.permissions.settle_rows``), so a row given raw by
+    someone who now reads de-identified counts as de-identified, and a row that would lapse with *right* for nothing.
 
     The question is asked twice more than for the rows as they are now. At each later expiry, because a row that would
     stand in for *right* may expire before it. And without the rows *user* gave, because a delegate can always give a
     group of theirs a de-identified row to stand in for the author's; it would last only until it was removed or lapsed.
+    What else reaches a reader is taken as it is now, and a row's effect on other objects, a dataset's members for one,
+    is not asked about.
     """
-    now = timezone.now()
     rows = list(AccessRight.objects.for_object(obj).active().values(*ROW_FIELDS, "expires_at"))
     # An empty map would read the author's own grants as a delegate's; *obj* may have come without its author loaded.
     authors = _authors_of(obj) or object_authors(content_type, [obj.pk])
-    asked = {user.pk, *(row["access_giver_id"] for row in rows), *_adders_of(content_type, obj)}
-    if right.access_target_id is not None:
-        asked.add(right.access_target_id)
-    elif right.access_target_group_id is not None:
-        asked.update(right.access_target_group.user_set.values_list("pk", flat=True))
-    asked.discard(None)
-    members_of = _groups_reaching(asked)
-    # A row that reaches none of them, a share link or a plain reader's, decides nothing here, and an object can hold
-    # thousands, each with an expiry of its own.
-    rows = [row for row in rows if row["access_target_id"] in asked or row["access_target_group_id"] in members_of]
-    moments = sorted({now, *(row["expires_at"] for row in rows if row["expires_at"] is not None)})
+    capping = {user.pk, *(row["access_giver_id"] for row in rows), *_adders_of(content_type, obj)} - {None}
+    capping_groups = _groups_reaching(capping)
+    # A row that reaches none of them, a share link or a plain reader's, changes nobody's standing, and an object can
+    # hold thousands, each with an expiry of its own. A plain reader is asked about on these rows and their own.
+    core = [row for row in rows if _reached(row, capping_groups) & capping]
+    readers = _changed_readers(right, rows, capping_groups) - capping
+    reader_groups = _groups_reaching(readers)
+    members_of = {
+        group_id: capping_groups.get(group_id, set()) | reader_groups.get(group_id, set())
+        for group_id in capping_groups.keys() | reader_groups.keys()
+    }
+    rows_of: dict[int, set[int]] = {reader: set() for reader in readers}
+    for row in rows:
+        for reader in _reached(row, reader_groups) & readers:
+            rows_of[reader].add(row["pk"])
+    # Readers the same rows reach read alike, as the members of a group do.
+    alike: dict[frozenset, set[int]] = {}
+    for reader, pks in rows_of.items():
+        alike.setdefault(frozenset(pks), set()).add(reader)
+    asked = [(capping, core)]
+    core_pks = {row["pk"] for row in core}
+    for pks, group in alike.items():
+        asked.append((group, [row for row in rows if row["pk"] in core_pks or row["pk"] in pks]))
+
+    left_without: set[int] = set()
+    for people, relevant in asked:
+        for deidentified, raw in _terms_with_and_without(
+            right, user, people, relevant, content_type, authors, members_of
+        ):
+            if any(raw.get(person) for person in deidentified):
+                return True
+            left_without |= deidentified - raw.keys()
+    if user.pk in left_without:
+        return True
+    others = get_user_model().objects.filter(pk__in=left_without)
+    return any(reads_raw_without_rows(person, obj) for person in others)
+
+
+def _reached(row: dict, members_of: dict[int, set[int]]) -> set[int]:
+    """The accounts *row* targets: its user, or those *members_of* names in its group."""
+    if row["access_target_id"] is not None:
+        return {row["access_target_id"]}
+    return members_of.get(row["access_target_group_id"], set())
+
+
+def _changed_readers(right: AccessRight, rows: list[dict], members_of: dict[int, set[int]]) -> set[int]:
+    """Everyone reached by *right* or by a row whose standing or terms could change with it: one given by an account
+    such a row reaches, whatever else that account holds. *members_of* names the givers of *rows* in each group."""
+    given_by: dict[Any, list[dict]] = {}
+    for row in rows:
+        given_by.setdefault(row["access_giver_id"], []).append(row)
+    pending = [row for row in rows if row["pk"] == right.pk]
+    changed: dict[int, dict] = {}
+    while pending:
+        row = pending.pop()
+        if row["pk"] in changed:
+            continue
+        changed[row["pk"]] = row
+        for giver in _reached(row, members_of):
+            pending.extend(given_by.get(giver, ()))
+    groups = {row["access_target_group_id"] for row in changed.values()} - {None}
+    through = get_user_model().groups.through
+    readers = {row["access_target_id"] for row in changed.values()} - {None}
+    if groups:
+        readers.update(through.objects.filter(group_id__in=groups).values_list("user_id", flat=True))
+    return readers
+
+
+def _terms_with_and_without(right, user, people, rows, content_type, authors, members_of):
+    """For *rows*, and for those *user* did not give, at each moment from now on when one of them expires: the ones
+    among *people* they serve de-identified, and the terms (``apply_middleware`` negated) each reads on without *right*.
+    """
+    moments = sorted({timezone.now(), *(row["expires_at"] for row in rows if row["expires_at"] is not None)})
     for candidates in (rows, [row for row in rows if row["access_giver_id"] != user.pk]):
         for moment in moments:
             active = [row for row in candidates if row["expires_at"] is None or row["expires_at"] > moment]
-            before = terms_by_rows(asked, active, content_type, authors, members_of)
+            before = terms_by_rows(people, active, content_type, authors, members_of)
+            deidentified = {person for person, withheld in before.items() if withheld}
+            if not deidentified:
+                continue
             without = [row for row in active if row["pk"] != right.pk]
-            after = terms_by_rows(asked, without, content_type, authors, members_of)
-            for user_id, deidentified in before.items():
-                if deidentified and after.get(user_id, user_id != user.pk) is False:
-                    return True
-    return False
+            after = terms_by_rows(people, without, content_type, authors, members_of)
+            yield deidentified, {person: not withheld for person, withheld in after.items()}
 
 
 def _adders_of(content_type: Any, obj: Any) -> set[int]:
@@ -426,7 +492,6 @@ def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tup
     grantors' groups and the rows, plus the standing computation's three where a row comes from a delegate.
     *object_ids* are of *content_type*; an id the model cannot take is left out.
     """
-    from django.contrib.auth import get_user_model
     from django.db.models import Q
 
     keys = {str(object_id) for object_id in object_ids}

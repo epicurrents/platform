@@ -198,6 +198,68 @@ class TestNobodyElseIsWidened:
         url = f"/recordings/api/v1/{recording.stored_name.split('.')[0]}/access/{capping.pk}/"
         assert client.delete(url).status_code == 403
 
+    def test_a_delegate_does_not_turn_raw_whom_their_own_gift_withholds_from(self, world, make_user):
+        """Two steps: the first is allowed because the other delegate's row stands in, and that row lapses with the
+        second, whose caller, target and givers are none of them the one who would read raw."""
+        second = make_user()
+        theirs = _grant(world["dataset"], world["author"], target=second, can_share=True, apply_middleware=False)
+        _grant(world["dataset"], second, group=_group(world["delegate"], name="stand-in"))
+        assert _revoke(world["delegate"], world["dataset"], world["own"]) == 200
+        assert not _raw(world["delegate"], world["dataset"])
+        assert _revoke(second, world["dataset"], theirs) == 403
+        assert not _raw(world["delegate"], world["dataset"])
+
+    @pytest.mark.parametrize("through", [0, 1])
+    def test_a_plain_reader_of_a_row_that_lapses_does_not_turn_raw(self, make_user, through):
+        """The row to the reader is given by the caller, or by somebody the caller gave the right to share."""
+        author, caller, middle, reader = (make_user() for _ in range(4))
+        dataset = Dataset.objects.create(author=author, name="set")
+        own = _grant(dataset, author, target=caller, can_share=True, apply_middleware=False)
+        giver = caller
+        if through:
+            _grant(dataset, caller, target=middle, can_share=True, apply_middleware=False)
+            giver = middle
+        withheld = _grant(dataset, giver, target=reader)
+        _grant(dataset, author, group=_group(reader, name="raw"), apply_middleware=False)
+        assert _revoke(caller, dataset, withheld) == 403
+        assert _revoke(caller, dataset, own) == 403
+        assert not _raw(reader, dataset)
+
+    @pytest.mark.parametrize("raw", [True, False])
+    def test_a_reader_left_to_a_dataset_does_not_turn_raw(self, make_user, raw):
+        author, delegate, reader = make_user(), make_user(), make_user()
+        recording = _recording(author)
+        _grant(recording, author, target=delegate, can_share=True)
+        withheld = _grant(recording, author, target=reader)
+        dataset = Dataset.objects.create(author=author, name="set")
+        DatasetItem.objects.create(
+            dataset=dataset, content_type=withheld.content_type, object_id=str(recording.pk), added_by=author
+        )
+        _grant(dataset, author, target=reader, apply_middleware=not raw)
+        client = Client()
+        client.force_login(delegate)
+        url = f"/recordings/api/v1/{recording.stored_name.split('.')[0]}/access/{withheld.pk}/"
+        assert client.delete(url).status_code == (403 if raw else 200)
+        assert not _raw(reader, recording)
+
+    def test_many_readers_are_each_asked_about_on_their_own_rows(self, world, make_user):
+        """The rows a delegate gave each expire at a time of their own, and none decides another reader's terms."""
+        AccessRight.objects.filter(pk=world["own"].pk).update(apply_middleware=False)
+        readers = [make_user() for _ in range(60)]
+        for index, reader in enumerate(readers):
+            row = _grant(world["dataset"], world["delegate"], target=reader)
+            AccessRight.objects.filter(pk=row.pk).update(expires_at=timezone.now() + timedelta(days=1, seconds=index))
+        settled = []
+
+        def counting(people, rows, *args):
+            settled.append(len(rows))
+            return terms_by_rows(people, rows, *args)
+
+        with mock.patch("epicurrents.granting.terms_by_rows", counting):
+            assert _revoke(world["delegate"], world["dataset"], world["own"]) == 200
+        assert max(settled) <= 3
+        assert len(settled) <= 8 * (len(readers) + 1)
+
     def test_plain_links_cost_nothing_more(self, world):
         """Each link has its own expiry, and none reaches anybody the question is asked of."""
         now = timezone.now()

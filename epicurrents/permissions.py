@@ -957,7 +957,12 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
             if ranked is not None:
                 return _refused_under_terms(user, obj, ReadAccessTerms(granted=True, apply_middleware=ranked))
 
-    # Extension fallback — only reached when no direct AccessRight matched.
+    return _extension_read_terms(user, obj, share_token)
+
+
+def _extension_read_terms(user: Any, obj: Any, share_token: str | None = None) -> ReadAccessTerms:
+    """The terms *user* reads *obj* on through a registered extension, a dataset for one: what is left to a caller no
+    direct row grants read. Steps 4 and 5 of :func:`get_read_access_result`; the visibility gates are the caller's."""
     # Extensions may return either a plain bool or a ReadAccessTerms. A bool True
     # carries no terms, so it grants on the withholding ones: an extension that
     # means raw says so in the terms it returns. Either way the terms refusals
@@ -969,6 +974,14 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
             return _refused_under_terms(user, obj, terms)
 
     return ReadAccessTerms(granted=False)
+
+
+def reads_raw_without_rows(user: Any, obj: Any) -> bool:
+    """Whether *user* would read *obj* raw if none of its access rows reached them: through a dataset, for one."""
+    if _hidden_by_visibility_gate(user=user, obj=obj, share_token=None):
+        return False
+    terms = _extension_read_terms(user, obj)
+    return terms.granted and not terms.apply_middleware
 
 
 def _rank_read_rows(rows: list[dict], effects: dict[int, RowEffect]) -> bool | None:
