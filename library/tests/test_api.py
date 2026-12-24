@@ -1305,8 +1305,45 @@ class TestGetUpdateDeleteDataset:
     def test_get_unshared_returns_403(self, auth_client, make_user):
         c, _ = auth_client
         other = make_user(username="other")
-        ds = baker.make(Dataset, author=other)
-        assert c.get(_ds_url(ds.pk)).status_code == 403
+        ds = baker.make(Dataset, author=other, object_hash="F" * 32)
+        assert c.get(_ds_url(ds.object_hash)).status_code == 403
+
+    def test_a_key_answers_as_a_missing_one_unless_the_caller_reaches_the_dataset(self, auth_client, make_user):
+        """Keys are sequential: a 403 beside a 404 would count the deployment's datasets."""
+        c, user = auth_client
+        ds = baker.make(Dataset, author=make_user(username="other"))
+        routes = [
+            ("get", ""),
+            ("patch", ""),
+            ("delete", ""),
+            ("get", "items/"),
+            ("get", "access/"),
+            ("get", "folders/"),
+        ]
+
+        def answers(key) -> list:
+            url = _ds_url(key)
+            replies = [
+                getattr(c, method)(f"{url}{tail}", "{}", content_type="application/json")
+                if method == "patch"
+                else getattr(c, method)(f"{url}{tail}")
+                for method, tail in routes
+            ]
+            return [(reply.status_code, reply.json()) for reply in replies]
+
+        assert answers(ds.pk) == answers(ds.pk + 1000) == [(404, {"detail": "Dataset not found"})] * len(routes)
+        # A number no key can be is a missing dataset too, not an error on the database.
+        assert c.get(_ds_url("9" * 25)).status_code == 404
+        for flag in ("can_read", "can_write", "can_share"):
+            right = AccessRight.objects.create(
+                content_type=ContentType.objects.get_for_model(Dataset),
+                object_id=str(ds.pk),
+                access_giver=ds.author,
+                access_target=user,
+                **{"can_read": False, flag: True},
+            )
+            assert c.get(_ds_url(ds.pk)).status_code == (200 if flag == "can_read" else 403)
+            right.delete()
 
     def test_author_can_update(self, auth_client):
         c, user = auth_client

@@ -56,6 +56,7 @@ Tags
 
 import hashlib
 import json
+import re
 from datetime import UTC, date, datetime
 from itertools import islice
 from typing import Any, Literal
@@ -1701,29 +1702,44 @@ def _dataset_ct():
     return ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
 
 
-def _get_active_dataset(dataset_id: int | str, *, share_token: str | None = None) -> Dataset:
-    """Return active (non-deleted) dataset or raise 404.
+def _get_active_dataset(dataset_id: int | str, user, *, share_token: str | None = None) -> Dataset:
+    """Return the active (non-deleted) dataset *dataset_id* names or raise 404.
 
     Accepts the 32-character ``object_hash`` (the public identifier the frontend addresses
-    datasets by) or the integer PK, which stays accepted for signed-in callers — the same dual
-    resolution ``_resolve_recording_object_id`` gives recordings. Every malformed identifier
-    collapses into the same 404 as a missing dataset. A request carrying *share_token* resolves
-    the hash only: with the key, a token alone found its dataset by counting (2d-03).
+    datasets by) or the integer PK, which stays accepted for a signed-in *user* who can reach
+    the dataset. Keys are sequential, so for anyone else a key answers as a missing one: the
+    route's own 403 beside a 404 would count the deployment's datasets (the owner's ruling of
+    2026-12-24). Every malformed identifier collapses into the same 404. A request carrying
+    *share_token* resolves the hash only: with the key, a token alone found its dataset by
+    counting (2d-03).
     """
     qs = Dataset.objects.filter(deleted_at__isnull=True)
     identifier = str(dataset_id).strip()
+    dataset = None
     # Length decides the form: a 32-character value is always the hash, even
     # when it happens to be all digits (token_hex can produce one), and a PK
     # is never 32 digits long in practice.
     if len(identifier) == 32 and identifier.isalnum():
         dataset = qs.filter(object_hash=identifier.upper()).first()
-    elif identifier.isdigit() and not (share_token or "").strip():
+    elif _DATASET_KEY.fullmatch(identifier) and not (share_token or "").strip():
         dataset = qs.filter(pk=int(identifier)).first()
-    else:
-        raise HttpError(404, "Dataset not found")
+        if dataset is not None and not _reaches_dataset(user, dataset):
+            dataset = None
     if dataset is None:
         raise HttpError(404, "Dataset not found")
     return dataset
+
+
+#: A primary key in a path: ASCII digits that fit a bigint, since a wider number is an error on the database.
+_DATASET_KEY = re.compile(r"[0-9]{1,18}")
+
+
+def _reaches_dataset(user, dataset: Dataset) -> bool:
+    """Whether *user* is *dataset*'s author, a superuser, a holder of a standing right on it, or reads it otherwise."""
+    from epicurrents.permissions import can_read_object
+
+    rights = conferrable_rights(user, dataset)
+    return rights.can_read or rights.can_write or rights.can_share or can_read_object(user=user, obj=dataset)
 
 
 @api.post("/datasets/", response={201: CollectionWriteOut})
@@ -2033,7 +2049,7 @@ def _require_listing_author(request, dataset_id: str) -> tuple:
     from epicurrents.permissions import can_modify_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_modify_object(user=user, obj=dataset):
         raise HttpError(403, "Only the dataset's author or a superuser may list it publicly")
     return user, dataset
@@ -2152,7 +2168,7 @@ def get_dataset(request, dataset_id: str, share_token: str | None = None):
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2178,7 +2194,7 @@ def update_dataset(request, dataset_id: str, payload: CollectionPatchIn):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -2265,7 +2281,7 @@ def delete_dataset(request, dataset_id: str):
     from epicurrents.permissions import can_modify_object, can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to delete this dataset")
     if dataset.release_gated and not can_modify_object(user=user, obj=dataset):
@@ -2336,7 +2352,7 @@ class PoolPatchIn(Schema):
 
 
 def _get_managed_pool_dataset(user, dataset_id: str):
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_modify_object(user=user, obj=dataset):
         raise HttpError(403, "Only the dataset's author or a superuser may manage its submission pool")
     return dataset
@@ -2466,7 +2482,7 @@ class VetoIn(Schema):
 def _get_reviewed_dataset(user, dataset_id: str) -> Dataset:
     from library.release import is_dataset_manager
 
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     # Managers first, answered as a missing dataset: which datasets are gated,
     # and so which are pools, is not something a non-manager learns here.
     if not is_dataset_manager(user, dataset):
@@ -2676,7 +2692,7 @@ def list_dataset_items(
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2839,7 +2855,7 @@ def browse_dataset(
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2925,7 +2941,7 @@ def get_dataset_subject_schema(request, dataset_id: str, share_token: str | None
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2952,7 +2968,7 @@ def update_dataset_subject_schema(request, dataset_id: str, payload: SubjectSche
     from library.release import is_dataset_manager
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not is_dataset_manager(user, dataset):
         raise HttpError(403, "Only the dataset's managers may change its subject schema")
     schema = _subject_rule(subjects.validate_schema, payload.fields)
@@ -2984,7 +3000,7 @@ def update_dataset_member_subject(request, dataset_id: str, recording_hash: str,
     from library.release import is_dataset_manager
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not is_dataset_manager(user, dataset):
         raise HttpError(403, "Only the dataset's managers may set subject values")
     item, _normalized = _recording_member(dataset, recording_hash, user)
@@ -3243,7 +3259,7 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
     _pool_rule(pools.ensure_membership_editable, dataset)
@@ -3293,7 +3309,7 @@ def remove_dataset_item(request, dataset_id: str, item_id: int):
     from epicurrents.permissions import can_modify_object, can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -3409,7 +3425,7 @@ def list_dataset_folders(request, dataset_id: str, share_token: str | None = Non
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -3454,7 +3470,7 @@ def create_dataset_folder(request, dataset_id: str, payload: DatasetFolderIn):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -3483,7 +3499,7 @@ def update_dataset_folder(request, dataset_id: str, folder_id: int, payload: Dat
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
     folder = _get_dataset_folder(dataset, folder_id)
@@ -3532,7 +3548,7 @@ def delete_dataset_folder(request, dataset_id: str, folder_id: int):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
     folder = _get_dataset_folder(dataset, folder_id)
@@ -3567,7 +3583,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -3627,7 +3643,7 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
     from library.release import order_dataset_members
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -3819,7 +3835,7 @@ def create_dataset_snapshot(request, dataset_id: str, payload: DatasetSnapshotIn
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to snapshot this dataset")
 
@@ -3850,7 +3866,7 @@ def list_dataset_snapshots(request, dataset_id: str, share_token: str | None = N
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -3914,7 +3930,7 @@ def list_dataset_access_rights(request, dataset_id: str):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     caller_rights = conferrable_rights(user, dataset)
     if not (caller_rights.unrestricted or caller_rights.can_share or can_write_object(user=user, obj=dataset)):
         raise HttpError(403, "You do not have permission to manage this dataset")
@@ -3951,7 +3967,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
     items currently and future in the dataset (via the permission extension).
     """
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
 
     dataset_ct = _dataset_ct()
     rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="share")
@@ -4052,7 +4068,7 @@ def assess_dataset_access(request, dataset_id: str, right_id: int, payload: Asse
     edits their own grants only. Both fields or neither; an empty pair clears.
     """
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     caller_rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="manage access for")
 
     right = (
@@ -4083,7 +4099,7 @@ def revoke_dataset_access(request, dataset_id: str, right_id: int):
     author's own row is revocable only by the author or a superuser.
     """
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
 
     dataset_ct = _dataset_ct()
     rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="manage access for")
@@ -4487,7 +4503,7 @@ def _batch_tag(request, user, dataset_id: str, tag_id: int, *, remove: bool) -> 
     from library.browse import SUBJECT_SORT_PREFIX, matching_ids
     from recordings.models import Recording
 
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not (user.is_superuser or dataset.author_id == user.pk or can_read_object(user=user, obj=dataset)):
         raise HttpError(403, "You do not have permission to view this dataset")
     tag = _get_tag(tag_id, user=user)
