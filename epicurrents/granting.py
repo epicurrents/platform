@@ -386,10 +386,12 @@ def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) 
     for pks, group in alike.items():
         asked.append((group, [row for row in rows if row["pk"] in core_pks or row["pk"] in pks]))
 
+    # The author reads raw on any row, so none can widen what they read.
+    author_id = authors.get(str(obj.pk))
     left_without: set[int] = set()
     for people, relevant in asked:
         for deidentified, raw in _terms_with_and_without(
-            right, user, people, relevant, content_type, authors, members_of
+            right, user, people - {author_id}, relevant, content_type, authors, members_of
         ):
             if any(raw.get(person) for person in deidentified):
                 return True

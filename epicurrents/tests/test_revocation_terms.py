@@ -242,6 +242,15 @@ class TestNobodyElseIsWidened:
         assert client.delete(url).status_code == (403 if raw else 200)
         assert not _raw(reader, recording)
 
+    def test_the_author_is_raw_whatever_the_row_so_none_of_them_is_kept_for_the_author(self, world):
+        """The author gives the object's rows, and reads it raw with a de-identified group row or without it."""
+        withheld = _grant(world["dataset"], world["author"], group=_group(world["author"], name="author-withheld"))
+        _grant(
+            world["dataset"], world["author"], group=_group(world["author"], name="author-raw"), apply_middleware=False
+        )
+        assert _raw(world["author"], world["dataset"])
+        assert _revoke(world["delegate"], world["dataset"], withheld) == 200
+
     def test_many_readers_are_each_asked_about_on_their_own_rows(self, world, make_user):
         """The rows a delegate gave each expire at a time of their own, and none decides another reader's terms."""
         AccessRight.objects.filter(pk=world["own"].pk).update(apply_middleware=False)
