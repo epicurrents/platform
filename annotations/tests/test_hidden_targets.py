@@ -13,7 +13,8 @@ from django.utils import timezone
 from annotations.models import Code, Event
 from conftest import patch_json, post_json
 from epicurrents.models import AccessRight
-from library.models import Dataset
+from library.models import Collection, Dataset, DatasetItem, DatasetRelease
+from media.models import MediaFile
 from recordings.models import Recording
 
 EVENTS = "/annotations/api/v1/events/"
@@ -108,7 +109,60 @@ class TestTheRatersOwnRowOnAHiddenRecording:
         assert code.value == "G40.9"
 
 
+class TestAnUnreleasedMember:
+    """A rater who does not manage the dataset reaches no row of theirs on a member it has not released."""
+
+    @pytest.fixture
+    def gate(self):
+        def gate(member, *, released=False):
+            dataset = Dataset.objects.create(author=member.author, name="gated", release_gated=True)
+            release = (
+                DatasetRelease.objects.create(dataset=dataset, released_on=timezone.now().date()) if released else None
+            )
+            DatasetItem.objects.create(
+                dataset=dataset, content_type=_ct(member), object_id=str(member.pk), release=release
+            )
+
+        return gate
+
+    @pytest.mark.parametrize("released", [True, False])
+    def test_a_recording(self, client, rated, gate, released):
+        recording, _rater, _event_ = rated
+        gate(recording, released=released)
+        expected = 200 if released else 404
+        assert patch_json(client, f"{EVENTS}{HASH}", {"name": "changed"}).status_code == expected
+        assert len(client.get(f"{EVENTS}mine").json()["items"]) == (1 if released else 0)
+
+    def test_a_media_file(self, client, user, make_user, gate):
+        rater = make_user()
+        media = MediaFile.objects.create(
+            author=user, original_name="a.pdf", stored_name="a.pdf", content_hash="C" * 32, file_size=1
+        )
+        _share(media, user, rater)
+        code = _code(_event(rater, media))
+        client.force_login(rater)
+        assert patch_json(client, f"{EVENTS}{HASH}", {"name": "changed"}).status_code == 200
+        gate(media)
+        assert patch_json(client, f"{EVENTS}{HASH}", {"name": "again"}).status_code == 404
+        assert client.delete(f"{CODES}{code.pk}").status_code == 404
+
+
 class TestReach:
+    def test_an_author_annotates_their_own_object_named_by_key(self, client, user, make_user):
+        """A collection has no hash, and its author holds no row on it."""
+        collection = Collection.objects.create(author=user, name="mine")
+        body = {
+            "target_content_type_id": _ct(collection).pk,
+            "target_object_id": str(collection.pk),
+            "object_hash": HASH,
+            "name": "note",
+            "timestamp": 1.0,
+        }
+        client.force_login(user)
+        assert post_json(client, EVENTS, body).status_code == 200
+        client.force_login(make_user())
+        assert post_json(client, EVENTS, body).status_code == 404
+
     def test_the_recordings_author_reaches_their_failed_recording(self, client, user):
         recording = _recording(user)
         code = _code(_event(user, recording))
