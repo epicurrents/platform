@@ -25,6 +25,7 @@ import JobStateBadge from '#components/JobStateBadge.vue'
 import StepUpFields from '#components/StepUpFields.vue'
 import {
     abandonJob,
+    approveJob,
     cancelJob,
     erasureConflict,
     fetchChangeToken,
@@ -69,6 +70,7 @@ const canWrite = computed(() => authStore.isSuperuser)
 /** The status says how this account confirms; before it has loaded, the account itself says the same. */
 const stepUp = computed(() => maintenanceStore.status?.step_up ?? authStore.stepUp)
 
+const approveDialog = useDialog()
 const verifyDialog = useDialog()
 const rollbackDialog = useDialog()
 const cancelDialog = useDialog()
@@ -90,7 +92,14 @@ const UPDATE_OPERATION = 'platform.update'
 const CONFIGURE_OPERATION = 'platform.configure'
 
 /** A host request the agent has claimed publishes its first step; from then on it cannot be withdrawn. */
-const canCancel = computed(() => job.value?.state === 'requested' && !job.value.step)
+const canCancel = computed(() => {
+    return awaitingApproval.value || (job.value?.state === 'requested' && !job.value.step)
+})
+/** A restore of the database waits for a superuser other than the one who requested it. */
+const awaitingApproval = computed(() => job.value?.state === 'awaiting_approval')
+const canApprove = computed(() => {
+    return awaitingApproval.value && job.value?.requested_by !== authStore.user?.username
+})
 const isUpdate = computed(() => job.value?.operation === UPDATE_OPERATION)
 const isConfigure = computed(() => job.value?.operation === CONFIGURE_OPERATION)
 const hasWindow = computed(() => isUpdate.value || isConfigure.value)
@@ -99,11 +108,16 @@ const verifyPending = computed(() => {
 })
 const rollbackPending = computed(() => {
     const current = job.value
-    if (!current || current.rollback_requested_at === null) {
+    if (!current || current.rollback_requested_at === null || rollbackRefused(current)) {
         return false
     }
     return current.state === 'awaiting_verification' || current.state === 'succeeded'
 })
+/** Whether the agent refused a rollback of this confirmed update, because it could not keep the database. */
+function rollbackRefused (current: MaintenanceJob) {
+    return current.state === 'succeeded' && current.reason === 'refused_code_only'
+}
+
 const canVerify = computed(() => {
     const current = job.value
     if (!hasWindow.value || !current || current.state !== 'awaiting_verification') {
@@ -220,6 +234,9 @@ const facts = computed(() => {
         { key: 'requested_by', label: t('Requested by', SCOPE), value: current.requested_by ?? t('Unknown', SCOPE) },
         { key: 'requested', label: t('Requested', SCOPE), value: formatDateTime(current.created_at) },
     ]
+    if (current.approved_by) {
+        rows.push({ key: 'approved_by', label: t('Approved by', SCOPE), value: current.approved_by })
+    }
     const add = (label: string, value: string | null | undefined, reserved = reserve) => {
         if (value) {
             rows.push({ key: label, label, value })
@@ -308,12 +325,12 @@ function fingerprint (current: MaintenanceJob | null) {
     return `${current.state}:${current.step}:${current.finished_at ?? ''}:${current.verify_deadline ?? ''}:${marks}`
 }
 
-/** Whether the job still changes by itself: in flight, or holding a request the agent has yet to act on. */
+/** Whether the job may still change: in flight, waiting for approval, or holding a request the agent has yet to act on. */
 function stillMoving (current: MaintenanceJob) {
-    if (current.in_flight) {
+    if (current.in_flight || current.state === 'awaiting_approval') {
         return true
     }
-    return current.rollback_requested_at !== null && current.state === 'succeeded'
+    return current.rollback_requested_at !== null && current.state === 'succeeded' && !rollbackRefused(current)
 }
 
 /** The change token as of the last full read of this job; the poll reads the job again only once it has moved. */
@@ -409,6 +426,11 @@ function resetForm () {
     erasureAck.acknowledged = false
 }
 
+function openApprove () {
+    resetForm()
+    approveDialog.show()
+}
+
 function openVerify () {
     resetForm()
     verifyDialog.show()
@@ -451,25 +473,35 @@ async function confirmVerify () {
         : t('Confirmation sent. The agent completes the update on its next tick.', SCOPE))
 }
 
-async function confirmRollback () {
+/** What a request that restores the database sends: the credentials, and the acknowledgement once it was asked for. */
+function restoreBody () {
     const acknowledge = erasures.value !== null && erasureAck.acknowledged
+    return { ...stepUpBody(credentials), ...(acknowledge ? { acknowledge_erasures: true } : {}) }
+}
+
+/** Turn a refusal over erased accounts into the acknowledgement the dialog shows. */
+function askAboutErasures (err: unknown) {
+    const count = erasureConflict(err)
+    if (count === null) {
+        return false
+    }
+    erasures.value = count
+    erasureAck.acknowledged = false
+    return true
+}
+
+async function confirmApprove () {
+    const fresh = await approveDialog.run(
+        () => approveJob(jobId.value, restoreBody()),
+        { fallback: t('The request was refused.', SCOPE), onError: askAboutErasures },
+    )
+    await acted(fresh, t('Approved. The agent starts the rollback on its next tick.', SCOPE))
+}
+
+async function confirmRollback () {
     const fresh = await rollbackDialog.run(
-        () => rollbackJob(jobId.value, {
-            ...stepUpBody(credentials),
-            ...(acknowledge ? { acknowledge_erasures: true } : {}),
-        }),
-        {
-            fallback: t('The request was refused.', SCOPE),
-            onError: (err) => {
-                const count = erasureConflict(err)
-                if (count === null) {
-                    return false
-                }
-                erasures.value = count
-                erasureAck.acknowledged = false
-                return true
-            },
-        },
+        () => rollbackJob(jobId.value, restoreBody()),
+        { fallback: t('The request was refused.', SCOPE), onError: askAboutErasures },
     )
     await acted(fresh, isConfigure.value
         ? t('Rollback requested. The agent restores the previous settings on its next tick.', SCOPE)
@@ -561,6 +593,15 @@ onBeforeUnmount(() => {
                         <wa-icon name="rotate-left" slot="start"></wa-icon>
                         {{ t('Roll back', SCOPE) }}
                     </wa-button>
+                    <wa-button v-if="canWrite && canApprove"
+                        appearance="filled-outlined"
+                        size="s"
+                        variant="danger"
+                        @click="openApprove"
+                    >
+                        <wa-icon name="check" slot="start"></wa-icon>
+                        {{ t('Approve rollback', SCOPE) }}
+                    </wa-button>
                     <wa-button v-if="canWrite && canVerify"
                         appearance="filled-outlined"
                         size="s"
@@ -580,7 +621,12 @@ onBeforeUnmount(() => {
                 </wa-badge>
             </div>
 
-            <wa-callout v-if="rollbackPending && isConfigure" variant="warning">
+            <wa-callout v-if="awaitingApproval" variant="warning">
+                <strong>{{ t('This rollback restores the database and waits for a second superuser.', SCOPE) }}</strong>
+                {{ t('Everything written since the snapshot is lost, the audit trail included. A superuser other than the one who requested it approves or cancels it. Nothing happens until then, and the request lapses at {deadline}.', SCOPE, { deadline: job.approval_deadline ? formatDateTime(job.approval_deadline) : '' }) }}
+            </wa-callout>
+
+            <wa-callout v-else-if="rollbackPending && isConfigure" variant="warning">
                 {{ t('A rollback was requested. The agent restores the previous settings on its next tick.', SCOPE) }}
             </wa-callout>
 
@@ -654,6 +700,42 @@ onBeforeUnmount(() => {
             </section>
         </template>
     </main>
+
+    <wa-dialog
+        :label="t('Approve rollback', SCOPE)"
+        :open="approveDialog.open.value"
+        @wa-hide.self="approveDialog.onHide"
+    >
+        <div class="job-form">
+            <wa-callout v-if="approveDialog.error.value" variant="danger">
+                {{ approveDialog.error.value }}
+            </wa-callout>
+            <wa-callout variant="danger">
+                {{ t('Approving restores the database from the snapshot. Everything written since then is lost, the audit trail included. The platform is unavailable while the release is rebuilt.', SCOPE) }}
+            </wa-callout>
+            <ErasureAcknowledgement v-if="erasures !== null" :count="erasures" :state="erasureAck" />
+            <StepUpFields :credentials="credentials" :step-up="stepUp" />
+        </div>
+        <div slot="footer" class="form-actions">
+            <wa-button
+                appearance="filled-outlined"
+                :disabled="approveDialog.busy.value"
+                variant="neutral"
+                @click="approveDialog.close"
+            >
+                {{ t('Cancel', SCOPE) }}
+            </wa-button>
+            <wa-button
+                appearance="filled-outlined"
+                :disabled="!stepUp.available || (erasures !== null && !erasureAck.acknowledged)"
+                :loading="approveDialog.busy.value"
+                variant="danger"
+                @click="confirmApprove"
+            >
+                {{ t('Approve rollback', SCOPE) }}
+            </wa-button>
+        </div>
+    </wa-dialog>
 
     <wa-dialog :label="confirmLabel" :open="verifyDialog.open.value" @wa-hide.self="verifyDialog.onHide">
         <div class="job-form">

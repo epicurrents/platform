@@ -17,9 +17,12 @@ from django.contrib.auth import get_user_model
 logger = logging.getLogger(__name__)
 
 # States a superuser should hear about. The transient ones (accepted, running)
-# are visible on the page and would only add noise to a phone.
+# are visible on the page and would only add noise to a phone. ``cancelled`` is
+# announced only for a request that had asked every superuser to approve it, by
+# the two callers that end one.
 ATTENTION_STATES = frozenset(
     {
+        "awaiting_approval",
         "awaiting_verification",
         "succeeded",
         "failed",
@@ -69,12 +72,36 @@ def _message(job, state: str) -> tuple[str, str]:
         if message is not None:
             return message
     match state:
+        case "awaiting_approval":
+            return (
+                "A database rollback needs a second superuser",
+                (
+                    "A superuser asked for the platform to be restored from a snapshot, its database included. "
+                    "Everything written since the snapshot would be lost, the audit trail included. Another superuser "
+                    "approves or cancels the request in the Maintenance tab; it lapses after 24 hours."
+                ),
+            )
+        case "cancelled":
+            ending = (
+                "lapsed because no other superuser approved it within 24 hours"
+                if job.reason == "approval_expired"
+                else "was cancelled before it was approved"
+            )
+            return "Database rollback not approved", f"The request to restore a snapshot {ending}. Nothing was changed."
         case "awaiting_verification":
             return (
                 f"Update{version} needs your confirmation",
                 (
                     f"The platform update{version} is running. Confirm it in the Maintenance tab before the window "
                     "closes, or it is rolled back."
+                ),
+            )
+        case "succeeded" if job.reason == "refused_code_only":
+            return (
+                "Rollback refused",
+                (
+                    f"The update{version} stays in place: rolling it back would have restored the database, which "
+                    "takes a second superuser. Request a roll-back to its snapshot in the Maintenance tab instead."
                 ),
             )
         case "succeeded":

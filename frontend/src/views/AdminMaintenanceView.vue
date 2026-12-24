@@ -387,7 +387,12 @@ async function confirmRun () {
     if (!job) {
         return
     }
-    showToast(t('{label} requested.', SCOPE, { label: operation.label }), 'neutral')
+    showToast(
+        job.state === 'awaiting_approval'
+            ? t('{label} requested. Another superuser has to approve it.', SCOPE, { label: operation.label })
+            : t('{label} requested.', SCOPE, { label: operation.label }),
+        'neutral',
+    )
     router.push({ name: 'admin-maintenance-job', params: { id: job.job_id } })
 }
 
@@ -796,7 +801,7 @@ onBeforeUnmount(() => {
                     </wa-button>
                 </div>
                 <p class="maintenance-hint">
-                    {{ t('A snapshot holds the code, the database and the configuration as they were. Rolling back to one restores the database too unless it is kept, and the platform is unavailable while the release is rebuilt.', SCOPE) }}
+                    {{ t('A snapshot holds the code, the database and the configuration as they were. Rolling back to one restores the database too unless it is kept, and the platform is unavailable while the release is rebuilt. Restoring the database takes a second superuser when there is one.', SCOPE) }}
                 </p>
                 <p v-if="!snapshots.length" class="empty-state">
                     {{ t('The host holds no snapshot. One is taken before every update, and one can be requested here.', SCOPE) }}

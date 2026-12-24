@@ -872,3 +872,202 @@ class TestErasureAcknowledgement:
         body["args"]["restore_database"] = True
         response = _post(client, f"{BASE}/jobs", {**body, "password": PASSWORD, "acknowledge_erasures": True})
         assert response.status_code == 202
+
+
+@pytest.fixture
+def second(make_superuser):
+    """Another active superuser and a signed-in client for them."""
+    from django.test import Client
+
+    user = make_superuser(password=PASSWORD)
+    client = Client()
+    client.force_login(user)
+    return client, user
+
+
+def _request_restore(client, **extra):
+    body = {"operation": "platform.rollback", "args": {"snapshot": SNAPSHOT["name"]}, "password": PASSWORD}
+    return _post(client, f"{BASE}/jobs", {**body, **extra})
+
+
+@pytest.mark.django_db
+class TestSecondSuperuserForARestore:
+    """A restore of the database takes two superusers whatever REMOTE_UPDATE_SECOND_SUPERUSER says."""
+
+    @pytest.fixture
+    def waiting(self, host_enabled, superuser_client, second, no_push):
+        client, user = superuser_client
+        _heartbeat([SNAPSHOT])
+        response = _request_restore(client)
+        assert response.status_code == 202, response.content
+        return MaintenanceJob.objects.get(job_id=response.json()["job_id"])
+
+    def test_the_request_waits_and_reaches_no_executor(self, waiting, superuser_client):
+        client, user = superuser_client
+        assert waiting.state == "awaiting_approval" and not waiting.in_flight and not waiting.is_terminal
+        assert spool.read_request(waiting.job_id) is None
+        body = client.get(f"{BASE}/jobs/{waiting.job_id}").json()
+        assert body["approval_deadline"] and body["approved_by"] is None
+        assert spool.sync(force=True)["orphaned"] == 0
+
+    def test_every_superuser_is_told(
+        self, host_enabled, superuser_client, second, no_push, django_capture_on_commit_callbacks
+    ):
+        client, user = superuser_client
+        _heartbeat([SNAPSHOT])
+        with django_capture_on_commit_callbacks(execute=True):
+            _request_restore(client)
+        assert {push["user_id"] for push in no_push} == {user.pk, second[1].pk}
+
+    def test_another_superuser_approves(self, waiting, superuser_client, second):
+        client, user = second
+        response = _post(client, f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 200, response.content
+        assert response.json()["state"] == "requested" and response.json()["approved_by"] == user.username
+        request = spool.read_request(waiting.job_id)
+        assert request["requested_by_id"] == superuser_client[1].pk and request["approved_by_id"] == user.pk
+        requested_at = waiting.created_at
+        assert Activity.objects.filter(verb="maintenance.job.approve").count() == 1
+        # The restore erases the row; the one built from the request file names both people again.
+        MaintenanceJob.objects.all().delete()
+        spool.sync(force=True)
+        job = MaintenanceJob.objects.get(job_id=waiting.job_id)
+        assert (job.requested_by, job.approved_by) == (superuser_client[1], user)
+        assert job.created_at == requested_at and job.approved_at > requested_at
+
+    def test_the_requester_cannot_approve(self, waiting, superuser_client):
+        client, _ = superuser_client
+        response = _post(client, f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 403
+        assert spool.read_request(waiting.job_id) is None
+
+    def test_approval_takes_the_step_up(self, waiting, second):
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": "wrong"})
+        assert response.status_code == 400
+        waiting.refresh_from_db()
+        assert waiting.state == "awaiting_approval"
+
+    def test_staff_cannot_approve(self, waiting, make_user):
+        from django.test import Client
+
+        client = Client()
+        client.force_login(make_user(is_staff=True, password=PASSWORD))
+        response = _post(client, f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 403
+
+    def test_the_second_superuser_declines_by_cancelling(self, waiting, second):
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/cancel")
+        assert response.status_code == 200 and response.json()["state"] == "cancelled"
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 409
+
+    def test_everyone_asked_hears_of_a_declined_request(
+        self, waiting, superuser_client, second, no_push, django_capture_on_commit_callbacks
+    ):
+        no_push.clear()
+        with django_capture_on_commit_callbacks(execute=True):
+            _post(second[0], f"{BASE}/jobs/{waiting.job_id}/cancel")
+        assert {push["user_id"] for push in no_push} == {superuser_client[1].pk, second[1].pk}
+        assert "was cancelled" in str(no_push[0])
+
+    def test_everyone_asked_hears_of_a_lapsed_request(
+        self, waiting, superuser_client, second, no_push, django_capture_on_commit_callbacks
+    ):
+        from datetime import timedelta
+
+        from maintenance.tasks import expire_approvals
+
+        MaintenanceJob.objects.update(created_at=waiting.created_at - timedelta(hours=25))
+        no_push.clear()
+        with django_capture_on_commit_callbacks(execute=True):
+            assert expire_approvals() == 1
+        assert {push["user_id"] for push in no_push} == {superuser_client[1].pk, second[1].pk}
+        assert "lapsed" in str(no_push[0])
+
+    def test_a_requester_who_lost_the_tier_cannot_be_approved(self, waiting, superuser_client, second):
+        type(superuser_client[1]).objects.filter(pk=superuser_client[1].pk).update(is_superuser=False)
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 409 and "no longer an active superuser" in response.json()["detail"]
+
+    def test_a_request_made_before_a_later_update_is_stale(self, waiting, second):
+        _succeeded_update(second[1])
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 409 and "has changed" in response.json()["detail"]
+
+    def test_a_late_rollback_after_the_request_makes_it_stale(self, waiting, second):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        before = waiting.created_at - timedelta(days=1)
+        _succeeded_update(second[1], created_at=before, rollback_requested_at=timezone.now())
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 409 and "has changed" in response.json()["detail"]
+
+    def test_the_approver_acknowledges_erasures_too(self, waiting, second):
+        from django.utils import timezone
+
+        from maintenance.erasures import record_erasure
+
+        assert record_erasure(4242, timezone.now())
+        path = f"{BASE}/jobs/{waiting.job_id}/approve"
+        response = _post(second[0], path, {"password": PASSWORD})
+        assert response.status_code == 409 and response.json()["reason"] == "erasures_since_snapshot"
+        response = _post(second[0], path, {"password": PASSWORD, "acknowledge_erasures": True})
+        assert response.status_code == 200
+
+    def test_only_one_request_waits_at_a_time_and_nothing_else_is_held_up(self, waiting, superuser_client):
+        client, _ = superuser_client
+        assert _request_restore(client).status_code == 409
+        response = _post(client, f"{BASE}/jobs", {"operation": "platform.backup", "password": PASSWORD})
+        assert response.status_code == 202
+
+    def test_an_unanswered_request_lapses(self, waiting, second):
+        from datetime import timedelta
+
+        from maintenance.tasks import expire_approvals
+
+        assert expire_approvals() == 0
+        MaintenanceJob.objects.update(created_at=waiting.created_at - timedelta(hours=25))
+        response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
+        assert response.status_code == 409 and "lapsed" in response.json()["detail"]
+        assert expire_approvals() == 1
+        waiting.refresh_from_db()
+        assert (waiting.state, waiting.reason) == ("cancelled", "approval_expired") and waiting.finished_at
+
+    def test_an_approval_long_after_the_request_is_not_taken_for_an_orphan(self, waiting, second):
+        from datetime import timedelta
+
+        MaintenanceJob.objects.update(created_at=waiting.created_at - timedelta(hours=5))
+        assert _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD}).status_code == 200
+        spool.remove_request(waiting)
+        assert spool.sync(force=True)["orphaned"] == 0
+
+    def test_a_sole_superuser_goes_ahead_and_is_marked(self, host_enabled, superuser_client, make_superuser):
+        client, _ = superuser_client
+        make_superuser(password=PASSWORD, is_active=False)
+        _heartbeat([SNAPSHOT])
+        response = _request_restore(client)
+        assert response.status_code == 202 and response.json()["state"] == "requested"
+        assert Activity.objects.get(verb="maintenance.job.create").metadata == {"sole_superuser": True}
+
+    def test_keeping_the_database_takes_one(self, host_enabled, superuser_client, second):
+        client, _ = superuser_client
+        _heartbeat([SNAPSHOT])
+        args = {"snapshot": SNAPSHOT["name"], "restore_database": False}
+        response = _post(client, f"{BASE}/jobs", {"operation": "platform.rollback", "args": args, "password": PASSWORD})
+        assert response.status_code == 202 and response.json()["state"] == "requested"
+
+    def test_a_late_rollback_of_a_confirmed_update_is_no_way_round(self, host_enabled, superuser_client, second):
+        client, user = superuser_client
+        job = _succeeded_update(user)
+        response = _post(client, f"{BASE}/jobs/{job.job_id}/rollback", {"password": PASSWORD})
+        assert response.status_code == 409 and job.snapshot in response.json()["detail"]
+        assert not spool.marker_path(job.job_id, "rollback").exists()
+        kept = _succeeded_update(user, migrations_applied=False)
+        assert _post(client, f"{BASE}/jobs/{kept.job_id}/rollback", {"password": PASSWORD}).status_code == 200
+
+    def test_rejecting_an_update_in_its_window_takes_one(self, host_enabled, superuser_client, second):
+        client, user = superuser_client
+        job = _host_job(user, snapshot="pre-update-20260920-120000")
+        assert _post(client, f"{BASE}/jobs/{job.job_id}/rollback", {"password": PASSWORD}).status_code == 200

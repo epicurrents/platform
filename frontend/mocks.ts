@@ -257,6 +257,8 @@ interface MockJob {
     reason: string
     step: string
     requested_by: string | null
+    approved_by?: string | null
+    approved_at?: string | null
     package_sha256: string | null
     args: Record<string, unknown>
     created_at: string
@@ -405,6 +407,9 @@ const _pendingFlipped = new Set<string>()
 const _jobTimers = new Set<ReturnType<typeof setTimeout>>()
 
 const IN_FLIGHT_STATES = new Set(['requested', 'accepted', 'running', 'awaiting_verification', 'rolling_back'])
+
+/** The other superuser the mock pretends exists: a restore of the database takes two. */
+const MOCK_SECOND_SUPERUSER = 'second.admin'
 
 /** What the mock deployment runs; a package must be newer to be applicable. */
 const MOCK_INSTALLED_VERSION = '0.1.1'
@@ -1186,6 +1191,30 @@ function buildSeed(): MockState {
                 post_snapshot: 'post-update-20260917-104500',
                 output: '',
             },
+            {
+                // Another superuser's request, for the signed-in one to approve or cancel.
+                job_id: 'c4e7a1b2-5d6f-4e8a-9b0c-1d2e3f4a5b6c',
+                operation: 'platform.rollback',
+                executor: 'host',
+                state: 'awaiting_approval',
+                reason: '',
+                step: '',
+                requested_by: MOCK_SECOND_SUPERUSER,
+                package_sha256: null,
+                args: { snapshot: 'pre-update-20260917-101500', restore_database: true },
+                created_at: ago(3600),
+                started_at: null,
+                finished_at: null,
+                verify_deadline: null,
+                verify_requested_at: null,
+                rollback_requested_at: null,
+                installed_version_before: '',
+                target_version: MOCK_INSTALLED_VERSION,
+                running_version: '',
+                snapshot: '',
+                post_snapshot: '',
+                output: '',
+            },
         ],
     }
 }
@@ -1823,6 +1852,11 @@ function jobOut(job: MockJob) {
         operation_label: operation?.label ?? job.operation,
         arg_labels: argLabels,
         migrations_applied: job.migrations_applied ?? null,
+        approved_by: job.approved_by ?? null,
+        approved_at: job.approved_at ?? null,
+        approval_deadline: job.state === 'awaiting_approval'
+            ? new Date(Date.parse(job.created_at) + 24 * 3600_000).toISOString()
+            : null,
         in_flight: IN_FLIGHT_STATES.has(job.state),
         // Staff see no output; the mock user is a superuser, so it is included.
         output: _state.user.is_superuser ? job.output : null,
@@ -2626,12 +2660,20 @@ export async function handleMock(
                     erasures: MOCK_ERASURES_SINCE_SNAPSHOT,
                 })
             }
+            const waiting = _state.jobs.find(other => other.state === 'awaiting_approval')
+            // The seeded request gives way, so that a restore can be requested without settling it first.
+            if (restoresDatabase && waiting?.requested_by === MOCK_SECOND_SUPERUSER) {
+                waiting.state = 'cancelled'
+                waiting.finished_at = ago(0)
+            } else if (restoresDatabase && waiting) {
+                return conflict(res, 'A rollback already waits for a second superuser; it has to be approved or cancelled first.')
+            }
             if (operation.requires_step_up && refuseStepUp(res, body)) return true
             const job: MockJob = {
                 job_id: randomUUID(),
                 operation: operation.key,
                 executor: operation.executor as 'celery' | 'host',
-                state: 'requested',
+                state: restoresDatabase ? 'awaiting_approval' : 'requested',
                 reason: '',
                 step: '',
                 requested_by: _state.user.username,
@@ -2652,11 +2694,22 @@ export async function handleMock(
                 output: '',
             }
             _state.jobs.push(job)
-            driveJob(job)
+            if (!restoresDatabase) {
+                driveJob(job)
+                return send(res, 202, jobOut(job))
+            }
+            // The other superuser is quick to approve.
+            later(8000, () => {
+                if (job.state !== 'awaiting_approval') return
+                job.state = 'requested'
+                job.approved_by = MOCK_SECOND_SUPERUSER
+                job.approved_at = ago(0)
+                driveJob(job)
+            })
             return send(res, 202, jobOut(job))
         }
 
-        const jobMatch = /^jobs\/([0-9a-f-]{36})(\/log|\/cancel|\/verify|\/rollback|\/abandon)?$/.exec(tail)
+        const jobMatch = /^jobs\/([0-9a-f-]{36})(\/log|\/approve|\/cancel|\/verify|\/rollback|\/abandon)?$/.exec(tail)
         if (jobMatch) {
             const job = _state.jobs.find(j => j.job_id === jobMatch[1])
             if (!job) return send(res, 404, { detail: 'No such job' })
@@ -2675,7 +2728,9 @@ export async function handleMock(
             }
 
             if (suffix === '/cancel' && method === 'POST') {
-                if (job.state !== 'requested') return conflict(res, `A job in state '${job.state}' cannot be cancelled.`)
+                if (!['requested', 'awaiting_approval'].includes(job.state)) {
+                    return conflict(res, `A job in state '${job.state}' cannot be cancelled.`)
+                }
                 if (job.executor === 'host' && job.step) {
                     return conflict(res, 'The host agent has already picked this request up.')
                 }
@@ -2685,6 +2740,29 @@ export async function handleMock(
             }
 
             const body = await readBody(req)
+
+            if (suffix === '/approve' && method === 'POST') {
+                if (lock !== null) return conflict(res, 'The platform is under maintenance; try again once it is over.')
+                if (job.state !== 'awaiting_approval') return conflict(res, `A job in state '${job.state}' is not awaiting approval.`)
+                if (job.requested_by === _state.user.username) {
+                    return send(res, 403, { detail: 'You requested this rollback. Ask another superuser to approve it.' })
+                }
+                if (inFlight) return conflict(res, 'Another maintenance job is in flight.')
+                if (MOCK_ERASURES_SINCE_SNAPSHOT > 0 && body.acknowledge_erasures !== true) {
+                    return send(res, 409, {
+                        detail: `${MOCK_ERASURES_SINCE_SNAPSHOT} account(s) were erased after the snapshot. Resend with `
+                            + 'acknowledge_erasures to go ahead.',
+                        reason: 'erasures_since_snapshot',
+                        erasures: MOCK_ERASURES_SINCE_SNAPSHOT,
+                    })
+                }
+                if (refuseStepUp(res, body)) return true
+                job.state = 'requested'
+                job.approved_by = _state.user.username
+                job.approved_at = ago(0)
+                driveJob(job)
+                return send(res, 200, jobOut(job))
+            }
 
             if (suffix === '/abandon' && method === 'POST') {
                 if (!IN_FLIGHT_STATES.has(job.state)) return conflict(res, `A job in state '${job.state}' is not in flight.`)
@@ -2743,6 +2821,11 @@ export async function handleMock(
                     if (later_) {
                         return conflict(res, 'A later update or restore has succeeded; only the newest update can be rolled back.')
                     }
+                }
+                if (late && job.migrations_applied !== false) {
+                    return conflict(res, 'The update was confirmed, so restoring the database from before it takes a second '
+                        + `superuser. Request the roll-back to snapshot ${job.snapshot} on the Maintenance page, for `
+                        + 'another superuser to approve.')
                 }
                 const restores = !configure && job.migrations_applied !== false && MOCK_ERASURES_SINCE_SNAPSHOT > 0
                 if (restores && body.acknowledge_erasures !== true) {
