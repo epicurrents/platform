@@ -137,7 +137,7 @@ class TestRestoreSequencing:
         result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=arguments)
         assert result.returncode == 0, result.stderr
         assert fakebin.has_call("manage.py reapply_closures --discard-after 2026-06-12T08:00")
-        assert fakebin.has_call("borgmatic restore --archive archive-2026-06-11")
+        assert fakebin.has_call("borgmatic restore --repository /backup --archive archive-2026-06-11")
 
     def _stub_archive(self, fakebin):
         fakebin.stub(
