@@ -1348,6 +1348,24 @@ class TestCodeOnlyRollback:
         assert len(restore) == 2 and "--code-only" in restore[0] and "--code-only" not in restore[1], restore
         assert "declined to keep the database" in staged.log(job_id)
 
+    def test_a_late_rollback_never_falls_back_to_the_database(self, fakebin, tmp_path):
+        # One superuser asked for it because it would keep the database; a restore takes two.
+        staged = _stage(tmp_path, fakebin)
+        staged.mark("no-migrations")
+        staged.mark("decline-code-only")
+        job_id = _to_window(staged)
+        (staged.jobs / f"{job_id}.verify").write_text('{"protocol": 1, "by_user_id": 1}')
+        _run(staged)
+        assert staged.status(job_id)["state"] == "succeeded"
+        (staged.jobs / f"{job_id}.rollback").write_text('{"protocol": 1, "by_user_id": 1}')
+        _run(staged)
+        status = staged.status(job_id)
+        assert (status["state"], status["reason"]) == ("succeeded", "refused_code_only")
+        restore = [c for c in staged.update_sh_calls() if "--rollback" in c]
+        assert len(restore) == 1 and "--code-only" in restore[0], restore
+        assert staged.flag() is None and not staged.active_lock.exists()
+        assert not (staged.jobs / f"{job_id}.rollback").exists()
+
     def test_an_update_that_migrated_restores_the_database(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         job_id = _to_window(staged)
@@ -1620,6 +1638,40 @@ class TestStandaloneRollback:
         assert staged.flag() is None
         assert fakebin.has_call("stop celery-beat") and fakebin.has_call("up -d celery-beat")
         assert not staged.active_lock.exists()
+
+    def test_a_young_safety_snapshot_outlives_the_newest_two(self, fakebin, tmp_path):
+        # They hold the audit trail the restore replaced; a few rollbacks in a row must not rotate it out.
+        from datetime import UTC, datetime, timedelta
+
+        staged = _stage(tmp_path, fakebin)
+        _snapshot(staged, "backup-20260901-000000")
+        now = datetime.now(UTC)
+        ages = {days: f"pre-rollback-{now - timedelta(days=days):%Y%m%d-%H%M%S}" for days in (1, 2, 13, 20)}
+        for name in ages.values():
+            _snapshot(staged, name)
+        job_id = self._rollback(staged, "backup-20260901-000000")
+        _run(staged)
+        assert staged.status(job_id)["state"] == "succeeded"
+        left = {path.name for path in (staged.root / "backups").glob("pre-rollback-*")}
+        assert {ages[1], ages[2], ages[13]} <= left and ages[20] not in left
+
+    @pytest.mark.parametrize("broken", ["python3", "rm"])
+    def test_a_failed_prune_does_not_leave_the_rollback_unfinished(self, fakebin, tmp_path, broken):
+        # The prune runs between the restore and the lifting of the flag.
+        staged = _stage(tmp_path, fakebin)
+        _snapshot(staged, "backup-20260901-000000")
+        for day in (1, 2, 3):
+            _snapshot(staged, f"pre-rollback-2026080{day}-000000")
+        match = "*timedelta*days=*" if broken == "python3" else "*backups/pre-rollback-*"
+        # The stub directory leads PATH, so the rest of PATH finds the real one.
+        fakebin.stub(broken, f'case "$*" in {match}) exit 1 ;; esac\nPATH="${{PATH#*:}}"\nexec {broken} "$@"')
+        job_id = self._rollback(staged, "backup-20260901-000000")
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert staged.status(job_id)["state"] == "succeeded"
+        assert staged.flag() is None and not staged.active_lock.exists()
+        assert ("none was pruned" if broken == "python3" else "could not remove") in staged.log(job_id)
+        assert (staged.root / "backups" / "pre-rollback-20260801-000000").exists()
 
     def test_keeps_the_database_when_asked(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)

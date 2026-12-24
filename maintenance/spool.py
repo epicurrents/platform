@@ -203,7 +203,12 @@ def write_request(job) -> Path:
             "job_id": str(job.job_id),
             "operation": job.operation,
             "requested_by_id": job.requested_by_id,
-            "requested_at": now_iso(),
+            **(
+                {"approved_by_id": job.approved_by_id, "approved_at": job.approved_at.isoformat()}
+                if job.approved_at is not None
+                else {}
+            ),
+            "requested_at": now_iso() if job.approved_at is None else job.created_at.isoformat(),
             "args": job.args,
         },
     )
@@ -624,9 +629,11 @@ def _row_from_request(job_id, request: dict, status: dict | None):
     operation = str(request.get("operation") or "")
     registered = get_operation(operation)
     args = request.get("args") if isinstance(request.get("args"), dict) else {}
-    requested_by = None
-    if isinstance(request.get("requested_by_id"), int):
-        requested_by = get_user_model().objects.filter(pk=request["requested_by_id"]).first()
+
+    def _account(name: str):
+        key = request.get(name)
+        return get_user_model().objects.filter(pk=key).first() if isinstance(key, int) else None
+
     package = None
     sha256 = args.get("package_sha256")
     if isinstance(sha256, str):
@@ -635,13 +642,15 @@ def _row_from_request(job_id, request: dict, status: dict | None):
         job_id=job_id,
         operation=operation,
         executor=registered.executor if registered else MaintenanceJob.Executor.HOST,
-        requested_by=requested_by,
+        requested_by=_account("requested_by_id"),
+        approved_by=_account("approved_by_id"),
         package=package,
         args=args,
     )
     requested_at = parse_timestamp(request.get("requested_at"))
     if requested_at is not None:
         job.created_at = requested_at
+    job.approved_at = parse_timestamp(request.get("approved_at"))
     # What the request endpoint had worked out at the time: a package's
     # version, or the version the snapshot to restore was taken at. A status
     # file that names a target overrides it below; a rollback's names none.
@@ -788,7 +797,11 @@ def sync(*, force: bool = False) -> dict:
     to_orphan = [
         job
         for job_id, job in rows.items()
-        if job.in_flight and job_id not in requests and job_id not in statuses and job.created_at < cutoff
+        if job.in_flight
+        and job_id not in requests
+        and job_id not in statuses
+        # An approved request is handed over when it is approved, however long it waited.
+        and (job.approved_at or job.created_at) < cutoff
     ]
     counts["deltas_removed"] = _sweep_deltas(deltas, rows, requests)
     if not (to_apply or to_create or to_orphan):
