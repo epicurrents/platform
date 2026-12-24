@@ -36,7 +36,9 @@ CALLERS: tuple[str, ...] = (
     "shr",  # read + share rows (de-identifying)
     "tok",  # share token: R's, M's or D's by route
     "xtok",  # another object's share token: D's on R's and M's routes, R's on M's and D's
-    "ntok",  # a share token that conveys nothing on the route: M's on R's and D's routes, an empty dataset's on M's
+    # A share token that conveys nothing on the route: M's on R's and D's routes, an empty dataset's on M's and the
+    # annotations'.
+    "ntok",
     "auth",  # author of everything
     "su",  # superuser
 )

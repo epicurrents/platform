@@ -336,13 +336,34 @@ def _requests(method: str, url: str, op, w: World):
     elif url.endswith("/members") and "/groups/" in url and method == "PUT":
         body = {"user_ids": [w.callers["unr"].pk]}
     elif method == "PATCH" and ("/admin/accounts/" in url or url.endswith("/user/me")):
-        # A change the edit really makes: an empty or same-value edit writes nothing.
         body = {"first_name": "Matrix"}
+    elif method == "PATCH" and (edit := _edit_for(url)) is not None:
+        body = edit
     elif url.endswith("/groups") and "/accounts/" in url and method == "PUT":
         body = {"group_ids": [w.group.pk]}
     elif url == "/api/v1/library/datasets/" and method == "POST":
         body = {"name": "x-matrix", "recording_hashes": [w.rec_hash]}
     return [("", url, query, body)]
+
+
+#: What a PATCH of a route changes, by a pattern of its URL: an empty or same-value edit changes no row. A field no
+#: needle reads, where there is one, so the answer still shows what the object would have shown.
+_EDITS = (
+    (r"/collections/\d+/$|/tags/\d+/$|/library/datasets/\w+/$", {"description": "edited"}),
+    (r"/folders/\d+/$", {"position": 7}),
+    (r"/access/\d+/$", {"assessment_reference": "matrix", "assessment_date": "2026-01-01"}),
+    (r"/admin/groups/\d+$", {"name": "matrix-renamed"}),
+    (r"/annotations/api/v1/annotations/\w+$", {"object_hash": "N" * 32}),
+    (r"/annotations/api/v1/interruptions/\w+$", {"duration": 0.3}),
+    (r"/annotations/api/v1/labels/\w+$", {"value": "edited"}),
+    (r"/annotations/api/v1/codes/\w+$", {"value": "edited"}),
+    (r"/recordings/api/v1/\w+$|/media/api/v1/\w+$", {"display_name": "edited"}),
+)
+
+
+def _edit_for(url: str) -> dict | None:
+    """The body of a PATCH that changes the object *url* names, or ``None`` for a route with no edit of its own."""
+    return next((edit for pattern, edit in _EDITS if re.search(pattern, url)), None)
 
 
 def _token_for(url: str, caller: str) -> str:
@@ -352,15 +373,21 @@ def _token_for(url: str, caller: str) -> str:
     if caller == "tok":
         return TOKENS[own]
     if caller == "ntok":
-        return EMPTY_TOKEN if own == "M" else TOKENS["M"]
+        # An annotation route is asked about M too, so M's token would be the object's own there.
+        return EMPTY_TOKEN if own == "M" or url.startswith("/annotations/") else TOKENS["M"]
     return TOKENS["R" if own in ("M", "D") else "D"]
 
 
+#: The columns a save sets by itself, which a write that changed nothing else still moves.
+_SAVE_STAMPS = {"modified_at", "updated_at"}
+
+
 def _table_rows(table: str) -> list[str]:
-    """Every row of *table*, in an order that depends on the rows alone."""
+    """Every row of *table* less its save stamps, in an order that depends on the rows alone."""
     with connection.cursor() as cursor:
         cursor.execute(f"SELECT * FROM {connection.ops.quote_name(table)}")
-        return sorted(map(repr, cursor.fetchall()))
+        kept = [index for index, column in enumerate(cursor.description) if column[0] not in _SAVE_STAMPS]
+        return sorted(repr([row[index] for index in kept]) for row in cursor.fetchall())
 
 
 def _clear_spool() -> None:
@@ -428,12 +455,13 @@ def run_state(w: World) -> StateResult:
                         if not getattr(response, "streaming", False):
                             raw = response.content
                             leaks = tuple(label for label, needle in needles if needle in raw)
-                        if method != "GET" and not connection.needs_rollback:
-                            after = {table: _table_rows(table) for table in {table for _verb, table in writes}}
                     except Exception as exc:
                         # An unhandled exception is a 500 in production: a cell value the table pins, not a test error.
                         status, leaks = f"EXC:{type(exc).__name__}", ()
                     finally:
+                        # Read after an exception too: a write that stood before it is a write.
+                        if method != "GET" and not connection.needs_rollback:
+                            after = {table: _table_rows(table) for table in {table for _verb, table in writes}}
                         transaction.savepoint_rollback(savepoint)
                         # Throttle and rate-limit counters live in the cache; without this a cell's answer would
                         # depend on how many callers went before it.

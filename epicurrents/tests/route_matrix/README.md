@@ -15,11 +15,11 @@ The world is a recording R with meta and a channel row, a media file M attached 
 
 The features a deployment opts into are on: remote maintenance (with the spool in the test's temporary directory, emptied after every cell), the public dataset listing, and `.pdf` in the media allowlist, so media bytes are served. OIDC stays off, since a configured provider would send the login routes to a network discovery document.
 
-The callers: `anon` (no session), `unr` (signed in, no grant), `stf` (staff), `rd` (de-identifying direct rows), `raw` (raw direct rows), `grp` (de-identifying group rows), `dsr` (read on D only), `rcr` (read on R only), `wr` (read and write), `wo` (write without read), `shr` (read and share), `tok` (the share token of R, M or D by route), `xtok` (the token of an object that shares the route's own: D's on R's and M's routes, R's on M's and D's), `ntok` (a token that conveys nothing on the route: M's on R's and D's, an empty dataset's on M's; the test fails where it is served a planted string `anon` is not), `auth` (author), `su` (superuser). The states: `ready`, `failed` (R FAILED), `trashed` (R trashed), `gated` (D release-gated, R unreleased), `media_trashed`, `ds_trashed`, `lapsed` (R and M were added to D by `rd`, who may not share them, so D conveys neither).
+The callers: `anon` (no session), `unr` (signed in, no grant), `stf` (staff), `rd` (de-identifying direct rows), `raw` (raw direct rows), `grp` (de-identifying group rows), `dsr` (read on D only), `rcr` (read on R only), `wr` (read and write), `wo` (write without read), `shr` (read and share), `tok` (the share token of R, M or D by route), `xtok` (the token of an object that shares the route's own: D's on R's and M's routes, R's on M's and D's), `ntok` (a token that conveys nothing on the route: M's on R's and D's, an empty dataset's on M's and the annotations'; the test fails where it is served a planted string `anon` is not), `auth` (author), `su` (superuser). The states: `ready`, `failed` (R FAILED), `trashed` (R trashed), `gated` (D release-gated, R unreleased), `media_trashed`, `ds_trashed`, `lapsed` (R and M were added to D by `rd`, who may not share them, so D conveys neither).
 
 ## Reading a cell
 
-A cell is the status code, then `+db` when a write request changed a row outside the audit trail, compared with the rows before the request, so a refused request that wrote and rolled back does not carry it and a bulk route that skipped every object reads differently from one that applied them, then the planted strings the body carried, whatever its status. `EXC:<type>` is an unhandled exception, a 500 in production. The planted strings:
+A cell is the status code, then `+db` when a write request changed a row outside the audit trail, compared with the rows before the request and leaving out the time stamps a save sets by itself, so a refused request that wrote and rolled back does not carry it and a bulk route that skipped every object reads differently from one that applied them, then the planted strings the body carried, whatever its status. `EXC:<type>` is an unhandled exception, a 500 in production. The planted strings:
 
 | Label | What it is |
 |---|---|
@@ -62,6 +62,7 @@ The run takes about a minute per state, so `pytest.ini` deselects it by default 
 
 - Ninja operations of the platform only, with no project or plugin active. Plain Django views (`NOT_NINJA`: the federation well-known document, the viewer and static assets) and project or plugin mounts are not in the table.
 - Many rows are the same for every caller, or give no caller a 2xx, because their objects are absent or the smallest body reaches validation; such a row pins the check order and nothing more.
+- A `200` with no `+db` on a write row is a request that changed nothing, because the smallest body holds no change (the subject and pool PATCH) or the world already is as it asks. Which callers may write there is read from the status alone.
 - A bulk route is sent the world's objects, but the outcome per object is in the body; `+db` says only that something was written.
 - No federated caller; federation inbound answers to no caller here.
 - Write bodies are the smallest valid payload, so a check that depends on a field value is tested with one value. Uploads answer at validation.

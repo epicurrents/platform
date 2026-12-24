@@ -985,8 +985,8 @@ def select_by_class_size(dataset: Dataset, eligible: list[DatasetItem], *, k: Cl
     :func:`class_k_at_run`. Unclassified members, and members that are not recordings, are never
     selected; without a registered function nothing is. A selector built from this alone therefore never releases a
     media member, which stays hidden from every reader and which only the dataset's author or a superuser can remove:
-    a project whose gated datasets hold media adds the ones it has vetted to what this returns. A building block for a project's selector,
-    which still decides what else a release needs.
+    a project whose gated datasets hold media adds the ones it has vetted to what this returns. A building block for a
+    project's selector, which still decides what else a release needs.
     """
     counted, keys, recording_ct_id = _run_classes(dataset, eligible)
     sizes: dict[str, int] = {}
