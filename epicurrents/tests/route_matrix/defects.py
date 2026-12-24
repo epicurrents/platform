@@ -26,6 +26,14 @@ class Defect:
     correct: str
 
 
-# Every defect the matrix was written with is fixed: PR 4 retired the token entries (2d-02) and PR 5 the hidden
-# recording entries (2a-03, 2c-11, rm-01 to rm-05). A new entry follows the shape of ``Defect``.
-KNOWN_DEFECTS: tuple[Defect, ...] = ()
+# The look-back over PRs 38 and 39 found the table holding these as correct: the by-hash and code routes asked whether
+# the target was in the trash or not at all, where the listings leave out every target hidden from the caller.
+_EVENT = "/annotations/api/v1/events/<object_hash> [grantee's]"
+_CODE = "/annotations/api/v1/codes/<code_id>"
+
+KNOWN_DEFECTS: tuple[Defect, ...] = (
+    Defect("lb-3a", "look-back 3", "failed", "PATCH", _EVENT, ("wr",), "200 +db,rhash", "404"),
+    Defect("lb-3a", "look-back 3", "failed", "DELETE", _EVENT, ("wr",), "200 +db", "404"),
+    Defect("lb-3b", "look-back 3", "trashed", "PATCH", _CODE, ("auth", "su"), "200 +db", "404"),
+    Defect("lb-3b", "look-back 3", "trashed", "DELETE", _CODE, ("auth", "su"), "200 +db", "404"),
+)
