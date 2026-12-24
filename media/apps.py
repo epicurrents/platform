@@ -54,8 +54,10 @@ class MediaConfig(AppConfig):
 
         # The uploaded filename is author-private and can embed subject
         # identifiers; withhold it from audit payloads at write time.
-        from activity.audit import register_masked_fields
+        from activity.audit import register_masked_fields, register_rollback_guard
+        from media.rollback_guards import refuse_reattachment
 
+        register_rollback_guard("media.mediafile", refuse_reattachment)
         register_masked_fields("media.mediafile", {"original_name"}, withhold=True)
 
         # A file trashed or purged stays so across a database restore, its restored bytes included.

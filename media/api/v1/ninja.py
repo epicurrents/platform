@@ -263,10 +263,11 @@ def _resolve_display_name(media: MediaFile) -> str:
     return (media.stored_name or "")[:8].upper()
 
 
-def _get_media_or_404(content_hash: str) -> MediaFile:
-    """Look up a media file by its de-identified hash, excluding soft-deleted."""
+def _get_media_or_404(content_hash: str, *, lock: bool = False) -> MediaFile:
+    """Look up a media file by its de-identified hash, excluding soft-deleted; with *lock*, for update."""
     normalized = content_hash.upper()
-    media = MediaFile.objects.filter(
+    files = MediaFile.objects.select_for_update() if lock else MediaFile.objects
+    media = files.filter(
         # Exact match: values are always written upper-case and the lookup
         # normalises, so iexact would only defeat the index.
         content_hash=normalized,
@@ -928,61 +929,63 @@ def patch_media(request, content_hash: str, payload: MediaFilePatch):
     rename happens either way.
     """
     user = _require_auth(request)
-    media = _get_media_or_404(content_hash)
-    ensure_can_write_object(user=user, obj=media)
+    with transaction.atomic():
+        # Locked, so that a save here cannot write back an attachment another request has just taken off.
+        media = _get_media_or_404(content_hash, lock=True)
+        ensure_can_write_object(user=user, obj=media)
 
-    changes: dict = {}
-    if payload.display_name is not None:
-        new_name = payload.display_name.strip() or None
-        if new_name != media.display_name:
-            media.display_name = new_name
-            changes["display_name"] = new_name
-    if payload.media_type is not None:
-        if payload.media_type not in MediaFile.MediaType.values:
-            raise HttpError(
-                400,
-                f"Invalid media_type. Allowed: {sorted(MediaFile.MediaType.values)}",
-            )
-        if payload.media_type != media.media_type:
-            media.media_type = payload.media_type
-            changes["media_type"] = payload.media_type
-    if payload.attached_to is not None:
-        new_type = (payload.attached_to.type or "").lower().strip()
-        new_id = (payload.attached_to.id or "").strip()
-        if not new_type and not new_id:
-            # Explicit detach.
-            if media.attachment_content_type_id is not None:
-                media.attachment_content_type = None
-                media.attachment_object_id = ""
-                changes["attached_to"] = None
-        else:
-            if not (new_type and new_id):
+        changes: dict = {}
+        if payload.display_name is not None:
+            new_name = payload.display_name.strip() or None
+            if new_name != media.display_name:
+                media.display_name = new_name
+                changes["display_name"] = new_name
+        if payload.media_type is not None:
+            if payload.media_type not in MediaFile.MediaType.values:
                 raise HttpError(
                     400,
-                    "attached_to.type and attached_to.id must be supplied together.",
+                    f"Invalid media_type. Allowed: {sorted(MediaFile.MediaType.values)}",
                 )
-            spec = _ATTACHMENT_TARGETS.get(new_type)
-            if spec is None:
-                raise HttpError(400, f"Unsupported attached_to.type {new_type!r}")
-            target, target_public = spec["resolve_for_attach"](user, new_id)
-            target_ct = ContentType.objects.get_for_model(target, for_concrete_model=False)
-            if media.attachment_content_type_id != target_ct.pk or media.attachment_object_id != str(target.pk):
-                _ensure_may_attach(request, user, media)
-                media.attachment_content_type = target_ct
-                media.attachment_object_id = str(target.pk)
-                changes["attached_to"] = {"type": new_type, "id": target_public}
-    # ``time_offset`` takes null as a meaningful value (clear the
-    # alignment), so presence is decided by ``model_fields_set`` rather than by
-    # the value being None.
-    if "time_offset" in payload.model_fields_set and payload.time_offset != media.time_offset:
-        media.time_offset = payload.time_offset
-        changes["time_offset"] = payload.time_offset
+            if payload.media_type != media.media_type:
+                media.media_type = payload.media_type
+                changes["media_type"] = payload.media_type
+        if payload.attached_to is not None:
+            new_type = (payload.attached_to.type or "").lower().strip()
+            new_id = (payload.attached_to.id or "").strip()
+            if not new_type and not new_id:
+                # Explicit detach.
+                if media.attachment_content_type_id is not None:
+                    media.attachment_content_type = None
+                    media.attachment_object_id = ""
+                    changes["attached_to"] = None
+            else:
+                if not (new_type and new_id):
+                    raise HttpError(
+                        400,
+                        "attached_to.type and attached_to.id must be supplied together.",
+                    )
+                spec = _ATTACHMENT_TARGETS.get(new_type)
+                if spec is None:
+                    raise HttpError(400, f"Unsupported attached_to.type {new_type!r}")
+                target, target_public = spec["resolve_for_attach"](user, new_id)
+                target_ct = ContentType.objects.get_for_model(target, for_concrete_model=False)
+                if media.attachment_content_type_id != target_ct.pk or media.attachment_object_id != str(target.pk):
+                    _ensure_may_attach(request, user, media)
+                    media.attachment_content_type = target_ct
+                    media.attachment_object_id = str(target.pk)
+                    changes["attached_to"] = {"type": new_type, "id": target_public}
+        # ``time_offset`` takes null as a meaningful value (clear the
+        # alignment), so presence is decided by ``model_fields_set`` rather than by
+        # the value being None.
+        if "time_offset" in payload.model_fields_set and payload.time_offset != media.time_offset:
+            media.time_offset = payload.time_offset
+            changes["time_offset"] = payload.time_offset
 
-    if changes:
-        media.save()
-        # Field names only: the new display name is user-typed text and stays
-        # out of the permanent metadata. The row's own change record carries it.
-        log_activity(verb="media.update", target=media, metadata={"fields_updated": sorted(changes)})
+        if changes:
+            media.save()
+            # Field names only: the new display name is user-typed text and stays
+            # out of the permanent metadata. The row's own change record carries it.
+            log_activity(verb="media.update", target=media, metadata={"fields_updated": sorted(changes)})
 
     return {
         **_serialise(media, user, detail=True),
