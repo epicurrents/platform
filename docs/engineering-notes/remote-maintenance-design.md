@@ -77,7 +77,7 @@ superuser browser ──► Django (web, uid 1000)          host agent (root, sy
 | Phase | Non-superuser | Superuser | Always exempt |
 |---|---|---|---|
 | `updating`, `rolling_back` | every request 503 (`web` is down for part of it anyway) | safe methods pass, so progress and the log stay visible; unsafe methods 503 | `/api/v1/health`, `/api/v1/ready`, `/.well-known/`, the SPA document, and the asset paths Django serves without the proxy overlay (`/static/`, `/viewer/`, `/vendor/`), so the login page renders and shows the message and federation peers keep the key document |
-| `verifying` | safe methods pass; unsafe methods 503 except `POST /api/v1/user/login` and `logout` | fully exempt, and the UI says their writes are lost on rollback | as above, plus `/api/v1/maintenance/*` |
+| `verifying` | 503 except what signing in and out takes (safe methods passed until 2026-12-23; a rollback discarded the audit rows of those reads, 3b-04) | fully exempt, and the UI says their writes are lost on rollback | as above, plus `/api/v1/maintenance/*` |
 
 Federated peers receive the same 503 with `Retry-After`; the federation client must treat it as transient rather than as a suspended grant, which is a point to verify during implementation.
 
@@ -271,7 +271,7 @@ The shape follows `platform.update` closely enough that most of the machinery is
 ## Decisions taken, open to revision before implementation
 
 1. ~~Rollback always restores the DB dump in v1, even when the release applied no migrations.~~ Revised in phase 4: a release that applied no migration is rolled back with the database kept, decided by comparing the migrations the database records as applied with the snapshot's record.
-2. Lock policy: full suspension while updating or rolling back; read-only for non-superusers while verifying, with login allowed; superusers exempt while verifying. The alternatives are full suspension until verified (simplest, but the superuser cannot test a write) or read-only for superusers too.
+2. Lock policy: full suspension while updating or rolling back; closed to non-superusers while verifying, with login allowed (read-only until 2026-12-23); superusers exempt while verifying. The alternatives are full suspension until verified (simplest, but the superuser cannot test a write) or read-only for superusers too.
 3. Window length is per job, clamped 5–1440 minutes, default 30.
 4. Staff see the Maintenance tab read-only; superusers get the buttons.
 5. Verification is an explicit click, never inferred from a login. A rollback may still be requested after verification for as long as the job's pre-update snapshot exists, with the same data-loss warning — changed from the first draft, which refused it, because a release that passes the superuser's check and fails for everyone else is exactly the case a shell-less host cannot otherwise recover from.
@@ -281,7 +281,7 @@ The shape follows `platform.update` closely enough that most of the machinery is
 9. Upload is three files (tarball, manifest, signature); no new bundle format for `update.sh` to learn.
 10. OIDC-provisioned superusers confirm with TOTP; without it they cannot use the feature. Re-authenticating against the provider was considered and rejected for v1 as a second login flow to maintain.
 11. Every remotely applied package carries a strictly greater version, hotfixes included; the packager enforces it.
-12. (Phase 5, before implementation) The window of a configuration job locks nothing: its rollback restores one file and never the database, so nothing written in the window is at risk. The alternative, the update's read-only phase, would make a relay change cost half an hour of read-only for every user.
+12. (Phase 5, before implementation) The window of a configuration job locks nothing: its rollback restores one file and never the database, so nothing written in the window is at risk. The alternative, the update's `verifying` phase, would close the platform to everyone but superusers for half an hour over a relay change.
 13. (Phase 5) A value carrying `$`, `#`, a backslash, a quote, a newline or edge whitespace is refused rather than escaped, and a key that appears twice in `.env` is refused rather than resolved; both need a shell. Escaping would move the discrepancy to whichever reader does not go through compose, and choosing between duplicates would decide something the readers disagree on.
 14. (Phase 5) The celery tier is admitted while a host job awaits verification, so a relay change can be tested with `mail.send_test` inside its own window; a rollback that catches a running celery job fails it as `interrupted`. The maintenance flag still refuses every job request, so this opens a configuration change's window and not an update's.
 15. (Phase 5, at implementation) Settings are declared in a JSON file per source, not registered in code. The packager builds the agent's list for the project and plugins a package carries, which need not be the checkout's active ones, and has never needed a Django process; a registration call would have given it one, with every dependency of every bundled app behind it. One module reads the file for the registry and, loaded by path, for the packager, so the two cannot disagree on what a declaration means.
