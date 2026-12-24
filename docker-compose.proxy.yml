@@ -31,7 +31,8 @@
 #     SECURE_SSL_REDIRECT stops looping. That is safe *because* of the previous
 #     point: the header is client-supplied, and a client can no longer reach
 #     gunicorn to supply it. TRUSTED_PROXIES is still worth setting so the
-#     security log attributes the real client IP rather than caddy's — see
+#     security log attributes the real client IP rather than caddy's, and so
+#     callers without an account are not all throttled as one — see
 #     .env.example.
 
 services:

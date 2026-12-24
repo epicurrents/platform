@@ -13,7 +13,9 @@ per-IP throttle would lock out a whole room for one user's behaviour. A signed-i
 caller is therefore counted per account alone. A caller without an account is
 counted against the client IP always, under its own much higher ceiling
 (``API_THROTTLE_IP_RATE``), and in addition against the share token it presents
-and the session it holds, under the per-scope rates. The IP count is what binds an
+from that IP and the session it holds, under the per-scope rates. The token is
+counted per IP because a publicly listed one is everybody's: a bucket of its own
+would let one client spend it for every other reader. The IP count is what binds an
 enumeration: the token and the session cookie are values the caller picks, so a
 bucket keyed on either alone is a fresh budget per request (0a-02). A session counts only when it
 exists on the server.
@@ -79,16 +81,18 @@ def _identities(request) -> list[tuple[str, str]]:
     """Resolve the ``(kind, key)`` buckets the request is counted against.
 
     A signed-in user is one bucket, their account. Anyone else is counted against the client IP, then against the
-    share token they present, then against their session where the server holds one. The token and the session key are
-    hashed so neither credential lands in the cache keyspace raw.
+    share token they present from it, then against their session where the server holds one. The token is stripped as
+    the resolver strips it, or each padding of one token would be a bucket of its own. The token and the session key
+    are hashed so neither credential lands in the cache keyspace raw.
     """
     user = getattr(request, "user", None)
     if user is not None and getattr(user, "is_authenticated", False):
         return [("user", str(user.pk))]
-    buckets = [("ip", get_client_ip(request) or "unknown")]
-    token = request.GET.get("share_token")
+    ip = get_client_ip(request) or "unknown"
+    buckets = [("ip", ip)]
+    token = (request.GET.get("share_token") or "").strip()
     if token:
-        buckets.append(("token", hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]))
+        buckets.append(("token", hashlib.sha256(f"{ip} {token}".encode()).hexdigest()[:32]))
     session_key = _existing_session_key(request)
     if session_key:
         buckets.append(("session", hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:32]))

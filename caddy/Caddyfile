@@ -55,9 +55,20 @@
 }
 
 {$PROXY_DOMAIN} {
+	# A query string can carry a credential: ?share_token= grants read to whoever
+	# holds it, and a login callback carries its code. The log keeps the path and
+	# drops the query wherever a URL is logged, as gunicorn's format does in
+	# docker-compose.prod.yml.
 	log {
 		output stdout
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "\?.*" ""
+				request>headers>Referer delete
+				resp_headers>Location regexp "\?.*" ""
+			}
+		}
 	}
 
 	# Reject an oversized body at the edge instead of streaming gigabytes into

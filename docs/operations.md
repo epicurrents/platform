@@ -359,7 +359,9 @@ A 403 with "CSRF verification failed" on a logged-in user's write almost always 
 
 A global request-rate throttle ([epicurrents/throttle.py](../epicurrents/throttle.py)) caps how fast a single identity can hit the REST API, complementing the auth-specific throttles (login per-username, password-reset per-email, federation per-peer). It bounds upload/annotation/library flooding and share-token enumeration.
 
-The key design point is that it never keys naively on client IP. Deployments serve NAT'd shared-egress groups — a classroom annotating from one access point, a hospital behind a corporate proxy — that all present as a single address, so a per-IP throttle would lock out a whole room for one user. A signed-in caller is counted per account alone. A caller without an account is counted against the client IP always, and in addition against the `share_token` they present and against their session when the server holds it; the IP tier is the one that shares a ceiling across a NAT, and the one that binds an enumeration, since a token or a cookie is whatever the caller sends. Plugin API mounts (`/plugin/<name>/api/vN/`) are throttled like any other.
+The key design point is that it never keys naively on client IP. Deployments serve NAT'd shared-egress groups — a classroom annotating from one access point, a hospital behind a corporate proxy — that all present as a single address, so a per-IP throttle would lock out a whole room for one user. A signed-in caller is counted per account alone. A caller without an account is counted against the client IP always, and in addition against the `share_token` they present from that IP and against their session when the server holds it; the IP tier is the one that shares a ceiling across a NAT, and the one that binds an enumeration, since a token or a cookie is whatever the caller sends. Plugin API mounts (`/plugin/<name>/api/vN/`) are throttled like any other.
+
+**Behind a proxy, set `TRUSTED_PROXIES`.** The bundled proxy overlay included, a deployment that leaves it unset sees every request come from the proxy's own address, so all callers without an account share one IP bucket and one bucket per share token: 1000 requests a minute between them, which one client can spend for everyone. Signed-in callers are unaffected. Set it to the source range of the proxy, for the overlay the compose network's subnet (`docker network inspect`).
 
 It is **on by default in production**, off in development, gated by `API_THROTTLE_ENABLED`. Limits:
 
@@ -370,6 +372,12 @@ It is **on by default in production**, off in development, gated by `API_THROTTL
 A throttled request gets HTTP 429 with a `Retry-After` header and emits a `throttle.rate_limited` security-log event (the event carries the identity *kind*, not the identity itself). The throttle fails open: a cache outage lets requests through rather than 500-ing the API.
 
 A project plugin that runs a shared-account population (the canonical case is a classroom on one student login) can disable or raise the limits in its `settings.py` — set `API_THROTTLE_ENABLED = False`, or widen `API_THROTTLE_RATES`. Because such a deployment keys everyone onto one `user` identity, the per-user ceiling is the one that bites; raise it or turn the throttle off there.
+
+### Share tokens in access logs
+
+A `?share_token=` in a URL is a credential: whoever holds it reads what it was given for. The web container's access log ([docker-compose.prod.yml](../docker-compose.prod.yml)) and the bundled proxy's ([caddy/Caddyfile](../caddy/Caddyfile)) record the path of a request without its query string or `Referer`. Another proxy in front of the platform needs the same: configure its log format to leave the query string and the `Referer` out.
+
+Logs written before 0.4 hold the tokens in clear. Delete them, or withdraw the share links that were in use, if anyone who may read the logs may not read the recordings; a new link is one click for the sharer.
 
 ### Keyed digests
 
