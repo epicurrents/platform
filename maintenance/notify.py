@@ -17,7 +17,9 @@ from django.contrib.auth import get_user_model
 logger = logging.getLogger(__name__)
 
 # States a superuser should hear about. The transient ones (accepted, running)
-# are visible on the page and would only add noise to a phone.
+# are visible on the page and would only add noise to a phone. ``cancelled`` is
+# announced only for a request that had asked every superuser to approve it, by
+# the two callers that end one.
 ATTENTION_STATES = frozenset(
     {
         "awaiting_approval",
@@ -79,6 +81,13 @@ def _message(job, state: str) -> tuple[str, str]:
                     "approves or cancels the request in the Maintenance tab; it lapses after 24 hours."
                 ),
             )
+        case "cancelled":
+            ending = (
+                "lapsed because no other superuser approved it within 24 hours"
+                if job.reason == "approval_expired"
+                else "was cancelled before it was approved"
+            )
+            return "Database rollback not approved", f"The request to restore a snapshot {ending}. Nothing was changed."
         case "awaiting_verification":
             return (
                 f"Update{version} needs your confirmation",

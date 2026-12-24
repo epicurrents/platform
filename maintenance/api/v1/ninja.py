@@ -1187,7 +1187,8 @@ def cancel_job(request, job_id: str):
     """Withdraw a request the executor has not yet picked up.
 
     A request that awaits approval may be cancelled by any superuser, which is
-    also how the second one declines it.
+    also how the second one declines it; every superuser was asked, so every
+    one is told.
 
     A celery-tier job past ``requested`` is already running and cannot be
     stopped from here. A host-tier request is withdrawn by unlinking its file,
@@ -1195,6 +1196,8 @@ def cancel_job(request, job_id: str):
     cancel win, and the row turns ``cancelled`` only then. A request the agent
     has claimed answers 409.
     """
+    from maintenance.notify import dispatch_notice
+
     _gate_enabled(request)
     user = _require_superuser(request)
     spool.sync()
@@ -1207,11 +1210,14 @@ def cancel_job(request, job_id: str):
         raise HttpError(409, "The host agent has already picked this request up.")
     # The agent never saw the request, so it will not remove the values either.
     spool.remove_delta(job.job_id)
-    if not job.mark_finished(state=MaintenanceJob.State.CANCELLED, actor=user, expect=[before]):
+    cancelled = MaintenanceJob.State.CANCELLED
+    notified = {} if handed_over else {"last_notified_state": cancelled}
+    if not job.mark_finished(state=cancelled, actor=user, expect=[before], **notified):
         raise HttpError(409, "The job changed state while cancelling.")
     log_activity(verb="maintenance.job.cancel", target=job)
     if not handed_over:
         _log_state(job)
+        dispatch_notice(job, cancelled)
     return _serialize_job(job, for_superuser=True)
 
 

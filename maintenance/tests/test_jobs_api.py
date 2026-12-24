@@ -961,6 +961,29 @@ class TestSecondSuperuserForARestore:
         response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})
         assert response.status_code == 409
 
+    def test_everyone_asked_hears_of_a_declined_request(
+        self, waiting, superuser_client, second, no_push, django_capture_on_commit_callbacks
+    ):
+        no_push.clear()
+        with django_capture_on_commit_callbacks(execute=True):
+            _post(second[0], f"{BASE}/jobs/{waiting.job_id}/cancel")
+        assert {push["user_id"] for push in no_push} == {superuser_client[1].pk, second[1].pk}
+        assert "was cancelled" in str(no_push[0])
+
+    def test_everyone_asked_hears_of_a_lapsed_request(
+        self, waiting, superuser_client, second, no_push, django_capture_on_commit_callbacks
+    ):
+        from datetime import timedelta
+
+        from maintenance.tasks import expire_approvals
+
+        MaintenanceJob.objects.update(created_at=waiting.created_at - timedelta(hours=25))
+        no_push.clear()
+        with django_capture_on_commit_callbacks(execute=True):
+            assert expire_approvals() == 1
+        assert {push["user_id"] for push in no_push} == {superuser_client[1].pk, second[1].pk}
+        assert "lapsed" in str(no_push[0])
+
     def test_a_requester_who_lost_the_tier_cannot_be_approved(self, waiting, superuser_client, second):
         type(superuser_client[1]).objects.filter(pk=superuser_client[1].pk).update(is_superuser=False)
         response = _post(second[0], f"{BASE}/jobs/{waiting.job_id}/approve", {"password": PASSWORD})

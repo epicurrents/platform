@@ -1655,6 +1655,24 @@ class TestStandaloneRollback:
         left = {path.name for path in (staged.root / "backups").glob("pre-rollback-*")}
         assert {ages[1], ages[2], ages[13]} <= left and ages[20] not in left
 
+    @pytest.mark.parametrize("broken", ["python3", "rm"])
+    def test_a_failed_prune_does_not_leave_the_rollback_unfinished(self, fakebin, tmp_path, broken):
+        # The prune runs between the restore and the lifting of the flag.
+        staged = _stage(tmp_path, fakebin)
+        _snapshot(staged, "backup-20260901-000000")
+        for day in (1, 2, 3):
+            _snapshot(staged, f"pre-rollback-2026080{day}-000000")
+        match = "*timedelta*days=*" if broken == "python3" else "*backups/pre-rollback-*"
+        # The stub directory leads PATH, so the rest of PATH finds the real one.
+        fakebin.stub(broken, f'case "$*" in {match}) exit 1 ;; esac\nPATH="${{PATH#*:}}"\nexec {broken} "$@"')
+        job_id = self._rollback(staged, "backup-20260901-000000")
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        assert staged.status(job_id)["state"] == "succeeded"
+        assert staged.flag() is None and not staged.active_lock.exists()
+        assert ("none was pruned" if broken == "python3" else "could not remove") in staged.log(job_id)
+        assert (staged.root / "backups" / "pre-rollback-20260801-000000").exists()
+
     def test_keeps_the_database_when_asked(self, fakebin, tmp_path):
         staged = _stage(tmp_path, fakebin)
         _snapshot(staged, "pre-update-20260901-000000")

@@ -2833,9 +2833,15 @@ KEEP_ROLLBACK_DAYS=14
 prune_labelled_snapshots() {
     # $1 = label, $2 = how many to keep, $3 = keep any younger than this many
     # days as well. The names carry a UTC stamp, so the glob's order is
-    # chronological.
+    # chronological. Housekeeping after the operation: a failure here is noted
+    # and never ends the run, which still has a flag to lift and a job to settle.
     local label="$1" keep="$2" days="${3:-0}" dirs i cutoff
-    cutoff="$(date -u -d "$days days ago" +%Y%m%d-%H%M%S)"
+    cutoff="$(python3 -c 'import datetime, sys
+now = datetime.datetime.now(datetime.timezone.utc)
+print((now - datetime.timedelta(days=int(sys.argv[1]))).strftime("%Y%m%d-%H%M%S"))' "$days")" || {
+        job_note "could not work out which $label snapshots are old; none was pruned"
+        return 0
+    }
     dirs=("$DEPLOY_ROOT"/backups/"$label"-*)
     [ -d "${dirs[0]}" ] || return 0
     for ((i = 0; i < ${#dirs[@]} - keep; i++)); do
@@ -2843,7 +2849,7 @@ prune_labelled_snapshots() {
         [ ! -L "${dirs[i]}" ] || continue
         [[ "$days" -eq 0 || "${dirs[i]: -15}" < "$cutoff" ]] || continue
         job_note "pruning old $label snapshot $(basename "${dirs[i]}")"
-        rm -rf "${dirs[i]}"
+        rm -rf "${dirs[i]}" || job_note "could not remove $(basename "${dirs[i]}")"
     done
     return 0
 }

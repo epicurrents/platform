@@ -194,8 +194,10 @@ def expire_approvals(now=None) -> int:
     from activity.models import Activity
     from activity.system_activity import with_system_activity
     from maintenance.models import MaintenanceJob
+    from maintenance.notify import dispatch_notice
 
     now = now or timezone.now()
+    cancelled = MaintenanceJob.State.CANCELLED
     waiting = MaintenanceJob.State.AWAITING_APPROVAL
     lapsed = list(MaintenanceJob.objects.filter(state=waiting, created_at__lte=now - MaintenanceJob.APPROVAL_WINDOW))
     if not lapsed:
@@ -205,8 +207,11 @@ def expire_approvals(now=None) -> int:
         "maintenance.job.reap", interface=Activity.Interface.CELERY, metadata={"expired": len(lapsed)}
     ):
         for job in lapsed:
-            if job.mark_finished(state=MaintenanceJob.State.CANCELLED, reason="approval_expired", expect=[waiting]):
+            if job.mark_finished(
+                state=cancelled, reason="approval_expired", expect=[waiting], last_notified_state=cancelled
+            ):
                 expired += 1
+                dispatch_notice(job, cancelled)
                 log_security_event(
                     "maintenance.job_state",
                     job_id=str(job.job_id),
