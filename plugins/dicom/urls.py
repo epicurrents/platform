@@ -1232,8 +1232,8 @@ def revoke_study_access(request, content_hash: str, right_id: int):
     right = AccessRight.objects.filter(pk=right_id, content_type=_study_ct(), object_id=str(study.pk)).first()
     if right is None or held_grant_ids([right]):
         raise HttpError(404, "Access right not found")
-    ensure_can_revoke(request, user, study, right, rights)
     with transaction.atomic():
+        ensure_can_revoke(request, user, study, right, rights)
         log_activity(verb="dicom.study.access.revoke", target=right)
         right.delete()
     return {"status": "ok"}

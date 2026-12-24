@@ -3864,9 +3864,6 @@ def revoke_recording_access(request, hash: str, right_id: int):
             "This grant is what gives the recording's author read access to it. Revoking it would leave the "
             "author unable to read their own recording, with no way to restore the grant.",
         )
-    # A delegate does not widen their own terms by revoking the de-identifying row they read by.
-    ensure_can_revoke(request, user, recording, right, conferrable_rights(user, recording))
-
     target_kind = (
         "user"
         if right.access_target_id is not None
@@ -3877,6 +3874,8 @@ def revoke_recording_access(request, hash: str, right_id: int):
         else "federated_peer"
     )
     with transaction.atomic():
+        # A delegate does not widen their own terms by revoking a row that keeps them de-identified.
+        ensure_can_revoke(request, user, recording, right, conferrable_rights(user, recording))
         log_activity(
             verb="recordings.access.revoke",
             target=recording,
