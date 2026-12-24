@@ -27,6 +27,10 @@ case "${1:-}" in
     borg)
         exec "$@"
         ;;
+    "") ;;
+    *)
+        echo "Ignoring the arguments, which name neither borg nor borgmatic: $*" >&2
+        ;;
 esac
 
 echo "Starting borgmatic — interval ${BACKUP_INTERVAL:-86400}s"

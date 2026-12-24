@@ -10,6 +10,8 @@ behaviour is Tier 3 territory.
 
 import subprocess
 
+import pytest
+
 from scripts.tests.conftest import stage_script
 
 RESTORE = "restore.sh"
@@ -110,6 +112,28 @@ class TestRestoreSequencing:
         result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=["archive-2026-06-11"])
         assert result.returncode != 0
         assert not fakebin.has_call("borgmatic restore")
+
+
+class TestRestoreRepository:
+    """With a local and a remote repository, everything reads the one the archive was picked from."""
+
+    @pytest.mark.parametrize(
+        ("local", "repository"), [("true", "/backup"), ("false", "ssh://borg@backup.example/./epicurrents")]
+    )
+    def test_the_database_comes_from_the_repository_the_archive_is_in(self, fakebin, tmp_path, local, repository):
+        (tmp_path / ".env").write_text(
+            f"BACKUP_LOCAL_ENABLED={local}\nBORG_REMOTE_REPO=ssh://borg@backup.example/./epicurrents\n"
+        )
+        result = _run_restore(fakebin, tmp_path, replies="y\ny\n", args=["archive-2026-06-11"])
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call(f"borgmatic restore --repository {repository} --archive archive-2026-06-11")
+        assert fakebin.has_call(f"borg extract {repository}::archive-2026-06-11")
+
+    def test_an_archive_the_repository_lacks_stops_it_before_anything_changes(self, fakebin, tmp_path):
+        fakebin.stub("docker", body='case "$*" in *"borg info"*) exit 2 ;; esac')
+        result = _run_restore(fakebin, tmp_path, replies="y\ny\n", args=["mistyped"])
+        assert result.returncode != 0 and "nothing was changed" in result.stderr
+        assert not fakebin.has_call(" stop ") and not fakebin.has_call("DROP SCHEMA")
 
 
 class TestRestoreComposeFiles:

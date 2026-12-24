@@ -63,5 +63,6 @@ def test_a_failed_command_is_the_exit_status(run_entrypoint):
 
 @pytest.mark.parametrize("arguments", [(), ("/init",)])
 def test_the_service_runs_the_schedule(run_entrypoint, arguments):
-    _result, calls = run_entrypoint(*arguments)
+    result, calls = run_entrypoint(*arguments)
     assert calls == ["borgmatic --config /run/borgmatic-active --stats", "sleep 86400"]
+    assert ("Ignoring the arguments" in result.stderr) == bool(arguments)
