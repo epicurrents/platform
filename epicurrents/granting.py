@@ -45,7 +45,7 @@ with their giver ``epicurrents/tests/test_delegated_grant_lapse.py``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from django.contrib.auth import get_user_model
@@ -195,6 +195,30 @@ def ensure_can_manage_access(user: Any, obj: Any, *, object_label: str, action: 
     if not (rights.unrestricted or rights.can_share):
         raise HttpError(403, f"You do not have permission to {action} this {object_label}")
     return rights
+
+
+def aware_expiry(expires_at: datetime | None) -> datetime | None:
+    """*expires_at* with a time zone, the server's where the client sent none; ``None`` stays ``None``.
+
+    A time at the edge of the calendar has no counterpart in UTC, which is what is stored, and raises ``ValueError``.
+    """
+    if expires_at is None:
+        return None
+    try:
+        if timezone.is_naive(expires_at):
+            expires_at = timezone.make_aware(expires_at)
+        expires_at.astimezone(UTC)
+    except OverflowError as error:
+        raise ValueError("The expiry is out of range.") from error
+    return expires_at
+
+
+def expiry_or_400(expires_at: datetime | None) -> datetime | None:
+    """:func:`aware_expiry` for an endpoint: an expiry that cannot be stored answers 400."""
+    try:
+        return aware_expiry(expires_at)
+    except ValueError as error:
+        raise HttpError(400, str(error)) from error
 
 
 def confer_refusal(

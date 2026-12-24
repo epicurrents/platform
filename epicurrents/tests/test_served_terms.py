@@ -250,3 +250,56 @@ class TestRenewal:
         assert self._patch(client, grant, expires_at=None).status_code == 404
         sooner = (timezone.now() + timedelta(days=1)).isoformat()
         assert self._patch(client, grant, expires_at=sooner).status_code == 200
+
+    @pytest.mark.parametrize("options", [{"expires": "2030-13-02T03:04:05"}, {"assessment_date": "2030-13-02"}])
+    def test_the_create_command_refuses_an_impossible_date(self, grant, options):
+        AccessRight.objects.filter(pk=grant.pk).delete()
+        with pytest.raises(CommandError, match="is no date"):
+            call_command(
+                "federation_grant",
+                peer=str(grant.federated_peer_id),
+                giver=grant.access_giver.username,
+                content_type="recordings.recording",
+                object_id=grant.object_id,
+                **options,
+            )
+
+
+class TestALocalGrantsExpiry:
+    """The local grant routes store an expiry as the federated one does."""
+
+    EDGES = ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-12:00"]
+
+    @pytest.fixture
+    def give(self, client, user, make_user):
+        from conftest import post_json
+
+        dataset = Dataset.objects.create(author=user, name="set")
+        client.force_login(user)
+
+        def give(expires_at):
+            body = {"access_target_id": make_user().pk, "can_read": True, "expires_at": expires_at}
+            return post_json(client, f"{DATASETS}{dataset.object_hash}/access/", body)
+
+        return give
+
+    @pytest.mark.parametrize("edge", EDGES)
+    def test_a_time_past_the_calendar_is_refused_on_a_dataset(self, give, edge):
+        assert give(edge).status_code == 400
+
+    def test_a_time_without_a_zone_is_the_servers_on_a_dataset(self, give):
+        naive = timezone.make_naive(timezone.now() + timedelta(days=3)).replace(microsecond=0)
+        response = give(naive.isoformat())
+        assert response.status_code == 201
+        assert AccessRight.objects.get(pk=response.json()["id"]).expires_at == timezone.make_aware(naive)
+
+    @pytest.mark.parametrize("expires_at", [*EDGES, "2030-13-02T03:04:05"])
+    def test_an_uploads_share_link_refuses_one_too(self, client, user, expires_at):
+        from urllib.parse import urlencode
+
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        client.force_login(user)
+        query = urlencode({"share_link": "true", "share_token_expires_at": expires_at})
+        upload = SimpleUploadedFile("a.edf", b"0")
+        assert client.post(f"/recordings/api/v1/upload?{query}", {"file": upload}).status_code == 400

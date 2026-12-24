@@ -86,7 +86,7 @@ from activity.audit import log_activity
 from epicurrents.api.schemas import AccessRightOut, AssessmentIn, access_right_out, apply_assessment
 from epicurrents.assessment import assessment_visible, ensure_can_assess
 from epicurrents.auth import enforce_session_csrf
-from epicurrents.granting import conferrable_rights, ensure_can_revoke, held_grant_ids
+from epicurrents.granting import conferrable_rights, ensure_can_revoke, expiry_or_400, held_grant_ids
 from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
@@ -854,13 +854,13 @@ def _parse_optional_expiration(raw_value: str | None):
     if not text:
         return None
 
-    parsed = parse_datetime(text)
+    try:
+        parsed = parse_datetime(text)
+    except ValueError:
+        parsed = None
     if parsed is None:
         raise HttpError(400, "Invalid share token expiration datetime. Use ISO format.")
-
-    if timezone.is_naive(parsed):
-        parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
-    return parsed
+    return expiry_or_400(parsed)
 
 
 def _serve_recording_file(request, file_path: Path, filename: str):

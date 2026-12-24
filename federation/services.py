@@ -14,7 +14,6 @@ scope via :func:`activity.audit.log_activity`, which no-ops when there is none.
 import base64
 import hashlib
 import logging
-from datetime import UTC
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -23,6 +22,7 @@ from django.utils import timezone
 from activity.audit import log_activity
 from epicurrents.assessment import normalise_assessment
 from epicurrents.granting import (
+    aware_expiry,
     confer_refusal,
     conferrable_rights,
     lock_object_rows,
@@ -413,19 +413,11 @@ def revoke_grant(*, grant: AccessRight, actor) -> None:
 
 
 def _aware(expires_at):
-    """*expires_at* with a time zone, the server's where the client sent none; ``None`` stays ``None``.
-
-    A time at the edge of the calendar has no counterpart in UTC, which is what is stored, and is refused (400).
-    """
-    if expires_at is None:
-        return None
+    """:func:`epicurrents.granting.aware_expiry`, refusing (400) what it cannot store."""
     try:
-        if timezone.is_naive(expires_at):
-            expires_at = timezone.make_aware(expires_at)
-        expires_at.astimezone(UTC)
-    except OverflowError as error:
-        raise FederationServiceError(400, "The expiry is out of range.") from error
-    return expires_at
+        return aware_expiry(expires_at)
+    except ValueError as error:
+        raise FederationServiceError(400, str(error)) from error
 
 
 def renew_grant(*, grant: AccessRight, actor, expires_at, ip: str | None = None) -> AccessRight:

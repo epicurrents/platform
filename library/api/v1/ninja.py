@@ -79,6 +79,7 @@ from epicurrents.granting import (
     ensure_can_confer,
     ensure_can_manage_access,
     ensure_can_revoke,
+    expiry_or_400,
     share_refusal,
 )
 from epicurrents.listings import iter_readable, narrow_to_candidates, read_page, readable_keys
@@ -3987,6 +3988,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         raise HttpError(400, "At least one permission flag must be true")
     # Write implies read: a write grantee reads the object through the answers to its writes anyway.
     can_read = payload.can_read or payload.can_write
+    expires_at = expiry_or_400(payload.expires_at)
 
     ensure_can_confer(
         request,
@@ -3997,7 +3999,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         can_write=payload.can_write,
         can_share=payload.can_share,
         apply_middleware=payload.apply_middleware,
-        expires_at=payload.expires_at,
+        expires_at=expires_at,
         share_token=payload.share_link,
     )
 
@@ -4011,7 +4013,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         "can_write": payload.can_write,
         "can_share": payload.can_share,
         "apply_middleware": payload.apply_middleware,
-        "expires_at": payload.expires_at,
+        "expires_at": expires_at,
         "assessment_reference": assessment_reference,
         "assessment_date": assessment_date,
     }
