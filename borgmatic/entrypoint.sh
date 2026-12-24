@@ -8,10 +8,30 @@ set -e
 # would end the container silently, which is the one outcome the failure token
 # exists to prevent — the config that borgmatic cannot run is exactly the case
 # the entrypoint fallback below claims to cover, and it never gets that far.
-if ! python3 /etc/borgmatic.d/emit_runtime_config.py; then
+# On stderr, because a one-shot command's stdout is read by its caller.
+if ! python3 /etc/borgmatic.d/emit_runtime_config.py >&2; then
     echo "EPICURRENTS_BACKUP_FAILURE runtime config generation failed; no backups will run" >&2
     exit 1
 fi
+
+# A one-shot `compose run borg <command>`, as scripts/backup.sh and
+# scripts/restore.sh make, runs that command. Without this the arguments were
+# ignored and the loop below ran instead: a restore that had already cleared the
+# database backed up the empty one and never returned. Only borg's own commands,
+# since a runtime may pass the image's default command here for the service.
+case "${1:-}" in
+    borgmatic)
+        shift
+        exec borgmatic --config /run/borgmatic-active "$@"
+        ;;
+    borg)
+        exec "$@"
+        ;;
+    "") ;;
+    *)
+        echo "Ignoring the arguments, which name neither borg nor borgmatic: $*" >&2
+        ;;
+esac
 
 echo "Starting borgmatic — interval ${BACKUP_INTERVAL:-86400}s"
 while true; do
