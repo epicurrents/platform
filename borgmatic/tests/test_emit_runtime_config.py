@@ -57,6 +57,7 @@ class TestEmitRuntimeConfig:
         assert config["source_directories"] == [
             "/data/recordings",
             "/data/media/uploads",
+            "/data/media/dicom",
         ]
         assert config["repositories"] == [{"path": "/backup", "label": "local"}]
         assert config["postgresql_databases"] == [
@@ -71,6 +72,17 @@ class TestEmitRuntimeConfig:
         assert config["keep_daily"] == 7
         assert config["keep_weekly"] == 3
         assert config["keep_monthly"] == 5
+
+    def test_every_source_directory_exists_and_is_restored(self, run_emitter):
+        # A directory left out of either is one no backup holds, or one a restore leaves behind.
+        root = Path(__file__).resolve().parents[2]
+        compose = yaml.safe_load((root / "docker-compose.yml").read_text(encoding="utf-8"))
+        created = compose["services"]["init-volumes"]["command"][-1].split("&&")[0].split()
+        script = (root / "scripts" / "restore.sh").read_text(encoding="utf-8")
+        extract = re.search(r'::\$ARCHIVE" (data/.*) \\$', script, re.MULTILINE).group(1).split()
+        for source in run_emitter()["source_directories"]:
+            assert source.removeprefix("/") in extract
+            assert source == "/data/recordings" or source.removeprefix("/data") in created
 
     def test_postgres_section_omits_credentials(self, run_emitter):
         """PGUSER / PGPASSWORD reach pg_dump via libpq env vars — the YAML

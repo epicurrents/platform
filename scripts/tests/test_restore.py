@@ -44,13 +44,13 @@ class TestRestoreFileExtraction:
         assert extract_calls, "borg extract was never invoked"
         assert all("borg-restore" in c for c in extract_calls)
 
-    def test_extracts_recordings_and_media_paths(self, fakebin, tmp_path):
+    def test_extracts_recordings_media_and_dicom_paths(self, fakebin, tmp_path):
         result = _run_restore(fakebin, tmp_path, replies="y\ny\n", args=["archive-2026-06-11"])
         assert result.returncode == 0, result.stderr
-        assert fakebin.has_call("data/recordings data/media/uploads")
+        assert fakebin.has_call("data/recordings data/media/uploads data/media/dicom")
 
     def test_borg_warning_exit_code_does_not_abort(self, fakebin, tmp_path):
-        """borg exits 1 for warnings (e.g. media path absent from an old
+        """borg exits 1 for warnings (e.g. DICOM path absent from an old
         archive); the restore must continue to the migrate step."""
         fakebin.stub(
             "docker",

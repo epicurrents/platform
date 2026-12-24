@@ -65,7 +65,7 @@ x-build-args: &build-args
 services:
   init-volumes:
     image: busybox:1.38.0
-    command: ["sh", "-c", "mkdir -p /media/uploads /media/staging && chown -R ${EPICURRENTS_UID:-1000}:${EPICURRENTS_GID:-1000} /recordings /staging /media /artifacts /celery /static"]
+    command: ["sh", "-c", "mkdir -p /media/uploads /media/staging /media/dicom && chown -R ${EPICURRENTS_UID:-1000}:${EPICURRENTS_GID:-1000} /recordings /staging /media /artifacts /celery /static"]
     volumes:
       - recordings-data:/recordings
       - staging-data:/staging
@@ -440,7 +440,7 @@ services:
   # mounts them read-write under /restore so `borg extract` (which writes
   # relative to the working directory) lands restored files directly on
   # the volumes. The /restore subtree mirrors the archive layout
-  # (data/recordings, data/media/uploads) so extraction needs no path
+  # (data/recordings, data/media/uploads, data/media/dicom) so extraction needs no path
   # rewriting. Only started explicitly via scripts/restore.sh:
   #     docker compose run --rm borg-restore borg extract ...
   borg-restore:

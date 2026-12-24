@@ -170,10 +170,13 @@ def main() -> None:
         sys.exit(1)
 
     config = {
-        # Only the uploads subtree of the media volume is the permanent
-        # tier; staging holds in-flight uploads that are moved or deleted
-        # within a single request.
-        "source_directories": ["/data/recordings", "/data/media/uploads"],
+        # The permanent tiers of the media volume, which are the uploads and the
+        # DICOM plugin's files. The staging directories beside them hold in-flight
+        # uploads that are moved or deleted within a single request. The dicom
+        # directory is named whether or not the plugin is on, because this runs
+        # only when the container starts; init-volumes creates it, so borg does
+        # not warn of a missing source.
+        "source_directories": ["/data/recordings", "/data/media/uploads", "/data/media/dicom"],
         "repositories": repositories,
         # PostgreSQL credentials reach pg_dump via PGUSER / PGPASSWORD env
         # vars (set on the borg service in docker-compose). Keeping them
