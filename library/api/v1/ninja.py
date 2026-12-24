@@ -202,8 +202,8 @@ class CollectionWriteOut(CollectionOut):
 class CollectionItemIn(Schema):
     """An object to add to a collection or a dataset, or to tag.
 
-    ``object_id`` is the object's primary key as a string; a recording is also named by its 32-hex hash and a media
-    file by its content hash, which is what clients hold (``_resolve_item_object_id``).
+    ``object_id`` is the public hash of a recording, a media file or a registered member type, and never its primary
+    key; an object of a type without a hash is named by its primary key as a string (``_resolve_item_object_id``).
     """
 
     content_type_id: int
@@ -840,26 +840,55 @@ def _enrich_collection_items(items: list, user) -> list[dict]:
     return result
 
 
-def _listed_row(item, user, missing: str, *, gated: bool = False) -> dict:
-    """*item* as the listing would serve it to *user*, or 404 with *missing* when the listing leaves it out.
-
-    The enrichment drops a member that is trashed or hidden from the caller, so a move cannot take its first row as the
-    moved item (rm-03). Asked before the write as well as after it, so an item the caller cannot see is not moved.
-    """
-    from recordings.lookup import recording_hidden_from
-    from recordings.models import Recording
-
+def _listed_row(item, user, missing: str) -> dict:
+    """The one row the enrichment gives for *item*, or 404 with *missing* when it drops the member as trashed or
+    FAILED, so a route cannot take the first row of an empty answer as the item it was asked for (rm-03)."""
     rows = _enrich_collection_items([item], user)
     if not rows:
         raise HttpError(404, missing)
-    # The enrichment drops FAILED and trashed members only. With *gated*, a recording the release gate hides from the
-    # caller answers 404 as well: a collection's listing hides it through its read check, where a dataset's listing
-    # serves its managers the members the dataset holds.
-    if gated and rows[0]["object_type"] == "recording":
-        recording = Recording.objects.filter(pk=item.object_id).first()
-        if recording is None or recording_hidden_from(recording, user):
-            raise HttpError(404, missing)
     return rows[0]
+
+
+def _listed_collection_row(item, user) -> dict:
+    """*item* as its collection's listing would serve it to *user*, or 404 when the listing leaves it out.
+
+    The listing serves the members the caller reads, so a member they do not read, hidden or shared with them no
+    longer, answers as a missing one on the routes that name an item by its id.
+    """
+    missing = "Item not found in this collection"
+    listed = _listable_items(CollectionItem.objects.filter(pk=item.pk), user)
+    if getattr(user, "is_superuser", False):
+        found = listed.exists()
+    else:
+        found = bool(_filter_readable(user, listed, order_by="pk", offset=0, limit=1))
+    if not found:
+        raise HttpError(404, missing)
+    return _listed_row(item, user, missing)
+
+
+def _listed_dataset_row(item, dataset: Dataset, user) -> dict:
+    """*item* as the dataset's listing would serve it to *user*, a manager, or 404 when the listing leaves it out.
+
+    The routes that take an item id answer for the members the listing shows and no others: ids are sequential, so an
+    answer about a hidden member would confirm it. A lapsed member the caller does not read is listed, by its item id
+    alone, and comes back here the same way.
+    """
+    missing = "Item not found in this dataset"
+    if not _listed_dataset_items(dataset, user).filter(pk=item.pk).exists():
+        raise HttpError(404, missing)
+    row = _listed_row(item, user, missing)
+    _withhold_unshared_members([row], dataset, user)
+    # The caller manages the dataset, so the item id stays, a pooled recording's excepted as on the listing.
+    _null_sequential_ids([row], user, all_rows=False)
+    return row
+
+
+def _listed_dataset_items(dataset: Dataset, user, share_token: str | None = None):
+    """The ``DatasetItem`` queryset *dataset*'s listing serves *user*, unordered."""
+    from library.item_types import without_unservable_members
+
+    members, _manager = _visible_members(dataset, user, share_token)
+    return without_unservable_members(_listable_items(members, user), dataset, user, share_token)
 
 
 def _listable_items(qs, user):
@@ -1191,9 +1220,9 @@ def add_item(request, collection_id: int, payload: CollectionItemIn):
     read the referenced object (enforced per type via ``_check_item_readable``).
     ``content_type_id`` is a Django ``ContentType`` primary key — use
     ``GET /annotations/api/v1/content-types`` to look up type ids by app/model.
-    ``object_id`` is the primary key of the target object (as a string).
-    For ``recordings.Recording`` items the public hash (32-char hex) is also
-    accepted and resolved to the internal primary key automatically.
+    ``object_id`` is the object's public hash for a recording, a media file and
+    a registered member type, whose primary key is refused, and the primary key
+    as a string for any other type.
     """
     user = _require_auth(request)
     collection = _get_active_collection(collection_id)
@@ -1243,7 +1272,7 @@ def add_item(request, collection_id: int, payload: CollectionItemIn):
 def remove_item(request, collection_id: int, item_id: int):
     """Remove an item from the collection.
 
-    Requires write access to the collection.
+    Requires write access to the collection. An item the caller's listing leaves out answers 404.
     """
     user = _require_auth(request)
     collection = _get_active_collection(collection_id)
@@ -1252,6 +1281,7 @@ def remove_item(request, collection_id: int, item_id: int):
     item = CollectionItem.objects.filter(pk=item_id, collection=collection).first()
     if item is None:
         raise HttpError(404, "Item not found in this collection")
+    _listed_collection_row(item, user)
 
     with transaction.atomic():
         log_activity(verb="library.collection.item.remove", target=item)
@@ -1280,9 +1310,9 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
     if item is None:
         raise HttpError(404, "Item not found in this collection")
 
-    _listed_row(item, user, "Item not found in this collection", gated=True)
+    row = _listed_collection_row(item, user)
     if payload.target_collection_id == source.id:
-        return _listed_row(item, user, "Item not found in this collection", gated=True)
+        return row
 
     target = _get_active_collection(payload.target_collection_id)
     ensure_can_write_collection(user=user, collection=target)
@@ -1299,7 +1329,7 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
             },
         )
 
-    return _listed_row(item, user, "Item not found in this collection", gated=True)
+    return _listed_collection_row(item, user)
 
 
 @api.post(
@@ -2463,7 +2493,11 @@ def _reviewable_recordings(user):
 
 
 def _recording_member(dataset: Dataset, recording_hash: str, user) -> tuple[DatasetItem, str]:
-    """The dataset's membership of the recording *recording_hash* names, and the normalised hash; 404 otherwise."""
+    """The dataset's membership of the recording *recording_hash* names, and the normalised hash; 404 otherwise.
+
+    A lapsed member the review listing leaves out still answers here: the caller already holds its hash, and a veto
+    for identifying content is not one to refuse.
+    """
     from recordings.lookup import find_recording
     from recordings.models import Recording
 
@@ -2507,7 +2541,8 @@ def list_dataset_reviews(request, dataset_id: str):
     """Every recording member's approvals and whether the caller gave one, for the dataset's managers.
 
     Counts only: which curators approved a member is the run's sign-off record, not something one
-    curator reads about another.
+    curator reads about another. A lapsed member the caller does not read is left out, since the item
+    listing names it by its item id alone and a review names it by hash.
     """
     from library.models import MemberApproval
     from recordings.models import Recording
@@ -2516,6 +2551,8 @@ def list_dataset_reviews(request, dataset_id: str):
     dataset = _get_reviewed_dataset(user, dataset_id)
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
     items = list(DatasetItem.objects.filter(dataset=dataset, content_type=recording_ct))
+    unshared = _unshared_member_ids(dataset, recording_ct, {item.object_id for item in items}, user)
+    items = [item for item in items if item.object_id not in unshared]
     names = dict(
         _reviewable_recordings(user)
         .filter(pk__in=[int(item.object_id) for item in items])
@@ -2646,10 +2683,10 @@ def list_dataset_items(
         or can_read_object(user=user, obj=dataset, share_token=share_token)
     ):
         raise HttpError(403, "You do not have permission to view this dataset")
-    from library.item_types import without_unservable_members
+    from library.release import is_dataset_manager
 
-    qs, manager = _visible_members(dataset, user, share_token)
-    qs = without_unservable_members(_listable_items(qs, user), dataset, user, share_token)
+    manages = is_dataset_manager(user, dataset)
+    qs = _listed_dataset_items(dataset, user, share_token)
     # Folder by folder, the members a manager arranged first and the rest by name, ties by the member's hash, gated
     # or not: added_at is an arrival order, which a gated dataset's release month hides and no other listing has a
     # reason to show, and a position is written by a manager's order action alone. The order is total, so offset
@@ -2676,7 +2713,7 @@ def list_dataset_items(
         month_by_item = {item.pk: (item.release.release_month if item.release_id else None) for item in items}
         for row in rows:
             row["release_month"] = month_by_item.get(row["id"])
-            if not manager:
+            if not manages:
                 # The time a member was added is its ingest time; a reader gets
                 # the release month here as everywhere else.
                 row["added_at"] = row["release_month"]
@@ -2687,9 +2724,6 @@ def list_dataset_items(
             row["added_at"] = _to_month(row["added_at"])
     # The item id addresses a row for removal and placement, which take write access, so it goes to the dataset's
     # managers alone, gated or not: to any other reader it would count the deployment's memberships in add order.
-    from library.release import is_dataset_manager
-
-    manages = manager and is_dataset_manager(user, dataset)
     if manages:
         _withhold_unshared_members(rows, dataset, user)
     _null_sequential_ids(rows, user, all_rows=not manages)
@@ -2701,29 +2735,18 @@ def _withhold_unshared_members(rows: list[dict], dataset: Dataset, user) -> None
 
     A manager is listed every member so they can remove one, and the item id is enough for that: once the adder may
     no longer share a member, its name and hash would tell the manager about an object nobody shares with them. The
-    page's rows only, so it costs what the page holds. Superusers read everything and keep every row whole.
+    page's rows only, so it costs what the page holds.
     """
-    from epicurrents.permissions import get_read_access_results
-    from library.permissions import lapsed_member_ids
-
-    if getattr(user, "is_superuser", False):
-        return
     by_type: dict[int, set[str]] = {}
     for row in rows:
         by_type.setdefault(row["content_type_id"], set()).add(str(row[MEMBER_PK]))
-    unread: set[tuple[int, str]] = set()
-    for content_type_id, object_ids in by_type.items():
-        member_ct = ContentType.objects.get_for_id(content_type_id)
-        model = member_ct.model_class()
-        lapsed = lapsed_member_ids(dataset, member_ct, object_ids)
-        if not lapsed or model is None:
-            continue
-        objects = list(model._base_manager.filter(pk__in=[key for key in lapsed if key.isdigit()]))
-        readable = set(get_read_access_results(user, objects))
-        readable |= {str(obj.pk) for obj in objects if getattr(obj, "author_id", None) == user.pk}
-        unread |= {(content_type_id, key) for key in lapsed - readable}
+    unshared = {
+        (content_type_id, key)
+        for content_type_id, object_ids in by_type.items()
+        for key in _unshared_member_ids(dataset, ContentType.objects.get_for_id(content_type_id), object_ids, user)
+    }
     for row in rows:
-        if (row["content_type_id"], str(row[MEMBER_PK])) in unread:
+        if (row["content_type_id"], str(row[MEMBER_PK])) in unshared:
             for field in (
                 "object_name",
                 "object_hash",
@@ -2733,6 +2756,24 @@ def _withhold_unshared_members(rows: list[dict], dataset: Dataset, user) -> None
                 "platform_pass",
             ):
                 row[field] = None
+
+
+def _unshared_member_ids(dataset: Dataset, member_ct, object_ids, user) -> set[str]:
+    """The members of *dataset* among *object_ids*, of *member_ct*, that no route may name to *user*, a manager: the
+    membership lapsed and they do not read the member some other way. Superusers read everything, so none for them."""
+    from epicurrents.permissions import get_read_access_results
+    from library.permissions import lapsed_member_ids
+
+    if getattr(user, "is_superuser", False):
+        return set()
+    model = member_ct.model_class()
+    lapsed = lapsed_member_ids(dataset, member_ct, object_ids)
+    if not lapsed or model is None:
+        return set()
+    objects = list(model._base_manager.filter(pk__in=[key for key in lapsed if key.isdigit()]))
+    readable = set(get_read_access_results(user, objects))
+    readable |= {str(obj.pk) for obj in objects if getattr(obj, "author_id", None) == user.pk}
+    return lapsed - readable
 
 
 #: The most tags a browser row carries; the rest are listed by ``GET /recording-tags/``.
@@ -3197,8 +3238,7 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
     its readers for as long as the caller may. A release-gated dataset takes only its author's
     own objects, whoever adds them (409 otherwise). The new member is unsorted:
     it takes no place in the manual order until a manager gives it one.
-    For ``recordings.Recording`` items the public hash (32-char hex) is also
-    accepted and resolved to the internal primary key automatically.
+    ``object_id`` is read as on ``add_item``.
     """
     from epicurrents.permissions import can_write_object
 
@@ -3247,7 +3287,7 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
 def remove_dataset_item(request, dataset_id: str, item_id: int):
     """Remove an item from the dataset.
 
-    Requires write access to the dataset. An unreleased member of a release-gated dataset is removed by the author or
+    Requires write access to the dataset. An item the caller's listing leaves out answers 404. An unreleased member of a release-gated dataset is removed by the author or
     a superuser only, since removing it ends the gate for that member (2d-06).
     """
     from epicurrents.permissions import can_modify_object, can_write_object
@@ -3260,6 +3300,7 @@ def remove_dataset_item(request, dataset_id: str, item_id: int):
     item = DatasetItem.objects.filter(pk=item_id, dataset=dataset).first()
     if item is None:
         raise HttpError(404, "Item not found in this dataset")
+    _listed_dataset_row(item, dataset, user)
     _pool_rule(pools.ensure_membership_editable, dataset)
     if dataset.release_gated and item.release_id is None and not can_modify_object(user=user, obj=dataset):
         raise HttpError(403, "Only the dataset's author or a superuser may remove an unreleased member")
@@ -3534,7 +3575,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
     if item is None:
         raise HttpError(404, "Item not found in this dataset")
 
-    _listed_row(item, user, "Item not found in this dataset")
+    _listed_dataset_row(item, dataset, user)
     folder = _get_dataset_folder(dataset, payload.folder_id) if payload.folder_id is not None else None
     target_folder_id = folder.pk if folder is not None else None
     changed = item.folder_id != target_folder_id
@@ -3545,10 +3586,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
             item.save(update_fields=["folder", "position"])
     # Annotated either way, so a repeated request does not leave a row with the default verb and no target.
     log_activity(verb="library.dataset.item.move", target=item, metadata={"changed": changed})
-    row = _listed_row(item, user, "Item not found in this dataset")
-    # The caller manages the dataset, so the item id stays, a pooled recording's excepted as on the listing.
-    _null_sequential_ids([row], user, all_rows=False)
-    return row
+    return _listed_dataset_row(item, dataset, user)
 
 
 class DatasetItemOrderIn(Schema):
@@ -3586,7 +3624,6 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
     """
     from epicurrents.permissions import can_write_object
     from library.item_order import arrange
-    from library.item_types import without_unservable_members
     from library.release import order_dataset_members
 
     user = _require_auth(request)
@@ -3601,6 +3638,12 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
         item = DatasetItem.objects.select_for_update().filter(pk=item_id, dataset=dataset).first()
         if item is None:
             raise HttpError(404, "Item not found in this dataset")
+        # The members the caller's own listing shows. A trashed or failed recording among the others keeps its place
+        # and is stepped over, so a move passes the neighbour the caller sees; named itself, it answers as missing.
+        listed = _listed_dataset_items(dataset, user).filter(folder_id=item.folder_id)
+        shown = set(listed.values_list("pk", flat=True))
+        if item.pk not in shown:
+            raise HttpError(404, "Item not found in this dataset")
         folder_members = DatasetItem.objects.filter(dataset=dataset, folder_id=item.folder_id)
         arranged = {row.pk: row for row in folder_members.select_for_update().filter(position__isnull=False)}
         arranged.setdefault(item.pk, item)
@@ -3609,13 +3652,6 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
                 "pk", flat=True
             )
         )
-        # The members the caller's own listing shows; a trashed or failed recording keeps its place and is stepped
-        # over, so a move passes the neighbour the caller sees.
-        members, _manager = _visible_members(dataset, user, None)
-        listed = without_unservable_members(_listable_items(members, user), dataset, user, None).filter(
-            folder_id=item.folder_id
-        )
-        shown = set(listed.values_list("pk", flat=True))
         placed = arrange(sequence, item.pk, payload.action, shown)
         changed = 0
         for position, pk in enumerate(placed, start=1):
@@ -4351,8 +4387,8 @@ def tag_item(request, tag_id: int, payload: CollectionItemIn):
     must be within the caller's reach (404 otherwise, as everywhere else). An
     object the caller cannot read is 404 like one that does not exist; one
     they read but may not write is 403.
-    ``content_type_id`` is a Django ``ContentType`` PK; ``object_id`` is the
-    target object's PK as a string, or a recording's or media file's hash.
+    ``content_type_id`` is a Django ``ContentType`` PK; ``object_id`` is read
+    as on ``add_item``.
     """
     user = _require_auth(request)
     tag = _get_tag(tag_id, user=user)
@@ -4382,7 +4418,7 @@ def untag_object(
     request,
     tag_id: int,
     content_type_id: int = Query(..., description="The tagged object's content type"),
-    object_id: str = Query(..., description="The object's primary key, or a recording's or media file's hash"),
+    object_id: str = Query(..., description="The object's hash where its type has one, else its primary key"),
 ):
     """Remove a tag from the object named by its content type and identifier, the form a client holding only
     hashes can address.
