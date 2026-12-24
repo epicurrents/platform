@@ -19,6 +19,7 @@ const variant = computed(() => {
         case 'failed':
         case 'rollback_failed':
             return 'danger'
+        case 'awaiting_approval':
         case 'awaiting_verification':
         case 'rolling_back':
             return 'warning'

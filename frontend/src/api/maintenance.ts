@@ -123,6 +123,7 @@ export interface MaintenanceOperation {
 }
 
 export type JobState =
+    | 'awaiting_approval'
     | 'requested'
     | 'accepted'
     | 'running'
@@ -145,6 +146,11 @@ export interface MaintenanceJob {
     step: string
     in_flight: boolean
     requested_by: string | null
+    /** The second superuser, for a restore of the database. */
+    approved_by: string | null
+    approved_at: string | null
+    /** When an `awaiting_approval` request lapses; null in every other state. */
+    approval_deadline: string | null
     package_sha256: string | null
     args: Record<string, unknown>
     /** The title of each argument as the request form shows it; an argument without one goes by its name. */
@@ -348,6 +354,15 @@ export async function fetchJobLog(jobId: string): Promise<JobLog> {
 /** Request an operation. Resolves to the job the server accepted (202). */
 export async function createJob(request: JobRequest): Promise<MaintenanceJob> {
     const response = await http.post<MaintenanceJob>(`${BASE}/jobs`, request)
+    return response.data
+}
+
+/**
+ * Approve a rollback another superuser requested, which hands it to the host agent. Full step-up, and the same
+ * `erasures_since_snapshot` 409 as the request itself; see `erasureConflict`.
+ */
+export async function approveJob(jobId: string, request: ConfirmRequest): Promise<MaintenanceJob> {
+    const response = await http.post<MaintenanceJob>(`${BASE}/jobs/${encodeURIComponent(jobId)}/approve`, request)
     return response.data
 }
 
