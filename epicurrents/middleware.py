@@ -28,7 +28,9 @@ See :data:`_API_PATH_RE` for the recognised mount shape.
 writes off the database while ``update.sh`` or a remote update is between
 its pre-update dump and the recreate. A verdict that lets an unsafe API
 request through while the phase is ``updating`` or ``rolling_back`` accepts
-writes the next rollback silently discards; one that refuses the probes or
+writes the next rollback silently discards; one that lets anyone but a
+superuser read a recording while it is ``verifying`` serves it with an audit
+row the rollback discards; one that refuses the probes or
 the SPA document turns the maintenance message into a blank page. Contract
 test ``maintenance/tests/test_maintenance_lock.py``; see AGENTS.md →
 *Load-bearing files*.
@@ -335,6 +337,11 @@ _LOCK_EXEMPT_PATHS = frozenset(
 # Unsafe API paths allowed during the verification window for everyone, so a
 # superuser can sign in to confirm and anyone can sign out.
 _LOCK_LOGIN_PREFIXES = ("/api/v1/user/login", "/api/v1/user/logout")
+# What the sign-in page reads, for everyone during the verification window: who
+# the session belongs to, the sign-in methods, and an external provider's round
+# trip. The maintenance pages too, which staff may read and which hold no recording.
+_LOCK_VERIFYING_READS = frozenset({"/api/v1/user/me", "/api/v1/user/auth-config"})
+_LOCK_VERIFYING_READ_PREFIXES = ("/api/v1/user/oidc/", "/api/v1/maintenance/")
 
 
 def maintenance_verdict(lock, request) -> bool:
@@ -346,9 +353,10 @@ def maintenance_verdict(lock, request) -> bool:
     view could write. API paths follow the phase. While ``updating`` or
     ``rolling_back``, a superuser's safe requests pass (so progress and the log
     stay visible) and everything else is refused. While ``verifying``, a
-    superuser is exempt, safe requests pass, and unsafe ones are refused except
-    login and logout. Anything the flag says that is not one of those phases is
-    treated as ``updating``.
+    superuser is exempt and everyone else is refused all but signing in and
+    out and reading the maintenance pages, other reads included: a rollback restores the pre-update database, and with
+    it goes the audit row of every read made in the window. Anything the flag
+    says that is not one of those phases is treated as ``updating``.
     """
     path = request.path
     method = request.method.upper()
@@ -360,9 +368,9 @@ def maintenance_verdict(lock, request) -> bool:
     user = getattr(request, "user", None)
     superuser = bool(user is not None and getattr(user, "is_authenticated", False) and user.is_superuser)
     if lock.phase == PHASE_VERIFYING:
-        if superuser or safe:
+        if superuser or path.startswith(_LOCK_LOGIN_PREFIXES):
             return False
-        return not path.startswith(_LOCK_LOGIN_PREFIXES)
+        return not (safe and (path in _LOCK_VERIFYING_READS or path.startswith(_LOCK_VERIFYING_READ_PREFIXES)))
     return not (superuser and safe)
 
 

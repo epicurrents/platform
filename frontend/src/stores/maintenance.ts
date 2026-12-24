@@ -17,8 +17,10 @@
  * The reload is deliberate. Leaving `updating` or `rolling_back` — for
  * `verifying` or for no lock at all — means the server is running a different
  * release from this bundle; a superuser testing the new API through stale
- * code would verify the wrong thing. A lifted `verifying` lock, and the step
- * from `verifying` to `rolling_back`, change nothing yet and only announce.
+ * code would verify the wrong thing. The step from `verifying` to
+ * `rolling_back` changes nothing yet and only announces, and so does a lifted
+ * `verifying` lock. A page that lock refused something is told to reload rather
+ * than reloaded, since it may hold work its user could not save.
  * `window.location.reload()` is wrapped so tests can stub it, and carries the
  * view area's scroll position across (`lib/viewScroll`).
  *
@@ -105,6 +107,8 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
     /** Guards against an older probe answer landing after a newer one. */
     let probeSeq = 0
     let lastPhase: string | null = null
+    /** Whether the verification window refused this page something, which it does to everyone but a superuser. */
+    let refusedWhileVerifying = false
     let phaseToast: number | null = null
     let reload: () => void = reloadPage
 
@@ -221,12 +225,20 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
         dismissPhaseToast()
         lock.value = null
         lastPhase = null
+        const refused = refusedWhileVerifying
+        refusedWhileVerifying = false
         if (codeChanged(wasPhase, null)) {
             reload()
             return
         }
         if (wasPhase !== null) {
-            showToast(t('The platform is back.', SCOPE), 'brand')
+            showToast(
+                refused
+                    ? t('The platform is back. Save your work again if it was refused, and reload the page if something is missing.', SCOPE)
+                    : t('The platform is back.', SCOPE),
+                'brand',
+                refused ? 0 : undefined,
+            )
         }
     }
 
@@ -237,6 +249,7 @@ export const useMaintenanceStore = defineStore('maintenance', () => {
             if (current === null) {
                 return
             }
+            refusedWhileVerifying ||= current.phase === 'verifying'
             if (observe(current)) {
                 ensurePolling()
             }

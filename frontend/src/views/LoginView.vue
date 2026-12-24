@@ -306,7 +306,7 @@ function toggleForgot () {
                 {{ maintenanceStore.notice?.message }}
                 {{ maintenanceStore.suspended
                     ? t('Signing in is possible again once the maintenance is over; this page checks by itself.', SCOPE)
-                    : t('You can sign in and look around; changes are not accepted until the update is confirmed.', SCOPE) }}
+                    : t('Only a superuser can use the platform until the update is confirmed.', SCOPE) }}
             </wa-callout>
             <wa-callout v-if="error" variant="danger">{{ error }}</wa-callout>
             <wa-input
