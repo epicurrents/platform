@@ -90,7 +90,7 @@ class TestReapply:
 
         user = make_user()
         erasures.record_erasure(user.pk, user.date_joined)
-        assert reapply_erasures() == {"erased": 1, "scrubbed": 0, "failed": 0}
+        assert reapply_erasures()["erasures"] == {"erased": 1, "scrubbed": 0, "failed": 0}
 
     def test_a_scrub_only_record_is_scrubbed_again(self, spool_dir, make_user):
         from unittest import mock

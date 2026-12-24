@@ -39,6 +39,8 @@ CACHES = {
 # Use temp-agnostic placeholders; individual tests override via tmp_path.
 RECORDINGS_STAGING_PATH = "/tmp/epicurrents_test_staging"
 RECORDINGS_UPLOAD_PATH = "/tmp/epicurrents_test_uploads"
+# Never the checkout's own spool, whose records a restore would replay. Absent: a test that needs one makes it.
+MAINTENANCE_SPOOL_PATH = "/tmp/epicurrents_test_spool"
 
 # No VAPID keys in tests — push tasks short-circuit silently.
 WEBPUSH_VAPID_PRIVATE_KEY = ""

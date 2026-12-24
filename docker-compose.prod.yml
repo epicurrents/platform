@@ -214,3 +214,7 @@ services:
   # long-running service in the stack writes without a bound.
   borg:
     <<: *production-runtime
+    volumes:
+      # The records of erasures and closures (maintenance/closures.py), which a
+      # restore onto a replacement host needs. The emitter backs up only those.
+      - ./update:/data/update:ro

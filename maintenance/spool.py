@@ -692,7 +692,8 @@ def restored_database(job) -> bool:
     from maintenance.models import MaintenanceJob
 
     if job.operation == "platform.update":
-        return job.state == MaintenanceJob.State.ROLLED_BACK
+        # A failed rollback may have restored the database before it failed.
+        return job.state in (MaintenanceJob.State.ROLLED_BACK, MaintenanceJob.State.ROLLBACK_FAILED)
     if job.operation == "platform.rollback":
         return job.state == MaintenanceJob.State.SUCCEEDED and (job.args or {}).get("restore_database") is not False
     return False

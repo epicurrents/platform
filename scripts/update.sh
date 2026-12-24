@@ -1684,6 +1684,38 @@ recreate_stack() {
     fi
 }
 
+reapply_closures() {
+    # The restored database holds what was erased, revoked, trashed and purged
+    # since the snapshot. The spool's record says what that was; this puts it
+    # back before anything serves the restored database. Not fatal: a rollback
+    # that stops here leaves the platform down for one row. The command tells
+    # the superusers what it could not do, and the maintenance sync tries again
+    # after a rollback it requested.
+    info "Closing again what the restore opened"
+    local replay_rc=0 erasures_only="from maintenance.erasures import reapply; print(reapply())"
+    if [ -f maintenance/management/commands/reapply_closures.py ]; then
+        "${COMPOSE[@]}" run --rm --no-deps -T web python manage.py reapply_closures --end-sessions --notify </dev/null \
+            || replay_rc=$?
+        if [ "$replay_rc" -eq 0 ]; then
+            ok "Erasures, revocations and deletions since the snapshot are in force again"
+        elif [ "$replay_rc" -ne 3 ]; then
+            warn "The replay did not finish: what was erased, revoked or deleted since the snapshot may be back, and"
+            warn "nobody was told. Resolve what the output names, then run at once:"
+            warn "${COMPOSE[*]} exec web python manage.py reapply_closures --end-sessions --notify"
+        else
+            warn "Not everything erased, revoked or deleted since the snapshot could be applied again. Resolve what"
+            warn "the output names, then run: ${COMPOSE[*]} exec web python manage.py reapply_closures"
+        fi
+        return 0
+    fi
+    warn "The restored release cannot close again what was revoked, deactivated, trashed or deleted since the"
+    warn "snapshot. Review those by hand: update/closures.jsonl lists them by primary key."
+    if [ -f maintenance/erasures.py ]; then
+        "${COMPOSE[@]}" run --rm --no-deps -T web python manage.py shell -c "$erasures_only" </dev/null \
+            || warn "Accounts erased since the snapshot could not be erased again either."
+    fi
+}
+
 wait_for_health() {
     local port ready asset domain spa_served
     port="$(env_value HOST_PORT)"
@@ -2317,6 +2349,9 @@ if [ "$ROLLBACK" = true ]; then
     # failed release would otherwise sit under the restored viewer.
     collect_static
     refresh_vendored_assets
+    if [ "$CODE_ONLY" = false ]; then
+        reapply_closures
+    fi
     recreate_stack
     wait_for_health
     report_vendor_failures
