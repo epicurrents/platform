@@ -130,6 +130,8 @@ a `resolve_for_attach(user, public_id)` callback and a
 
 Attached media is listed with every other attachment of a recording by the recordings app's attachments listing: [apps.py](apps.py) registers the `mediafile` type with [epicurrents/attachments.py](../epicurrents/README.md#attachments), described by [attachments.py](attachments.py), with `platform_pass` `none` since the platform applies nothing to media content.
 
+Attaching a file is sharing it, so `PATCH` with an `attached_to` that names a new parent asks for write on both and, on the file, what a raw grant without an expiry would ask of the caller: authorship, superuser, or a share right with raw, unexpiring read ([epicurrents/granting.py](../epicurrents/granting.py)). Anyone else gets 403, and a file held by a share guard 409. Detaching, and naming the parent the file already has, ask for write only.
+
 An attached file is read by whoever reads its parent, on the parent's terms: [permissions.py](permissions.py) grants it with the `apply_middleware` the caller reads the parent with, so annotation text on the file is withheld from a de-identified reader of the parent as it is on the parent itself. The file's bytes are served as stored under either terms: media content is outside the platform's de-identification and is its uploader's responsibility. A trashed file is readable by no grant: `media_hidden_from_reader` is a read-visibility gate, so a direct row, a dataset grant and the parent all stop at the trash, superusers excepted. Its annotations are out of reach on every annotation route until it is restored.
 
 ### Timeline position

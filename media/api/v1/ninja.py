@@ -61,6 +61,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
+from epicurrents.granting import ensure_can_confer, ensure_can_manage_access, share_refusal
 from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.parsers import JSONParser
@@ -294,6 +295,29 @@ def _resolve_recording_for_attach(user, public_id: str) -> tuple[Recording, str]
         raise HttpError(400, "Recording to attach to not found")
     ensure_can_write_object(user=user, obj=rec)
     return rec, rec.stored_name.split(".", 1)[0]
+
+
+def _ensure_may_attach(request, user, media: MediaFile) -> None:
+    """Refuse an attachment of *media* by someone who may not share it (403), or while a share guard holds it (409).
+
+    Whoever reads the parent reads the file, on the parent's terms and for as long as it is attached, so attaching is
+    a grant to all of them. The caller must therefore be able to give one that is raw and does not expire.
+    """
+    rights = ensure_can_manage_access(user, media, object_label="media file", action="share")
+    ensure_can_confer(
+        request,
+        user,
+        media,
+        rights,
+        can_read=True,
+        can_write=False,
+        can_share=False,
+        apply_middleware=False,
+        expires_at=None,
+    )
+    reason = share_refusal(media)
+    if reason:
+        raise HttpError(409, reason)
 
 
 def _resolve_recording_for_read(public_id: str) -> Recording | None:
@@ -943,6 +967,7 @@ def patch_media(request, content_hash: str, payload: MediaFilePatch):
             target, target_public = spec["resolve_for_attach"](user, new_id)
             target_ct = ContentType.objects.get_for_model(target, for_concrete_model=False)
             if media.attachment_content_type_id != target_ct.pk or media.attachment_object_id != str(target.pk):
+                _ensure_may_attach(request, user, media)
                 media.attachment_content_type = target_ct
                 media.attachment_object_id = str(target.pk)
                 changes["attached_to"] = {"type": new_type, "id": target_public}
