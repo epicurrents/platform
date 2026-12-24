@@ -4060,9 +4060,10 @@ def revoke_dataset_access(request, dataset_id: str, right_id: int):
     if right is None:
         raise HttpError(404, "Access right not found")
 
-    ensure_can_revoke(request, user, dataset, right, rights)
-
     with transaction.atomic():
+        # The dataset before its rows, the order a public listing write takes them in.
+        dataset = Dataset.objects.select_for_update().get(pk=dataset.pk)
+        ensure_can_revoke(request, user, dataset, right, rights)
         log_activity(verb="library.dataset.access.revoke", target=right)
         if dataset.public_listing_id == right.pk:
             # The FK's SET_NULL would unlist the dataset by a bulk update the audit signals never see, so the field is

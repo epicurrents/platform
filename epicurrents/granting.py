@@ -49,11 +49,20 @@ from datetime import datetime
 from typing import Any
 
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.utils import timezone
 from ninja.errors import HttpError
 
 from epicurrents.models import AccessRight
-from epicurrents.permissions import ROW_FIELDS, _authors_of, can_modify_object, settle_rows
+from epicurrents.permissions import (
+    ROW_FIELDS,
+    _authors_of,
+    _groups_reaching,
+    can_modify_object,
+    object_authors,
+    settle_rows,
+    terms_by_rows,
+)
 from epicurrents.security_log import get_client_ip, log_security_event
 
 
@@ -105,8 +114,8 @@ class _Latest:
         return None if self.unbounded else self.latest
 
 
-def conferrable_rights(user: Any, obj: Any, *, excluding: int | None = None) -> ConferrableRights:
-    """Resolve the rights *user* may confer on *obj*; *excluding* names a row to resolve as if it were gone.
+def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
+    """Resolve the rights *user* may confer on *obj*.
 
     Authors and superusers are unrestricted. Everyone else is resolved from their *active* direct rows (user- or
     group-targeted, unexpired) that stand, on what each conveys now (``epicurrents.permissions.settle_rows``); expired
@@ -126,10 +135,7 @@ def conferrable_rights(user: Any, obj: Any, *, excluding: int | None = None) -> 
     share, read, write = _Latest(), _Latest(), _Latest()
     own_read: tuple[bool, datetime | None] | None = None
     group_raw, group_deidentified = _Latest(), False
-    rows = AccessRight.objects.for_object(obj).for_target(user).active()
-    if excluding is not None:
-        rows = rows.exclude(pk=excluding)
-    rows = list(rows.values(*ROW_FIELDS, "expires_at"))
+    rows = list(AccessRight.objects.for_object(obj).for_target(user).active().values(*ROW_FIELDS, "expires_at"))
     content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
     # Only the rows that stand count, on what they convey now: a row from a delegate who may no longer share the
     # object gives nothing to confer onward (epicurrents.permissions.settle_rows).
@@ -294,40 +300,64 @@ def ensure_can_revoke(
 ) -> None:
     """Refuse a delegate's revocation of the author's own row, or of a row that withholds from the delegate.
 
-    A share-holder revoking arbitrary rows is the intended management surface, but two rows are not theirs to
+    A share-holder revoking arbitrary rows is the intended management surface, but two kinds of row are not theirs to
     remove. The author's own row is load-bearing (several read paths resolve the author's access through it), so
-    deleting it is a lockout, not management. And a de-identifying read row that reaches the delegate (their own,
-    or one on a group of theirs) may be what keeps them from raw access: it is refused when the delegate's rows
-    without it would read raw, or would leave them no read row at all, since their terms would then come from
-    whatever else reaches them, a dataset included, which the rows do not say. A row that another de-identifying row
-    stands behind, or one their own user row overrides, is theirs to remove. Only the author or a superuser may remove
+    deleting it is a lockout, not management. And a row whose removal would end the de-identified terms the delegate
+    reads by (:func:`_widens_without`), whichever row that is: their own, a group's, or the row their giver's right
+    rests on. A row that leaves their terms as they are is theirs to remove. Only the author or a superuser may remove
     a refused one.
+
+    Call it in the transaction that deletes the row. It locks the object's rows until that transaction ends, for every
+    caller, so that two revocations at once are decided one after the other; a row another revocation removed first
+    answers 404.
     """
 
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    with transaction.atomic():
+        # The lock is taken before any audit write, by the author too, so no two revocations wait on each other.
+        locked = list(
+            AccessRight.objects.for_object(obj).select_for_update().order_by("pk").values_list("pk", flat=True)
+        )
+    if right.pk not in locked:
+        raise HttpError(404, "Access right not found")
     if rights.unrestricted:
         return
     author_id = getattr(obj, "author_id", None)
     if author_id is not None and right.access_target_id == author_id:
         log_security_event("permission.author_grant_revoke_refused", **_revoke_fields(request, user, obj))
         raise HttpError(403, "Only the author or a superuser may revoke the author's own access right")
-    if right.can_read and right.apply_middleware and _reaches(right, user) and _widens_without(right, user, obj):
+    if _widens_without(right, user, obj, content_type):
         log_security_event("permission.own_grant_revoke_refused", **_revoke_fields(request, user, obj))
-        raise HttpError(403, "Only the author or a superuser may revoke a de-identifying right you read by")
+        raise HttpError(403, "Only the author or a superuser may revoke a right that keeps your access de-identified")
 
 
-def _widens_without(right: AccessRight, user: Any, obj: Any) -> bool:
-    """Whether removing *right* could widen *user*'s read terms on *obj*: their rows without it read raw, or none
-    reads at all."""
-    without = conferrable_rights(user, obj, excluding=right.pk)
-    return without.raw_access or not without.can_read
+def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) -> bool:
+    """Whether removing *right* could widen *user*'s read terms on *obj*, now or when another row expires.
 
+    It could where the rows serve *user* de-identified with *right* and either serve them raw without it or no longer
+    read at all, since their terms would then come from whatever else reaches them, a dataset included, which the rows
+    do not say. Both sides are settled on what the rows convey (``epicurrents.permissions.settle_rows``), so a row
+    given raw by someone who now reads de-identified counts as de-identified, and a row that would lapse with *right*
+    counts for nothing.
 
-def _reaches(right: AccessRight, user: Any) -> bool:
-    """Whether *right* targets *user* or one of their groups."""
-    if right.access_target_id is not None:
-        return right.access_target_id == user.pk
-    if right.access_target_group_id is not None:
-        return user.groups.filter(pk=right.access_target_group_id).exists()
+    The question is asked twice more than for the rows as they are now. At each later expiry, because a row that would
+    stand in for *right* may expire before it. And without the rows *user* gave, because a delegate can always give a
+    group of theirs a de-identified row to stand in for the author's; it would last only until it was removed or lapsed.
+    """
+    now = timezone.now()
+    rows = list(AccessRight.objects.for_object(obj).active().values(*ROW_FIELDS, "expires_at"))
+    # An empty map would read the author's own grants as a delegate's; the object may have come without its author loaded.
+    authors = _authors_of(obj) or object_authors(content_type, [obj.pk])
+    members_of = _groups_reaching({user.pk, *(row["access_giver_id"] for row in rows if row["access_giver_id"])})
+    moments = sorted({now, *(row["expires_at"] for row in rows if row["expires_at"] is not None)})
+    for candidates in (rows, [row for row in rows if row["access_giver_id"] != user.pk]):
+        for moment in moments:
+            active = [row for row in candidates if row["expires_at"] is None or row["expires_at"] > moment]
+            if terms_by_rows(user, active, content_type, authors, members_of) is not True:
+                continue
+            without = [row for row in active if row["pk"] != right.pk]
+            if terms_by_rows(user, without, content_type, authors, members_of) is not True:
+                return True
     return False
 
 
@@ -371,8 +401,6 @@ def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tup
     """
     from django.contrib.auth import get_user_model
     from django.db.models import Q
-
-    from epicurrents.permissions import object_authors
 
     keys = {str(object_id) for object_id in object_ids}
     grantors = {int(grantor_id) for grantor_id in grantor_ids if grantor_id is not None}

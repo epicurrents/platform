@@ -702,14 +702,8 @@ def standing_row_effects(content_type: Any, object_ids, authors: dict[str, Any] 
     if authors is None:
         authors = object_authors(content_type, keys)
 
-    from django.contrib.auth import get_user_model
-
     givers = {row["access_giver_id"] for row in rows if not _given_unrestricted(row, authors)}
-    members_of: dict[int, set[int]] = {}
-    if givers:
-        through = get_user_model().groups.through
-        for user_id, group_id in through.objects.filter(user_id__in=givers).values_list("user_id", "group_id"):
-            members_of.setdefault(group_id, set()).add(user_id)
+    members_of = _groups_reaching(givers)
 
     by_object: dict[str, list[dict]] = {}
     for row in rows:
@@ -718,6 +712,39 @@ def standing_row_effects(content_type: Any, object_ids, authors: dict[str, Any] 
     for object_rows in by_object.values():
         effects.update(_settle_object(object_rows, authors, members_of))
     return effects
+
+
+def _groups_reaching(user_ids) -> dict[int, set[int]]:
+    """The groups any of *user_ids* belongs to, each with the ones among them it holds. No query for no users."""
+    if not user_ids:
+        return {}
+    from django.contrib.auth import get_user_model
+
+    members_of: dict[int, set[int]] = {}
+    through = get_user_model().groups.through
+    for user_id, group_id in through.objects.filter(user_id__in=user_ids).values_list("user_id", "group_id"):
+        members_of.setdefault(group_id, set()).add(user_id)
+    return members_of
+
+
+def terms_by_rows(user: Any, rows: list[dict], content_type: Any, authors: dict[str, Any], members_of: dict) -> Any:
+    """The ``apply_middleware`` *user* would read one object on were *rows* all of its active rows, or ``None`` where
+    none of them would grant them read.
+
+    Step 3 of :func:`get_read_access_result` over loaded rows, for a caller asking what a change to the rows would
+    serve: the rows are settled among themselves, so a row left without its giver's right counts for nothing.
+    *rows* carry :data:`ROW_FIELDS`; *members_of* maps each group to its members among *user* and the rows' givers.
+    """
+    if _authored(content_type):
+        effects = _settle_object(rows, authors, members_of)
+    else:
+        effects = {row["pk"]: _own_effect(row) for row in rows}
+    reaching = [
+        row
+        for row in rows
+        if row["access_target_id"] == user.pk or user.pk in members_of.get(row["access_target_group_id"], ())
+    ]
+    return _rank_read_rows(reaching, effects)
 
 
 def _settle_object(rows: list[dict], authors: dict[str, Any], members_of: dict[int, set[int]]) -> dict[int, RowEffect]:

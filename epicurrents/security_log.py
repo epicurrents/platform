@@ -125,8 +125,8 @@ Event types in current use:
   of read paths that resolve through it. ``actor_id``, ``object_type``,
   ``object_id``.
 - ``permission.own_grant_revoke_refused`` — a share-holder tried to revoke a
-  de-identifying read row that reaches them (their own or their group's),
-  which would widen the terms they are served. ``actor_id``,
+  row whose removal would end the de-identified terms they read by: their
+  own, their group's, or the one their giver's right rests on. ``actor_id``,
   ``object_type``, ``object_id``.
 - ``federation.auth_failed`` — inbound FederatedBearer JWT rejected at
   ``parse_federation_auth``. The ``reason`` field carries the specific cause
