@@ -111,6 +111,15 @@ fi
 "${COMPOSE[@]}" run --rm borg borg info "${BORG_REPO_TARGET}::$ARCHIVE" > /dev/null \
     || die "Cannot read archive $ARCHIVE in $BORG_REPO_TARGET; nothing was changed. To restore from the remote repository while the local one is configured, set BACKUP_LOCAL_ENABLED=false in .env first."
 
+manage() {
+    "${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} --entrypoint python web manage.py "$@"
+}
+
+if [ -n "$DISCARD_AFTER" ]; then
+    manage reapply_closures --check-time "$DISCARD_AFTER" \
+        || die "Cannot use --discard-closures-after $DISCARD_AFTER; nothing was changed."
+fi
+
 # ── 2. Confirm ────────────────────────────────────────────────────────────────
 
 echo
@@ -225,15 +234,14 @@ ok "Migrations applied"
 # recording purged since the archive was made. The maintenance spool's records
 # say what those were, and they are applied before anyone can sign in.
 
-manage() {
-    "${COMPOSE[@]}" run --rm --no-deps ${COMPOSE_CHECKOUT[@]+"${COMPOSE_CHECKOUT[@]}"} --entrypoint python web manage.py "$@"
-}
-RESUME="${COMPOSE[*]} run --rm --no-deps --entrypoint python web manage.py reapply_closures"
+RESUME="${COMPOSE[*]} run --rm --no-deps --entrypoint python web manage.py reapply_closures --end-sessions"
 START="${COMPOSE[*]} start $APP_SERVICES"
 
 info "Closing again what was erased, revoked or deleted since the backup"
+replay_rc=0
 if [ -n "$DISCARD_AFTER" ]; then
-    manage reapply_closures --discard-after "$DISCARD_AFTER" || replay_failed=true
+    RESUME="$RESUME --discard-after '$DISCARD_AFTER'"
+    manage reapply_closures --end-sessions --discard-after "$DISCARD_AFTER" || replay_rc=$?
 else
     preview="$(manage reapply_closures --dry-run)" \
         || die "Could not read what was closed since the backup, so the application stays stopped. Run it once that is resolved: $RESUME. Then start it: $START"
@@ -245,9 +253,13 @@ else
                 || die "Nothing was applied, and the application stays stopped. To leave open what was closed after a given time and apply the rest: $RESUME --discard-after TIME. Then start it: $START"
             ;;
     esac
-    manage reapply_closures || replay_failed=true
+    manage reapply_closures --end-sessions || replay_rc=$?
 fi
-if [ "${replay_failed:-false}" = true ]; then
+# 3 is the command's own status for a replay that ran and left something out.
+# Any other failure may have applied nothing, erased accounts included.
+if [ "$replay_rc" -ne 0 ] && [ "$replay_rc" -ne 3 ]; then
+    die "The replay did not finish, and what was erased, revoked or deleted since the backup may be back. The application stays stopped. Resolve what the output names and run: $RESUME. Then start it: $START"
+elif [ "$replay_rc" -eq 3 ]; then
     warn "Not everything erased, revoked or deleted since the backup could be applied again; see above."
     confirm "Start the application anyway?" \
         || die "The application stays stopped. Resolve what the output names and run: $RESUME. Then start it: $START"

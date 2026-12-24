@@ -1692,10 +1692,16 @@ reapply_closures() {
     # the superusers what it could not do, and the maintenance sync tries again
     # after a rollback it requested.
     info "Closing again what the restore opened"
-    local erasures_only="from maintenance.erasures import reapply; print(reapply())"
+    local replay_rc=0 erasures_only="from maintenance.erasures import reapply; print(reapply())"
     if [ -f maintenance/management/commands/reapply_closures.py ]; then
-        if "${COMPOSE[@]}" run --rm --no-deps -T web python manage.py reapply_closures --notify </dev/null; then
+        "${COMPOSE[@]}" run --rm --no-deps -T web python manage.py reapply_closures --end-sessions --notify </dev/null \
+            || replay_rc=$?
+        if [ "$replay_rc" -eq 0 ]; then
             ok "Erasures, revocations and deletions since the snapshot are in force again"
+        elif [ "$replay_rc" -ne 3 ]; then
+            warn "The replay did not finish: what was erased, revoked or deleted since the snapshot may be back, and"
+            warn "nobody was told. Resolve what the output names, then run at once:"
+            warn "${COMPOSE[*]} exec web python manage.py reapply_closures --end-sessions --notify"
         else
             warn "Not everything erased, revoked or deleted since the snapshot could be applied again. Resolve what"
             warn "the output names, then run: ${COMPOSE[*]} exec web python manage.py reapply_closures"

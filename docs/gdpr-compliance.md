@@ -149,7 +149,7 @@ Operator runbook for an Art. 17 request from an account holder:
      asked for since then.
    - **Any other restore** — `pg_restore` by hand, a copied volume, a virtual
      machine snapshot — applies nothing on its own. Run
-     `manage.py reapply_closures` immediately after it, before users return. A
+     `manage.py reapply_closures --end-sessions` immediately after it, before users return. A
      snapshot that takes `update/` back with the database takes the records
      back too, and nothing can then be applied again: keep a copy of
      `update/erasures.jsonl` and `update/closures.jsonl` from before it.

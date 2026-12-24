@@ -82,6 +82,10 @@ def _grant(recording, giver, target, **fields):
     )
 
 
+def _signed_in(client) -> bool:
+    return client.get("/api/v1/user/me").json()["authenticated"]
+
+
 def _reapply():
     return closures.reapply(interface=COMMAND)
 
@@ -271,6 +275,71 @@ class TestReapply:
         assert _reapply()["closed"] == {"user.user": 1}
         assert list(account.groups.all()) == [kept]
 
+    def test_a_membership_added_without_an_audit_row_is_kept(
+        self, spool_dir, audited, snapshot, superuser_client, make_user, django_capture_on_commit_callbacks
+    ):
+        """An older membership change the database still holds says nothing about one made since."""
+        account, first, later = make_user(), Group.objects.create(name="first"), Group.objects.create(name="later")
+        account.groups.set([first, Group.objects.create(name="left")])
+        with django_capture_on_commit_callbacks(execute=True):
+            superuser_client[0].put(
+                f"/api/v1/user/admin/accounts/{account.pk}/groups",
+                json.dumps({"group_ids": [first.pk]}),
+                content_type="application/json",
+            )
+        assert "members" in closures.read_records()[-1]
+        account.groups.add(later)
+        restore = snapshot()
+        for value in (True, False):
+            account.is_staff = value
+            audited(account.save)
+        restore()
+        assert _reapply()["closed"] == {}
+        assert set(account.groups.all()) == {first, later}
+
+    def test_an_unlisted_gated_and_closed_dataset_stays_so(self, spool_dir, audited, snapshot, user):
+        from library.models import Dataset
+
+        right = baker.make(AccessRight, access_giver=user, public_share_token="t" * 43)
+        dataset = baker.make(Dataset, author=user, public_listing=right, submissions_open=True, release_gated=False)
+        restore = snapshot()
+        dataset.public_listing, dataset.submissions_open, dataset.release_gated = None, False, True
+        audited(dataset.save)
+        restore()
+        assert _reapply()["closed"] == {"library.dataset": 1}
+        dataset.refresh_from_db()
+        assert (dataset.public_listing, dataset.submissions_open, dataset.release_gated) == (None, False, True)
+
+    def test_a_dataset_listed_since_is_not_listed_by_the_replay(self, spool_dir, audited, snapshot, user):
+        from library.models import Dataset
+
+        right = baker.make(AccessRight, access_giver=user, public_share_token="t" * 43)
+        dataset = baker.make(Dataset, author=user)
+        restore = snapshot()
+        dataset.public_listing = right
+        audited(dataset.save)
+        restore()
+        assert _reapply()["closed"] == {}
+        dataset.refresh_from_db()
+        assert dataset.public_listing is None
+
+    def test_an_edit_of_a_model_with_another_primary_key_is_not_a_deletion(self, spool_dir, audited, monkeypatch):
+        """A project may register a model whose key is not called ``id``."""
+        from django.contrib.sessions.models import Session
+
+        from activity.models import ObjectChangeLog as Log
+
+        monkeypatch.setitem(closures._CLOSURES, "sessions.session", closures.Closure("expire_date"))
+        change = Log(
+            action=Log.ACTION_MODIFY,
+            before_state={"session_key": "k", "session_data": "a"},
+            changes={"session_data": {"from": "a", "to": "b"}},
+        )
+        from django.contrib.contenttypes.models import ContentType
+
+        change.content_type = ContentType.objects.get_for_model(Session)
+        assert closures._states(change)[1] == {"session_key": "k", "session_data": "b"}
+
     def test_a_trashed_recording_is_trashed_again(self, spool_dir, audited, snapshot, recording):
         restore = snapshot()
         recording.deleted_at = timezone.now()
@@ -410,8 +479,10 @@ class TestCommand:
             "closures": {"closed": {}, "files": 0, "failed": 0, "credentials": []},
         }
         monkeypatch.setattr(closures, "reapply_all", lambda **kwargs: failed)
-        with pytest.raises(CommandError, match="1 could not be applied"):
+        with pytest.raises(CommandError, match="1 could not be applied") as failure:
             call_command("reapply_closures")
+        # scripts/restore.sh and scripts/update.sh read any other status as a replay that did not run.
+        assert failure.value.returncode == 3
 
     def test_the_replay_does_not_write_the_record(self, spool_dir, audited, snapshot, make_user):
         account = make_user()
@@ -490,6 +561,35 @@ class TestAliasesAndMarkers:
         early.refresh_from_db()
         late.refresh_from_db()
         assert (early.is_active, late.is_active) == (False, True)
+
+    def test_a_password_changed_after_the_time_is_still_named(self, spool_dir, audited, snapshot, user, capsys):
+        restore = snapshot()
+        cut = timezone.now()
+        user.set_password("a new password")
+        audited(user.save)
+        restore()
+        call_command("reapply_closures", discard_after=cut.isoformat())
+        assert f"works again: {user.pk}." in capsys.readouterr().out
+
+    def test_a_session_ended_since_the_backup_does_not_come_back(self, spool_dir, client, user, snapshot, capsys):
+        client.force_login(user)
+        restore = snapshot()
+        client.session.flush()
+        restore()
+        assert _signed_in(client)
+        call_command("reapply_closures", end_sessions=True, dry_run=True)
+        assert _signed_in(client)
+        call_command("reapply_closures", end_sessions=True)
+        assert "Sessions ended: 1." in capsys.readouterr().out
+        assert not _signed_in(client)
+
+    def test_a_time_can_be_checked_without_doing_anything(self, spool_dir, client, user):
+        client.force_login(user)
+        call_command("reapply_closures", check_time="2026-12-23T08:30", end_sessions=True)
+        assert _signed_in(client)
+        with pytest.raises(CommandError, match="soon"):
+            call_command("reapply_closures", check_time="soon")
+        assert not closures.record_path().exists()
 
     def test_a_dry_run_reports_and_changes_nothing(self, spool_dir, audited, snapshot, recording, capsys):
         from pathlib import Path

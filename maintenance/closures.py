@@ -42,12 +42,13 @@ RECORD_NAME = "closures.jsonl"
 _LINE_LIMIT = 16384
 _CHUNK = 500
 
-# How a watched field closes: a permission that is taken away, a restriction that is put on, a date that is set, and
-# a date that is brought forward, where no date means never.
+# How a watched field closes: a permission that is taken away, a restriction that is put on, a date that is set, a
+# date that is brought forward, where no date means never, and a reference that is cleared or pointed elsewhere.
 CLOSES_WHEN_FALSE = "false"
 CLOSES_WHEN_TRUE = "true"
 CLOSES_WHEN_SET = "set"
 CLOSES_EARLIER = "earlier"
+CLOSES_WHEN_CLEARED = "cleared"
 
 _replaying: ContextVar[bool] = ContextVar("maintenance_closures_replaying", default=False)
 _unwritable_reported = False
@@ -154,7 +155,8 @@ def _states(change) -> tuple[dict, dict]:
         return before, {}
     after = before | {name: delta.get("to") for name, delta in (change.changes or {}).items()}
     # A rollback that deleted the row leaves every value null, its key included.
-    return before, after if after.get("id") is not None else {}
+    key = change.content_type.model_class()._meta.pk.attname
+    return before, after if after.get(key) is not None else {}
 
 
 def _closure_line(label: str, change) -> dict | None:
@@ -234,6 +236,7 @@ def _append(text: str) -> None:
 def discard_after(moment: datetime) -> None:
     """Have every later replay leave alone what was closed after *moment*, for a restore meant to undo it.
 
+    A changed credential is still reported: it was never going to be put back, and the earlier one works again.
     A line rather than an edit: the record stays append-only, and a copy of it carries the decision. Raises
     ``OSError`` when it cannot be written, since the replay that follows would then close what was to stay open.
     """
@@ -265,7 +268,7 @@ def read_records() -> list[dict]:
             continue
         cut = parse_timestamp(data.get("discard_after")) if isinstance(data, dict) else None
         if cut is not None:
-            records = [record for record in records if parse_timestamp(record["at"]) <= cut]
+            records = [r for r in records if "credentials" in r or parse_timestamp(r["at"]) <= cut]
             continue
         if not _well_formed(data):
             logger.warning("Line %d of the closure record is not a record; skipped", number)
@@ -306,6 +309,17 @@ def _undone(records: list[dict]) -> list[dict]:
     return [record for record in records if (record["change"], record["hash"]) not in held]
 
 
+def end_sessions() -> int:
+    """End every session, and return how many there were.
+
+    A restore brings back the ones a sign-out, a changed password or a deactivation had ended, and nothing records
+    which those are.
+    """
+    from django.contrib.sessions.models import Session
+
+    return Session.objects.all().delete()[0]
+
+
 # ── Replaying ────────────────────────────────────────────────────────────────
 
 
@@ -331,7 +345,7 @@ def reapply(*, interface: str, dry_run: bool = False) -> dict:
     records = read_records()
     undone = _undone(records)
     counts["credentials"] = _returned_credentials(records, undone)
-    last = _last_states(records)
+    last = _last_states(records, {(record["change"], record["hash"]) for record in undone})
     affected = [last[key] for key in dict.fromkeys(_key(record) for record in undone if "model" in record)]
     if dry_run:
         for record in affected:
@@ -351,8 +365,12 @@ def reapply(*, interface: str, dry_run: bool = False) -> dict:
     return counts
 
 
-def _last_states(records: list[dict]) -> dict[tuple, dict]:
+def _last_states(records: list[dict], undone: set[tuple]) -> dict[tuple, dict]:
     """The last record of each row, by :func:`_key`.
+
+    Its ``members`` are those of the last change of membership, and only when that change is among the *undone*. One
+    the database still holds needs no replay, and going by it would remove a membership added since without an audit
+    row, which nobody took away.
 
     A row recreated under its key by an activity rollback gets a new creation time, while the restored one has the
     old. What happens to either is therefore recorded for both.
@@ -371,8 +389,10 @@ def _last_states(records: list[dict]) -> dict[tuple, dict]:
         newest[row] = key
         for name in names:
             # A membership is on the line only when it changed, so the latest one is carried forward.
-            carried = {"members": last[name]["members"]} if "members" in last.get(name, {}) else {}
-            last[name] = carried | record | {"stamp": name[2]}
+            members = last.get(name, {}).get("members")
+            if "members" in record:
+                members = record["members"] if (record["change"], record["hash"]) in undone else None
+            last[name] = record | {"stamp": name[2], "members": members}
     return last
 
 
@@ -439,7 +459,7 @@ def _plan(record: dict) -> _Plan | None:
         if closes:
             fields[name] = value
     members = []
-    if closure.members is not None and "members" in record:
+    if closure.members is not None and record["members"] is not None:
         members = list(getattr(row, closure.members.field).exclude(pk__in=record["members"]))
     return _Plan(row, closure, fields=fields, members=members)
 
@@ -449,6 +469,9 @@ def _closed_value(how: str, current, state: dict | None, name: str) -> tuple[boo
     if how in (CLOSES_WHEN_FALSE, CLOSES_WHEN_TRUE):
         closed = how == CLOSES_WHEN_TRUE
         return current is not closed and (state is None or state.get(name) is closed), closed
+    if how == CLOSES_WHEN_CLEARED:
+        # The key may be absent from a line written before the field was registered.
+        return current is not None and (state is None or state.get(name, current) != current), None
     moment = parse_timestamp((state or {}).get(name))
     if moment is None or (current is not None and (how == CLOSES_WHEN_SET or current <= moment)):
         return False, None

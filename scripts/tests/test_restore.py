@@ -108,7 +108,7 @@ class TestRestoreSequencing:
         assert extract_idx < migrate_idx < replay_idx < start_idx
 
     def test_a_failed_replay_leaves_the_application_stopped(self, fakebin, tmp_path):
-        fakebin.stub("docker", body='case "$*" in *"reapply_closures") exit 1 ;; esac')
+        fakebin.stub("docker", body='case "$*" in *"reapply_closures --end-sessions") exit 3 ;; esac')
         result = _run_restore(fakebin, tmp_path, replies="y\nn\nn\n", args=["archive-2026-06-11"])
         assert result.returncode != 0
         assert "stays stopped" in result.stderr
@@ -116,7 +116,7 @@ class TestRestoreSequencing:
 
     def test_the_operator_can_start_after_a_failed_replay(self, fakebin, tmp_path):
         """One row that cannot be deleted must not keep the platform down for good."""
-        fakebin.stub("docker", body='case "$*" in *"reapply_closures") exit 1 ;; esac')
+        fakebin.stub("docker", body='case "$*" in *"reapply_closures --end-sessions") exit 3 ;; esac')
         result = _run_restore(fakebin, tmp_path, replies="y\nn\ny\n", args=["archive-2026-06-11"])
         assert result.returncode == 0, result.stderr
         assert "in force again" not in result.stdout
@@ -129,15 +129,31 @@ class TestRestoreSequencing:
         assert result.returncode != 0
         assert "Deleted again: 40." in result.stdout
         assert "--discard-after TIME" in result.stderr
-        assert not any(call.endswith("reapply_closures") for call in fakebin.calls())
+        assert not any(call.endswith("reapply_closures --end-sessions") for call in fakebin.calls())
         assert not fakebin.has_call(" start web")
 
     def test_closures_after_a_time_can_be_discarded(self, fakebin, tmp_path):
         arguments = ["archive-2026-06-11", "--discard-closures-after", "2026-06-12T08:00"]
         result = _run_restore(fakebin, tmp_path, replies="y\nn\n", args=arguments)
         assert result.returncode == 0, result.stderr
-        assert fakebin.has_call("manage.py reapply_closures --discard-after 2026-06-12T08:00")
+        assert fakebin.has_call("manage.py reapply_closures --end-sessions --discard-after 2026-06-12T08:00")
         assert fakebin.has_call("borgmatic restore --repository /backup --archive archive-2026-06-11")
+
+    @pytest.mark.parametrize("arguments", [[], ["--discard-closures-after", "2026-06-12T08:00"]])
+    def test_a_replay_that_did_not_run_cannot_be_started_over(self, fakebin, tmp_path, arguments):
+        """Status 3 is one row left out; anything else may be every erased account back."""
+        fakebin.stub("docker", body='case "$*" in *"reapply_closures --end-sessions"*) exit 1 ;; esac')
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\ny\ny\n", args=["archive-2026-06-11", *arguments])
+        assert result.returncode != 0
+        assert "did not finish" in result.stderr
+        assert not fakebin.has_call(" start web")
+
+    def test_a_time_that_cannot_be_read_stops_it_before_anything_changes(self, fakebin, tmp_path):
+        fakebin.stub("docker", body='case "$*" in *"--check-time soon"*) exit 1 ;; esac')
+        arguments = ["archive-2026-06-11", "--discard-closures-after", "soon"]
+        result = _run_restore(fakebin, tmp_path, replies="y\nn\ny\n", args=arguments)
+        assert result.returncode != 0 and "nothing was changed" in result.stderr
+        assert not fakebin.has_call(" stop ") and not fakebin.has_call("DROP SCHEMA")
 
     def _stub_archive(self, fakebin):
         fakebin.stub(

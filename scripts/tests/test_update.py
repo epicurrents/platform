@@ -801,18 +801,19 @@ class TestRollback:
         assert result.returncode == 0, result.stderr
         calls = fakebin.calls()
         restore_i = _index_of(calls, "psql -v ON_ERROR_STOP=1 -U")
-        replay_i = _index_of(calls, "manage.py reapply_closures --notify")
+        replay_i = _index_of(calls, "manage.py reapply_closures --end-sessions --notify")
         recreate_i = _index_of(calls, "--force-recreate web")
         assert -1 < restore_i < replay_i < recreate_i
 
-    def test_a_failed_replay_is_reported_and_the_rollback_completes(self, fakebin, tmp_path):
+    @pytest.mark.parametrize(("status", "message"), [(3, "could be applied again"), (1, "did not finish")])
+    def test_a_failed_replay_is_reported_and_the_rollback_completes(self, fakebin, tmp_path, status, message):
         _deploy(fakebin, tmp_path)
         self._seed_snapshot(tmp_path)
         self._add_replay(tmp_path)
-        fakebin.stub("docker", body=_docker_stub("*reapply_closures*) exit 1 ;;"))
+        fakebin.stub("docker", body=_docker_stub(f"*reapply_closures*) exit {status} ;;"))
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
         assert result.returncode == 0, result.stderr
-        assert "could be applied again" in result.stdout + result.stderr
+        assert message in result.stdout + result.stderr
 
     def test_a_release_without_the_replay_still_erases_accounts_again(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
