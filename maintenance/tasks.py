@@ -189,11 +189,44 @@ def reap_stale_jobs(now=None) -> int:
     return reaped
 
 
+def expire_approvals(now=None) -> int:
+    """Cancel as ``approval_expired`` every request no second superuser approved within the window."""
+    from activity.models import Activity
+    from activity.system_activity import with_system_activity
+    from maintenance.models import MaintenanceJob
+    from maintenance.notify import dispatch_notice
+
+    now = now or timezone.now()
+    cancelled = MaintenanceJob.State.CANCELLED
+    waiting = MaintenanceJob.State.AWAITING_APPROVAL
+    lapsed = list(MaintenanceJob.objects.filter(state=waiting, created_at__lte=now - MaintenanceJob.APPROVAL_WINDOW))
+    if not lapsed:
+        return 0
+    expired = 0
+    with with_system_activity(
+        "maintenance.job.reap", interface=Activity.Interface.CELERY, metadata={"expired": len(lapsed)}
+    ):
+        for job in lapsed:
+            if job.mark_finished(
+                state=cancelled, reason="approval_expired", expect=[waiting], last_notified_state=cancelled
+            ):
+                expired += 1
+                dispatch_notice(job, cancelled)
+                log_security_event(
+                    "maintenance.job_state",
+                    job_id=str(job.job_id),
+                    operation=job.operation,
+                    state=job.state,
+                    reason=job.reason,
+                )
+    return expired
+
+
 @shared_task
 def sync_spool():
     """The beat half of ``maintenance.spool.sync``, plus the housekeeping only a worker should do.
 
-    Reaps stale celery-tier jobs and hashes the packages the reconciliation
+    Reaps stale celery-tier jobs, lapses unapproved requests and hashes the packages the reconciliation
     left ``unverified``. Does nothing while the lock phase is ``updating`` or
     ``rolling_back``, when the database must not be written.
     """
@@ -205,6 +238,7 @@ def sync_spool():
         return {"skipped": "locked"}
     counts = spool.sync()
     counts["stale"] = reap_stale_jobs()
+    counts["expired"] = expire_approvals()
     counts["verified"] = packaging.verify_pending()
     return counts
 

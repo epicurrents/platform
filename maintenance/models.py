@@ -13,6 +13,7 @@ spool sync) must not overwrite each other's transitions.
 """
 
 import uuid
+from datetime import timedelta
 
 from django.conf import settings
 from django.db import models
@@ -76,6 +77,10 @@ class MaintenanceJob(models.Model):
     job starts only when nothing is in flight, since it stops the worker under
     a celery-tier job, and a celery-tier job starts beside a host job only
     while that job awaits verification (:meth:`blocking_job`).
+
+    A job in ``awaiting_approval`` is a request one superuser made and another
+    has yet to approve. It is not in flight: no executor knows of it, and it
+    keeps nothing else from running.
     """
 
     class Executor(models.TextChoices):
@@ -83,6 +88,7 @@ class MaintenanceJob(models.Model):
         HOST = "host", "Host agent"
 
     class State(models.TextChoices):
+        AWAITING_APPROVAL = "awaiting_approval", "Awaiting approval"
         REQUESTED = "requested", "Requested"
         ACCEPTED = "accepted", "Accepted"
         RUNNING = "running", "Running"
@@ -104,6 +110,9 @@ class MaintenanceJob(models.Model):
         }
     )
 
+    #: How long a request waits for a second superuser before it lapses.
+    APPROVAL_WINDOW = timedelta(hours=24)
+
     job_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     operation = models.CharField(max_length=100)
     executor = models.CharField(max_length=8, choices=Executor.choices)
@@ -118,6 +127,15 @@ class MaintenanceJob(models.Model):
         blank=True,
         related_name="maintenance_jobs",
     )
+    # The second superuser, for an operation that takes two.
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="approved_maintenance_jobs",
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
     package = models.ForeignKey(
         MaintenancePackage,
         on_delete=models.SET_NULL,
@@ -159,6 +177,11 @@ class MaintenanceJob(models.Model):
                 condition=models.Q(in_flight=True),
                 name="maintenance_one_job_in_flight_per_tier",
             ),
+            models.UniqueConstraint(
+                fields=["state"],
+                condition=models.Q(state="awaiting_approval"),
+                name="maintenance_one_job_awaiting_approval",
+            ),
         ]
 
     def __str__(self):
@@ -182,7 +205,14 @@ class MaintenanceJob(models.Model):
     @property
     def is_terminal(self) -> bool:
         """Whether no executor will write to this job again."""
-        return self.state not in self.IN_FLIGHT_STATES
+        return self.state not in self.IN_FLIGHT_STATES and self.state != self.State.AWAITING_APPROVAL
+
+    @property
+    def approval_deadline(self):
+        """When an unapproved request lapses; ``None`` for a job that is not waiting for approval."""
+        if self.state != self.State.AWAITING_APPROVAL:
+            return None
+        return self.created_at + self.APPROVAL_WINDOW
 
     def transition(self, *, expect, actor=None, unset=(), **fields) -> bool:
         """Move to a new state only if the row is still in one of ``expect``.
