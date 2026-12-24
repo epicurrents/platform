@@ -22,7 +22,13 @@ from django.utils import timezone
 
 from activity.audit import log_activity
 from epicurrents.assessment import normalise_assessment
-from epicurrents.granting import confer_refusal, conferrable_rights, log_amplification_refused, share_refusal
+from epicurrents.granting import (
+    confer_refusal,
+    conferrable_rights,
+    lock_object_rows,
+    log_amplification_refused,
+    share_refusal,
+)
 from epicurrents.models import AccessRight
 from epicurrents.permissions import is_federated_media, is_integer_key
 from federation.auth import fetch_peer_public_key
@@ -400,6 +406,8 @@ def revoke_grant(*, grant: AccessRight, actor) -> None:
     """Revoke a grant. The original giver, the object's author or a superuser may."""
     _require_grant_control(grant, actor)
     with transaction.atomic():
+        if grant.pk not in lock_object_rows(grant.content_type_id, grant.object_id):
+            raise FederationServiceError(404, "Grant not found.")
         log_activity(verb="federation.grant.revoke", target=grant)
         grant.delete()
 

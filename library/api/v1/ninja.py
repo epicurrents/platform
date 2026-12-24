@@ -202,8 +202,8 @@ class CollectionWriteOut(CollectionOut):
 class CollectionItemIn(Schema):
     """An object to add to a collection or a dataset, or to tag.
 
-    ``object_id`` is the object's primary key as a string; a recording is also named by its 32-hex hash and a media
-    file by its content hash, which is what clients hold (``_resolve_item_object_id``).
+    ``object_id`` is the public hash of a recording, a media file or a registered member type, and never its primary
+    key; an object of a type without a hash is named by its primary key as a string (``_resolve_item_object_id``).
     """
 
     content_type_id: int
@@ -840,26 +840,55 @@ def _enrich_collection_items(items: list, user) -> list[dict]:
     return result
 
 
-def _listed_row(item, user, missing: str, *, gated: bool = False) -> dict:
-    """*item* as the listing would serve it to *user*, or 404 with *missing* when the listing leaves it out.
-
-    The enrichment drops a member that is trashed or hidden from the caller, so a move cannot take its first row as the
-    moved item (rm-03). Asked before the write as well as after it, so an item the caller cannot see is not moved.
-    """
-    from recordings.lookup import recording_hidden_from
-    from recordings.models import Recording
-
+def _listed_row(item, user, missing: str) -> dict:
+    """The one row the enrichment gives for *item*, or 404 with *missing* when it drops the member as trashed or
+    FAILED, so a route cannot take the first row of an empty answer as the item it was asked for (rm-03)."""
     rows = _enrich_collection_items([item], user)
     if not rows:
         raise HttpError(404, missing)
-    # The enrichment drops FAILED and trashed members only. With *gated*, a recording the release gate hides from the
-    # caller answers 404 as well: a collection's listing hides it through its read check, where a dataset's listing
-    # serves its managers the members the dataset holds.
-    if gated and rows[0]["object_type"] == "recording":
-        recording = Recording.objects.filter(pk=item.object_id).first()
-        if recording is None or recording_hidden_from(recording, user):
-            raise HttpError(404, missing)
     return rows[0]
+
+
+def _listed_collection_row(item, user) -> dict:
+    """*item* as its collection's listing would serve it to *user*, or 404 when the listing leaves it out.
+
+    The listing serves the members the caller reads, so a member they do not read, hidden or shared with them no
+    longer, answers as a missing one on the routes that name an item by its id.
+    """
+    missing = "Item not found in this collection"
+    listed = _listable_items(CollectionItem.objects.filter(pk=item.pk), user)
+    if getattr(user, "is_superuser", False):
+        found = listed.exists()
+    else:
+        found = bool(_filter_readable(user, listed, order_by="pk", offset=0, limit=1))
+    if not found:
+        raise HttpError(404, missing)
+    return _listed_row(item, user, missing)
+
+
+def _listed_dataset_row(item, dataset: Dataset, user) -> dict:
+    """*item* as the dataset's listing would serve it to *user*, a manager, or 404 when the listing leaves it out.
+
+    The routes that take an item id answer for the members the listing shows and no others: ids are sequential, so an
+    answer about a hidden member would confirm it. A lapsed member the caller does not read is listed, by its item id
+    alone, and comes back here the same way.
+    """
+    missing = "Item not found in this dataset"
+    if not _listed_dataset_items(dataset, user, item_id=item.pk).exists():
+        raise HttpError(404, missing)
+    row = _listed_row(item, user, missing)
+    _withhold_unshared_members([row], dataset, user)
+    # The caller manages the dataset, so the item id stays, a pooled recording's excepted as on the listing.
+    _null_sequential_ids([row], user, all_rows=False)
+    return row
+
+
+def _listed_dataset_items(dataset: Dataset, user, share_token: str | None = None, *, item_id: int | None = None):
+    """The ``DatasetItem`` queryset *dataset*'s listing serves *user*, unordered; only *item_id*'s row when given."""
+    from library.item_types import without_unservable_members
+
+    members, _manager = _visible_members(dataset, user, share_token, item_id=item_id)
+    return without_unservable_members(_listable_items(members, user), dataset, user, share_token)
 
 
 def _listable_items(qs, user):
@@ -1191,9 +1220,9 @@ def add_item(request, collection_id: int, payload: CollectionItemIn):
     read the referenced object (enforced per type via ``_check_item_readable``).
     ``content_type_id`` is a Django ``ContentType`` primary key — use
     ``GET /annotations/api/v1/content-types`` to look up type ids by app/model.
-    ``object_id`` is the primary key of the target object (as a string).
-    For ``recordings.Recording`` items the public hash (32-char hex) is also
-    accepted and resolved to the internal primary key automatically.
+    ``object_id`` is the object's public hash for a recording, a media file and
+    a registered member type, whose primary key is refused, and the primary key
+    as a string for any other type.
     """
     user = _require_auth(request)
     collection = _get_active_collection(collection_id)
@@ -1243,7 +1272,7 @@ def add_item(request, collection_id: int, payload: CollectionItemIn):
 def remove_item(request, collection_id: int, item_id: int):
     """Remove an item from the collection.
 
-    Requires write access to the collection.
+    Requires write access to the collection. An item the caller's listing leaves out answers 404.
     """
     user = _require_auth(request)
     collection = _get_active_collection(collection_id)
@@ -1252,6 +1281,7 @@ def remove_item(request, collection_id: int, item_id: int):
     item = CollectionItem.objects.filter(pk=item_id, collection=collection).first()
     if item is None:
         raise HttpError(404, "Item not found in this collection")
+    _listed_collection_row(item, user)
 
     with transaction.atomic():
         log_activity(verb="library.collection.item.remove", target=item)
@@ -1280,9 +1310,9 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
     if item is None:
         raise HttpError(404, "Item not found in this collection")
 
-    _listed_row(item, user, "Item not found in this collection", gated=True)
+    row = _listed_collection_row(item, user)
     if payload.target_collection_id == source.id:
-        return _listed_row(item, user, "Item not found in this collection", gated=True)
+        return row
 
     target = _get_active_collection(payload.target_collection_id)
     ensure_can_write_collection(user=user, collection=target)
@@ -1299,7 +1329,7 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
             },
         )
 
-    return _listed_row(item, user, "Item not found in this collection", gated=True)
+    return _listed_collection_row(item, user)
 
 
 @api.post(
@@ -1671,17 +1701,20 @@ def _dataset_ct():
     return ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
 
 
-def _get_active_dataset(dataset_id: int | str, *, share_token: str | None = None) -> Dataset:
-    """Return active (non-deleted) dataset or raise 404.
+def _get_active_dataset(dataset_id: int | str, user, *, share_token: str | None = None) -> Dataset:
+    """Return the active (non-deleted) dataset *dataset_id* names or raise 404.
 
     Accepts the 32-character ``object_hash`` (the public identifier the frontend addresses
-    datasets by) or the integer PK, which stays accepted for signed-in callers — the same dual
-    resolution ``_resolve_recording_object_id`` gives recordings. Every malformed identifier
-    collapses into the same 404 as a missing dataset. A request carrying *share_token* resolves
-    the hash only: with the key, a token alone found its dataset by counting (2d-03).
+    datasets by) or the integer PK, which stays accepted for a signed-in *user* who can reach
+    the dataset. Keys are sequential, so for anyone else a key answers as a missing one: the
+    route's own 403 beside a 404 would count the deployment's datasets (the owner's ruling of
+    2026-12-24). Every malformed identifier collapses into the same 404. A request carrying
+    *share_token* resolves the hash only: with the key, a token alone found its dataset by
+    counting (2d-03).
     """
     qs = Dataset.objects.filter(deleted_at__isnull=True)
     identifier = str(dataset_id).strip()
+    dataset = None
     # Length decides the form: a 32-character value is always the hash, even
     # when it happens to be all digits (token_hex can produce one), and a PK
     # is never 32 digits long in practice.
@@ -1689,11 +1722,19 @@ def _get_active_dataset(dataset_id: int | str, *, share_token: str | None = None
         dataset = qs.filter(object_hash=identifier.upper()).first()
     elif is_integer_key(identifier) and not (share_token or "").strip():
         dataset = qs.filter(pk=int(identifier)).first()
-    else:
-        raise HttpError(404, "Dataset not found")
+        if dataset is not None and not reaches_dataset(user, dataset):
+            dataset = None
     if dataset is None:
         raise HttpError(404, "Dataset not found")
     return dataset
+
+
+def reaches_dataset(user, dataset: Dataset) -> bool:
+    """Whether *user* is *dataset*'s author, a superuser, a holder of a standing right on it, or reads it otherwise."""
+    from epicurrents.permissions import can_read_object
+
+    rights = conferrable_rights(user, dataset)
+    return rights.can_read or rights.can_write or rights.can_share or can_read_object(user=user, obj=dataset)
 
 
 @api.post("/datasets/", response={201: CollectionWriteOut})
@@ -2003,7 +2044,7 @@ def _require_listing_author(request, dataset_id: str) -> tuple:
     from epicurrents.permissions import can_modify_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_modify_object(user=user, obj=dataset):
         raise HttpError(403, "Only the dataset's author or a superuser may list it publicly")
     return user, dataset
@@ -2122,7 +2163,7 @@ def get_dataset(request, dataset_id: str, share_token: str | None = None):
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2148,7 +2189,7 @@ def update_dataset(request, dataset_id: str, payload: CollectionPatchIn):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -2235,7 +2276,7 @@ def delete_dataset(request, dataset_id: str):
     from epicurrents.permissions import can_modify_object, can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to delete this dataset")
     if dataset.release_gated and not can_modify_object(user=user, obj=dataset):
@@ -2306,7 +2347,7 @@ class PoolPatchIn(Schema):
 
 
 def _get_managed_pool_dataset(user, dataset_id: str):
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_modify_object(user=user, obj=dataset):
         raise HttpError(403, "Only the dataset's author or a superuser may manage its submission pool")
     return dataset
@@ -2436,7 +2477,7 @@ class VetoIn(Schema):
 def _get_reviewed_dataset(user, dataset_id: str) -> Dataset:
     from library.release import is_dataset_manager
 
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     # Managers first, answered as a missing dataset: which datasets are gated,
     # and so which are pools, is not something a non-manager learns here.
     if not is_dataset_manager(user, dataset):
@@ -2463,7 +2504,11 @@ def _reviewable_recordings(user):
 
 
 def _recording_member(dataset: Dataset, recording_hash: str, user) -> tuple[DatasetItem, str]:
-    """The dataset's membership of the recording *recording_hash* names, and the normalised hash; 404 otherwise."""
+    """The dataset's membership of the recording *recording_hash* names, and the normalised hash; 404 otherwise.
+
+    A lapsed member the review listing leaves out still answers here: the caller already holds its hash, and a veto
+    for identifying content is not one to refuse.
+    """
     from recordings.lookup import find_recording
     from recordings.models import Recording
 
@@ -2507,7 +2552,8 @@ def list_dataset_reviews(request, dataset_id: str):
     """Every recording member's approvals and whether the caller gave one, for the dataset's managers.
 
     Counts only: which curators approved a member is the run's sign-off record, not something one
-    curator reads about another.
+    curator reads about another. A member the item listing leaves out is left out here, and so is a
+    lapsed one the caller does not read, which the listing names by its item id alone and a review by hash.
     """
     from library.models import MemberApproval
     from recordings.models import Recording
@@ -2515,11 +2561,9 @@ def list_dataset_reviews(request, dataset_id: str):
     user = _require_auth(request)
     dataset = _get_reviewed_dataset(user, dataset_id)
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
-    items = [
-        item
-        for item in DatasetItem.objects.filter(dataset=dataset, content_type=recording_ct)
-        if is_integer_key(item.object_id)
-    ]
+    items = list(_listed_dataset_items(dataset, user).filter(content_type=recording_ct))
+    unshared = _unshared_member_ids(dataset, recording_ct, {item.object_id for item in items}, user)
+    items = [item for item in items if is_integer_key(item.object_id) and item.object_id not in unshared]
     names = dict(
         _reviewable_recordings(user)
         .filter(pk__in=[int(item.object_id) for item in items])
@@ -2643,17 +2687,17 @@ def list_dataset_items(
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
         or can_read_object(user=user, obj=dataset, share_token=share_token)
     ):
         raise HttpError(403, "You do not have permission to view this dataset")
-    from library.item_types import without_unservable_members
+    from library.release import is_dataset_manager
 
-    qs, manager = _visible_members(dataset, user, share_token)
-    qs = without_unservable_members(_listable_items(qs, user), dataset, user, share_token)
+    manages = is_dataset_manager(user, dataset)
+    qs = _listed_dataset_items(dataset, user, share_token)
     # Folder by folder, the members a manager arranged first and the rest by name, ties by the member's hash, gated
     # or not: added_at is an arrival order, which a gated dataset's release month hides and no other listing has a
     # reason to show, and a position is written by a manager's order action alone. The order is total, so offset
@@ -2680,7 +2724,7 @@ def list_dataset_items(
         month_by_item = {item.pk: (item.release.release_month if item.release_id else None) for item in items}
         for row in rows:
             row["release_month"] = month_by_item.get(row["id"])
-            if not manager:
+            if not manages:
                 # The time a member was added is its ingest time; a reader gets
                 # the release month here as everywhere else.
                 row["added_at"] = row["release_month"]
@@ -2691,9 +2735,6 @@ def list_dataset_items(
             row["added_at"] = _to_month(row["added_at"])
     # The item id addresses a row for removal and placement, which take write access, so it goes to the dataset's
     # managers alone, gated or not: to any other reader it would count the deployment's memberships in add order.
-    from library.release import is_dataset_manager
-
-    manages = manager and is_dataset_manager(user, dataset)
     if manages:
         _withhold_unshared_members(rows, dataset, user)
     _null_sequential_ids(rows, user, all_rows=not manages)
@@ -2705,29 +2746,18 @@ def _withhold_unshared_members(rows: list[dict], dataset: Dataset, user) -> None
 
     A manager is listed every member so they can remove one, and the item id is enough for that: once the adder may
     no longer share a member, its name and hash would tell the manager about an object nobody shares with them. The
-    page's rows only, so it costs what the page holds. Superusers read everything and keep every row whole.
+    page's rows only, so it costs what the page holds.
     """
-    from epicurrents.permissions import get_read_access_results
-    from library.permissions import lapsed_member_ids
-
-    if getattr(user, "is_superuser", False):
-        return
     by_type: dict[int, set[str]] = {}
     for row in rows:
         by_type.setdefault(row["content_type_id"], set()).add(str(row[MEMBER_PK]))
-    unread: set[tuple[int, str]] = set()
-    for content_type_id, object_ids in by_type.items():
-        member_ct = ContentType.objects.get_for_id(content_type_id)
-        model = member_ct.model_class()
-        lapsed = lapsed_member_ids(dataset, member_ct, object_ids)
-        if not lapsed or model is None:
-            continue
-        objects = list(model._base_manager.filter(pk__in=[key for key in lapsed if is_integer_key(key)]))
-        readable = set(get_read_access_results(user, objects))
-        readable |= {str(obj.pk) for obj in objects if getattr(obj, "author_id", None) == user.pk}
-        unread |= {(content_type_id, key) for key in lapsed - readable}
+    unshared = {
+        (content_type_id, key)
+        for content_type_id, object_ids in by_type.items()
+        for key in _unshared_member_ids(dataset, ContentType.objects.get_for_id(content_type_id), object_ids, user)
+    }
     for row in rows:
-        if (row["content_type_id"], str(row[MEMBER_PK])) in unread:
+        if (row["content_type_id"], str(row[MEMBER_PK])) in unshared:
             for field in (
                 "object_name",
                 "object_hash",
@@ -2737,6 +2767,24 @@ def _withhold_unshared_members(rows: list[dict], dataset: Dataset, user) -> None
                 "platform_pass",
             ):
                 row[field] = None
+
+
+def _unshared_member_ids(dataset: Dataset, member_ct, object_ids, user) -> set[str]:
+    """The members of *dataset* among *object_ids*, of *member_ct*, that no route may name to *user*, a manager: the
+    membership lapsed and they do not read the member some other way. Superusers read everything, so none for them."""
+    from epicurrents.permissions import get_read_access_results
+    from library.permissions import lapsed_member_ids
+
+    if getattr(user, "is_superuser", False):
+        return set()
+    model = member_ct.model_class()
+    lapsed = lapsed_member_ids(dataset, member_ct, object_ids)
+    if not lapsed or model is None:
+        return set()
+    objects = list(model._base_manager.filter(pk__in=[key for key in lapsed if is_integer_key(key)]))
+    readable = set(get_read_access_results(user, objects))
+    readable |= {str(obj.pk) for obj in objects if getattr(obj, "author_id", None) == user.pk}
+    return lapsed - readable
 
 
 #: The most tags a browser row carries; the rest are listed by ``GET /recording-tags/``.
@@ -2802,7 +2850,7 @@ def browse_dataset(
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2888,7 +2936,7 @@ def get_dataset_subject_schema(request, dataset_id: str, share_token: str | None
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -2915,7 +2963,7 @@ def update_dataset_subject_schema(request, dataset_id: str, payload: SubjectSche
     from library.release import is_dataset_manager
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not is_dataset_manager(user, dataset):
         raise HttpError(403, "Only the dataset's managers may change its subject schema")
     schema = _subject_rule(subjects.validate_schema, payload.fields)
@@ -2947,7 +2995,7 @@ def update_dataset_member_subject(request, dataset_id: str, recording_hash: str,
     from library.release import is_dataset_manager
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not is_dataset_manager(user, dataset):
         raise HttpError(403, "Only the dataset's managers may set subject values")
     item, _normalized = _recording_member(dataset, recording_hash, user)
@@ -2981,7 +3029,7 @@ def update_dataset_member_subject(request, dataset_id: str, recording_hash: str,
     return {"values": values}
 
 
-def _visible_members(dataset: Dataset, user, share_token: str | None) -> tuple:
+def _visible_members(dataset: Dataset, user, share_token: str | None, *, item_id: int | None = None) -> tuple:
     """The unordered ``DatasetItem`` queryset of *dataset* this caller may see, and whether they manage it.
 
     The single membership rule behind every listing of a dataset's members. A gated dataset lists
@@ -2994,17 +3042,21 @@ def _visible_members(dataset: Dataset, user, share_token: str | None) -> tuple:
     some other way (:func:`_members_conveyed_to`): a member whose adder may no longer share it, or every member of a
     dataset the caller reads only through another dataset, would otherwise be named to someone it is not shared with.
     Managers are listed every member, since a member that is not listed cannot be removed.
+
+    *item_id* narrows the answer to that member, and the gate is then asked about it alone.
     """
     from library.release import is_dataset_manager
 
     qs = DatasetItem.objects.filter(dataset=dataset)
+    if item_id is not None:
+        qs = qs.filter(pk=item_id)
     manages = is_dataset_manager(user, dataset)
     manager = True
     if dataset.release_gated:
         manager = manages
         if not manager:
             qs = qs.filter(release__isnull=False)
-    for member_ct, hidden in _gate_hidden_members(dataset, user, share_token).items():
+    for member_ct, hidden in _gate_hidden_members(qs, user, share_token).items():
         qs = qs.exclude(content_type=member_ct, object_id__in=hidden)
     if not manages:
         qs = qs.filter(pk__in=_members_conveyed_to(dataset, user, share_token))
@@ -3092,8 +3144,8 @@ def _members_conveyed_to(dataset: Dataset, user, share_token: str | None):
     return items.filter(pk__in=readable_items).values("pk")
 
 
-def _gate_hidden_members(dataset: Dataset, user, share_token: str | None) -> dict:
-    """Per gated member type, the ids among *dataset*'s items the release gate hides from this caller."""
+def _gate_hidden_members(items, user, share_token: str | None) -> dict:
+    """Per gated member type, the ids among the ``DatasetItem`` queryset *items* the gate hides from this caller."""
     from django.apps import apps
 
     from library.release import hidden_member_ids
@@ -3105,7 +3157,7 @@ def _gate_hidden_members(dataset: Dataset, user, share_token: str | None) -> dic
     hidden = {}
     for model in models:
         member_ct = ContentType.objects.get_for_model(model, for_concrete_model=False)
-        ids = DatasetItem.objects.filter(dataset=dataset, content_type=member_ct).values_list("object_id", flat=True)
+        ids = items.filter(content_type=member_ct).values_list("object_id", flat=True)
         found = hidden_member_ids(user, member_ct, list(ids), share_token)
         if found:
             hidden[member_ct] = found
@@ -3201,13 +3253,12 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
     its readers for as long as the caller may. A release-gated dataset takes only its author's
     own objects, whoever adds them (409 otherwise). The new member is unsorted:
     it takes no place in the manual order until a manager gives it one.
-    For ``recordings.Recording`` items the public hash (32-char hex) is also
-    accepted and resolved to the internal primary key automatically.
+    ``object_id`` is read as on ``add_item``.
     """
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
     _pool_rule(pools.ensure_membership_editable, dataset)
@@ -3251,19 +3302,20 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
 def remove_dataset_item(request, dataset_id: str, item_id: int):
     """Remove an item from the dataset.
 
-    Requires write access to the dataset. An unreleased member of a release-gated dataset is removed by the author or
-    a superuser only, since removing it ends the gate for that member (2d-06).
+    Requires write access to the dataset. An item the caller's listing leaves out answers 404. An unreleased member
+    of a release-gated dataset is removed by the author or a superuser only, since removing it ends the gate for that member (2d-06).
     """
     from epicurrents.permissions import can_modify_object, can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
     item = DatasetItem.objects.filter(pk=item_id, dataset=dataset).first()
     if item is None:
         raise HttpError(404, "Item not found in this dataset")
+    _listed_dataset_row(item, dataset, user)
     _pool_rule(pools.ensure_membership_editable, dataset)
     if dataset.release_gated and item.release_id is None and not can_modify_object(user=user, obj=dataset):
         raise HttpError(403, "Only the dataset's author or a superuser may remove an unreleased member")
@@ -3372,7 +3424,7 @@ def list_dataset_folders(request, dataset_id: str, share_token: str | None = Non
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -3417,7 +3469,7 @@ def create_dataset_folder(request, dataset_id: str, payload: DatasetFolderIn):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -3446,7 +3498,7 @@ def update_dataset_folder(request, dataset_id: str, folder_id: int, payload: Dat
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
     folder = _get_dataset_folder(dataset, folder_id)
@@ -3495,7 +3547,7 @@ def delete_dataset_folder(request, dataset_id: str, folder_id: int):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
     folder = _get_dataset_folder(dataset, folder_id)
@@ -3530,7 +3582,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -3538,7 +3590,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
     if item is None:
         raise HttpError(404, "Item not found in this dataset")
 
-    _listed_row(item, user, "Item not found in this dataset")
+    _listed_dataset_row(item, dataset, user)
     folder = _get_dataset_folder(dataset, payload.folder_id) if payload.folder_id is not None else None
     target_folder_id = folder.pk if folder is not None else None
     changed = item.folder_id != target_folder_id
@@ -3549,10 +3601,7 @@ def move_dataset_item(request, dataset_id: str, item_id: int, payload: MoveDatas
             item.save(update_fields=["folder", "position"])
     # Annotated either way, so a repeated request does not leave a row with the default verb and no target.
     log_activity(verb="library.dataset.item.move", target=item, metadata={"changed": changed})
-    row = _listed_row(item, user, "Item not found in this dataset")
-    # The caller manages the dataset, so the item id stays, a pooled recording's excepted as on the listing.
-    _null_sequential_ids([row], user, all_rows=False)
-    return row
+    return _listed_dataset_row(item, dataset, user)
 
 
 class DatasetItemOrderIn(Schema):
@@ -3590,11 +3639,10 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
     """
     from epicurrents.permissions import can_write_object
     from library.item_order import arrange
-    from library.item_types import without_unservable_members
     from library.release import order_dataset_members
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to modify this dataset")
 
@@ -3605,6 +3653,12 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
         item = DatasetItem.objects.select_for_update().filter(pk=item_id, dataset=dataset).first()
         if item is None:
             raise HttpError(404, "Item not found in this dataset")
+        # The members the caller's own listing shows. A trashed or failed recording among the others keeps its place
+        # and is stepped over, so a move passes the neighbour the caller sees; named itself, it answers as missing.
+        listed = _listed_dataset_items(dataset, user).filter(folder_id=item.folder_id)
+        shown = set(listed.values_list("pk", flat=True))
+        if item.pk not in shown:
+            raise HttpError(404, "Item not found in this dataset")
         folder_members = DatasetItem.objects.filter(dataset=dataset, folder_id=item.folder_id)
         arranged = {row.pk: row for row in folder_members.select_for_update().filter(position__isnull=False)}
         arranged.setdefault(item.pk, item)
@@ -3613,13 +3667,6 @@ def order_dataset_item(request, dataset_id: str, item_id: int, payload: DatasetI
                 "pk", flat=True
             )
         )
-        # The members the caller's own listing shows; a trashed or failed recording keeps its place and is stepped
-        # over, so a move passes the neighbour the caller sees.
-        members, _manager = _visible_members(dataset, user, None)
-        listed = without_unservable_members(_listable_items(members, user), dataset, user, None).filter(
-            folder_id=item.folder_id
-        )
-        shown = set(listed.values_list("pk", flat=True))
         placed = arrange(sequence, item.pk, payload.action, shown)
         changed = 0
         for position, pk in enumerate(placed, start=1):
@@ -3787,7 +3834,7 @@ def create_dataset_snapshot(request, dataset_id: str, payload: DatasetSnapshotIn
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not can_write_object(user=user, obj=dataset):
         raise HttpError(403, "You do not have permission to snapshot this dataset")
 
@@ -3818,7 +3865,7 @@ def list_dataset_snapshots(request, dataset_id: str, share_token: str | None = N
         if not (share_token or "").strip():
             raise HttpError(401, "Authentication credentials were not provided")
         user = None
-    dataset = _get_active_dataset(dataset_id, share_token=share_token)
+    dataset = _get_active_dataset(dataset_id, user, share_token=share_token)
     if not (
         (user and getattr(user, "is_superuser", False))
         or (user and dataset.author_id == user.pk)
@@ -3882,7 +3929,7 @@ def list_dataset_access_rights(request, dataset_id: str):
     from epicurrents.permissions import can_write_object
 
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     caller_rights = conferrable_rights(user, dataset)
     if not (caller_rights.unrestricted or caller_rights.can_share or can_write_object(user=user, obj=dataset)):
         raise HttpError(403, "You do not have permission to manage this dataset")
@@ -3919,7 +3966,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
     items currently and future in the dataset (via the permission extension).
     """
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
 
     dataset_ct = _dataset_ct()
     rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="share")
@@ -4020,7 +4067,7 @@ def assess_dataset_access(request, dataset_id: str, right_id: int, payload: Asse
     edits their own grants only. Both fields or neither; an empty pair clears.
     """
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     caller_rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="manage access for")
 
     right = (
@@ -4051,7 +4098,7 @@ def revoke_dataset_access(request, dataset_id: str, right_id: int):
     author's own row is revocable only by the author or a superuser.
     """
     user = _require_auth(request)
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
 
     dataset_ct = _dataset_ct()
     rights = ensure_can_manage_access(user, dataset, object_label="dataset", action="manage access for")
@@ -4064,9 +4111,12 @@ def revoke_dataset_access(request, dataset_id: str, right_id: int):
     if right is None:
         raise HttpError(404, "Access right not found")
 
-    ensure_can_revoke(request, user, dataset, right, rights)
-
     with transaction.atomic():
+        # The dataset before its rows, the order a public listing write takes them in.
+        dataset = Dataset.objects.select_for_update().filter(pk=dataset.pk).first()
+        if dataset is None:
+            raise HttpError(404, "Dataset not found")
+        ensure_can_revoke(request, user, dataset, right, rights)
         log_activity(verb="library.dataset.access.revoke", target=right)
         if dataset.public_listing_id == right.pk:
             # The FK's SET_NULL would unlist the dataset by a bulk update the audit signals never see, so the field is
@@ -4355,8 +4405,8 @@ def tag_item(request, tag_id: int, payload: CollectionItemIn):
     must be within the caller's reach (404 otherwise, as everywhere else). An
     object the caller cannot read is 404 like one that does not exist; one
     they read but may not write is 403.
-    ``content_type_id`` is a Django ``ContentType`` PK; ``object_id`` is the
-    target object's PK as a string, or a recording's or media file's hash.
+    ``content_type_id`` is a Django ``ContentType`` PK; ``object_id`` is read
+    as on ``add_item``.
     """
     user = _require_auth(request)
     tag = _get_tag(tag_id, user=user)
@@ -4386,7 +4436,7 @@ def untag_object(
     request,
     tag_id: int,
     content_type_id: int = Query(..., description="The tagged object's content type"),
-    object_id: str = Query(..., description="The object's primary key, or a recording's or media file's hash"),
+    object_id: str = Query(..., description="The object's hash where its type has one, else its primary key"),
 ):
     """Remove a tag from the object named by its content type and identifier, the form a client holding only
     hashes can address.
@@ -4455,7 +4505,7 @@ def _batch_tag(request, user, dataset_id: str, tag_id: int, *, remove: bool) -> 
     from library.browse import SUBJECT_SORT_PREFIX, matching_ids
     from recordings.models import Recording
 
-    dataset = _get_active_dataset(dataset_id)
+    dataset = _get_active_dataset(dataset_id, user)
     if not (user.is_superuser or dataset.author_id == user.pk or can_read_object(user=user, obj=dataset)):
         raise HttpError(403, "You do not have permission to view this dataset")
     tag = _get_tag(tag_id, user=user)
