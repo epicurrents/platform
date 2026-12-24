@@ -122,8 +122,9 @@ def _exclude_hidden_targets(queryset, user):
     A model takes part in the trash rule when it has a ``deleted_at`` field; its trashed rows are read through the base
     manager, which sees every row whatever a default manager hides. A recording target is also left out when
     ``recordings.lookup.recording_hidden_from`` would answer it 404: FAILED and not the caller's, or an unreleased
-    gated member the caller does not manage, and a media target when it is such a member itself. The ``/mine`` listings named such a recording's hash beside the caller's
-    own annotation on it (rm-05), where the export left the row out.
+    gated member the caller does not manage, and a media target when it is such a member itself. The ``/mine``
+    listings named such a recording's hash beside the caller's own annotation on it (rm-05), where the export left the
+    row out.
     """
     from library.release import hidden_member_ids
     from media.models import MediaFile
@@ -217,9 +218,10 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     Callers store and filter by ``str(target.pk)``, never by *object_id*, so a row is keyed the same way whichever
     form named its target. A recording *user* may not see — trashed, FAILED and not theirs, or a release-gated
     member hidden from them — answers 404 like one that does not exist, as on the recordings API: the permission
-    check would answer 403, which confirms the recording exists to whoever holds its hash. Any other soft-deleted
-    target, a trashed media file or study, answers 404 to everyone as well, as its own API does. A target named by
-    primary key answers 404 to a caller who may not annotate it: keys are sequential, so a 403 would count the model's rows.
+    check would answer 403, which confirms the recording exists to whoever holds its hash. A media file that is such
+    a member does too. Any other soft-deleted target, a trashed media file or study, answers 404 to everyone as well,
+    as its own API does. A target named by primary key answers 404 to a caller who may not annotate it: keys are
+    sequential, so a 403 would count the model's rows.
     """
     content_type = ContentType.objects.filter(id=content_type_id).first()
     if content_type is None:
@@ -230,7 +232,7 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
         raise HttpError(404, "Target model is not available")
 
     target = _find_target(model_class, object_id)
-    if target is None or getattr(target, "deleted_at", None) is not None or _recording_hidden(target, user):
+    if target is None or getattr(target, "deleted_at", None) is not None or _hidden_from(target, user):
         raise HttpError(404, "Target object not found")
     if _named_by_key(model_class) and not can_annotate_object(user=user, obj=target):
         raise HttpError(404, "Target object not found")
@@ -238,10 +240,14 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     return content_type, target
 
 
-def _recording_hidden(target, user) -> bool:
-    """Whether *target* is a recording that answers 404 to *user* on the recordings API."""
+def _hidden_from(target, user) -> bool:
+    """Whether *target* is a recording or a media file that its own API answers 404 for to *user*."""
+    from library.release import member_hidden_from_reader
+    from media.models import MediaFile
     from recordings.models import Recording
 
+    if isinstance(target, MediaFile):
+        return member_hidden_from_reader(user, target)
     if not isinstance(target, Recording):
         return False
     if target.deleted_at is not None:

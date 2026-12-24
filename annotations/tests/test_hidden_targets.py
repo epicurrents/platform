@@ -146,6 +146,24 @@ class TestAnUnreleasedMember:
         assert patch_json(client, f"{EVENTS}{HASH}", {"name": "again"}).status_code == 404
         assert client.delete(f"{CODES}{code.pk}").status_code == 404
 
+    @pytest.mark.parametrize("released", [True, False])
+    def test_the_listing_and_the_create_on_a_media_file(self, client, user, make_user, gate, released):
+        """404 to the rater, as the media API answers, and still open to the file's author."""
+        rater = make_user()
+        media = MediaFile.objects.create(
+            author=user, original_name="a.pdf", stored_name="a.pdf", content_hash="C" * 32, file_size=1
+        )
+        for reader in (rater, user):
+            _share(media, user, reader)
+        gate(media, released=released)
+        named = {"target_content_type_id": _ct(media).pk, "target_object_id": media.content_hash}
+        for caller, letter, expected in ((rater, "F", 200 if released else 404), (user, "G", 200)):
+            client.force_login(caller)
+            assert client.get(EVENTS, named).status_code == expected
+            body = {**named, "object_hash": letter * 32, "name": "note", "timestamp": 1.0}
+            assert post_json(client, EVENTS, body).status_code == expected
+        assert Event.objects.filter(author=rater).exists() is released
+
 
 class TestReach:
     def test_an_author_annotates_their_own_object_named_by_key(self, client, user, make_user):
