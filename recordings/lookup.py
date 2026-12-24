@@ -11,9 +11,9 @@ recordings exist, in what order, and which failed (6a-01, 2c-07). The lookup is 
 :func:`recording_hidden_from` is the one hiding predicate; :func:`resolve_recording` puts the two together and answers
 a hidden recording with the same 404 as a missing one. :func:`find_recordings` is the batch lookup.
 
-A hidden recording answers as a missing one. A visible recording the caller holds no grant on can still answer 403
-where a missing one answers 404 or 400 (a write route, or attaching media); hashes are random, so that confirms only a
-hash the caller already holds.
+A hidden recording answers as a missing one. A visible recording the caller holds no grant on answers 403 where a
+missing one answers 404 or 400, on read and write routes alike and when attaching media; hashes are random, so that
+confirms only a hash the caller already holds.
 
 A recording is hidden from a caller when it is FAILED and the caller is neither its author nor a superuser, or when it
 is an unreleased member of a release-gated dataset the caller does not manage (``library.release``). Both rules also
