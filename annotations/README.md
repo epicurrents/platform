@@ -77,7 +77,7 @@ An event, interruption or label write takes its codes inline as `codes`, an obje
 | `types` | Comma-separated: `events`, `labels`, and any type the active project registered as a row source. Defaults to every type the deployment offers; `GET /export/types` lists them as `{name, label}`, which is what the SPA form builds its checkboxes from. |
 | `format` | `json` (default) or `csv`. |
 | `recording` | Recording `content_hash`. Repeat the parameter for several. |
-| `dataset_id` | Restrict to the recordings in one Dataset. |
+| `dataset_id` | Restrict to the recordings in one Dataset. For a caller exporting their own rows only, a dataset they cannot reach matches nothing, like a key in use by none. |
 | `annotator_id` | Annotator user id. Repeat the parameter for several. Staff only. |
 | `since` / `until` | Inclusive bounds on `created_at`. |
 | `version_id` | Restrict to annotations bound to one signal version. |
