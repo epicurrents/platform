@@ -898,7 +898,7 @@ def download_media(request, content_hash: str, share_token: str | None = None):
 
 @api.patch("/{content_hash}", response=MediaFilePatchOut)
 def patch_media(request, content_hash: str, payload: MediaFilePatch):
-    """Update editable metadata. Author / superuser only.
+    """Update editable metadata: the author, a superuser or a grantee holding ``can_write``.
 
     ``warnings`` flags a new display name that looks like an identifier; the
     rename happens either way.

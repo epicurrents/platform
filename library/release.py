@@ -87,6 +87,7 @@ from django.db.models import (
 )
 from django.db.models.functions import Cast, Coalesce, Lower, NullIf
 
+from epicurrents.permissions import is_integer_key
 from library.models import Dataset, DatasetFolder, DatasetItem, DatasetRelease, month_start
 
 # ---------------------------------------------------------------------------
@@ -100,7 +101,7 @@ def resolve_dataset(identifier: str) -> Dataset | None:
     qs = Dataset.objects.filter(deleted_at__isnull=True)
     if len(identifier) == 32 and identifier.isalnum():
         return qs.filter(object_hash=identifier.upper()).first()
-    if identifier.isdigit():
+    if is_integer_key(identifier):
         return qs.filter(pk=int(identifier)).first()
     return None
 
@@ -233,7 +234,7 @@ def controls_membership(dataset: Any, member_author_id: int | None, system_id: i
 def _author_ids(content_type: ContentType, object_ids) -> dict[str, int | None]:
     """``author_id`` per object of *content_type* among *object_ids*, keyed by the string pk."""
     model = content_type.model_class()
-    pks = [int(pk) for pk in object_ids if str(pk).isdigit()]
+    pks = [int(pk) for pk in object_ids if is_integer_key(pk)]
     if model is None or not pks or not any(f.attname == "author_id" for f in model._meta.concrete_fields):
         return {}
     rows = model._default_manager.filter(pk__in=pks).values_list("pk", "author_id")
@@ -955,7 +956,7 @@ def _run_classes(
     readable = Recording.objects.filter(deleted_at__isnull=True, status=Recording.Status.READY)
     by_id = {
         str(recording.pk): recording
-        for recording in readable.filter(pk__in=[int(pk) for pk in counted if str(pk).isdigit()])
+        for recording in readable.filter(pk__in=[int(pk) for pk in counted if is_integer_key(pk)])
     }
     subject_keys = subject_class_keys(counted_items)
     keys: dict[str, tuple[Hashable, Hashable]] = {}

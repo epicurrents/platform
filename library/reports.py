@@ -52,6 +52,7 @@ from typing import Any
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import Count, Max, Q
 
+from epicurrents.permissions import is_integer_key
 from library.models import Dataset, DatasetItem, DatasetRelease
 from library.release import equivalence_class_function, member_handle
 
@@ -262,7 +263,7 @@ def _present_recordings(items: list[DatasetItem]) -> dict[int, Any]:
     """The recordings among *items* that a reader could still read: not trashed, READY. Keyed by primary key."""
     from recordings.models import Recording
 
-    pks = [int(item.object_id) for item in items if str(item.object_id).isdigit()]
+    pks = [int(item.object_id) for item in items if is_integer_key(item.object_id)]
     return Recording.objects.filter(deleted_at__isnull=True, status=Recording.Status.READY).in_bulk(pks)
 
 

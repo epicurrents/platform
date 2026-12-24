@@ -54,6 +54,8 @@ from typing import TYPE_CHECKING
 
 from ninja.errors import HttpError
 
+from epicurrents.permissions import is_integer_key
+
 if TYPE_CHECKING:
     from library.models import Collection
 
@@ -191,7 +193,9 @@ def delegation_conditions() -> dict:
     whether those rows stand depends on their givers' own rights, a closure the database is not asked
     (``epicurrents.permissions.settle_rows``), so a membership meeting only ``held`` is decided in Python by
     :func:`conveying_memberships`, and one meeting none of the three conveys nothing. Each is a ``Q``. A membership
-    with no adder meets none. Share guards are not in them; see :func:`conveying_memberships`.
+    with no adder meets none. Share guards are not in them; see :func:`conveying_memberships`. ``unplaced`` is a member
+    of a type ``author`` does not ask about, one with no registration (a nested dataset, for one), which Python decides
+    too.
     """
     from django.contrib.contenttypes.models import ContentType
     from django.db.models import Exists, OuterRef, Q
@@ -204,13 +208,16 @@ def delegation_conditions() -> dict:
         .filter(Q(access_target_id=OuterRef("added_by_id")) | Q(access_target_group__user=OuterRef("added_by_id")))
     )
     author = Q(pk__in=[])
+    placed = []
     for model in _member_models():
         member_ct = ContentType.objects.get_for_model(model, for_concrete_model=False)
+        placed.append(member_ct.pk)
         author |= Q(content_type=member_ct) & _written_by(model, "added_by_id")
     return {
         "superuser": Q(added_by__is_superuser=True),
         "author": author,
         "held": Exists(rows.filter(can_share=True)) & Exists(rows.filter(can_read=True)),
+        "unplaced": ~Q(content_type__in=placed),
     }
 
 
@@ -224,8 +231,9 @@ def conveying_memberships(memberships, *, exact: bool = True):
     queryset returned names the smaller of two lists, the memberships that stand or those that do not, so it stays one
     lazy query, and a dataset filled by its members' authors costs one more query, which finds nothing to decide.
     Where a share guard is registered for a member type, the members of that type are loaded too. With *exact* false
-    nothing is decided in Python: the memberships a delegate added whose adder holds rows are kept, a superset for a
-    listing prefilter whose rows are each decided afterwards.
+    nothing is decided in Python: the memberships a delegate added whose adder holds rows are kept, and those of a
+    member type the database is not asked about, a superset for a listing prefilter whose rows are each decided
+    afterwards.
     """
     from django.contrib.contenttypes.models import ContentType
     from django.db.models import Q
@@ -236,7 +244,7 @@ def conveying_memberships(memberships, *, exact: bool = True):
     certain = conditions["superuser"] | conditions["author"]
     with_adder = memberships.filter(added_by__isnull=False)
     if not exact:
-        return _without_guarded(memberships, with_adder.filter(certain | conditions["held"]))
+        return _without_guarded(memberships, with_adder.filter(certain | conditions["held"] | conditions["unplaced"]))
     delegated = with_adder.exclude(certain)
     by_type: dict[int, list[tuple]] = {}
     for pk, content_type_id, object_id, added_by_id in delegated.values_list(
@@ -351,7 +359,7 @@ def _dataset_terms(caller, content_type, keys) -> dict:
     effects = settle_rows(dataset_ct, rights)
     for row in rights:
         effect = effects.get(row["pk"])
-        if effect is not None and effect.can_read and str(row["object_id"]).isdigit():
+        if effect is not None and effect.can_read and is_integer_key(row["object_id"]):
             rows_of.setdefault(int(row["object_id"]), []).append((row["access_target_id"], effect.apply_middleware))
     conveyed = _conveyed_memberships(content_type, [row for row in memberships if row[1] in rows_of])
 
@@ -555,7 +563,7 @@ def _federated_dataset_terms(peer, remote_user_id: str, content_type, keys=None)
     grants_of: dict[int, list[tuple]] = {}
     for grant in grants:
         effect = effects.get(grant["pk"])
-        if effect is not None and effect.can_read and str(grant["object_id"]).isdigit():
+        if effect is not None and effect.can_read and is_integer_key(grant["object_id"]):
             withholds = media and not grant["include_media"]
             grants_of.setdefault(int(grant["object_id"]), []).append(
                 (bool(grant["remote_user_id"]), effect.apply_middleware, withholds)

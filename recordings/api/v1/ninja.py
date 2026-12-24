@@ -101,6 +101,7 @@ from epicurrents.permissions import (
     get_federated_read_access_result,
     get_federated_visible_ids,
     get_read_access_result,
+    is_integer_key,
     settle_rows,
 )
 from epicurrents.share_tokens import CLIENT_TOKEN_REFUSED, new_share_token
@@ -2282,7 +2283,7 @@ def list_recordings(
             collection__deleted_at__isnull=False,
             collection__author_id=user.pk,
         ).select_related("collection"):
-            if membership.object_id.isdigit():
+            if is_integer_key(membership.object_id):
                 trashed_collection_by_pk[int(membership.object_id)] = {
                     "id": membership.collection_id,
                     "name": membership.collection.name,

@@ -53,7 +53,7 @@ from django.utils import timezone
 from ninja.errors import HttpError
 
 from epicurrents.models import AccessRight
-from epicurrents.permissions import ROW_FIELDS, _authors_of, can_modify_object, settle_rows
+from epicurrents.permissions import ROW_FIELDS, _authors_of, can_modify_object, is_integer_key, settle_rows
 from epicurrents.security_log import get_client_ip, log_security_event
 
 
@@ -456,7 +456,7 @@ def share_refused_ids(content_type: Any, object_ids) -> set[str]:
     if model is None or not keys:
         return set()
     if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
-        keys = {key for key in keys if key.isdigit()}
+        keys = {key for key in keys if is_integer_key(key)}
     return {str(obj.pk) for obj in model._base_manager.filter(pk__in=keys) if share_refusal(obj)}
 
 

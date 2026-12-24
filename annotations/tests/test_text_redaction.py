@@ -462,11 +462,21 @@ class TestAttachmentsAreReadOnTheParentsTerms:
         assert "John Doe" not in _list(client, EVENTS_URL, attached["recording"]).content.decode()
 
     def test_the_parents_author_keeps_the_text(self, client, attached):
-        _grant(attached["recording"], attached["owner"], attached["owner"], apply_middleware=False)
+        # The row an upload writes for its author: it states no terms, so it takes the model's default.
+        AccessRight.objects.create(
+            content_type=_ct(attached["recording"]),
+            object_id=str(attached["recording"].pk),
+            access_giver=attached["owner"],
+            access_target=attached["owner"],
+            can_read=True,
+            can_write=True,
+            can_share=True,
+        )
         client.force_login(attached["owner"])
-        resp = _list(client, EVENTS_URL, attached["media"])
-        assert resp.status_code == 200
-        assert "John Doe" in resp.content.decode()
+        for target in (attached["recording"], attached["media"]):
+            resp = _list(client, EVENTS_URL, target)
+            assert resp.status_code == 200
+            assert "John Doe" in resp.content.decode()
 
 
 @pytest.mark.django_db

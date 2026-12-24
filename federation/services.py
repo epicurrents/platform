@@ -23,7 +23,7 @@ from activity.audit import log_activity
 from epicurrents.assessment import normalise_assessment
 from epicurrents.granting import confer_refusal, conferrable_rights, log_amplification_refused, share_refusal
 from epicurrents.models import AccessRight
-from epicurrents.permissions import is_federated_media
+from epicurrents.permissions import is_federated_media, is_integer_key
 from federation.auth import fetch_peer_public_key
 from federation.models import FederatedPeer
 
@@ -64,7 +64,7 @@ def get_peer_by_ref(ref: str) -> FederatedPeer:
     """Resolve a peer by numeric id or exact URL. Raises if none matches."""
     ref = ref.strip()
     peer = None
-    if ref.isdigit():
+    if is_integer_key(ref):
         peer = FederatedPeer.objects.filter(pk=int(ref)).first()
     if peer is None:
         peer = FederatedPeer.objects.filter(url=ref.rstrip("/")).first()
@@ -275,6 +275,7 @@ def create_grant(
             400, "A media file reaches the peer unchanged. Set include_media to acknowledge that and grant it."
         )
 
+    expires_at = _aware(expires_at)
     assessment_reference, assessment_date = _assessment_values(assessment_reference, assessment_date)
     # A federated grant crosses to another controller, so de-identification is
     # on unless explicitly declined. The model default agrees; the explicit
@@ -384,7 +385,7 @@ def grants_visible_to(user):
             continue
         keys = object_ids
         if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
-            keys = {key for key in object_ids if key.isdigit()}
+            keys = {key for key in object_ids if is_integer_key(key)}
         for pk in model._base_manager.filter(pk__in=keys, author_id=user.pk).values_list("pk", flat=True):
             authored.add((content_type.pk, str(pk)))
     return [
@@ -402,6 +403,13 @@ def revoke_grant(*, grant: AccessRight, actor) -> None:
         grant.delete()
 
 
+def _aware(expires_at):
+    """*expires_at* with a time zone, the server's where the client sent none; ``None`` stays ``None``."""
+    if expires_at is not None and timezone.is_naive(expires_at):
+        return timezone.make_aware(expires_at)
+    return expires_at
+
+
 def renew_grant(*, grant: AccessRight, actor, expires_at, ip: str | None = None) -> AccessRight:
     """Set a grant's expiry. The original giver, the object's author or a superuser may.
 
@@ -411,12 +419,14 @@ def renew_grant(*, grant: AccessRight, actor, expires_at, ip: str | None = None)
     Anything else extends the grant, which shares the object again, so it is held to what creation asks: the peer
     must be trusted (409), no share guard may hold the object (409), and a giver who is neither the author nor a
     superuser must still hold share authority on it with the new expiry inside the rows the grant rests on now (403).
-    A delegate whose own right was revoked or has run out cannot keep extending the grants they gave.
+    A delegate whose own right was revoked or has run out cannot keep extending the grants they gave, and an object in
+    the trash is a missing one (404), as it is to creation. A naive *expires_at* is read in the server's time zone.
     """
     obj = _require_grant_control(grant, actor)
+    expires_at = _aware(expires_at)
     narrows = expires_at is not None and (grant.expires_at is None or expires_at <= grant.expires_at)
     if not narrows:
-        if obj is None:
+        if obj is None or getattr(obj, "deleted_at", None) is not None:
             raise FederationServiceError(404, _NO_OBJECT)
         peer = grant.federated_peer
         if peer is not None and not peer.is_trusted:

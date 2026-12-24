@@ -84,7 +84,7 @@ from epicurrents.granting import (
 from epicurrents.listings import iter_readable, narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.parsers import JSONParser
-from epicurrents.permissions import can_modify_object
+from epicurrents.permissions import can_modify_object, is_integer_key
 from epicurrents.security_log import log_security_event
 from epicurrents.share_tokens import CLIENT_TOKEN_REFUSED, new_share_token
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
@@ -655,7 +655,7 @@ def _object_hashes(rows: list[dict]) -> dict[tuple[int, str], str]:
     found: dict[tuple[int, str], str] = {}
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
     recording_pks = {row[MEMBER_PK] for row in rows if row["content_type_id"] == recording_ct.pk}
-    recording_pks = {pk for pk in recording_pks if pk and pk.isdigit()}
+    recording_pks = {pk for pk in recording_pks if pk and is_integer_key(pk)}
     for pk, stored_name in Recording.objects.filter(pk__in=recording_pks).values_list("pk", "stored_name"):
         found[(recording_ct.pk, str(pk))] = stored_name.split(".", 1)[0]
     if apps.is_installed("media"):
@@ -663,7 +663,7 @@ def _object_hashes(rows: list[dict]) -> dict[tuple[int, str], str]:
 
         media_ct = ContentType.objects.get_for_model(MediaFile, for_concrete_model=False)
         media_pks = {row[MEMBER_PK] for row in rows if row["content_type_id"] == media_ct.pk}
-        media_pks = {pk for pk in media_pks if pk and pk.isdigit()}
+        media_pks = {pk for pk in media_pks if pk and is_integer_key(pk)}
         for pk, content_hash in MediaFile.objects.filter(pk__in=media_pks).values_list("pk", "content_hash"):
             found[(media_ct.pk, str(pk))] = content_hash
     from library.item_types import registered_item_types
@@ -671,7 +671,7 @@ def _object_hashes(rows: list[dict]) -> dict[tuple[int, str], str]:
     for item_type in registered_item_types():
         type_ct = item_type.content_type
         type_pks = {row[MEMBER_PK] for row in rows if row["content_type_id"] == type_ct.pk}
-        type_pks = {pk for pk in type_pks if pk and pk.isdigit()}
+        type_pks = {pk for pk in type_pks if pk and is_integer_key(pk)}
         for pk, public in item_type.model.objects.filter(pk__in=type_pks).values_list("pk", item_type.hash_field):
             found[(type_ct.pk, str(pk))] = public
     return found
@@ -1510,7 +1510,7 @@ def export_collection_to_dataset(request, collection_id: int, payload: Collectio
                 "IntegerField",
                 "BigIntegerField",
             ):
-                keys = {key for key in keys if key.isdigit()}
+                keys = {key for key in keys if is_integer_key(key)}
             qs = model_class.objects.filter(pk__in=keys)
             if hasattr(model_class, "deleted_at"):
                 qs = qs.filter(deleted_at__isnull=True)
@@ -2718,7 +2718,7 @@ def _withhold_unshared_members(rows: list[dict], dataset: Dataset, user) -> None
         lapsed = lapsed_member_ids(dataset, member_ct, object_ids)
         if not lapsed or model is None:
             continue
-        objects = list(model._base_manager.filter(pk__in=[key for key in lapsed if key.isdigit()]))
+        objects = list(model._base_manager.filter(pk__in=[key for key in lapsed if is_integer_key(key)]))
         readable = set(get_read_access_results(user, objects))
         readable |= {str(obj.pk) for obj in objects if getattr(obj, "author_id", None) == user.pk}
         unread |= {(content_type_id, key) for key in lapsed - readable}
@@ -3073,7 +3073,7 @@ def _members_conveyed_to(dataset: Dataset, user, share_token: str | None):
         pairs = list(of_type.values_list("pk", "object_id"))
         keys = {object_id for _, object_id in pairs}
         if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
-            keys = {key for key in keys if key.isdigit()}
+            keys = {key for key in keys if is_integer_key(key)}
         readable: set[str] = set()
         for chunk in batched(sorted(keys), READ_PAGE_CHUNK):
             objects = list(model._base_manager.filter(pk__in=chunk))
@@ -3157,7 +3157,7 @@ def _authored_keys(rows: list[dict], user) -> set[tuple[int, str]]:
     """
     by_type: dict[int, set[str]] = {}
     for row in rows:
-        if row[MEMBER_PK] and row[MEMBER_PK].isdigit():
+        if row[MEMBER_PK] and is_integer_key(row[MEMBER_PK]):
             by_type.setdefault(row["content_type_id"], set()).add(row[MEMBER_PK])
     authored: set[tuple[int, str]] = set()
     for content_type_id, object_ids in by_type.items():

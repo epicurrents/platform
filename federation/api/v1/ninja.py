@@ -114,9 +114,9 @@ class FederatedGrantIn(Schema):
 class FederatedGrantPatchIn(Schema):
     """Partial update for a federation grant: the expiry, the assessment, or both.
 
-    ``expires_at`` keeps its replace semantics — the value sent, or ``null`` for
-    non-expiring — and is applied whenever it is sent or when nothing else is.
-    The assessment pair is applied only when sent, so a client recording an
+    ``expires_at`` replaces the grant's: the value sent, or ``null`` for
+    non-expiring. It is applied only when sent, and a body that sends nothing is
+    refused, so no grant loses its expiry by omission. The assessment pair is applied only when sent, so a client recording an
     assessment does not touch the expiry by omission.
     """
 
@@ -358,13 +358,16 @@ def patch_grant(request, grant_id: int, payload: FederatedGrantPatchIn):
 
     This is the only update path for a grant's ``expires_at``: the provided value
     replaces the current expiry, and ``null`` makes the grant non-expiring. A
-    body carrying only the assessment pair leaves the expiry alone. A renewal by
+    body carrying only the assessment pair leaves the expiry alone, and an empty
+    one is a 400. A renewal by
     a delegate is capped as a new grant is, by the rights they hold now.
     """
     user = _require_auth(request)
     grant = _service_call(services.get_grant, grant_id)
     sent = payload.model_fields_set
     assessing = bool(sent & {"assessment_reference", "assessment_date"})
+    if not sent:
+        raise HttpError(400, "Send expires_at, null for a grant that does not expire, or the assessment to record.")
     # One transaction for both writes: a failed renewal must not leave the
     # assessment recorded while the client sees an error and retries.
     with transaction.atomic():
@@ -376,7 +379,7 @@ def patch_grant(request, grant_id: int, payload: FederatedGrantPatchIn):
                 reference=payload.assessment_reference or "",
                 assessment_date=payload.assessment_date,
             )
-        if "expires_at" in sent or not assessing:
+        if "expires_at" in sent:
             grant = _service_call(
                 services.renew_grant,
                 grant=grant,

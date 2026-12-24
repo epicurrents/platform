@@ -50,6 +50,7 @@ description of grants, resolution order, and the ``apply_middleware``
 metadata flag; this docstring just sets the orientation for code readers.
 """
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -298,9 +299,17 @@ def _extension_terms(answer: Any) -> ReadAccessTerms:
 
 
 def _refused_under_terms(user: Any, obj: Any, terms: ReadAccessTerms) -> ReadAccessTerms:
-    """Return *terms*, or a denial when a registered terms refusal applies to them."""
+    """Return *terms* as *user* is served them: raw for the object's own author, a denial when a registered terms
+    refusal applies, and otherwise unchanged.
+
+    ``apply_middleware`` withholds an object from the people its author shares it with, and has no effect on the
+    author. Decided here because the row an upload writes its author states no terms and so takes the model's
+    de-identifying default. The author still needs a grant to read at all.
+    """
     if not (terms.granted and terms.apply_middleware):
         return terms
+    if user is not None and getattr(user, "is_authenticated", False) and getattr(obj, "author_id", None) == user.pk:
+        return ReadAccessTerms(granted=True, apply_middleware=False)
     meta = getattr(obj, "_meta", None)
     if meta is None:
         return terms
@@ -310,10 +319,6 @@ def _refused_under_terms(user: Any, obj: Any, terms: ReadAccessTerms) -> ReadAcc
     models = [meta.model, meta.concrete_model, *meta.get_parent_list()]
     labels = dict.fromkeys(model._meta.label_lower for model in models if model is not None)
     rules = [rule for label in labels for rule in _TERMS_REFUSALS.get(label, ())]
-    if not rules:
-        return terms
-    if user is not None and getattr(user, "is_authenticated", False) and getattr(obj, "author_id", None) == user.pk:
-        return terms
     if any(rule(obj) for rule in rules):
         return ReadAccessTerms(granted=False)
     return terms
@@ -593,6 +598,19 @@ def _authored(content_type: Any) -> bool:
     return model is not None and any(field.attname == "author_id" for field in model._meta.concrete_fields)
 
 
+#: A primary key as ``str(pk)`` writes it, within a bigint: ASCII digits with no leading zero.
+_INTEGER_KEY = re.compile(r"0|[1-9][0-9]{0,17}")
+
+
+def is_integer_key(value: Any) -> bool:
+    """Whether *value* is the text of an integer primary key, as an ``object_id`` column stores one.
+
+    Such a column is free text, and ``str.isdigit`` also accepts text that ``int`` refuses, a superscript for one, so a
+    single malformed row would fail every query that names it.
+    """
+    return _INTEGER_KEY.fullmatch(str(value)) is not None
+
+
 def object_authors(content_type: Any, object_ids) -> dict[str, Any]:
     """The ``author_id`` of each of *object_ids* of *content_type*, keyed by id as text.
 
@@ -603,7 +621,7 @@ def object_authors(content_type: Any, object_ids) -> dict[str, Any]:
         return {}
     keys = {str(object_id) for object_id in object_ids}
     if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
-        keys = {key for key in keys if key.isdigit()}
+        keys = {key for key in keys if is_integer_key(key)}
     if not keys:
         return {}
     return {
@@ -865,7 +883,8 @@ def get_read_access_result(user: Any, obj: Any, share_token: str | None = None) 
     5. Terms refusals registered for the object's model
        (:func:`register_terms_refusal`), applied to the grant 3 or 4 found:
        an object that cannot honour ``apply_middleware`` is denied to a caller
-       whose terms carry it, the object's author excepted.
+       whose terms carry it. The object's author is granted raw whatever
+       the row or extension says, so no refusal reaches them.
     """
 
     if user and getattr(user, "is_superuser", False):
