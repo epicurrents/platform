@@ -132,6 +132,10 @@ def test_a_padded_token_is_the_same_bucket(rf):
     assert _token_bucket(rf, "   ") is None
 
 
+def test_two_tokens_from_one_client_are_two_buckets(rf):
+    assert _token_bucket(rf, "tok") != _token_bucket(rf, "other")
+
+
 def test_one_client_cannot_spend_a_tokens_budget_for_the_others(rf):
     assert _token_bucket(rf, "tok", REMOTE_ADDR="192.0.2.1") != _token_bucket(rf, "tok", REMOTE_ADDR="192.0.2.2")
 

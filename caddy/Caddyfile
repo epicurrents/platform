@@ -52,6 +52,20 @@
 			idle 5m
 		}
 	}
+
+	# Caddy's own log names the request of an error it answers, an upstream that
+	# is down for one, so it needs the filter of the access log below.
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "\?.*" ""
+				request>headers>Referer delete
+				resp_headers>Location regexp "\?.*" ""
+			}
+		}
+	}
 }
 
 {$PROXY_DOMAIN} {
