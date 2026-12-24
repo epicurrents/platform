@@ -875,7 +875,7 @@ def _listed_dataset_row(item, dataset: Dataset, user) -> dict:
     alone, and comes back here the same way.
     """
     missing = "Item not found in this dataset"
-    if not _listed_dataset_items(dataset, user).filter(pk=item.pk).exists():
+    if not _listed_dataset_items(dataset, user, item_id=item.pk).exists():
         raise HttpError(404, missing)
     row = _listed_row(item, user, missing)
     _withhold_unshared_members([row], dataset, user)
@@ -884,11 +884,11 @@ def _listed_dataset_row(item, dataset: Dataset, user) -> dict:
     return row
 
 
-def _listed_dataset_items(dataset: Dataset, user, share_token: str | None = None):
-    """The ``DatasetItem`` queryset *dataset*'s listing serves *user*, unordered."""
+def _listed_dataset_items(dataset: Dataset, user, share_token: str | None = None, *, item_id: int | None = None):
+    """The ``DatasetItem`` queryset *dataset*'s listing serves *user*, unordered; only *item_id*'s row when given."""
     from library.item_types import without_unservable_members
 
-    members, _manager = _visible_members(dataset, user, share_token)
+    members, _manager = _visible_members(dataset, user, share_token, item_id=item_id)
     return without_unservable_members(_listable_items(members, user), dataset, user, share_token)
 
 
@@ -1723,7 +1723,7 @@ def _get_active_dataset(dataset_id: int | str, user, *, share_token: str | None 
         dataset = qs.filter(object_hash=identifier.upper()).first()
     elif _DATASET_KEY.fullmatch(identifier) and not (share_token or "").strip():
         dataset = qs.filter(pk=int(identifier)).first()
-        if dataset is not None and not _reaches_dataset(user, dataset):
+        if dataset is not None and not reaches_dataset(user, dataset):
             dataset = None
     if dataset is None:
         raise HttpError(404, "Dataset not found")
@@ -1734,7 +1734,7 @@ def _get_active_dataset(dataset_id: int | str, user, *, share_token: str | None 
 _DATASET_KEY = re.compile(r"[0-9]{1,18}")
 
 
-def _reaches_dataset(user, dataset: Dataset) -> bool:
+def reaches_dataset(user, dataset: Dataset) -> bool:
     """Whether *user* is *dataset*'s author, a superuser, a holder of a standing right on it, or reads it otherwise."""
     from epicurrents.permissions import can_read_object
 
@@ -2557,8 +2557,8 @@ def list_dataset_reviews(request, dataset_id: str):
     """Every recording member's approvals and whether the caller gave one, for the dataset's managers.
 
     Counts only: which curators approved a member is the run's sign-off record, not something one
-    curator reads about another. A lapsed member the caller does not read is left out, since the item
-    listing names it by its item id alone and a review names it by hash.
+    curator reads about another. A member the item listing leaves out is left out here, and so is a
+    lapsed one the caller does not read, which the listing names by its item id alone and a review by hash.
     """
     from library.models import MemberApproval
     from recordings.models import Recording
@@ -2566,7 +2566,7 @@ def list_dataset_reviews(request, dataset_id: str):
     user = _require_auth(request)
     dataset = _get_reviewed_dataset(user, dataset_id)
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
-    items = list(DatasetItem.objects.filter(dataset=dataset, content_type=recording_ct))
+    items = list(_listed_dataset_items(dataset, user).filter(content_type=recording_ct))
     unshared = _unshared_member_ids(dataset, recording_ct, {item.object_id for item in items}, user)
     items = [item for item in items if item.object_id not in unshared]
     names = dict(
@@ -3034,7 +3034,7 @@ def update_dataset_member_subject(request, dataset_id: str, recording_hash: str,
     return {"values": values}
 
 
-def _visible_members(dataset: Dataset, user, share_token: str | None) -> tuple:
+def _visible_members(dataset: Dataset, user, share_token: str | None, *, item_id: int | None = None) -> tuple:
     """The unordered ``DatasetItem`` queryset of *dataset* this caller may see, and whether they manage it.
 
     The single membership rule behind every listing of a dataset's members. A gated dataset lists
@@ -3047,17 +3047,21 @@ def _visible_members(dataset: Dataset, user, share_token: str | None) -> tuple:
     some other way (:func:`_members_conveyed_to`): a member whose adder may no longer share it, or every member of a
     dataset the caller reads only through another dataset, would otherwise be named to someone it is not shared with.
     Managers are listed every member, since a member that is not listed cannot be removed.
+
+    *item_id* narrows the answer to that member, and the gate is then asked about it alone.
     """
     from library.release import is_dataset_manager
 
     qs = DatasetItem.objects.filter(dataset=dataset)
+    if item_id is not None:
+        qs = qs.filter(pk=item_id)
     manages = is_dataset_manager(user, dataset)
     manager = True
     if dataset.release_gated:
         manager = manages
         if not manager:
             qs = qs.filter(release__isnull=False)
-    for member_ct, hidden in _gate_hidden_members(dataset, user, share_token).items():
+    for member_ct, hidden in _gate_hidden_members(qs, user, share_token).items():
         qs = qs.exclude(content_type=member_ct, object_id__in=hidden)
     if not manages:
         qs = qs.filter(pk__in=_members_conveyed_to(dataset, user, share_token))
@@ -3145,8 +3149,8 @@ def _members_conveyed_to(dataset: Dataset, user, share_token: str | None):
     return items.filter(pk__in=readable_items).values("pk")
 
 
-def _gate_hidden_members(dataset: Dataset, user, share_token: str | None) -> dict:
-    """Per gated member type, the ids among *dataset*'s items the release gate hides from this caller."""
+def _gate_hidden_members(items, user, share_token: str | None) -> dict:
+    """Per gated member type, the ids among the ``DatasetItem`` queryset *items* the gate hides from this caller."""
     from django.apps import apps
 
     from library.release import hidden_member_ids
@@ -3158,7 +3162,7 @@ def _gate_hidden_members(dataset: Dataset, user, share_token: str | None) -> dic
     hidden = {}
     for model in models:
         member_ct = ContentType.objects.get_for_model(model, for_concrete_model=False)
-        ids = DatasetItem.objects.filter(dataset=dataset, content_type=member_ct).values_list("object_id", flat=True)
+        ids = items.filter(content_type=member_ct).values_list("object_id", flat=True)
         found = hidden_member_ids(user, member_ct, list(ids), share_token)
         if found:
             hidden[member_ct] = found
@@ -3303,8 +3307,8 @@ def add_dataset_item(request, dataset_id: str, payload: CollectionItemIn):
 def remove_dataset_item(request, dataset_id: str, item_id: int):
     """Remove an item from the dataset.
 
-    Requires write access to the dataset. An item the caller's listing leaves out answers 404. An unreleased member of a release-gated dataset is removed by the author or
-    a superuser only, since removing it ends the gate for that member (2d-06).
+    Requires write access to the dataset. An item the caller's listing leaves out answers 404. An unreleased member
+    of a release-gated dataset is removed by the author or a superuser only, since removing it ends the gate for that member (2d-06).
     """
     from epicurrents.permissions import can_modify_object, can_write_object
 

@@ -531,7 +531,7 @@ def build_export(*, caller, filters: ExportFilters) -> ExportResult:
     if restricted and any(annotator_id != caller.pk for annotator_id in filters.annotator_ids):
         raise HttpError(403, "Exporting another user's annotations requires the cross-annotator export tier.")
 
-    target_scope = _resolve_target_scope(filters)
+    target_scope = _resolve_target_scope(filters, caller=caller, restricted=restricted)
     result = ExportResult(filters=filters, restricted_to_self=restricted)
 
     collected: dict[str, list] = {}
@@ -631,11 +631,13 @@ def _source_rows(
     return rows
 
 
-def _resolve_target_scope(filters: ExportFilters) -> set[tuple[int, str]] | None:
+def _resolve_target_scope(filters: ExportFilters, *, caller, restricted: bool) -> set[tuple[int, str]] | None:
     """Return the (content_type_id, object_id) pairs the recording / dataset filters select.
 
     ``None`` means "no target filter applied" — distinct from an empty set, which means the filters
-    matched nothing and the export is legitimately empty.
+    matched nothing and the export is legitimately empty. For a caller *restricted* to their own rows a
+    dataset they do not reach matches nothing, as a key in use by no dataset does: keys are sequential,
+    and their own rows coming back would say which datasets hold a recording they annotated.
     """
     if not filters.recordings and filters.dataset_id is None:
         return None
@@ -649,10 +651,16 @@ def _resolve_target_scope(filters: ExportFilters) -> set[tuple[int, str]] | None
         scope |= {(recording_ct.pk, str(pk)) for pk in matched}
 
     if filters.dataset_id is not None:
-        from library.models import DatasetItem
+        from library.api.v1.ninja import reaches_dataset
+        from library.models import Dataset, DatasetItem
 
-        items = DatasetItem.objects.filter(dataset_id=filters.dataset_id).values_list("content_type_id", "object_id")
-        dataset_scope = {(ct_id, str(object_id)) for ct_id, object_id in items}
+        items = DatasetItem.objects.filter(dataset_id=filters.dataset_id)
+        if restricted:
+            dataset = Dataset.objects.filter(pk=filters.dataset_id).first()
+            if dataset is None or not reaches_dataset(caller, dataset):
+                items = items.none()
+        members = items.values_list("content_type_id", "object_id")
+        dataset_scope = {(ct_id, str(object_id)) for ct_id, object_id in members}
         # Both filters given: intersect, so `recording=X&dataset=Y` means "X, and only if it is in
         # Y" rather than the union a naive `|=` would produce.
         scope = (scope & dataset_scope) if filters.recordings else dataset_scope

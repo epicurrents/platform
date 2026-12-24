@@ -94,6 +94,35 @@ class TestADatasetMemberTheListingLeavesOut:
         assert _client(world["manager"]).delete(_url(world["dataset"], world["seen_item"].pk)).status_code == 200
 
 
+class TestAMemberGatedElsewhere:
+    """Unreleased in another dataset the manager does not manage, so the recording routes answer them 404."""
+
+    @pytest.fixture
+    def gated(self, world):
+        other = Dataset.objects.create(author=world["author"], name="other", release_gated=True)
+        recording = _recording(world["author"], stored_name=f"{'D' * 32}.edf")
+        _item(other, recording, world["author"])
+        return _item(world["dataset"], recording, world["author"])
+
+    def test_the_item_routes_answer_as_for_a_missing_one(self, world, gated):
+        client = _client(world["manager"])
+        assert _answers(client, world["dataset"], gated.pk) == _answers(client, world["dataset"], MISSING)
+        assert DatasetItem.objects.filter(pk=gated.pk).exists()
+
+    def test_it_is_a_missing_one_before_it_is_unreleased(self, world, gated):
+        """In a gated dataset the manager is refused an unreleased member with 403, which would confirm this one."""
+        Dataset.objects.filter(pk=world["dataset"].pk).update(release_gated=True)
+        client = _client(world["manager"])
+        assert client.delete(_url(world["dataset"], gated.pk)).status_code == 404
+        assert client.delete(_url(world["dataset"], world["seen_item"].pk)).status_code == 403
+
+    def test_the_reviews_leave_it_out(self, world, gated):
+        Dataset.objects.filter(pk=world["dataset"].pk).update(release_gated=True)
+        url = f"/api/v1/library/datasets/{world['dataset'].object_hash}/reviews/"
+        reviews = _client(world["manager"]).get(url).json()
+        assert [member["hash"] for member in reviews["members"]] == [SEEN]
+
+
 class TestALapsedMemberIsNotNamed:
     @pytest.fixture
     def lapsed(self, world, make_user):
