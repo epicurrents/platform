@@ -354,9 +354,10 @@ def maintenance_verdict(lock, request) -> bool:
     ``rolling_back``, a superuser's safe requests pass (so progress and the log
     stay visible) and everything else is refused. While ``verifying``, a
     superuser is exempt and everyone else is refused all but signing in and
-    out and reading the maintenance pages, other reads included: a rollback restores the pre-update database, and with
-    it goes the audit row of every read made in the window. Anything the flag
-    says that is not one of those phases is treated as ``updating``.
+    out and reading the maintenance pages, other reads included: a rollback
+    restores the pre-update database, and with it goes the audit row of every
+    read made in the window. Anything the flag says that is not one of those
+    phases is treated as ``updating``.
     """
     path = request.path
     method = request.method.upper()

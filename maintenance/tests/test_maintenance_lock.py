@@ -121,10 +121,8 @@ class TestLockMiddlewarePolicy:
             "/plugin/dicom/api/v1/studies",
         ],
     )
-    def test_while_verifying_reads_are_refused_and_leave_no_row(self, write_flag, auth_client, client, path):
+    def test_while_verifying_reads_are_refused_and_leave_no_row(self, write_flag, auth_client, path):
         """A rollback would discard the audit row of the read, so there is no read (3b-04)."""
-        from activity.models import Activity
-
         write_flag("verifying")
         signed_in, _ = auth_client
         before = Activity.objects.count()
