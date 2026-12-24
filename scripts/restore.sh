@@ -79,6 +79,11 @@ if [ -z "$ARCHIVE" ]; then
     [ -z "$ARCHIVE" ] && die "Selection out of range."
 fi
 
+# Before anything is stopped or cleared: a mistyped name, or one from the other
+# repository, would otherwise be found out with the database already empty.
+"${COMPOSE[@]}" run --rm borg borg info "${BORG_REPO_TARGET}::$ARCHIVE" > /dev/null \
+    || die "Cannot read archive $ARCHIVE in $BORG_REPO_TARGET; nothing was changed. To restore from the remote repository while the local one is configured, set BACKUP_LOCAL_ENABLED=false in .env first."
+
 # ── 2. Confirm ────────────────────────────────────────────────────────────────
 
 echo
@@ -106,7 +111,9 @@ info "Restoring PostgreSQL from archive: $ARCHIVE"
 # shellcheck disable=SC2016
 "${COMPOSE[@]}" exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SET lock_timeout = '"'"'30s'"'"'; DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"' \
     || die "Could not clear the database schema; nothing was restored. Stop whatever holds a connection (the borg service mid-backup, a shell) and retry."
-"${COMPOSE[@]}" run --rm borg borgmatic restore --archive "$ARCHIVE"
+# With two repositories configured, borgmatic would look for the archive in both,
+# and an archive's name carries the time it was made in each.
+"${COMPOSE[@]}" run --rm borg borgmatic restore --repository "$BORG_REPO_TARGET" --archive "$ARCHIVE"
 ok "Database restored"
 
 # ── 5. Optionally restore recording files ────────────────────────────────────
