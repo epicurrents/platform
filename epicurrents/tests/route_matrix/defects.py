@@ -26,14 +26,4 @@ class Defect:
     correct: str
 
 
-# The look-back over PRs 38 and 39 found the table holding these as correct: the by-hash and code routes asked whether
-# the target was in the trash or not at all, where the listings leave out every target hidden from the caller.
-_EVENT = "/annotations/api/v1/events/<object_hash> [grantee's]"
-_CODE = "/annotations/api/v1/codes/<code_id>"
-
-KNOWN_DEFECTS: tuple[Defect, ...] = (
-    Defect("lb-3a", "look-back 3", "failed", "PATCH", _EVENT, ("wr",), "200 +db,rhash", "404"),
-    Defect("lb-3a", "look-back 3", "failed", "DELETE", _EVENT, ("wr",), "200 +db", "404"),
-    Defect("lb-3b", "look-back 3", "trashed", "PATCH", _CODE, ("auth", "su"), "200 +db", "404"),
-    Defect("lb-3b", "look-back 3", "trashed", "DELETE", _CODE, ("auth", "su"), "200 +db", "404"),
-)
+KNOWN_DEFECTS: tuple[Defect, ...] = ()

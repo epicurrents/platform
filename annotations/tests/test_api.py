@@ -536,7 +536,7 @@ class TestCodeCRUD:
         event = self._make_event(user, recording)
         client.force_login(other)
         resp = post_json(client, CODES_URL, self._code_payload(event))
-        assert resp.status_code == 403
+        assert resp.status_code == 404
 
     def test_invalid_parent_type_returns_400(self, auth_client):
         from model_bakery import baker
@@ -583,7 +583,7 @@ class TestCodeCRUD:
         code = Code.objects.create(content_type=ct, object_id=str(event.pk), standard="ICD10", value="G40.9")
         client.force_login(other)
         resp = patch_json(client, f"{CODES_URL}{code.pk}", {"value": "hack"})
-        assert resp.status_code == 403
+        assert resp.status_code == 404
 
     def test_owner_can_delete_code(self, auth_client):
         from model_bakery import baker
