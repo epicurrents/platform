@@ -10,7 +10,7 @@
 #
 # What this script restores:
 #   - PostgreSQL database via borgmatic restore
-#   - Recording and media files in the data volumes (optional, prompted;
+#   - Recording, media and DICOM files in the data volumes (optional, prompted;
 #     extracted through the borg-restore compose service, which mounts the
 #     volumes read-write — the backup-side borg service mounts them ro)
 #
@@ -196,24 +196,24 @@ ok "Database restored"
 # ── 5. Optionally restore recording files ────────────────────────────────────
 
 echo
-if confirm "Also restore recording and media files from this archive?"; then
-    info "Extracting recording and media files"
+if confirm "Also restore recording, media and DICOM files from this archive?"; then
+    info "Extracting recording, media and DICOM files"
     # The backup-side borg service mounts the data volumes read-only, so
     # extraction goes through the dedicated borg-restore service, which
     # mounts them read-write under /restore in the same layout the
     # archive stores (borg extract writes relative to its working
     # directory, /restore). Borg exits 1 for warnings — e.g. an archive
-    # from before the media volume existed has no data/media/uploads
+    # from before the DICOM files were backed up has no data/media/dicom
     # match — which must not abort the restore; only rc >= 2 is an error.
     extract_rc=0
     "${COMPOSE[@]}" run --rm borg-restore \
-        borg extract "${BORG_REPO_TARGET}::$ARCHIVE" data/recordings data/media/uploads \
+        borg extract "${BORG_REPO_TARGET}::$ARCHIVE" data/recordings data/media/uploads data/media/dicom \
         || extract_rc=$?
     if [ "$extract_rc" -ge 2 ]; then
         die "borg extract failed with exit code $extract_rc"
     fi
     [ "$extract_rc" -eq 1 ] && warn "borg reported warnings during extract (see output above)"
-    ok "Recording and media files restored"
+    ok "Recording, media and DICOM files restored"
 fi
 
 # ── 6. Apply any pending migrations ──────────────────────────────────────────

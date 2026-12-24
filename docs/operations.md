@@ -444,7 +444,7 @@ docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' $(docker comp
 scripts/backup.sh
 ```
 
-Creates a Borg backup (database dump + recordings) and applies the retention policy. Backups land in the `borg-data` named volume, mounted at `/backup` in the borg container.
+Creates a Borg backup (database dump, recordings, media uploads and DICOM files) and applies the retention policy. Backups land in the `borg-data` named volume, mounted at `/backup` in the borg container.
 
 ### List existing backups
 
@@ -458,7 +458,7 @@ scripts/backup.sh --list
 scripts/restore.sh
 ```
 
-Interactive: choose an archive, choose what to restore (database, recording and media files, or both). File extraction runs through the `borg-restore` compose service, which mounts the data volumes read-write. **Stop the stack first** unless you really mean to overwrite a running system.
+Interactive: choose an archive, choose what to restore (the database, or the database and the recording, media and DICOM files). File extraction runs through the `borg-restore` compose service, which mounts the data volumes read-write. **Stop the stack first** unless you really mean to overwrite a running system.
 
 The database is dumped in PostgreSQL's custom format and restored with `pg_restore`, without roles or ownership, into whatever account `.env` names. The script drops and recreates the database schema first, because `pg_restore` replaces only the objects in the dump and a table from a later migration would otherwise survive and fail the `migrate` that follows; a restore that fails after that point leaves an empty database. The submission spool's rows are left out of every dump, the borg archives and the pre-update snapshots alike, because a row joins a contributor to the recording their file becomes ([recordings/README.md → Submissions](../recordings/README.md#submissions)). A restore or a rollback therefore discards every file waiting in a submission pool's spool. Its contributors are not told, and a file that reached the spool from a project's own route may exist nowhere else. With [audit chain anchoring](../examples/evidence-host/README.md#audit-chain-anchors) on, restoring a dump older than the newest anchor makes the evidence host page `chain_shortened` once for every shard written since the dump; note the restore where whoever answers that page will find it.
 

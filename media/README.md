@@ -40,7 +40,8 @@ and moves), so the move is synchronous.
 In the compose stack both paths are subdirectories of the single
 `media-data` volume (`/data/media/uploads`, `/data/media/staging`), which
 makes the move an atomic same-filesystem rename and gives the files a home
-that survives container rebuilds. Borg backs up only the uploads subtree;
+that survives container rebuilds. Borg backs up the uploads subtree
+and the DICOM plugin's `dicom` directory beside it;
 staging holds in-flight uploads that are moved or deleted within a single
 request.
 
