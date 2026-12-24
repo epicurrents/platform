@@ -1387,16 +1387,18 @@ function currentLock(): MockLock | null {
 const LOCK_EXEMPT_PATHS = new Set(['/api/v1/maintenance/lock', '/api/v1/health', '/api/v1/health/'])
 
 /**
- * The lock's policy, as `maintenance_verdict`: while `verifying` a superuser is exempt and only a non-superuser's
- * unsafe requests are refused (sign-in and sign-out pass); otherwise only a superuser's safe requests pass.
+ * The lock's policy, as `maintenance_verdict`: while `verifying` a superuser is exempt and everyone else
+ * can only sign in and out; otherwise only a superuser's safe requests pass.
  */
 function lockRefuses(lock: MockLock, method: string, path: string, loggedIn: boolean): boolean {
     if (LOCK_EXEMPT_PATHS.has(path)) return false
     const safe = method === 'GET' || method === 'HEAD' || method === 'OPTIONS'
     const superuser = loggedIn && _state.user.is_superuser
     if (lock.phase === 'verifying') {
-        if (superuser || safe) return false
-        return !path.startsWith('/api/v1/user/login') && !path.startsWith('/api/v1/user/logout')
+        if (superuser || path.startsWith('/api/v1/user/login') || path.startsWith('/api/v1/user/logout')) return false
+        const read = path.startsWith('/api/v1/maintenance/')
+            || ['/api/v1/user/me', '/api/v1/user/auth-config'].includes(path)
+        return !(safe && read)
     }
     return !(superuser && safe)
 }

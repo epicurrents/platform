@@ -139,7 +139,9 @@ The row is committed first and the executor engaged after the commit, in the vie
 | Phase | Non-superuser | Superuser | Always |
 |---|---|---|---|
 | `updating`, `rolling_back` | every API request refused | safe methods pass, unsafe refused | `/api/v1/health`, `/api/v1/ready`, `/api/v1/maintenance/lock` (each with and without a trailing slash), and every safe non-API request (the SPA document, assets, the federation key document) pass; an unsafe non-API request is refused |
-| `verifying` | safe methods pass; unsafe refused except login and logout | exempt | as above |
+| `verifying` | every API request refused except what signing in and out takes (`login`, `logout`, `me`, `auth-config`, `oidc/`) and safe requests to `/api/v1/maintenance/`, which staff may read | exempt | as above |
+
+A rollback of an update that applied a migration restores the pre-update database, so whatever the window recorded is lost, the audit row of a read included. Recordings are therefore not served to anyone but a superuser until the update is confirmed (review finding 3b-04). A superuser's own requests in the window, and staff's reads of the maintenance pages, are lost to the audit trail the same way; the `post-update` snapshot the agent takes first holds them.
 
 The lock stops HTTP writes, not the workers, which the host agent drains. On this side, `run_job` fails a celery-tier job as `maintenance_lock` instead of starting it while the flag is up, the `sync_spool` beat task does nothing while the phase is `updating` or `rolling_back`, and job requests and package uploads and removals answer 409 in every phase — a superuser is exempt from the lock in `verifying`, and changing the deployment under an unconfirmed update is what that phase must not allow.
 
