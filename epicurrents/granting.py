@@ -49,7 +49,6 @@ from datetime import datetime
 from typing import Any
 
 from django.contrib.contenttypes.models import ContentType
-from django.db import transaction
 from django.utils import timezone
 from ninja.errors import HttpError
 
@@ -298,47 +297,57 @@ def ensure_can_revoke(
     right: AccessRight,
     rights: ConferrableRights,
 ) -> None:
-    """Refuse a delegate's revocation of the author's own row, or of a row that withholds from the delegate.
+    """Refuse a delegate's revocation of the author's own row, or of a row that keeps a reader de-identified.
 
     A share-holder revoking arbitrary rows is the intended management surface, but two kinds of row are not theirs to
     remove. The author's own row is load-bearing (several read paths resolve the author's access through it), so
-    deleting it is a lockout, not management. And a row whose removal would end the de-identified terms the delegate
-    reads by (:func:`_widens_without`), whichever row that is: their own, a group's, or the row their giver's right
-    rests on. A row that leaves their terms as they are is theirs to remove. Only the author or a superuser may remove
-    a refused one.
+    deleting it is a lockout, not management. And a row whose removal would end somebody's de-identified terms and
+    leave them reading (:func:`_widens_without`), whichever row that is: their own, a group's, or the row their giver's
+    right rests on. Any other row is theirs to remove. Only the author or a superuser may remove a refused one.
 
     Call it in the transaction that deletes the row. It locks the object's rows until that transaction ends, for every
     caller, so that two revocations at once are decided one after the other; a row another revocation removed first
-    answers 404.
+    answers 404, and a delegate it left without ``can_share`` 403.
     """
 
     content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
-    with transaction.atomic():
-        # The lock is taken before any audit write, by the author too, so no two revocations wait on each other.
-        locked = list(
-            AccessRight.objects.for_object(obj).select_for_update().order_by("pk").values_list("pk", flat=True)
-        )
-    if right.pk not in locked:
+    if right.pk not in lock_object_rows(content_type.pk, obj.pk):
         raise HttpError(404, "Access right not found")
     if rights.unrestricted:
         return
+    if not conferrable_rights(user, obj).can_share:
+        raise HttpError(403, "You do not have permission to manage access for this object")
     author_id = getattr(obj, "author_id", None)
     if author_id is not None and right.access_target_id == author_id:
         log_security_event("permission.author_grant_revoke_refused", **_revoke_fields(request, user, obj))
         raise HttpError(403, "Only the author or a superuser may revoke the author's own access right")
     if _widens_without(right, user, obj, content_type):
         log_security_event("permission.own_grant_revoke_refused", **_revoke_fields(request, user, obj))
-        raise HttpError(403, "Only the author or a superuser may revoke a right that keeps your access de-identified")
+        raise HttpError(
+            403, "Only the author or a superuser may revoke a right that keeps somebody's access de-identified"
+        )
+
+
+def lock_object_rows(content_type_id: int, object_id: Any) -> list[int]:
+    """Lock every access row on one object until the transaction ends, and return their ids.
+
+    Taken in id order and before any audit write: the audit chain is locked by the first one, so a delete that takes
+    the chain first and its row second would wait on one that holds the row.
+    """
+    rows = AccessRight.objects.filter(content_type_id=content_type_id, object_id=str(object_id))
+    return list(rows.select_for_update().order_by("pk").values_list("pk", flat=True))
 
 
 def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) -> bool:
-    """Whether removing *right* could widen *user*'s read terms on *obj*, now or when another row expires.
+    """Whether removing *right* could widen somebody's read terms on *obj*, now or when another row expires.
 
-    It could where the rows serve *user* de-identified with *right* and either serve them raw without it or no longer
-    read at all, since their terms would then come from whatever else reaches them, a dataset included, which the rows
-    do not say. Both sides are settled on what the rows convey (``epicurrents.permissions.settle_rows``), so a row
-    given raw by someone who now reads de-identified counts as de-identified, and a row that would lapse with *right*
-    counts for nothing.
+    Asked of *user*, of whoever *right* targets, and of everyone whose own terms cap what others read: the givers of
+    the object's rows and the accounts that added it to a dataset. It widens where the rows serve one of them
+    de-identified with *right* and raw without it. For *user* it also does where the rows no longer read at all: their
+    terms would then come from whatever else reaches them, a dataset included, which the rows do not say, and for
+    anyone else losing the read is what a revocation is for. Both sides are settled on what the rows convey
+    (``epicurrents.permissions.settle_rows``), so a row given raw by someone who now reads de-identified counts as
+    de-identified, and a row that would lapse with *right* counts for nothing.
 
     The question is asked twice more than for the rows as they are now. At each later expiry, because a row that would
     stand in for *right* may expire before it. And without the rows *user* gave, because a delegate can always give a
@@ -346,19 +355,37 @@ def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) 
     """
     now = timezone.now()
     rows = list(AccessRight.objects.for_object(obj).active().values(*ROW_FIELDS, "expires_at"))
-    # An empty map would read the author's own grants as a delegate's; the object may have come without its author loaded.
+    # An empty map would read the author's own grants as a delegate's; *obj* may have come without its author loaded.
     authors = _authors_of(obj) or object_authors(content_type, [obj.pk])
-    members_of = _groups_reaching({user.pk, *(row["access_giver_id"] for row in rows if row["access_giver_id"])})
+    asked = {user.pk, *(row["access_giver_id"] for row in rows), *_adders_of(content_type, obj)}
+    if right.access_target_id is not None:
+        asked.add(right.access_target_id)
+    elif right.access_target_group_id is not None:
+        asked.update(right.access_target_group.user_set.values_list("pk", flat=True))
+    asked.discard(None)
+    members_of = _groups_reaching(asked)
+    # A row that reaches none of them, a share link or a plain reader's, decides nothing here, and an object can hold
+    # thousands, each with an expiry of its own.
+    rows = [row for row in rows if row["access_target_id"] in asked or row["access_target_group_id"] in members_of]
     moments = sorted({now, *(row["expires_at"] for row in rows if row["expires_at"] is not None)})
     for candidates in (rows, [row for row in rows if row["access_giver_id"] != user.pk]):
         for moment in moments:
             active = [row for row in candidates if row["expires_at"] is None or row["expires_at"] > moment]
-            if terms_by_rows(user, active, content_type, authors, members_of) is not True:
-                continue
+            before = terms_by_rows(asked, active, content_type, authors, members_of)
             without = [row for row in active if row["pk"] != right.pk]
-            if terms_by_rows(user, without, content_type, authors, members_of) is not True:
-                return True
+            after = terms_by_rows(asked, without, content_type, authors, members_of)
+            for user_id, deidentified in before.items():
+                if deidentified and after.get(user_id, user_id != user.pk) is False:
+                    return True
     return False
+
+
+def _adders_of(content_type: Any, obj: Any) -> set[int]:
+    """The accounts that added *obj* to a dataset: a membership conveys on terms no better than its adder's."""
+    from library.models import DatasetItem
+
+    items = DatasetItem.objects.filter(content_type=content_type, object_id=str(obj.pk), added_by__isnull=False)
+    return set(items.order_by().values_list("added_by_id", flat=True).distinct())
 
 
 def _revoke_fields(request: Any, user: Any, obj: Any) -> dict:

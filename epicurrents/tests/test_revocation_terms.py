@@ -8,18 +8,24 @@ for the author's, and the delete left them reading raw. The check now settles wh
 from __future__ import annotations
 
 import threading
+import time
 from datetime import timedelta
+from unittest import mock
 
 import pytest
 from django.contrib.auth.models import Group
+from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 from django.test import Client
 from django.utils import timezone
 
+from activity.models import Activity
+from activity.system_activity import with_system_activity
 from epicurrents.models import AccessRight
-from epicurrents.permissions import get_read_access_result
-from library.models import Dataset
-from library.tests.test_release import _grant
+from epicurrents.permissions import get_read_access_result, terms_by_rows
+from epicurrents.tasks import purge_expired_access_rights
+from library.models import Dataset, DatasetItem
+from library.tests.test_release import _grant, _recording
 
 pytestmark = pytest.mark.django_db
 
@@ -118,6 +124,99 @@ class TestWhatIsLeftIsSettled:
         given = _grant(world["dataset"], world["delegate"], target=make_user(), apply_middleware=True)
         assert _revoke(world["delegate"], world["dataset"], given) == 200
 
+    def test_a_middle_expiry_is_asked_about(self, world):
+        """The stand-in lapses first, a raw stand-in outlives it, and the last row to expire withholds again."""
+        now = timezone.now()
+        stand_in = _grant(world["dataset"], world["author"], group=_group(world["delegate"], name="stand-in"))
+        AccessRight.objects.filter(pk=stand_in.pk).update(expires_at=now + timedelta(days=1))
+        AccessRight.objects.filter(pk=world["raw"].pk).update(expires_at=now + timedelta(days=2))
+        AccessRight.objects.filter(pk=world["own"].pk).update(expires_at=now + timedelta(days=3))
+        share = _grant(world["dataset"], world["author"], group=_group(world["delegate"], name="share"))
+        AccessRight.objects.filter(pk=share.pk).update(can_share=True, can_read=False)
+        assert _revoke(world["delegate"], world["dataset"], world["own"]) == 403
+
+    def test_a_delegate_who_reads_raw_now_keeps_what_withholds_later(self, world):
+        """Their own raw row wins until it expires; then only the group's row keeps them de-identified."""
+        AccessRight.objects.filter(pk=world["own"].pk).update(
+            apply_middleware=False, expires_at=timezone.now() + timedelta(days=1)
+        )
+        withholds = _grant(world["dataset"], world["author"], group=_group(world["delegate"], name="withholds"))
+        assert _raw(world["delegate"], world["dataset"])
+        assert _revoke(world["delegate"], world["dataset"], withholds) == 403
+
+
+class TestNobodyElseIsWidened:
+    """What a giver, an adder or the row's own target reads caps or is somebody's read as well."""
+
+    @pytest.fixture
+    def giver(self, world, make_user):
+        """Another delegate, served de-identified by their own row and raw by a group's."""
+        giver = make_user()
+        giver.groups.add(world["raw_group"])
+        world["giver_row"] = _grant(world["dataset"], world["author"], target=giver, can_share=True)
+        return giver
+
+    def test_two_delegates_cannot_revoke_each_others_rows(self, world, giver):
+        assert _revoke(world["delegate"], world["dataset"], world["giver_row"]) == 403
+        assert not _raw(giver, world["dataset"])
+
+    def test_a_reader_with_nothing_raw_left_is_theirs_to_revoke(self, world, giver):
+        giver.groups.clear()
+        assert _revoke(world["delegate"], world["dataset"], world["giver_row"]) == 200
+
+    def test_a_member_of_the_rows_group_is_not_widened(self, world, make_user):
+        member = make_user()
+        member.groups.add(world["raw_group"])
+        row = _grant(world["dataset"], world["author"], group=_group(member, name="withheld"))
+        assert _revoke(world["delegate"], world["dataset"], row) == 403
+
+    def test_a_share_link_does_not_turn_raw(self, world, giver):
+        token = "T" * 43
+        AccessRight.objects.filter(pk=world["raw"].pk).update(can_share=True)
+        _grant(world["dataset"], giver, token=token, apply_middleware=False)
+        assert _revoke(world["delegate"], world["dataset"], world["giver_row"]) == 403
+        assert get_read_access_result(None, world["dataset"], share_token=token).apply_middleware is True
+
+    def test_a_dataset_member_does_not_turn_raw(self, make_user):
+        """The adder's terms cap the delegate's read through a dataset, whose own row on the recording has no read."""
+        author, adder, delegate = make_user(), make_user(), make_user()
+        recording = _recording(author)
+        capping = _grant(recording, author, target=adder, can_share=True)
+        _grant(recording, author, group=_group(adder, name="raw"), can_share=True, apply_middleware=False)
+        dataset = Dataset.objects.create(author=adder, name="set")
+        DatasetItem.objects.create(
+            dataset=dataset,
+            content_type=ContentType.objects.get_for_model(recording, for_concrete_model=False),
+            object_id=str(recording.pk),
+            added_by=adder,
+        )
+        _grant(dataset, adder, target=delegate, apply_middleware=False)
+        own = _grant(recording, author, target=delegate, can_share=True)
+        AccessRight.objects.filter(pk=own.pk).update(expires_at=timezone.now() + timedelta(days=1))
+        client = Client()
+        client.force_login(delegate)
+        url = f"/recordings/api/v1/{recording.stored_name.split('.')[0]}/access/{capping.pk}/"
+        assert client.delete(url).status_code == 403
+
+    def test_plain_links_cost_nothing_more(self, world):
+        """Each link has its own expiry, and none reaches anybody the question is asked of."""
+        now = timezone.now()
+        links = [
+            AccessRight(
+                content_type=world["own"].content_type,
+                object_id=str(world["dataset"].pk),
+                access_giver=world["author"],
+                public_share_token=f"{index:043}",
+                expires_at=now + timedelta(days=1, seconds=index),
+            )
+            for index in range(300)
+        ]
+        AccessRight.objects.bulk_create(links)
+        link = AccessRight.objects.get(public_share_token=f"{0:043}")
+        with mock.patch("epicurrents.granting.terms_by_rows", wraps=terms_by_rows) as settled:
+            assert _revoke(world["delegate"], world["dataset"], link) == 200
+        assert settled.call_count == 4
+
 
 class TestTheRowsAreLocked:
     def test_a_row_removed_since_it_was_looked_up_is_404(self, world, monkeypatch):
@@ -160,3 +259,63 @@ class TestTheRowsAreLocked:
             thread.join(30)
         assert sorted(answers) == [200, 403]
         assert not _raw(world["delegate"], world["dataset"])
+
+    @pytest.mark.skipif(connection.vendor != "postgresql", reason="SQLite takes no row locks")
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.parametrize("other", ["grant", "purge"])
+    def test_a_revocation_and_another_delete_do_not_deadlock(self, world, other):
+        """The other delete holds its row and the audit chain while the revocation asks for the object's rows."""
+        from django.db.models.signals import pre_delete
+        from model_bakery import baker
+
+        from federation.models import FederatedPeer
+        from federation.services import revoke_grant
+
+        dataset, author = world["dataset"], world["author"]
+        held = AccessRight.objects.create(
+            content_type=world["own"].content_type,
+            object_id=str(dataset.pk),
+            access_giver=author,
+            federated_peer=baker.make(FederatedPeer, url="https://peer.example.org"),
+            expires_at=timezone.now() - timedelta(hours=1) if other == "purge" else None,
+        )
+        victim = _grant(dataset, author, group=_group(name="victim"))
+        deleting, answers = threading.Event(), {}
+
+        def linger(sender, instance, **kwargs):
+            if instance.pk == held.pk:
+                deleting.set()
+                time.sleep(1)
+
+        def delete_other():
+            try:
+                if other == "purge":
+                    purge_expired_access_rights()
+                else:
+                    with with_system_activity("federation.grant.revoke", interface=Activity.Interface.COMMAND):
+                        revoke_grant(grant=held, actor=author)
+                answers["other"] = "done"
+            except Exception as error:
+                answers["other"] = repr(error)
+            finally:
+                connection.close()
+
+        def revoke():
+            try:
+                deleting.wait(20)
+                answers["revoke"] = _revoke(author, dataset, victim)
+            except Exception as error:
+                answers["revoke"] = repr(error)
+            finally:
+                connection.close()
+
+        pre_delete.connect(linger, sender=AccessRight, weak=False)
+        try:
+            threads = [threading.Thread(target=target) for target in (delete_other, revoke)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(40)
+        finally:
+            pre_delete.disconnect(linger, sender=AccessRight)
+        assert answers == {"other": "done", "revoke": 200}

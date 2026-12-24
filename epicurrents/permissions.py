@@ -727,24 +727,25 @@ def _groups_reaching(user_ids) -> dict[int, set[int]]:
     return members_of
 
 
-def terms_by_rows(user: Any, rows: list[dict], content_type: Any, authors: dict[str, Any], members_of: dict) -> Any:
-    """The ``apply_middleware`` *user* would read one object on were *rows* all of its active rows, or ``None`` where
-    none of them would grant them read.
+def terms_by_rows(user_ids, rows: list[dict], content_type: Any, authors: dict[str, Any], members_of: dict) -> dict:
+    """The ``apply_middleware`` each of *user_ids* would read one object on were *rows* all of its active rows; a user
+    none of them would grant read is absent.
 
     Step 3 of :func:`get_read_access_result` over loaded rows, for a caller asking what a change to the rows would
     serve: the rows are settled among themselves, so a row left without its giver's right counts for nothing.
-    *rows* carry :data:`ROW_FIELDS`; *members_of* maps each group to its members among *user* and the rows' givers.
+    *rows* carry :data:`ROW_FIELDS`; *members_of* maps each group to its members among *user_ids* and the rows' givers.
     """
     if _authored(content_type):
         effects = _settle_object(rows, authors, members_of)
     else:
         effects = {row["pk"]: _own_effect(row) for row in rows}
-    reaching = [
-        row
-        for row in rows
-        if row["access_target_id"] == user.pk or user.pk in members_of.get(row["access_target_group_id"], ())
-    ]
-    return _rank_read_rows(reaching, effects)
+    reaching: dict[Any, list[dict]] = {}
+    for row in rows:
+        reached = {row["access_target_id"]} | members_of.get(row["access_target_group_id"], set())
+        for user_id in reached & user_ids:
+            reaching.setdefault(user_id, []).append(row)
+    ranked = {user_id: _rank_read_rows(found, effects) for user_id, found in reaching.items()}
+    return {user_id: terms for user_id, terms in ranked.items() if terms is not None}
 
 
 def _settle_object(rows: list[dict], authors: dict[str, Any], members_of: dict[int, set[int]]) -> dict[int, RowEffect]:

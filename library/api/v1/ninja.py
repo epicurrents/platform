@@ -4062,7 +4062,9 @@ def revoke_dataset_access(request, dataset_id: str, right_id: int):
 
     with transaction.atomic():
         # The dataset before its rows, the order a public listing write takes them in.
-        dataset = Dataset.objects.select_for_update().get(pk=dataset.pk)
+        dataset = Dataset.objects.select_for_update().filter(pk=dataset.pk).first()
+        if dataset is None:
+            raise HttpError(404, "Dataset not found")
         ensure_can_revoke(request, user, dataset, right, rights)
         log_activity(verb="library.dataset.access.revoke", target=right)
         if dataset.public_listing_id == right.pk:
