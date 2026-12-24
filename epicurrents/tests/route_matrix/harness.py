@@ -30,7 +30,7 @@ from django.urls import get_resolver
 from ninja.operation import PathView
 from pydantic import BaseModel
 
-from .world import CALLERS, TOKENS, World, _ct, restore_files
+from .world import CALLERS, EMPTY_TOKEN, TOKENS, World, _ct, restore_files
 
 # Operations the world cannot address, by view function, with the reason. A new operation that cannot be filled must be
 # added here deliberately; an entry whose operation is gone fails as stale.
@@ -51,6 +51,9 @@ NOT_NINJA: dict[tuple[str, str], str] = {
 }
 
 SPOOL_DIR_NAME = "route_matrix_spool"
+
+#: The callers that present a share token and hold no session.
+TOKEN_CALLERS = ("tok", "xtok", "ntok")
 
 # Tables a GET may write: the request's own audit row and the session machinery.
 _GET_WRITE_ALLOWED = ("activity_", "django_session", "django_cache")
@@ -80,7 +83,7 @@ class Cell:
     wrote: bool = False
 
     def render(self) -> str:
-        """The cell as the tables write it: ``403``, ``200 rhash,mhash``, or ``200 +db`` for a write that ran SQL."""
+        """The cell as the tables write it: ``403``, ``200 rhash,mhash``, or ``200 +db`` where a row changed."""
         marks = (("+db",) if self.wrote else ()) + self.leaks
         return f"{self.status} {','.join(marks)}" if marks else str(self.status)
 
@@ -260,7 +263,9 @@ def _default_body(op) -> object:
 def requests_for(method: str, url: str, op, w: World) -> list[tuple[str, str, dict, object]]:
     """(variant label, url, query, body) for each request the cell sends. The base request has the empty label.
 
-    The annotation listings and creates are sent a second time with the attachment M as the target, labelled
+    The two routes that tag R are sent a second time with a tag R does not carry, labelled ``new tag``: R carries the
+    world's own tag already, so the base request writes for nobody. The annotation listings and creates are sent a
+    second time with the attachment M as the target, labelled
     ``target M``, because the terms a reader holds on an attachment come through its parent. The by-hash event routes
     are sent a second time at the write grantee's own event, labelled ``grantee's``.
     """
@@ -297,6 +302,10 @@ def _requests(method: str, url: str, op, w: World):
             ]
 
     query: dict = {}
+    if method == "POST" and f"/tags/{w.tag.pk}/" in url:
+        body = {"content_type_id": _ct(w.rec).pk, "object_id": w.rec_hash} if url.endswith("/items/") else None
+        other = url.replace(f"/tags/{w.tag.pk}/", f"/tags/{w.other_tag.pk}/")
+        return [("", url, {}, body), ("new tag", other, {}, body)]
     if method == "POST" and url.endswith("/items/") and "/library/" in url:
         body = {"content_type_id": _ct(w.rec).pk, "object_id": w.rec_hash}
     elif method == "DELETE" and "/tags/" in url and url.endswith("/items/"):
@@ -326,7 +335,7 @@ def _requests(method: str, url: str, op, w: World):
         body = {"change_ids": [w.change_id]}
     elif url.endswith("/members") and "/groups/" in url and method == "PUT":
         body = {"user_ids": [w.callers["unr"].pk]}
-    elif "/admin/accounts/" in url and method == "PATCH":
+    elif method == "PATCH" and ("/admin/accounts/" in url or url.endswith("/user/me")):
         # A change the edit really makes: an empty or same-value edit writes nothing.
         body = {"first_name": "Matrix"}
     elif url.endswith("/groups") and "/accounts/" in url and method == "PUT":
@@ -337,11 +346,21 @@ def _requests(method: str, url: str, op, w: World):
 
 
 def _token_for(url: str, caller: str) -> str:
-    """The share token a token caller presents: the route's own object's, or for ``xtok`` another object's."""
+    """The share token a token caller presents: the route's own object's, for ``xtok`` the one of an object that shares
+    the route's own, and for ``ntok`` one that conveys nothing there."""
     own = "M" if url.startswith("/media/") else "D" if "/library/" in url else "R"
     if caller == "tok":
         return TOKENS[own]
+    if caller == "ntok":
+        return EMPTY_TOKEN if own == "M" else TOKENS["M"]
     return TOKENS["R" if own in ("M", "D") else "D"]
+
+
+def _table_rows(table: str) -> list[str]:
+    """Every row of *table*, in an order that depends on the rows alone."""
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT * FROM {connection.ops.quote_name(table)}")
+        return sorted(map(repr, cursor.fetchall()))
 
 
 def _clear_spool() -> None:
@@ -367,13 +386,13 @@ def run_state(w: World) -> StateResult:
     rows: dict[tuple[str, str], dict[str, Cell]] = {}
     unfilled: list[Operation] = []
     get_writes: list[str] = []
-    writes: list[str] = []
+    writes: list[tuple[str, str]] = []
     needles = w.needles()
 
     def record_writes(execute, sql, params, many, context):
         match = _WRITE_RE.match(sql)
         if match and not match.group(2).lower().startswith(_GET_WRITE_ALLOWED):
-            writes.append(f"{match.group(1).upper()} {match.group(2)}")
+            writes.append((match.group(1).upper(), match.group(2)))
         return execute(sql, params, many, context)
 
     for operation in iter_operations():
@@ -387,12 +406,13 @@ def run_state(w: World) -> StateResult:
                 cells: dict[str, Cell] = {}
                 for caller in CALLERS:
                     client = Client()
-                    if caller not in ("anon", "tok", "xtok"):
+                    if caller not in ("anon", *TOKEN_CALLERS):
                         client.force_login(w.callers[caller])
                     params = dict(query)
-                    if caller in ("tok", "xtok"):
+                    if caller in TOKEN_CALLERS:
                         params["share_token"] = _token_for(cell_url, caller)
                     writes.clear()
+                    after: dict[str, list[str]] = {}
                     savepoint = transaction.savepoint()
                     try:
                         send = getattr(client, method.lower())
@@ -408,6 +428,8 @@ def run_state(w: World) -> StateResult:
                         if not getattr(response, "streaming", False):
                             raw = response.content
                             leaks = tuple(label for label, needle in needles if needle in raw)
+                        if method != "GET" and not connection.needs_rollback:
+                            after = {table: _table_rows(table) for table in {table for _verb, table in writes}}
                     except Exception as exc:
                         # An unhandled exception is a 500 in production: a cell value the table pins, not a test error.
                         status, leaks = f"EXC:{type(exc).__name__}", ()
@@ -418,9 +440,13 @@ def run_state(w: World) -> StateResult:
                         cache.clear()
                         _clear_spool()
                     restore_files(w)
-                    wrote = bool(writes) and method != "GET"
+                    # A refused request may have written and rolled back, so what counts is a row that differs from the
+                    # world the savepoint restored, not a statement that ran.
+                    wrote = any(rows_after != _table_rows(table) for table, rows_after in after.items())
                     if method == "GET" and writes:
-                        get_writes.extend(f"GET {route} as {caller}: {write}" for write in sorted(set(writes)))
+                        get_writes.extend(
+                            f"GET {route} as {caller}: {verb} {table}" for verb, table in sorted(set(writes))
+                        )
                     cells[caller] = Cell(status, leaks, wrote)
                 if (method, route) in rows:
                     raise AssertionError(f"two operations render as {method} {route}; the table could hold only one")

@@ -126,6 +126,15 @@ def _needle_problems(state: str, world: World, result: StateResult) -> list[str]
     return problems
 
 
+def _foreign_token_problems(result: StateResult) -> list[str]:
+    """``ntok`` presents a token that conveys nothing on the route, so it gets no planted string ``anon`` does not."""
+    return [
+        f"{method} {route} serves {', '.join(gained)} to a token that conveys nothing there"
+        for (method, route), cells in result.rows.items()
+        if (gained := sorted(set(cells["ntok"].leaks) - set(cells["anon"].leaks)))
+    ]
+
+
 def _write_table(state: str, result: StateResult) -> None:
     """Rewrite the state's table from the run, with the correct answer in each cell a known defect covers."""
     defects = _defects_by_cell(state)
@@ -173,6 +182,7 @@ def test_route_matrix(state, make_user, make_superuser, tmp_path, settings):
     problems += [f"UNFILLED entry with no unfillable operation: {key}" for key in UNFILLED if key not in unfilled]
     problems += [f"a GET wrote a table other than the audit trail: {line}" for line in result.get_writes]
     problems += _needle_problems(state, world, result)
+    problems += _foreign_token_problems(result)
 
     if UPDATE:
         _write_table(state, result)
