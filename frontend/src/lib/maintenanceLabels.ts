@@ -15,6 +15,8 @@ const SCOPE = 'MaintenanceLabels'
 /** The label of a job state. */
 export function jobStateLabel (state: JobState | string): string {
     switch (state) {
+        case 'awaiting_approval':
+            return t('Awaiting a second superuser', SCOPE)
         case 'requested':
             return t('Requested', SCOPE)
         case 'accepted':
@@ -51,6 +53,8 @@ export function jobReasonLabel (reason: string): string {
             return t('An earlier host agent was replaced while running the job; check the deployment', SCOPE)
         case 'abandoned':
             return t('Marked as failed by a superuser', SCOPE)
+        case 'approval_expired':
+            return t('No second superuser approved it in time', SCOPE)
         case 'interrupted':
             return t('Interrupted before it finished', SCOPE)
         case 'deadline':
