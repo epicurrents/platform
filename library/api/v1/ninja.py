@@ -1687,7 +1687,7 @@ def _get_active_dataset(dataset_id: int | str, *, share_token: str | None = None
     # is never 32 digits long in practice.
     if len(identifier) == 32 and identifier.isalnum():
         dataset = qs.filter(object_hash=identifier.upper()).first()
-    elif identifier.isdigit() and not (share_token or "").strip():
+    elif is_integer_key(identifier) and not (share_token or "").strip():
         dataset = qs.filter(pk=int(identifier)).first()
     else:
         raise HttpError(404, "Dataset not found")
@@ -2515,7 +2515,11 @@ def list_dataset_reviews(request, dataset_id: str):
     user = _require_auth(request)
     dataset = _get_reviewed_dataset(user, dataset_id)
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
-    items = list(DatasetItem.objects.filter(dataset=dataset, content_type=recording_ct))
+    items = [
+        item
+        for item in DatasetItem.objects.filter(dataset=dataset, content_type=recording_ct)
+        if is_integer_key(item.object_id)
+    ]
     names = dict(
         _reviewable_recordings(user)
         .filter(pk__in=[int(item.object_id) for item in items])

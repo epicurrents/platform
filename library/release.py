@@ -73,7 +73,6 @@ from typing import Any
 
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import (
-    BigIntegerField,
     Case,
     CharField,
     DateTimeField,
@@ -574,10 +573,12 @@ def release_month_subquery(model):
 
 def _named_subquery(model, name_expression) -> Subquery:
     """A subquery yielding *name_expression* for the row of *model* whose pk is the outer item's ``object_id``."""
+    from library.permissions import _member_key
+
+    as_text, key = _member_key(model)
+    named = model.objects.filter(pk=key) if as_text is None else model.objects.alias(key=as_text).filter(key=key)
     return Subquery(
-        model.objects.filter(pk=Cast(OuterRef("object_id"), BigIntegerField()))
-        .annotate(sort_name=name_expression)
-        .values("sort_name")[:1],
+        named.annotate(sort_name=name_expression).values("sort_name")[:1],
         output_field=CharField(),
     )
 
@@ -1091,7 +1092,7 @@ def veto_member(item: DatasetItem) -> str:
 
     if item.content_type_id != ContentType.objects.get_for_model(Recording, for_concrete_model=False).pk:
         raise ValueError("Only a recording member can be vetoed")
-    recording = Recording.objects.filter(pk=int(item.object_id)).first()
+    recording = Recording.objects.filter(pk=item.object_id).first() if is_integer_key(item.object_id) else None
     if recording is None or not is_pool(item.dataset) or not is_pooled_recording(recording):
         item.delete()
         return "membership"

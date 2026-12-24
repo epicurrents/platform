@@ -9,7 +9,7 @@ from io import StringIO
 
 import pytest
 from django.contrib.contenttypes.models import ContentType
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.utils import timezone
 from model_bakery import baker
 
@@ -24,6 +24,8 @@ from epicurrents.permissions import (
 )
 from library.models import Dataset, DatasetItem
 from library.permissions import conveying_memberships
+from library.release import member_name_subquery
+from library.reports import access_report
 from library.tests.test_release import _grant, _recording
 
 pytestmark = pytest.mark.django_db
@@ -70,6 +72,17 @@ class TestTheAuthorsOwnRead:
         recording, reader = _recording(user), make_user()
         _grant(recording, user, target=reader, apply_middleware=True)
         assert get_read_access_result(reader, recording).apply_middleware is True
+        assert get_read_access_results(reader, [recording])[str(recording.pk)].apply_middleware is True
+        AccessRight.objects.create(
+            content_type=_ct(recording), object_id=str(recording.pk), access_giver=user, public_share_token="t" * 43
+        )
+        assert get_read_access_result(None, recording, share_token="t" * 43).apply_middleware is True
+
+    def test_a_write_grantee_is_no_author(self, user, make_user):
+        recording, writer = _recording(user), make_user()
+        _grant(recording, user, target=writer, can_write=True, apply_middleware=True)
+        assert get_read_access_result(writer, recording).apply_middleware is True
+        assert get_read_access_results(writer, [recording])[str(recording.pk)].apply_middleware is True
 
     def test_authorship_alone_grants_nothing(self, user):
         assert not get_read_access_result(user, _recording(user)).granted
@@ -148,7 +161,18 @@ class TestMalformedKeys:
         client.force_login(user)
         assert client.get(f"{DATASETS}{dataset.object_hash}/").status_code == 200
         assert client.get(f"{DATASETS}{dataset.object_hash}/items/").status_code == 200
+        named = DatasetItem.objects.annotate(member_name=member_name_subquery(user))
+        assert list(named.values_list("member_name", flat=True)) == [None]
         call_command("lapsed_dataset_members", stdout=StringIO())
+        since = timezone.now() - timedelta(days=1)
+        assert access_report(dataset, since=since)["members"] == []
+        Dataset.objects.filter(pk=dataset.pk).update(release_gated=True)
+        assert client.get(f"{DATASETS}{dataset.object_hash}/reviews/").json()["members"] == []
+
+    @pytest.mark.parametrize("value", ["²", "9" * 30])
+    def test_a_malformed_dataset_key_is_a_missing_dataset(self, client, user, value):
+        client.force_login(user)
+        assert client.get(f"{DATASETS}{value}/").status_code == 404
 
 
 class TestRenewal:
@@ -181,6 +205,32 @@ class TestRenewal:
         assert self._patch(client, grant, expires_at=naive.isoformat()).status_code == 200
         grant.refresh_from_db()
         assert grant.expires_at == timezone.make_aware(naive)
+
+    def test_a_new_grants_time_without_a_zone_is_the_servers(self, grant, user):
+        from federation import services
+
+        naive = timezone.make_naive(timezone.now() + timedelta(days=3)).replace(microsecond=0)
+        AccessRight.objects.filter(pk=grant.pk).delete()
+        created = services.create_grant(
+            giver=user,
+            peer=grant.federated_peer,
+            content_type=grant.content_type,
+            object_id=grant.object_id,
+            expires_at=naive,
+        )
+        assert created.expires_at == timezone.make_aware(naive)
+
+    @pytest.mark.parametrize("edge", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-12:00"])
+    def test_a_time_past_the_calendar_is_refused(self, client, grant, edge):
+        assert self._patch(client, grant, expires_at=edge).status_code == 400
+
+    def test_the_command_reports_the_expiry_it_stored(self, grant):
+        out = StringIO()
+        call_command("federation_renew_grant", grant_id=grant.pk, expires="2030-01-02T03:04:05", stdout=out)
+        grant.refresh_from_db()
+        assert grant.expires_at.isoformat() in out.getvalue()
+        with pytest.raises(CommandError):
+            call_command("federation_renew_grant", grant_id=grant.pk, expires="2030-13-02T03:04:05")
 
     def test_an_empty_body_changes_nothing(self, client, grant):
         before = grant.expires_at

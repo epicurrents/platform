@@ -115,9 +115,8 @@ class FederatedGrantPatchIn(Schema):
     """Partial update for a federation grant: the expiry, the assessment, or both.
 
     ``expires_at`` replaces the grant's: the value sent, or ``null`` for
-    non-expiring. It is applied only when sent, and a body that sends nothing is
-    refused, so no grant loses its expiry by omission. The assessment pair is applied only when sent, so a client recording an
-    assessment does not touch the expiry by omission.
+    non-expiring. Each part is applied only when sent, so recording an
+    assessment leaves the expiry alone, and a body that sends nothing is refused.
     """
 
     expires_at: datetime | None = None
@@ -359,8 +358,8 @@ def patch_grant(request, grant_id: int, payload: FederatedGrantPatchIn):
     This is the only update path for a grant's ``expires_at``: the provided value
     replaces the current expiry, and ``null`` makes the grant non-expiring. A
     body carrying only the assessment pair leaves the expiry alone, and an empty
-    one is a 400. A renewal by
-    a delegate is capped as a new grant is, by the rights they hold now.
+    one is a 400. A renewal by a delegate is capped as a new grant is, by the
+    rights they hold now.
     """
     user = _require_auth(request)
     grant = _service_call(services.get_grant, grant_id)
