@@ -478,6 +478,19 @@ class TestAttachmentsAreReadOnTheParentsTerms:
             assert resp.status_code == 200
             assert "John Doe" in resp.content.decode()
 
+    @pytest.mark.parametrize("url", [EVENTS_URL, LABELS_URL, ANNOTATIONS_URL])
+    def test_a_grantee_reads_the_text_on_their_own_attachment_and_not_on_the_recording(self, client, attached, url):
+        """Being the file's author says nothing about the recording it is attached to, whichever route serves it."""
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=True)
+        type(attached["media"]).objects.filter(pk=attached["media"].pk).update(author=attached["grantee"])
+        client.force_login(attached["grantee"])
+        assert "John Doe" in _list(client, url, attached["media"]).content.decode()
+        on_recording = _list(client, url, attached["recording"])
+        bundles = client.get(RECORDING_BUNDLES_URL.format(hash=attached["recording"].stored_name.split(".")[0]))
+        for resp in (on_recording, bundles):
+            assert resp.status_code == 200
+            assert "John Doe" not in resp.content.decode()
+
 
 @pytest.mark.django_db
 class TestATrashedAttachmentIsNoTarget:
