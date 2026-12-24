@@ -132,11 +132,13 @@ class TestGrantAmplificationCap:
 
     def test_expired_share_grant_does_not_qualify(self, client, make_user):
         author, sharer, third = make_user(), make_user(), make_user()
-        dataset = _make_dataset(author)
+        dataset = baker.make(Dataset, author=author, object_hash="F" * 32)
         _make_right(dataset, sharer, can_share=True, expires_at=timezone.now() - timedelta(days=1))
         client.force_login(sharer)
-        resp = _post_json(client, _grant_url(dataset), {"access_target_id": third.pk})
-        assert resp.status_code == 403
+        by_hash = f"/api/v1/library/datasets/{dataset.object_hash}/access/"
+        assert _post_json(client, by_hash, {"access_target_id": third.pk}).status_code == 403
+        # By key it answers as a missing dataset to someone whose every right on it has expired.
+        assert _post_json(client, _grant_url(dataset), {"access_target_id": third.pk}).status_code == 404
 
     def test_conferred_expiry_capped_at_grantor_share_expiry(self, client, make_user):
         author, sharer, third = make_user(), make_user(), make_user()

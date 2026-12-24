@@ -210,7 +210,7 @@ class TestDatasetWritesUnderTheLock:
         dataset = Dataset.objects.create(author=author, name="before")
         stale = Dataset.objects.get(pk=dataset.pk)
         Dataset.objects.filter(pk=dataset.pk).update(submission_profile="test.pool", release_gated=True)
-        monkeypatch.setattr(ninja, "_get_active_dataset", lambda _identifier: stale)
+        monkeypatch.setattr(ninja, "_get_active_dataset", lambda _identifier, _user: stale)
         client.force_login(author)
         resp = patch_json(client, f"/api/v1/library/datasets/{dataset.object_hash}/", {"name": "after"})
         assert resp.status_code == 200
@@ -229,7 +229,7 @@ class TestDatasetWritesUnderTheLock:
         from library.tests.test_release import _add
 
         _add(dataset, _recording(author))
-        monkeypatch.setattr(ninja, "_get_active_dataset", lambda _identifier: stale)
+        monkeypatch.setattr(ninja, "_get_active_dataset", lambda _identifier, _user: stale)
         client.force_login(author)
         assert delete_json(client, f"/api/v1/library/datasets/{dataset.object_hash}/").status_code == 409
         dataset.refresh_from_db()
