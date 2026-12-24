@@ -713,7 +713,7 @@ class TestRollback:
         _deploy(fakebin, tmp_path)
         self._seed_snapshot(tmp_path)
         capture = tmp_path / "restore-stdin.sql"
-        fakebin.stub("docker", body=_docker_stub(f'*" exec "*) cat > "{capture}" ;;'))
+        fakebin.stub("docker", body=_docker_stub(f'*" exec "*psql*) cat > "{capture}" ;;'))
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
         assert result.returncode == 0, result.stderr
         stream = capture.read_text()
@@ -749,7 +749,7 @@ class TestRollback:
         _deploy(fakebin, tmp_path)
         self._seed_snapshot(tmp_path)
         capture = tmp_path / "restore-stdin.sql"
-        fakebin.stub("docker", body=_docker_stub(f'*" exec "*) cat > "{capture}" ;;'))
+        fakebin.stub("docker", body=_docker_stub(f'*" exec "*psql*) cat > "{capture}" ;;'))
         run_script(
             "update.sh",
             fakebin,
@@ -785,6 +785,46 @@ class TestRollback:
         order = [restore_i, build_i, static_i, viewer_i, pyodide_i, leadfield_i, recreate_i, health_i]
         assert all(i > -1 for i in order), f"a rollback step is missing: {order}"
         assert order == sorted(order), f"expected restore → build → static → vendor → recreate → health, got {order}"
+
+    def _add_replay(self, tmp_path):
+        command = tmp_path / "maintenance" / "management" / "commands" / "reapply_closures.py"
+        command.parent.mkdir(parents=True)
+        command.write_text("")
+
+    def test_a_rollback_closes_again_what_the_restore_opened(self, fakebin, tmp_path):
+        """The restored database holds every grant revoked and recording purged since the snapshot, so nothing may
+        serve it until they are applied again."""
+        _deploy(fakebin, tmp_path)
+        self._seed_snapshot(tmp_path)
+        self._add_replay(tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        calls = fakebin.calls()
+        restore_i = _index_of(calls, "psql -v ON_ERROR_STOP=1 -U")
+        replay_i = _index_of(calls, "manage.py reapply_closures --end-sessions --notify")
+        recreate_i = _index_of(calls, "--force-recreate web")
+        assert -1 < restore_i < replay_i < recreate_i
+
+    @pytest.mark.parametrize(("status", "message"), [(3, "could be applied again"), (1, "did not finish")])
+    def test_a_failed_replay_is_reported_and_the_rollback_completes(self, fakebin, tmp_path, status, message):
+        _deploy(fakebin, tmp_path)
+        self._seed_snapshot(tmp_path)
+        self._add_replay(tmp_path)
+        fakebin.stub("docker", body=_docker_stub(f"*reapply_closures*) exit {status} ;;"))
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        assert message in result.stdout + result.stderr
+
+    def test_a_release_without_the_replay_still_erases_accounts_again(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._seed_snapshot(tmp_path)
+        (tmp_path / "maintenance").mkdir()
+        (tmp_path / "maintenance" / "erasures.py").write_text("")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        assert not fakebin.has_call("manage.py reapply_closures")
+        assert fakebin.has_call("from maintenance.erasures import reapply")
+        assert "Review those by hand" in result.stdout + result.stderr
 
     def test_rollback_builds_the_vendor_profile_too(self, fakebin, tmp_path):
         # The vendoring steps run from the `vendor` service's image, which a bare
@@ -2683,7 +2723,7 @@ class TestNamedSnapshots:
             fh.write("-- the named one\n")
         (named / ".env").write_text("DJANGO_MODE=production\nHOST_PORT=8000\nNAMED=1\n")
         capture = tmp_path / "restore-stdin.sql"
-        fakebin.stub("docker", body=_docker_stub(f'*" exec "*) cat > "{capture}" ;;'))
+        fakebin.stub("docker", body=_docker_stub(f'*" exec "*psql*) cat > "{capture}" ;;'))
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes", "--snapshot", named.name])
         assert result.returncode == 0, result.stderr
         assert "-- the named one" in capture.read_text()

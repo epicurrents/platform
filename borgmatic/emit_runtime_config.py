@@ -60,6 +60,11 @@ FAILURE_TOKEN = "EPICURRENTS_BACKUP_FAILURE"
 # pre-update snapshot, and a test keeps the two lists equal.
 EXCLUDED_TABLE_DATA = ("recordings_submissionfile",)
 
+# The maintenance spool as docker-compose.prod.yml mounts it, and the files in it
+# that a restore reads. Absent from a development stack.
+SPOOL_DIR = "/data/update"
+SPOOL_RECORDS = ("erasures.jsonl", "closures.jsonl")
+
 
 def _reject_control_chars(name: str, value: str) -> str:
     if "\n" in value or "\r" in value:
@@ -233,6 +238,14 @@ def main() -> None:
             },
         ],
     }
+
+    if os.path.isdir(SPOOL_DIR):
+        # What was erased, revoked or deleted, which a restore onto a replacement
+        # host applies again (maintenance/closures.py). The patterns keep the rest
+        # of the spool out, update packages included, and hold whether or not the
+        # records exist yet, where naming the files would warn on every run.
+        config["source_directories"].append(SPOOL_DIR)
+        config["patterns"] = [*(f"+ pf:{SPOOL_DIR}/{name}" for name in SPOOL_RECORDS), f"- sh:{SPOOL_DIR}/*"]
 
     if monitor_url:
         # The default ping carries no content, only the fact of a start / finish /

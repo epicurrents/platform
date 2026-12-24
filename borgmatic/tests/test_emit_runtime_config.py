@@ -27,7 +27,9 @@ def _load_emitter():
 def run_emitter(tmp_path, monkeypatch):
     emitter = _load_emitter()
 
-    def _run(env: dict | None = None):
+    def _run(env: dict | None = None, *, spool_dir: str | None = None):
+        # A path no test host has, unless a test provides one.
+        monkeypatch.setattr(emitter, "SPOOL_DIR", spool_dir or str(tmp_path / "no-spool"))
         monkeypatch.setenv("BORGMATIC_ACTIVE_DIR", str(tmp_path))
         for var in (
             "BORG_REMOTE_REPO",
@@ -83,6 +85,27 @@ class TestEmitRuntimeConfig:
         for source in run_emitter()["source_directories"]:
             assert source.removeprefix("/") in extract
             assert source == "/data/recordings" or source.removeprefix("/data") in created
+
+    def test_without_a_spool_mount_only_the_data_is_backed_up(self, run_emitter):
+        config = run_emitter()
+        assert "patterns" not in config
+
+    def test_of_the_spool_only_the_restore_records_are_backed_up(self, run_emitter, tmp_path):
+        """The patterns are borg's: first match wins, and the last line drops update packages and job files."""
+        spool = tmp_path / "update"
+        spool.mkdir()
+        config = run_emitter(spool_dir=str(spool))
+        assert config["source_directories"][-1] == str(spool)
+        assert config["patterns"] == [
+            f"+ pf:{spool}/erasures.jsonl",
+            f"+ pf:{spool}/closures.jsonl",
+            f"- sh:{spool}/*",
+        ]
+
+    def test_the_spool_records_are_the_ones_the_platform_writes(self):
+        from maintenance import closures, erasures
+
+        assert set(_load_emitter().SPOOL_RECORDS) == {erasures.RECORD_NAME, closures.RECORD_NAME}
 
     def test_postgres_section_omits_credentials(self, run_emitter):
         """PGUSER / PGPASSWORD reach pg_dump via libpq env vars — the YAML

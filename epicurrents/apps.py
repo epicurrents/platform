@@ -191,6 +191,21 @@ class EpicurrentsConfig(AppConfig):
         register_rollback_guard("epicurrents.accessright", refuse_token_restore)
         register_rollback_guard("epicurrents.accessright", refuse_dedicated_group_restore)
 
+        # A grant revoked or narrowed stays so across a database restore.
+        from maintenance import closures
+
+        closures.register_closure(
+            "epicurrents.accessright",
+            fields={
+                "can_read": closures.CLOSES_WHEN_FALSE,
+                "can_write": closures.CLOSES_WHEN_FALSE,
+                "can_share": closures.CLOSES_WHEN_FALSE,
+                "include_media": closures.CLOSES_WHEN_FALSE,
+                "apply_middleware": closures.CLOSES_WHEN_TRUE,
+                "expires_at": closures.CLOSES_EARLIER,
+            },
+        )
+
     def _validate_plugins(self):
         """Validate enabled plugins now that the app registry is populated.
 

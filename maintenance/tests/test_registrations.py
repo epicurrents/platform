@@ -84,7 +84,8 @@ class TestDeploymentPairing:
 
     def test_the_overlay_mounts_the_spool_into_web_and_celery(self):
         overlay = (REPO_ROOT / "docker-compose.prod.yml").read_text()
-        assert overlay.count("- ./update:/data/update") == 2, "web and celery each bind the spool"
+        binds = [line.strip() for line in overlay.splitlines() if "- ./update:/data/update" in line]
+        assert binds == ["- ./update:/data/update"] * 2 + ["- ./update:/data/update:ro"], "web, celery, borg read-only"
         assert overlay.count("- MAINTENANCE_SPOOL_PATH=/data/update") == 2, "and each tells Django where it is"
 
     def test_update_sh_keeps_the_spool_out_of_every_sync_and_snapshot(self):

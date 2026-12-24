@@ -123,6 +123,29 @@ class UserConfig(AppConfig):
             pii_fields={"accepted_at"},
         )
 
+        # A deactivation, a demotion, a lost group and an unlinked external login stay so across a database restore.
+        # Deleting the account itself goes through erase_user, so one that comes back is deactivated, not deleted. A
+        # changed password or second factor is reported after a restore: the record holds no credential.
+        from maintenance import closures
+        from user.audit_digests import GROUP_MEMBERSHIP_DIGEST_KEY, compute_group_membership_digest
+
+        closures.register_closure(
+            "user.user",
+            stamp="date_joined",
+            fields={
+                "is_active": closures.CLOSES_WHEN_FALSE,
+                "is_staff": closures.CLOSES_WHEN_FALSE,
+                "is_superuser": closures.CLOSES_WHEN_FALSE,
+            },
+            members=closures.Members("groups", GROUP_MEMBERSHIP_DIGEST_KEY, compute_group_membership_digest),
+            deletion_closes=True,
+        )
+        closures.register_closure("user.externalidentity")
+        closures.register_credential_source("user.user", fields={"password"}, user_field="id")
+        closures.register_credential_source(
+            "user.twofactorcredential", fields={"secret", "confirmed_at", "backup_codes"}, user_field="user_id"
+        )
+
         from activity.audit import register_rollback_guard
         from user.affiliations import AFFILIATION_KIND, refuse_affiliation_rollback, resolve_affiliations
         from user.dedicated_groups import register_dedicated_group_resolver

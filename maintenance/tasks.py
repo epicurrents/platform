@@ -265,10 +265,16 @@ def verify_packages():
 
 @shared_task
 def reapply_erasures():
-    """Erase again every recorded account a database restore brought back; see ``maintenance.erasures``."""
-    from maintenance import erasures
+    """Erase and close again what a database restore brought back, and tell the superusers; ``maintenance.closures``."""
+    from activity.models import Activity
+    from maintenance import closures
+    from maintenance.notify import send_restore_report
 
-    return erasures.reapply()
+    result = closures.reapply_all(interface=Activity.Interface.CELERY)
+    send_restore_report(result)
+    if result["closures"]["credentials"]:
+        closures.mark_credentials_reported()
+    return result
 
 
 @shared_task
