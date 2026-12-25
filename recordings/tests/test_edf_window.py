@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from recordings.processors.edf_window import WindowError, read_window
+from recordings.processors import edf_window
+from recordings.processors.edf_window import WindowError, WindowTooLarge, read_window
 from recordings.tests.test_edf_processor import _make_edf_header
 
 
@@ -67,3 +68,22 @@ def test_an_annotation_channel_is_never_decoded(tmp_path):
     assert [w.name for w in read_window(path, ["Fp1"], 0, 1)] == ["Fp1"]
     with pytest.raises(WindowError):
         read_window(path, ["EDF Annotations"], 0, 1)
+
+
+@pytest.mark.parametrize("bdf", [False, True])
+@pytest.mark.parametrize("block", [1, 30])
+def test_a_window_read_in_blocks_is_the_same_window(tmp_path, monkeypatch, bdf, block):
+    path = _file(tmp_path, bdf=bdf, n_records=7)
+    whole = read_window(path, ["ECG", "Fp1"], 1, 5)
+    monkeypatch.setattr(edf_window, "_BLOCK_BYTES", block)
+    for expected, got in zip(whole, read_window(path, ["ECG", "Fp1"], 1, 5), strict=True):
+        assert np.array_equal(expected.samples, got.samples)
+
+
+def test_a_window_over_the_limit_is_refused_before_a_record_is_read(tmp_path):
+    path = _file(tmp_path)
+    path.write_bytes(path.read_bytes()[: 256 * 3])
+    with pytest.raises(WindowTooLarge):
+        read_window(path, ["Fp1", "Fp1"], 0, 3, max_samples=23)
+    with pytest.raises(WindowError, match="ends before"):
+        read_window(path, ["Fp1", "Fp1"], 0, 3, max_samples=24)

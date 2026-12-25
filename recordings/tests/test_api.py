@@ -782,6 +782,31 @@ class TestDownloadMiddleware:
         assert resp.status_code == 206
         assert b"".join(resp.streaming_content) == content[header_size:]
 
+    def test_grantee_with_flag_range_is_streamed_record_by_record(self, client, user, make_user, tmp_path):
+        """Any range equals that part of the whole answer, and no piece of it is longer than a record (2b-07)."""
+        from recordings.tests.test_edf_processor import _make_edf_header
+
+        reader = make_user()
+        signals = [{"label": "Fp1", "sample_count": 3}, {"label": "ECG", "sample_count": 2}]
+        header = _make_edf_header(signals=signals, n_records=6)
+        content = header + bytes(range(60))
+        edf_path = tmp_path / "ranged.edf"
+        edf_path.write_bytes(content)
+        recording = self._make_recording_with_meta(user, edf_path, content, signal_count=2)
+        self._grant_read_with_middleware(user, reader, recording, apply_middleware=True)
+        url = DOWNLOAD_URL.format(hash=recording.stored_name.split(".")[0])
+        client.force_login(reader)
+        whole = b"".join(client.get(url).streaming_content)
+        start = len(header)
+        for first, last in [(0, 59), (0, 0), (9, 10), (3, 25), (10, 19), (20, 59), (59, 59)]:
+            resp = client.get(url, HTTP_RANGE=f"bytes={start + first}-{start + last}")
+            assert resp.status_code == 206
+            pieces = list(resp.streaming_content)
+            assert b"".join(pieces) == whole[start + first : start + last + 1]
+            assert max(map(len, pieces)) <= 10
+        resp = client.get(url, HTTP_RANGE=f"bytes={start - 4}-{start + 14}")
+        assert b"".join(resp.streaming_content) == whole[start - 4 : start + 15]
+
     def test_grantee_with_flag_strips_annotation_text(self, client, user, make_user, tmp_path):
         """apply_middleware=True strips annotation text from EDF+ annotation channels."""
         from recordings.processors.edf import _parse_tal_record
