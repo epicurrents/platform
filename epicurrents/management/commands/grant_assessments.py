@@ -55,6 +55,7 @@ from django.utils import timezone
 
 from epicurrents.assessment import ASSESSMENT_REVIEW_INTERVAL_DAYS, assessment_currency
 from epicurrents.models import AccessRight
+from epicurrents.permissions import is_integer_key
 
 STATUS_NONE = "none"
 STATUS_CURRENT = "current"
@@ -191,7 +192,7 @@ def _public_source_pks(pks: set[str]) -> set[str]:
     """The subset of recording *pks* that record a published source, in one query."""
     from recordings.models import Recording
 
-    numeric = [int(pk) for pk in pks if pk.isdigit()]
+    numeric = [int(pk) for pk in pks if is_integer_key(pk)]
     if not numeric:
         return set()
     return {

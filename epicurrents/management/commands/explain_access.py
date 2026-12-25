@@ -34,6 +34,7 @@ class Command(BaseCommand):
         from epicurrents.permissions import (
             _READ_PERMISSION_EXTENSIONS,
             _READ_VISIBILITY_GATES,
+            ReadAccessTerms,
             _extension_terms,
             get_read_access_result,
         )
@@ -144,13 +145,16 @@ class Command(BaseCommand):
                 capped = (
                     " (held de-identified: its giver reads the object so)" if served != right.apply_middleware else ""
                 )
-                self.stdout.write(
-                    self.style.SUCCESS(
-                        f"GRANTED at step 4: direct AccessRight row pk={right.pk} "
-                        f"(target={self._describe_target(right)}, apply_middleware={served}){capped}; "
-                        "extensions are not consulted"
-                    )
+                granted = self._report_grant(
+                    user,
+                    obj,
+                    ReadAccessTerms(granted=True, apply_middleware=served),
+                    f"step 4: direct AccessRight row pk={right.pk} "
+                    f"(target={self._describe_target(right)}, apply_middleware={served}){capped}; "
+                    "extensions are not consulted",
                 )
+                if not granted:
+                    return
                 # The sharer's contextual assessment, where one is recorded. The
                 # operator running this command is the one audience it is for
                 # besides the sharer; a grantee never reaches this output.
@@ -167,19 +171,38 @@ class Command(BaseCommand):
         for checker in _READ_PERMISSION_EXTENSIONS:
             # Read the answer as the resolver does: a bare True is de-identified read.
             result = _extension_terms(checker(user=user, obj=obj, share_token=token))
-            granted = result.granted
             name = f"{checker.__module__}.{checker.__name__}"
-            if granted:
-                middleware = result.apply_middleware
-                self.stdout.write(
-                    self.style.SUCCESS(f"GRANTED at step 5: extension {name} (apply_middleware={middleware})")
-                )
+            if result.granted:
+                found = f"step 5: extension {name} (apply_middleware={result.apply_middleware})"
+                self._report_grant(user, obj, result, found)
                 return
             self.stdout.write(f"step 5: extension {name} did not grant")
 
         # 6. The resolver's own verdict, as a cross-check of the walk above.
         outcome = get_read_access_result(user=user, obj=obj, share_token=token)
         self.stdout.write(self.style.WARNING(f"DENIED (resolver cross-check: granted={outcome.granted})"))
+
+    def _report_grant(self, user, obj, terms, found: str) -> bool:
+        """Report the grant *found* at a step on the terms the resolver serves it on, and whether it is served at all.
+
+        The resolver's last word on a grant (``_refused_under_terms``): raw for the object's author whatever the row
+        says, and refused where the object holds what the grant's terms withhold.
+        """
+        from epicurrents.permissions import _refused_under_terms
+
+        served = _refused_under_terms(user, obj, terms)
+        if not served.granted:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"DENIED at {found}. A terms refusal applies: the object holds what a de-identifying grant "
+                    "withholds and no pipeline can remove it, so only a raw grant reads it"
+                )
+            )
+            return False
+        self.stdout.write(self.style.SUCCESS(f"GRANTED at {found}"))
+        if served.apply_middleware != terms.apply_middleware:
+            self.stdout.write("served raw: apply_middleware has no effect on the object's author")
+        return True
 
     @staticmethod
     def _describe_target(right):

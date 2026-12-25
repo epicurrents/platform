@@ -45,7 +45,7 @@ with their giver ``epicurrents/tests/test_delegated_grant_lapse.py``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from django.contrib.auth import get_user_model
@@ -59,6 +59,7 @@ from epicurrents.permissions import (
     _authors_of,
     _groups_reaching,
     can_modify_object,
+    is_integer_key,
     object_authors,
     reads_raw_without_rows,
     settle_rows,
@@ -194,6 +195,30 @@ def ensure_can_manage_access(user: Any, obj: Any, *, object_label: str, action: 
     if not (rights.unrestricted or rights.can_share):
         raise HttpError(403, f"You do not have permission to {action} this {object_label}")
     return rights
+
+
+def aware_expiry(expires_at: datetime | None) -> datetime | None:
+    """*expires_at* with a time zone, the server's where the client sent none; ``None`` stays ``None``.
+
+    A time at the edge of the calendar has no counterpart in UTC, which is what is stored, and raises ``ValueError``.
+    """
+    if expires_at is None:
+        return None
+    try:
+        if timezone.is_naive(expires_at):
+            expires_at = timezone.make_aware(expires_at)
+        expires_at.astimezone(UTC)
+    except OverflowError as error:
+        raise ValueError("The expiry is out of range.") from error
+    return expires_at
+
+
+def expiry_or_400(expires_at: datetime | None) -> datetime | None:
+    """:func:`aware_expiry` for an endpoint: an expiry that cannot be stored answers 400."""
+    try:
+        return aware_expiry(expires_at)
+    except ValueError as error:
+        raise HttpError(400, str(error)) from error
 
 
 def confer_refusal(
@@ -385,10 +410,12 @@ def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) 
     for pks, group in alike.items():
         asked.append((group, [row for row in rows if row["pk"] in core_pks or row["pk"] in pks]))
 
+    # The author reads raw on any row, so none can widen what they read.
+    author_id = authors.get(str(obj.pk))
     left_without: set[int] = set()
     for people, relevant in asked:
         for deidentified, raw in _terms_with_and_without(
-            right, user, people, relevant, content_type, authors, members_of
+            right, user, people - {author_id}, relevant, content_type, authors, members_of
         ):
             if any(raw.get(person) for person in deidentified):
                 return True
@@ -576,7 +603,7 @@ def share_refused_ids(content_type: Any, object_ids) -> set[str]:
     if model is None or not keys:
         return set()
     if model._meta.pk.get_internal_type() in ("AutoField", "BigAutoField", "IntegerField", "BigIntegerField"):
-        keys = {key for key in keys if key.isdigit()}
+        keys = {key for key in keys if is_integer_key(key)}
     return {str(obj.pk) for obj in model._base_manager.filter(pk__in=keys) if share_refusal(obj)}
 
 

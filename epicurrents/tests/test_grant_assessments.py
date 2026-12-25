@@ -387,7 +387,7 @@ class TestFederationGrants:
         assert activity.target_object_id == str(grant_id)
         assert "PEER-DPIA" not in json.dumps(activity.metadata)
 
-    def test_an_empty_patch_still_clears_the_expiry_and_not_the_assessment(self, auth_client):
+    def test_an_empty_patch_is_refused_and_clears_nothing(self, auth_client):
         client, author = auth_client
         grant_id = self._create(
             client,
@@ -397,9 +397,9 @@ class TestFederationGrants:
             assessment_reference="PEER-DPIA",
             assessment_date="2026-03-01",
         ).json()["id"]
-        assert patch_json(client, f"{FED}/grants/{grant_id}/", {}).status_code == 200
+        assert patch_json(client, f"{FED}/grants/{grant_id}/", {}).status_code == 400
         grant = AccessRight.objects.get(pk=grant_id)
-        assert grant.expires_at is None
+        assert grant.expires_at is not None
         assert grant.assessment_reference == "PEER-DPIA"
 
     def test_a_failed_renewal_leaves_the_assessment_unrecorded(self, auth_client, monkeypatch):
