@@ -4,6 +4,7 @@ import logging
 
 from celery import shared_task
 from django.core.management import call_command
+from django.db import transaction
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,11 @@ def purge_expired_access_rights():
         interface=Activity.Interface.CELERY,
         metadata={"cutoff": cutoff.isoformat()},
     ):
-        deleted, _ = AccessRight.objects.filter(expires_at__isnull=False, expires_at__lte=cutoff).delete()
+        # Locked before the first audit write, in the order a revocation locks them (granting.lock_object_rows).
+        expired = AccessRight.objects.filter(expires_at__isnull=False, expires_at__lte=cutoff)
+        with transaction.atomic():
+            locked = list(expired.select_for_update().order_by("pk").values_list("pk", flat=True))
+            deleted, _ = expired.filter(pk__in=locked).delete()
     logger.info("purge_expired_access_rights: deleted=%d cutoff=%s", deleted, cutoff.isoformat())
     return {"deleted": deleted}
 

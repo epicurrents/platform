@@ -128,7 +128,7 @@ class TestFolderCrud:
         outsider = make_user()
         client = Client()
         client.force_login(outsider)
-        response = client.get(f"{DATASETS_URL}{dataset.pk}/folders/")
+        response = client.get(f"{DATASETS_URL}{dataset.object_hash}/folders/")
         assert response.status_code == 403
 
     def test_rename_folder(self, author_client, dataset):

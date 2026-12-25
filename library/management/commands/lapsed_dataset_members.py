@@ -35,6 +35,7 @@ from django.core.management.base import BaseCommand
 
 from activity.models import Activity
 from activity.system_activity import with_system_activity
+from epicurrents.permissions import is_integer_key
 from library.models import Dataset, DatasetItem
 
 
@@ -160,7 +161,7 @@ def _public_ids(member_ct: ContentType, object_ids: set[str]) -> dict[str, str]:
     if model is None:
         return {}
     field_names = {field.name for field in model._meta.concrete_fields}
-    keys = [key for key in object_ids if key.isdigit()]
+    keys = [key for key in object_ids if is_integer_key(key)]
     if "object_hash" in field_names:
         return {
             str(pk): value for pk, value in model._base_manager.filter(pk__in=keys).values_list("pk", "object_hash")

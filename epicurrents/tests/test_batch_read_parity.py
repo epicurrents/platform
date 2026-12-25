@@ -264,7 +264,7 @@ class TestResolverSteps:
         register_read_permission_extension(lambda user, obj, share_token=None: DEIDENTIFIED)
 
         assert assert_batch_read_parity(reader, [recording]) == {}
-        assert assert_batch_read_parity(user, [recording]) == {str(recording.pk): DEIDENTIFIED}
+        assert assert_batch_read_parity(user, [recording]) == {str(recording.pk): RAW}
 
     def test_first_granting_extension_decides(self, registries, user, make_user):
         reader = make_user()

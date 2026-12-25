@@ -725,6 +725,11 @@ class TestSharing:
             content_type="application/json",
         )
 
+    @pytest.mark.parametrize("edge", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-12:00"])
+    def test_an_expiry_past_the_calendar_is_refused(self, auth_client, make_user, make_study, edge):
+        client, user = auth_client
+        assert self._grant(client, make_study(user), make_user().pk, expires_at=edge).status_code == 400
+
     def test_grant_gives_read_and_returns_the_row(self, auth_client, make_user, make_study):
         client, user = auth_client
         study = make_study(user)

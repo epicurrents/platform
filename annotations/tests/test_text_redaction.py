@@ -462,11 +462,34 @@ class TestAttachmentsAreReadOnTheParentsTerms:
         assert "John Doe" not in _list(client, EVENTS_URL, attached["recording"]).content.decode()
 
     def test_the_parents_author_keeps_the_text(self, client, attached):
-        _grant(attached["recording"], attached["owner"], attached["owner"], apply_middleware=False)
+        # The row an upload writes for its author: it states no terms, so it takes the model's default.
+        AccessRight.objects.create(
+            content_type=_ct(attached["recording"]),
+            object_id=str(attached["recording"].pk),
+            access_giver=attached["owner"],
+            access_target=attached["owner"],
+            can_read=True,
+            can_write=True,
+            can_share=True,
+        )
         client.force_login(attached["owner"])
-        resp = _list(client, EVENTS_URL, attached["media"])
-        assert resp.status_code == 200
-        assert "John Doe" in resp.content.decode()
+        for target in (attached["recording"], attached["media"]):
+            resp = _list(client, EVENTS_URL, target)
+            assert resp.status_code == 200
+            assert "John Doe" in resp.content.decode()
+
+    @pytest.mark.parametrize("url", [EVENTS_URL, LABELS_URL, ANNOTATIONS_URL])
+    def test_a_grantee_reads_the_text_on_their_own_attachment_and_not_on_the_recording(self, client, attached, url):
+        """Being the file's author says nothing about the recording it is attached to, whichever route serves it."""
+        _grant(attached["recording"], attached["owner"], attached["grantee"], apply_middleware=True)
+        type(attached["media"]).objects.filter(pk=attached["media"].pk).update(author=attached["grantee"])
+        client.force_login(attached["grantee"])
+        assert "John Doe" in _list(client, url, attached["media"]).content.decode()
+        on_recording = _list(client, url, attached["recording"])
+        bundles = client.get(RECORDING_BUNDLES_URL.format(hash=attached["recording"].stored_name.split(".")[0]))
+        for resp in (on_recording, bundles):
+            assert resp.status_code == 200
+            assert "John Doe" not in resp.content.decode()
 
 
 @pytest.mark.django_db

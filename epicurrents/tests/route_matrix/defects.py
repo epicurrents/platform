@@ -26,6 +26,4 @@ class Defect:
     correct: str
 
 
-# Every defect the matrix was written with is fixed: PR 4 retired the token entries (2d-02) and PR 5 the hidden
-# recording entries (2a-03, 2c-11, rm-01 to rm-05). A new entry follows the shape of ``Defect``.
 KNOWN_DEFECTS: tuple[Defect, ...] = ()
