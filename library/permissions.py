@@ -95,14 +95,15 @@ def ensure_can_write_collection(user, collection: Collection) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _conveyed_memberships(content_type, memberships) -> dict[tuple[str, int], bool]:
+def _conveyed_memberships(content_type, memberships, view=None) -> dict[tuple[str, int], bool]:
     """Which of *memberships* still convey read, each with the ``apply_middleware`` its adder caps it at.
 
     *memberships* are ``(object_id, dataset_id, added_by_id)`` triples of members of *content_type*. Adding an object to
     a dataset shares it, so a membership conveys only while its adder may share the member
     (:func:`epicurrents.granting.standing_delegations`) and no share guard holds the member, both decided now. The
     value is ``True`` when the adder reads the member de-identified, which then holds whatever the dataset's own grant
-    says. A membership with no adder, its account erased, conveys nothing. Keyed by ``(object_id, dataset_id)``.
+    says. A membership with no adder, its account erased, conveys nothing. Keyed by ``(object_id, dataset_id)``. *view*
+    names the rows that count, as in :func:`_dataset_terms`.
     """
     from epicurrents.granting import share_refused_ids, standing_delegations
 
@@ -110,7 +111,7 @@ def _conveyed_memberships(content_type, memberships) -> dict[tuple[str, int], bo
     if not memberships:
         return {}
     object_ids = {object_id for object_id, _, _ in memberships}
-    delegations = standing_delegations(content_type, object_ids, {added_by for _, _, added_by in memberships})
+    delegations = standing_delegations(content_type, object_ids, {adder for _, _, adder in memberships}, view=view)
     held = share_refused_ids(content_type, object_ids)
     conveyed: dict[tuple[str, int], bool] = {}
     for object_id, dataset_id, added_by_id in memberships:
@@ -306,7 +307,7 @@ def _caller_filter(caller):
     return target_filter
 
 
-def _dataset_terms(caller, content_type, keys) -> dict:
+def _dataset_terms(caller, content_type, keys, view=None) -> dict:
     """The terms the caller reads each object of *keys* on through a dataset, an object not reached being absent.
 
     The one resolution behind :func:`can_read_via_dataset` and :func:`read_via_dataset_batch`. Three steps, each over
@@ -318,13 +319,16 @@ def _dataset_terms(caller, content_type, keys) -> dict:
     the member de-identified. Among an object's pairs the one kept is ranked as the direct resolver ranks rows: the
     caller's own user row before group and token rows, then the de-identifying terms. The rank is taken on the capped
     terms, so which dataset answers never depends on the database's row order.
+
+    *view* is an ``epicurrents.permissions.RowView`` naming the rows that count, on the datasets and on the members,
+    for a caller asking what a change to them would serve; ``None`` is the rows as they are.
     """
     from django.contrib.contenttypes.models import ContentType
 
-    from epicurrents.models import AccessRight
-    from epicurrents.permissions import ROW_FIELDS, ReadAccessTerms, settle_rows
+    from epicurrents.permissions import CURRENT_ROWS, ROW_FIELDS, ReadAccessTerms, settle_rows
     from library.models import Dataset, DatasetItem
 
+    view = view or CURRENT_ROWS
     keys = {str(key) for key in keys}
     target_filter = _caller_filter(caller)
     if not keys or not target_filter:
@@ -346,7 +350,7 @@ def _dataset_terms(caller, content_type, keys) -> dict:
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
     rows_of: dict[int, list[tuple]] = {}
     rights = list(
-        AccessRight.objects.active()
+        view.rows()
         .filter(
             content_type=dataset_ct,
             object_id__in=sorted({str(dataset_id) for _, dataset_id, _ in memberships}),
@@ -356,12 +360,12 @@ def _dataset_terms(caller, content_type, keys) -> dict:
         .values(*ROW_FIELDS)
     )
     # A dataset row given by a delegate on the dataset holds only while they may still share it, on capped terms.
-    effects = settle_rows(dataset_ct, rights)
+    effects = settle_rows(dataset_ct, rights, view=view)
     for row in rights:
         effect = effects.get(row["pk"])
         if effect is not None and effect.can_read and is_integer_key(row["object_id"]):
             rows_of.setdefault(int(row["object_id"]), []).append((row["access_target_id"], effect.apply_middleware))
-    conveyed = _conveyed_memberships(content_type, [row for row in memberships if row[1] in rows_of])
+    conveyed = _conveyed_memberships(content_type, [row for row in memberships if row[1] in rows_of], view)
 
     best: dict[str, tuple] = {}
     for (object_id, dataset_id), floor in conveyed.items():
