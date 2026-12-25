@@ -275,7 +275,7 @@ The well-known event types (the authoritative per-event field list lives in the 
 
 | Prefix | Event types | Signal |
 |---|---|---|
-| `auth.*` | `login_failed`, `login_lockout`, `login_blocked`, `password_reset_rate_limited` | Credential attacks, brute force |
+| `auth.*` | `login_failed`, `login_lockout`, `login_blocked`, `password_reset_rate_limited`, `2fa_lockout` | Credential attacks, brute force |
 | `permission.*` | `denied` | IDOR probing, escalation attempts |
 | `federation.*` | `auth_failed` | Cross-instance auth probing or a misconfigured/compromised peer |
 | `notifications.*` | `subscription_rejected` | SSRF probe via a push endpoint |

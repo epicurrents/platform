@@ -515,7 +515,7 @@ def login_two_factor_setup_endpoint(request):
     # would lock out the very user this endpoint exists to let in.
     if lockout.login_2fa_locked(user.pk):
         log_security_event("auth.2fa_blocked", ip=get_client_ip(request), actor_id=user.pk, phase="enrolment")
-        raise HttpError(429, "Too many failed codes. Please wait before trying again.")
+        raise HttpError(429, lockout.code_lockout_message(user.pk))
 
     # Idempotent within a login: an unconfirmed credential is returned as it is
     # rather than replaced. Minting afresh on every call would mean any repeat —
@@ -577,7 +577,7 @@ def login_two_factor_endpoint(request, payload: TwoFactorCodeIn):
             ip=get_client_ip(request),
             actor_id=user.pk,
         )
-        raise HttpError(429, "Too many failed codes. Please wait before trying again.")
+        raise HttpError(429, lockout.code_lockout_message(user.pk))
 
     credential = active_credential(user)
     # An unconfirmed credential is a first-time enrolment being completed. It is

@@ -182,9 +182,12 @@ async function confirmEnrolment () {
         clearTwoFactorInputs()
         await loadTwoFactorStatus()
         await authStore.refresh()
-    } catch {
+    } catch (err) {
         input.twoFactorCode = ''
-        twoFactorError.value = t('That code was not accepted. Check your authenticator and try again.', SCOPE)
+        twoFactorError.value = twoFactorErrorFrom(
+            err,
+            t('That code was not accepted. Check your authenticator and try again.', SCOPE),
+        )
     } finally {
         twoFactorLoading.value = false
     }
@@ -208,6 +211,11 @@ async function newBackupCodes () {
 }
 
 async function turnOffTwoFactor () {
+    // A plain button, so the browser does not check the form's required fields for it.
+    if (!input.twoFactorPassword || !input.twoFactorCode.trim()) {
+        twoFactorError.value = t('Enter your password and a code first.', SCOPE)
+        return
+    }
     twoFactorLoading.value = true
     twoFactorError.value = null
     try {

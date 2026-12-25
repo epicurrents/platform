@@ -28,20 +28,41 @@ concurrent failures cannot overwrite each other's count, which a
 read-modify-write ``get`` / ``set`` pair allowed: ten parallel wrong passwords
 all read the same count and each wrote back one more than it.
 
+The second factor's counter is stricter than the others, because who reaches it
+already holds the password or a session and is the only one guessing. Three of a
+million codes are valid at any moment, so a fixed five-minute lockout allowed
+2,880 guesses a day, about one chance in four of a hit within a month. Its
+failures are therefore remembered for a day rather than five minutes, which
+otherwise let nine guesses per window go on for ever, and each lockout lasts
+twice as long as the one before, up to :data:`CODE_LOCKOUT_MAX_SECONDS`. Each
+one is logged as ``auth.2fa_lockout`` and mailed to the account's holder. The
+password's lockout stays short: anyone can cause that one, so letting it grow
+would let a stranger keep the holder out.
+
 The keys match the ones the login endpoint has always used, so a lockout set
 before this module existed is still honoured.
 """
 
 import hashlib
+import math
+import time
 
 from django.core.cache import cache
+from django.db import transaction
+
+from epicurrents.security_log import log_security_event
 
 #: Failures, on any surface, before the login form refuses the username.
 LOGIN_MAX_ATTEMPTS = 10
 #: Failures, on any surface, before step-up confirmation refuses the account.
 STEPUP_MAX_ATTEMPTS = 5
-#: Both lockouts, and the counters leading up to them, last this long.
+#: The login and step-up lockouts, and the counters leading up to them, last this long; so does the first of a run of
+#: second-factor lockouts.
 LOCKOUT_SECONDS = 5 * 60
+#: The longest a second-factor lockout grows to.
+CODE_LOCKOUT_MAX_SECONDS = 4 * 60 * 60
+#: How long a wrong second-factor code counts, and how long after a lockout the next one still doubles it.
+CODE_MEMORY_SECONDS = 24 * 60 * 60
 
 
 def username_key(username: str) -> str:
@@ -59,25 +80,61 @@ def login_2fa_keys(user_pk: int) -> tuple[str, str]:
     return f"login_2fa_attempts:{user_pk}", f"login_2fa_lockout:{user_pk}"
 
 
+def login_2fa_run_key(user_pk: int) -> str:
+    """The key counting an account's second-factor lockouts since the factor was last proven."""
+    return f"login_2fa_lockouts:{user_pk}"
+
+
 def stepup_keys(user_pk: int) -> tuple[str, str]:
     """``(attempt_key, lockout_key)`` for the step-up counter of an account."""
     return f"stepup_attempts:{user_pk}", f"stepup_lockout:{user_pk}"
 
 
-def _increment(attempt_key: str, lockout_key: str, threshold: int) -> int:
-    """Count one failure on a counter and lock it once ``threshold`` is reached; return the new count."""
-    cache.add(attempt_key, 0, timeout=LOCKOUT_SECONDS)
+def _count(counter_key: str, timeout: int) -> int:
+    """Add one to a counter that expires ``timeout`` seconds after its first count; return the new value."""
+    cache.add(counter_key, 0, timeout=timeout)
     try:
-        attempts = cache.incr(attempt_key)
+        return cache.incr(counter_key)
     except ValueError:
         # The key expired between the add and the incr. Starting again at one
         # is the right answer: the window it belonged to has closed.
-        cache.add(attempt_key, 1, timeout=LOCKOUT_SECONDS)
-        attempts = 1
+        cache.add(counter_key, 1, timeout=timeout)
+        return 1
+
+
+def _increment(attempt_key: str, lockout_key: str, threshold: int) -> int:
+    """Count one failure on a counter and lock it once ``threshold`` is reached; return the new count."""
+    attempts = _count(attempt_key, LOCKOUT_SECONDS)
     if attempts >= threshold:
         cache.set(lockout_key, 1, timeout=LOCKOUT_SECONDS)
         cache.delete(attempt_key)
     return attempts
+
+
+def _charge_second_factor(user) -> int:
+    """Count one wrong second-factor code, and lock, log and mail at the threshold; return the new count."""
+    attempt_key, lockout_key = login_2fa_keys(user.pk)
+    attempts = _count(attempt_key, CODE_MEMORY_SECONDS)
+    if attempts < LOGIN_MAX_ATTEMPTS or cache.get(lockout_key):
+        # Locked already: a parallel request took the last guess, and the run counts one lockout for the two.
+        return attempts
+    run_key = login_2fa_run_key(user.pk)
+    lockouts = _count(run_key, CODE_MEMORY_SECONDS)
+    seconds = min(LOCKOUT_SECONDS * 2 ** (min(lockouts, 16) - 1), CODE_LOCKOUT_MAX_SECONDS)
+    # The value is when it ends, which login_2fa_wait_minutes reads.
+    cache.set(lockout_key, int(time.time()) + seconds, timeout=seconds)
+    cache.touch(run_key, seconds + CODE_MEMORY_SECONDS)
+    cache.delete(attempt_key)
+    log_security_event("auth.2fa_lockout", actor_id=user.pk, lockouts=lockouts, lockout_seconds=seconds)
+    _mail_code_lockout(user.pk, seconds // 60)
+    return attempts
+
+
+def _mail_code_lockout(user_pk: int, minutes: int) -> None:
+    """Queue the mail that tells the holder. Robust, so that an unreachable broker does not turn the refusal into a 500."""
+    from user.tasks import send_code_lockout_email
+
+    transaction.on_commit(lambda: send_code_lockout_email.delay(user_pk, minutes), robust=True)
 
 
 def login_locked(key: str) -> bool:
@@ -95,6 +152,18 @@ def login_2fa_locked(user_pk: int) -> bool:
     return bool(cache.get(login_2fa_keys(user_pk)[1]))
 
 
+def login_2fa_wait_minutes(user_pk: int) -> int:
+    """Whole minutes until the second-factor lockout ends, at least one."""
+    ends = cache.get(login_2fa_keys(user_pk)[1]) or 0
+    return max(1, math.ceil((ends - time.time()) / 60))
+
+
+def code_lockout_message(user_pk: int) -> str:
+    """What a refusal under the second-factor lockout says, on every surface that answers with one."""
+    minutes = login_2fa_wait_minutes(user_pk)
+    return f"Too many wrong codes. Try again in {minutes} minute{'' if minutes == 1 else 's'}."
+
+
 def record_login_failure(username: str) -> int:
     """Count a wrong password at the login form; return the login counter's new value.
 
@@ -105,12 +174,12 @@ def record_login_failure(username: str) -> int:
 
 
 def record_code_failure(user) -> int:
-    """Count a wrong code at the login code prompt; return that prompt's counter's new value.
+    """Count a wrong code at the login code prompt or an enrolment's confirmation; return the code counter's new value.
 
     Also charges the account's step-up counter, where the same second factor is
     guessed.
     """
-    attempts = _increment(*login_2fa_keys(user.pk), LOGIN_MAX_ATTEMPTS)
+    attempts = _charge_second_factor(user)
     _increment(*stepup_keys(user.pk), STEPUP_MAX_ATTEMPTS)
     return attempts
 
@@ -124,7 +193,7 @@ def record_stepup_failure(user, *, second_factor: bool) -> int:
     """
     attempts = _increment(*stepup_keys(user.pk), STEPUP_MAX_ATTEMPTS)
     if second_factor:
-        _increment(*login_2fa_keys(user.pk), LOGIN_MAX_ATTEMPTS)
+        _charge_second_factor(user)
     else:
         _increment(*login_keys(username_key(user.get_username())), LOGIN_MAX_ATTEMPTS)
     return attempts
@@ -137,8 +206,8 @@ def clear_login(username: str) -> None:
 
 
 def clear_login_2fa(user_pk: int) -> None:
-    """Forget the login code prompt's counter and lockout, after the account's second factor was proven."""
-    for cache_key in login_2fa_keys(user_pk):
+    """Forget the second factor's counter, lockout and run of lockouts, once the factor was proven or removed."""
+    for cache_key in (*login_2fa_keys(user_pk), login_2fa_run_key(user_pk)):
         cache.delete(cache_key)
 
 
