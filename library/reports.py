@@ -50,8 +50,9 @@ from statistics import median
 from typing import Any
 
 from django.contrib.contenttypes.models import ContentType
-from django.db.models import Count, Max, Q
+from django.db.models import Count, Max, Q, prefetch_related_objects
 
+from epicurrents.permissions import is_integer_key
 from library.models import Dataset, DatasetItem, DatasetRelease
 from library.release import equivalence_class_function, member_handle
 
@@ -80,12 +81,16 @@ def _recording_ct() -> ContentType:
 
 
 def _recording_items(dataset: Dataset, **filters) -> list[DatasetItem]:
-    return list(
-        DatasetItem.objects.filter(dataset=dataset, content_type=_recording_ct(), **filters)
-        .select_related("content_type", "release")
-        .prefetch_related("content_object")
-        .order_by("pk")
-    )
+    """The recording members of *dataset* matching *filters*, less a row whose ``object_id`` is no key: it names no
+    recording, and the prefetch would fail on it."""
+    rows = DatasetItem.objects.filter(dataset=dataset, content_type=_recording_ct(), **filters)
+    items = [item for item in rows.select_related("content_type", "release").order_by("pk") if _names_a_key(item)]
+    prefetch_related_objects(items, "content_object")
+    return items
+
+
+def _names_a_key(item: DatasetItem) -> bool:
+    return is_integer_key(item.object_id)
 
 
 # ---------------------------------------------------------------------------
@@ -262,7 +267,7 @@ def _present_recordings(items: list[DatasetItem]) -> dict[int, Any]:
     """The recordings among *items* that a reader could still read: not trashed, READY. Keyed by primary key."""
     from recordings.models import Recording
 
-    pks = [int(item.object_id) for item in items if str(item.object_id).isdigit()]
+    pks = [int(item.object_id) for item in items if _names_a_key(item)]
     return Recording.objects.filter(deleted_at__isnull=True, status=Recording.Status.READY).in_bulk(pks)
 
 

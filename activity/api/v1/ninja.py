@@ -24,6 +24,7 @@ from epicurrents.auth import enforce_session_csrf
 from epicurrents.cursors import InvalidCursor, cut_page, resume_newest_first
 from epicurrents.listings import iter_readable
 from epicurrents.parsers import JSONParser
+from epicurrents.permissions import is_integer_key
 
 #: The listing a change-log cursor is issued for; see epicurrents/cursors.py.
 _CHANGES_CURSOR = "activity.changes"
@@ -140,7 +141,7 @@ class _RecordingEntries:
         keys = {
             change.object_id
             for change in changes
-            if change.content_type_id == self.content_type_id and str(change.object_id).isdigit()
+            if change.content_type_id == self.content_type_id and is_integer_key(change.object_id)
         }
         keys |= {key for content_type_id, key in self.targets.values() if content_type_id == self.content_type_id}
         self.recordings = {str(rec.pk): rec for rec in Recording._base_manager.filter(pk__in=keys)} if keys else {}
@@ -161,7 +162,7 @@ class _RecordingEntries:
             model = ContentType.objects.get_for_id(content_type_id).model_class()
             if model is None or not issubclass(model, AnnotationBase):
                 continue
-            keys = {str(change.object_id) for change in entries if str(change.object_id).isdigit()}
+            keys = {str(change.object_id) for change in entries if is_integer_key(change.object_id)}
             live = {
                 str(pk): (ct, str(object_id))
                 for pk, ct, object_id in model._base_manager.filter(pk__in=keys).values_list(
@@ -196,7 +197,7 @@ class _RecordingEntries:
             model = ContentType.objects.get_for_id(content_type_id).model_class()
             if model is None or not any(field.name == "deleted_at" for field in model._meta.get_fields()):
                 continue
-            keys = {key for key in keys if key.isdigit()}
+            keys = {key for key in keys if is_integer_key(key)}
             rows = dict(model._base_manager.filter(pk__in=keys).values_list("pk", "deleted_at"))
             trashed |= {(content_type_id, str(pk)) for pk, deleted_at in rows.items() if deleted_at is not None}
             # An annotation outlives the purge of its media file or study.
@@ -221,7 +222,7 @@ class _RecordingEntries:
             model = ContentType.objects.get_for_id(content_type_id).model_class()
             if model is None or not {"author", "deleted_at"} <= {field.name for field in model._meta.get_fields()}:
                 continue
-            found = model._base_manager.filter(pk__in=[key for key in keys if key.isdigit()])
+            found = model._base_manager.filter(pk__in=[key for key in keys if is_integer_key(key)])
             rows[content_type_id] = {
                 str(pk): (author_id, deleted_at)
                 for pk, author_id, deleted_at in found.values_list("pk", "author_id", "deleted_at")

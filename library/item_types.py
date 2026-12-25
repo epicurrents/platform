@@ -21,6 +21,8 @@ from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import QuerySet
 
+from epicurrents.permissions import is_integer_key
+
 
 @dataclass(frozen=True)
 class ItemType:
@@ -138,9 +140,8 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
     carry ``apply_middleware``: they lose every withheld member they have no raw direct row on, as a de-identifying
     reader does.
 
-    Superusers lose nothing, and neither does the dataset's author, whose own row on the dataset carries
-    ``apply_middleware`` at its default: they are listed every member, one they would be refused on opening included,
-    because a member that is not listed cannot be removed.
+    Superusers lose nothing, and neither does the dataset's author: they are listed every member, one they would be
+    refused on opening included, because a member that is not listed cannot be removed.
     """
     from epicurrents.permissions import ReadAccessTerms, get_direct_read_terms, get_read_access_result
     from library.permissions import membership_floors
@@ -172,7 +173,7 @@ def without_unservable_members(qs: QuerySet, dataset: Any, user: Any, share_toke
         if signed_in and dataset.author_id == user.pk:
             continue
         member_pks = [
-            int(key) for key in qs.filter(content_type=ct).values_list("object_id", flat=True) if key.isdigit()
+            int(key) for key in qs.filter(content_type=ct).values_list("object_id", flat=True) if is_integer_key(key)
         ]
         withheld = item_type.withheld_under_middleware(item_type.model.objects.filter(pk__in=member_pks))
         if signed_in:

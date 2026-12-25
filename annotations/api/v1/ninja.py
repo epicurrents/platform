@@ -100,21 +100,19 @@ def _resolve_by_hash(model, object_hash: str, user, *, prefetch=()):
     Preferring the caller's own row keeps another author from pre-claiming a
     hash value on their own target and capturing this caller's PATCH/DELETE
     resolution — a lockout, not a write; ``can_modify_object`` still gates
-    the mutation either way.
+    the mutation either way. A row whose target is hidden from the caller is
+    out of reach, as on the listings, and is left out before one is chosen, so
+    it cannot stand in for a reachable row with the same hash.
     """
-    qs = model.objects.filter(object_hash=object_hash)
+    qs = _exclude_hidden_targets(model.objects.filter(object_hash=object_hash), user)
     if prefetch:
         qs = qs.prefetch_related(*prefetch)
-    row = qs.filter(author=user).first() or qs.first()
-    # An annotation on a target in the trash is out of reach until the target is restored, as on the listings.
-    if row is not None and _target_trashed(row):
-        return None
-    return row
+    return qs.filter(author=user).first() or qs.first()
 
 
-def _target_trashed(row) -> bool:
-    """Whether *row*'s target is in the trash (a recording, media file or study with ``deleted_at`` set)."""
-    return getattr(row.target_object, "deleted_at", None) is not None
+def _target_hidden(row, user) -> bool:
+    """Whether *row*'s target is hidden from *user*; see :func:`_exclude_hidden_targets`."""
+    return not _exclude_hidden_targets(type(row)._base_manager.filter(pk=row.pk), user).exists()
 
 
 def _exclude_hidden_targets(queryset, user):
@@ -124,10 +122,12 @@ def _exclude_hidden_targets(queryset, user):
     A model takes part in the trash rule when it has a ``deleted_at`` field; its trashed rows are read through the base
     manager, which sees every row whatever a default manager hides. A recording target is also left out when
     ``recordings.lookup.recording_hidden_from`` would answer it 404: FAILED and not the caller's, or an unreleased
-    gated member the caller does not manage. The ``/mine`` listings named such a recording's hash beside the caller's
-    own annotation on it (rm-05), where the export left the row out.
+    gated member the caller does not manage, and a media target when it is such a member itself. The ``/mine``
+    listings named such a recording's hash beside the caller's own annotation on it (rm-05), where the export left the
+    row out.
     """
     from library.release import hidden_member_ids
+    from media.models import MediaFile
     from recordings.models import Recording
 
     for content_type_id in queryset.order_by().values_list("target_content_type", flat=True).distinct():
@@ -142,9 +142,9 @@ def _exclude_hidden_targets(queryset, user):
                 .values("target_key")
             )
             queryset = queryset.exclude(target_content_type_id=content_type_id, target_object_id__in=trashed)
-        if model is not Recording:
+        if model not in (Recording, MediaFile):
             continue
-        if not getattr(user, "is_superuser", False):
+        if model is Recording and not getattr(user, "is_superuser", False):
             failed = (
                 Recording._base_manager.filter(status=Recording.Status.FAILED)
                 .exclude(author_id=getattr(user, "pk", None))
@@ -167,7 +167,7 @@ _HASH_LENGTH = 32
 
 def _find_target(model_class, object_id: str):
     """The object *object_id* names, or ``None``: a target by the identifier its own API serves, and only a model
-    that serves none by primary key.
+    that has none by primary key.
 
     A recording is found as the recordings API finds it (``recordings.lookup.find_recording``), a media file or DICOM
     study by its ``content_hash``, any other model with an ``object_hash`` by that. Never by primary key where a hash
@@ -186,13 +186,30 @@ def _find_target(model_class, object_id: str):
         if not value or not value.isalnum():
             return None
         return model_class.objects.filter(content_hash=value).first()
-    has_object_hash = any(field.name == "object_hash" for field in model_class._meta.get_fields())
-    if has_object_hash and len(candidate) == _HASH_LENGTH and candidate.isalnum():
+    if _has_object_hash(model_class):
+        if len(candidate) != _HASH_LENGTH or not candidate.isalnum():
+            return None
         return model_class.objects.filter(object_hash=candidate.upper()).first()
+    return _find_by_key(model_class, candidate)
+
+
+def _has_object_hash(model_class) -> bool:
+    return any(field.name == "object_hash" for field in model_class._meta.get_fields())
+
+
+def _find_by_key(model_class, key: str):
+    """The row of *model_class* with primary key *key*, or ``None``, also for text its key cannot hold."""
     try:
-        return model_class.objects.filter(pk=candidate).first()
-    except (ValueError, TypeError):
+        return model_class.objects.filter(pk=(key or "").strip()).first()
+    except (ValueError, TypeError, ValidationError):
         return None
+
+
+def _named_by_key(model_class) -> bool:
+    """Whether :func:`_find_target` finds a *model_class* by its primary key, for want of a hash to name it by."""
+    return model_class._meta.label_lower not in {"recordings.recording", *_CONTENT_HASH_NAMED} and not _has_object_hash(
+        model_class
+    )
 
 
 def _resolve_target_or_404(content_type_id: int, object_id: str, user):
@@ -201,8 +218,10 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     Callers store and filter by ``str(target.pk)``, never by *object_id*, so a row is keyed the same way whichever
     form named its target. A recording *user* may not see — trashed, FAILED and not theirs, or a release-gated
     member hidden from them — answers 404 like one that does not exist, as on the recordings API: the permission
-    check would answer 403, which confirms the recording exists to whoever holds its hash. Any other soft-deleted
-    target, a trashed media file or study, answers 404 to everyone as well, as its own API does.
+    check would answer 403, which confirms the recording exists to whoever holds its hash. A media file that is such
+    a member does too. Any other soft-deleted target, a trashed media file or study, answers 404 to everyone as well,
+    as its own API does. A target named by primary key answers 404 to a caller who may not annotate it: keys are
+    sequential, so a 403 would count the model's rows.
     """
     content_type = ContentType.objects.filter(id=content_type_id).first()
     if content_type is None:
@@ -213,16 +232,22 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
         raise HttpError(404, "Target model is not available")
 
     target = _find_target(model_class, object_id)
-    if target is None or getattr(target, "deleted_at", None) is not None or _recording_hidden(target, user):
+    if target is None or getattr(target, "deleted_at", None) is not None or _hidden_from(target, user):
+        raise HttpError(404, "Target object not found")
+    if _named_by_key(model_class) and not can_annotate_object(user=user, obj=target):
         raise HttpError(404, "Target object not found")
 
     return content_type, target
 
 
-def _recording_hidden(target, user) -> bool:
-    """Whether *target* is a recording that answers 404 to *user* on the recordings API."""
+def _hidden_from(target, user) -> bool:
+    """Whether *target* is a recording or a media file that its own API answers 404 for to *user*."""
+    from library.release import member_hidden_from_reader
+    from media.models import MediaFile
     from recordings.models import Recording
 
+    if isinstance(target, MediaFile):
+        return member_hidden_from_reader(user, target)
     if not isinstance(target, Recording):
         return False
     if target.deleted_at is not None:
@@ -287,7 +312,25 @@ def _list_for_target(
     return rows, next_cursor, target, terms
 
 
-def _resolve_codeable_parent_or_400(content_type_id: int, object_id: str):
+def _require_codeable(parent, user, *, missing: str, refused: str) -> None:
+    """Refuse *user* a change to the codes of the annotation *parent*, 404 with *missing* or 403 with *refused*.
+
+    A code and its parent are named by primary key, which is sequential, so 403 is only for a caller who may read the
+    annotation's target and so already sees the annotation. Anyone else gets the 404 of a key that names nothing, and
+    so does everyone while the target is hidden from them, superusers and the annotation's author included.
+    """
+    if parent is None or _target_hidden(parent, user):
+        raise HttpError(404, missing)
+    if can_modify_object(user=user, obj=parent):
+        return
+    target = parent.target_object
+    if target is not None and get_read_access_result(user=user, obj=target).granted:
+        raise HttpError(403, refused)
+    raise HttpError(404, missing)
+
+
+def _resolve_codeable_parent_or_400(content_type_id: int, object_id: str, user):
+    """The annotation *user* may add codes to; an unusable content type is a 400, see :func:`_require_codeable`."""
     content_type = ContentType.objects.filter(id=content_type_id).first()
     if content_type is None:
         raise HttpError(400, "Invalid content type")
@@ -296,10 +339,13 @@ def _resolve_codeable_parent_or_400(content_type_id: int, object_id: str):
     if model_class not in (Event, Interruption, Label):
         raise HttpError(400, "Codes can only be attached to Event, Interruption, or Label")
 
-    parent = model_class.objects.filter(pk=object_id).first()
-    if parent is None or _target_trashed(parent):
-        raise HttpError(404, "Parent annotation not found")
-
+    parent = _find_by_key(model_class, object_id)
+    _require_codeable(
+        parent,
+        user,
+        missing="Parent annotation not found",
+        refused="You do not have permission to add codes to this annotation",
+    )
     return parent
 
 
@@ -1260,10 +1306,7 @@ def delete_label(request, object_hash: str):
 @codes_router.post("/", auth=None)
 def create_code(request, payload: CodeIn):
     user = _require_auth(request)
-    parent = _resolve_codeable_parent_or_400(payload.content_type_id, payload.object_id)
-
-    if not can_modify_object(user=user, obj=parent):
-        raise HttpError(403, "You do not have permission to add codes to this annotation")
+    parent = _resolve_codeable_parent_or_400(payload.content_type_id, payload.object_id, user)
 
     try:
         payload.value = validate_code(payload.standard, payload.value, payload.meta)
@@ -1284,19 +1327,17 @@ def create_code(request, payload: CodeIn):
     return _serialize_code(code)
 
 
+def _resolve_code(code_id: int, user, *, refused: str) -> Code:
+    """The code with primary key *code_id*, which *user* may change; see :func:`_require_codeable`."""
+    code = Code.objects.filter(pk=code_id).first()
+    _require_codeable(None if code is None else code.annotation, user, missing="Code not found", refused=refused)
+    return code
+
+
 @codes_router.patch("/{code_id}", auth=None)
 def update_code(request, code_id: int, payload: CodePatch):
     user = _require_auth(request)
-    code = Code.objects.filter(pk=code_id).first()
-    if code is None:
-        raise HttpError(404, "Code not found")
-
-    parent = code.annotation
-    if parent is None:
-        raise HttpError(400, "Parent annotation no longer exists")
-
-    if not can_modify_object(user=user, obj=parent):
-        raise HttpError(403, "You do not have permission to modify this code")
+    code = _resolve_code(code_id, user, refused="You do not have permission to modify this code")
 
     patch = payload.model_dump(exclude_unset=True)
     # standard and value are non-nullable — an explicit null would otherwise reach the validator and
@@ -1325,16 +1366,7 @@ def update_code(request, code_id: int, payload: CodePatch):
 @codes_router.delete("/{code_id}", auth=None)
 def delete_code(request, code_id: int):
     user = _require_auth(request)
-    code = Code.objects.filter(pk=code_id).first()
-    if code is None:
-        raise HttpError(404, "Code not found")
-
-    parent = code.annotation
-    if parent is None:
-        raise HttpError(400, "Parent annotation no longer exists")
-
-    if not can_modify_object(user=user, obj=parent):
-        raise HttpError(403, "You do not have permission to delete this code")
+    code = _resolve_code(code_id, user, refused="You do not have permission to delete this code")
 
     with transaction.atomic():
         log_activity(verb="annotations.code.delete", target=code)

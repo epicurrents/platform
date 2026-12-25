@@ -635,6 +635,29 @@ class TestFilters:
         body = _json_body(client.get(f"{EXPORT_URL}?types=events&dataset_id={dataset.pk}"))
         assert [row["name"] for row in body["events"]] == ["inside"]
 
+    def test_an_unreachable_dataset_matches_nothing_for_a_rater(self, client, make_user):
+        """Their own rows coming back would say that the dataset exists and holds the recording."""
+        rater, owner = make_user(), make_user()
+        recording = _make_recording(owner)
+        _make_event(rater, recording, name="own")
+        dataset = baker.make("library.Dataset", author=owner)
+        content_type = _recording_ct(recording)
+        baker.make("library.DatasetItem", dataset=dataset, content_type=content_type, object_id=str(recording.pk))
+
+        client.force_login(rater)
+        url = f"{EXPORT_URL}?types=events&dataset_id="
+        assert _json_body(client.get(f"{url}{dataset.pk}"))["events"] == []
+        assert _json_body(client.get(f"{url}{dataset.pk + 1}"))["events"] == []
+
+        AccessRight.objects.create(
+            content_type=ContentType.objects.get_for_model(dataset),
+            object_id=str(dataset.pk),
+            access_giver=owner,
+            access_target=rater,
+            can_read=True,
+        )
+        assert [row["name"] for row in _json_body(client.get(f"{url}{dataset.pk}"))["events"]] == ["own"]
+
     def test_unmatched_filter_returns_an_empty_export_not_everything(self, client, make_user):
         staff = _staff(make_user)
         rater = make_user()

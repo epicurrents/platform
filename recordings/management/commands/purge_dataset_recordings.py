@@ -45,6 +45,7 @@ from django.db import transaction
 
 from activity.models import Activity
 from activity.system_activity import with_system_activity
+from epicurrents.permissions import is_integer_key
 from library.models import Dataset, DatasetItem
 from recordings.linked import unlink_recording_file
 from recordings.models import Recording, SubmissionFile
@@ -76,7 +77,7 @@ def _member_pks(dataset: Dataset | None) -> set[int]:
     items = DatasetItem.objects.filter(content_type=recording_ct).exclude(dataset__submission_profile="")
     if dataset is not None:
         items = items.filter(dataset=dataset)
-    pks = {int(pk) for pk in items.values_list("object_id", flat=True) if str(pk).isdigit()}
+    pks = {int(pk) for pk in items.values_list("object_id", flat=True) if is_integer_key(pk)}
     return set(Recording.objects.filter(pk__in=pks, author_id=system_id).values_list("pk", flat=True))
 
 

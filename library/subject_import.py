@@ -61,6 +61,8 @@ from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from epicurrents.permissions import is_integer_key
+
 MATCH_MODES = ("name", "stem", "prefix", "content")
 _MISSING = {"", "n/a", "na"}
 # What a missing cell writes in ``_outcome``: a tuple, which no choice and no number can equal.
@@ -346,7 +348,7 @@ def plan_import(
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
     items = list(DatasetItem.objects.filter(dataset=dataset, content_type=recording_ct))
     live = Recording.objects.filter(
-        pk__in=[int(item.object_id) for item in items if item.object_id.isdigit()], deleted_at__isnull=True
+        pk__in=[int(item.object_id) for item in items if is_integer_key(item.object_id)], deleted_at__isnull=True
     )
     # Only the dataset author's own recordings: another author's original name is theirs, and pairing it with a
     # row of the table would tell the dataset's author which subject their recording is.
@@ -360,7 +362,7 @@ def plan_import(
     members = [
         (item, names[int(item.object_id)])
         for item in items
-        if item.object_id.isdigit() and int(item.object_id) in names
+        if is_integer_key(item.object_id) and int(item.object_id) in names
     ]
     plan.members = len(members)
 

@@ -116,7 +116,10 @@ class Command(BaseCommand):
     def _parse_date(value):
         if not value:
             return None
-        parsed = parse_date(value)
+        try:
+            parsed = parse_date(value)
+        except ValueError as exc:
+            raise CommandError(f"--assessment-date is no date: {exc}") from exc
         if parsed is None:
             raise CommandError(f"Could not parse --assessment-date as YYYY-MM-DD: {value}")
         return parsed
@@ -125,7 +128,10 @@ class Command(BaseCommand):
     def _parse_expires(value):
         if not value:
             return None
-        parsed = parse_datetime(value)
+        try:
+            parsed = parse_datetime(value)
+        except ValueError as exc:
+            raise CommandError(f"--expires is no date and time: {exc}") from exc
         if parsed is None:
             raise CommandError(f"Could not parse --expires as an ISO 8601 datetime: {value}")
         return parsed

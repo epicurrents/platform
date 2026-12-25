@@ -58,6 +58,7 @@ from epicurrents.granting import (
     ensure_can_confer,
     ensure_can_manage_access,
     ensure_can_revoke,
+    expiry_or_400,
     held_grant_ids,
     share_refusal,
 )
@@ -1177,6 +1178,7 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
         raise HttpError(400, "At least one permission flag must be true")
     # Write implies read: a write grantee reads the study through the answers to its writes anyway.
     can_read = payload.can_read or payload.can_write
+    expires_at = expiry_or_400(payload.expires_at)
     ensure_can_confer(
         request,
         user,
@@ -1186,7 +1188,7 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
         can_write=payload.can_write,
         can_share=payload.can_share,
         apply_middleware=False,
-        expires_at=payload.expires_at,
+        expires_at=expires_at,
     )
     if not get_user_model().objects.filter(pk=payload.access_target_id).exists():
         # The same answer for every unknown id, which it does not name.
@@ -1208,7 +1210,7 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
                 can_write=payload.can_write,
                 can_share=payload.can_share,
                 apply_middleware=False,
-                expires_at=payload.expires_at,
+                expires_at=expires_at,
             )
             log_activity(verb="dicom.study.access.grant", target=right)
     except IntegrityError as exc:
@@ -1232,8 +1234,8 @@ def revoke_study_access(request, content_hash: str, right_id: int):
     right = AccessRight.objects.filter(pk=right_id, content_type=_study_ct(), object_id=str(study.pk)).first()
     if right is None or held_grant_ids([right]):
         raise HttpError(404, "Access right not found")
-    ensure_can_revoke(request, user, study, right, rights)
     with transaction.atomic():
+        ensure_can_revoke(request, user, study, right, rights)
         log_activity(verb="dicom.study.access.revoke", target=right)
         right.delete()
     return {"status": "ok"}

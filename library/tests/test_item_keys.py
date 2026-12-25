@@ -210,7 +210,8 @@ class TestDatasetItemWrites:
         moved = post_json(client, f"{base}{shared['items']['recording'].pk}/move", {"folder_id": None})
         assert (added.status_code, moved.status_code) == (403, 403)
 
-    def test_a_moved_pooled_recording_keeps_its_item_id_from_a_manager_of_another_dataset(self, shared, make_user):
+    def test_a_pooled_recording_is_not_moved_by_a_manager_of_another_dataset(self, shared, make_user):
+        """Unreleased in its pool, it is on no listing of theirs, so the move answers as for a missing item."""
         from epicurrents.system_user import get_system_user
 
         curator = make_user()
@@ -218,13 +219,12 @@ class TestDatasetItemWrites:
         pool = Dataset.objects.create(author=curator, name="pool", release_gated=True, submission_profile="test.pool")
         _add(pool, pooled)
         item = _add(shared["holder"], pooled)
-        response = post_json(
-            _client(shared["author"]),
-            f"{DATASETS}/{shared['holder'].object_hash}/items/{item.pk}/move",
-            {"folder_id": None},
-        )
-        row = response.json()
-        assert (row["id"], row["object_hash"]) == (None, HASHES[1])
+        client = _client(shared["author"])
+        items = f"{DATASETS}/{shared['holder'].object_hash}/items/"
+        assert HASHES[1] not in client.get(items).content.decode()
+        response = post_json(client, f"{items}{item.pk}/move", {"folder_id": None})
+        assert response.status_code == 404
+        assert HASHES[1] not in response.content.decode()
 
 
 class TestTagItemRows:

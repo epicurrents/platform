@@ -17,6 +17,7 @@ from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
 
+from epicurrents.permissions import is_integer_key
 from library.models import Dataset, DatasetItem
 
 #: Why a dataset cannot be listed through a token, by code, as the API reports it.
@@ -79,7 +80,7 @@ def listing_problems(dataset: Dataset, right) -> list[dict]:
     recording_ids = [
         int(object_id)
         for object_id in items.filter(content_type=recording_ct).values_list("object_id", flat=True)
-        if str(object_id).isdigit()
+        if is_integer_key(object_id)
     ]
     recordings = Recording.objects.filter(pk__in=recording_ids, deleted_at__isnull=True)
     other = items.exclude(content_type=recording_ct).count()

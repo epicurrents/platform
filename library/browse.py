@@ -44,6 +44,7 @@ from django.db.models import (
 from django.db.models.fields.json import KT
 from django.db.models.functions import Cast, Coalesce, Lower, NullIf, TruncMonth
 
+from epicurrents.permissions import is_integer_key
 from recordings.models import Recording, RecordingMeta, SignalInfo
 
 SORT_KEYS = ("order", "name", "modality", "duration", "channels", "sampling_rate", "date")
@@ -183,7 +184,7 @@ def member_recording_ids(members) -> list[int]:
     return [
         int(object_id)
         for object_id in members.filter(content_type=recording_ct).values_list("object_id", flat=True)
-        if str(object_id).isdigit()
+        if is_integer_key(object_id)
     ]
 
 
@@ -301,7 +302,7 @@ def readable_ids(rows, *, dataset, user, share_token: str | None = None) -> set[
     if dataset_conveys_read(user, dataset, share_token):
         recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
         # Asked of the whole dataset rather than of *pks*, so no id list goes to the database; few members lapse.
-        lapsed = {int(key) for key in lapsed_member_ids(dataset, recording_ct) if key.isdigit()}
+        lapsed = {int(key) for key in lapsed_member_ids(dataset, recording_ct) if is_integer_key(key)}
         readable |= pks - lapsed
     for chunk in batched(sorted(pks - readable), READ_PAGE_CHUNK):
         readable |= readable_keys(user, Recording.objects.filter(pk__in=chunk), authored=False, share_token=share_token)
