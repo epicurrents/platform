@@ -40,6 +40,8 @@ from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.core.management.base import BaseCommand, CommandError
 
+from epicurrents.permissions import is_integer_key
+
 _CHUNK = 1000
 
 
@@ -205,7 +207,7 @@ def _candidate_keys(named: list[int]) -> list[int]:
         content_type=user_ct, action__in=(ObjectChangeLog.ACTION_ERASE, ObjectChangeLog.ACTION_DELETE)
     ).values_list("object_id", flat=True)
     for object_id in gone.iterator():
-        if str(object_id).isdigit():
+        if is_integer_key(object_id):
             known.add(int(object_id))
     ceiling = max([*named, *known], default=0)
     rest = deleted_user_keys()

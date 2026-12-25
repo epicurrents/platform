@@ -27,6 +27,7 @@ from django.db.models import Count, Max, Q
 from django.utils import timezone
 
 from activity.models import Activity, ObjectChangeLog
+from epicurrents.permissions import is_integer_key
 from user.audit_digests import GROUP_MEMBERSHIP_DIGEST_KEY
 from user.models import Affiliation
 from user.roles import read_group_roles
@@ -133,7 +134,7 @@ def _account_changes(since: datetime, names: dict[int, str]) -> list[dict[str, A
         membership = GROUP_MEMBERSHIP_DIGEST_KEY in (change.extra_payload or {})
         if change.action == ObjectChangeLog.ACTION_MODIFY and not fields and not membership:
             continue
-        subject = int(change.object_id) if change.object_id.isdigit() else None
+        subject = int(change.object_id) if is_integer_key(change.object_id) else None
         rows.append(
             {
                 "date": _day(change.created_at),

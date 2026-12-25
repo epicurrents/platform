@@ -15,6 +15,8 @@ walkthrough and ``examples/observability/`` for sample configs.
 import json
 import logging
 
+from django.http import HttpRequest
+
 # Attributes the stdlib sets on every LogRecord. Anything on a record that is
 # NOT in this set arrived via ``extra=`` and is emitted as a JSON field.
 # Sourced from logging.LogRecord.__init__ plus the attrs the formatter adds
@@ -48,6 +50,12 @@ _STANDARD_RECORD_ATTRS = frozenset(
 )
 
 
+def _request_line(request: HttpRequest) -> str:
+    """The method and path of a request Django attached to a record. Its ``repr`` carries the query string, where a
+    ``?share_token=`` is a credential."""
+    return f"{request.method} {request.path}"
+
+
 class JSONLogFormatter(logging.Formatter):
     """Render a record as a single-line JSON object including ``extra`` fields.
 
@@ -68,7 +76,7 @@ class JSONLogFormatter(logging.Formatter):
         }
         for key, value in record.__dict__.items():
             if key not in _STANDARD_RECORD_ATTRS and not key.startswith("_"):
-                payload[key] = value
+                payload[key] = _request_line(value) if isinstance(value, HttpRequest) else value
         if record.exc_info:
             payload["exc_info"] = self.formatException(record.exc_info)
         try:

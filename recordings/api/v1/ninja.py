@@ -86,7 +86,7 @@ from activity.audit import log_activity
 from epicurrents.api.schemas import AccessRightOut, AssessmentIn, access_right_out, apply_assessment
 from epicurrents.assessment import assessment_visible, ensure_can_assess
 from epicurrents.auth import enforce_session_csrf
-from epicurrents.granting import conferrable_rights, ensure_can_revoke, held_grant_ids
+from epicurrents.granting import conferrable_rights, ensure_can_revoke, expiry_or_400, held_grant_ids
 from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
 from epicurrents.models import AccessRight
 from epicurrents.offload import offload_file_response
@@ -101,6 +101,7 @@ from epicurrents.permissions import (
     get_federated_read_access_result,
     get_federated_visible_ids,
     get_read_access_result,
+    is_integer_key,
     settle_rows,
 )
 from epicurrents.share_tokens import CLIENT_TOKEN_REFUSED, new_share_token
@@ -853,13 +854,13 @@ def _parse_optional_expiration(raw_value: str | None):
     if not text:
         return None
 
-    parsed = parse_datetime(text)
+    try:
+        parsed = parse_datetime(text)
+    except ValueError:
+        parsed = None
     if parsed is None:
         raise HttpError(400, "Invalid share token expiration datetime. Use ISO format.")
-
-    if timezone.is_naive(parsed):
-        parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
-    return parsed
+    return expiry_or_400(parsed)
 
 
 def _serve_recording_file(request, file_path: Path, filename: str):
@@ -2282,7 +2283,7 @@ def list_recordings(
             collection__deleted_at__isnull=False,
             collection__author_id=user.pk,
         ).select_related("collection"):
-            if membership.object_id.isdigit():
+            if is_integer_key(membership.object_id):
                 trashed_collection_by_pk[int(membership.object_id)] = {
                     "id": membership.collection_id,
                     "name": membership.collection.name,
@@ -3864,9 +3865,6 @@ def revoke_recording_access(request, hash: str, right_id: int):
             "This grant is what gives the recording's author read access to it. Revoking it would leave the "
             "author unable to read their own recording, with no way to restore the grant.",
         )
-    # A delegate does not widen their own terms by revoking the de-identifying row they read by.
-    ensure_can_revoke(request, user, recording, right, conferrable_rights(user, recording))
-
     target_kind = (
         "user"
         if right.access_target_id is not None
@@ -3877,6 +3875,8 @@ def revoke_recording_access(request, hash: str, right_id: int):
         else "federated_peer"
     )
     with transaction.atomic():
+        # A delegate does not widen their own terms by revoking a row that keeps them de-identified.
+        ensure_can_revoke(request, user, recording, right, conferrable_rights(user, recording))
         log_activity(
             verb="recordings.access.revoke",
             target=recording,
