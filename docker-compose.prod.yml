@@ -108,6 +108,12 @@ services:
     # so a 2 GB upload running for half an hour never trips the arbiter. Switch
     # --worker-class to sync and that stops being true: the timeout becomes the
     # longest a single request may take, and uploads start dying mid-transfer.
+    #
+    # --access-logformat is gunicorn's default without the query string and the
+    # Referer: a ?share_token= is a credential, and both carry it. The logger
+    # class keeps %(U)s percent-encoded, so no URL can break a log line in two,
+    # and logs no Basic user name, which could.
+    # The Caddyfile filters the proxy's log the same way.
     command:
       - gunicorn
       - epicurrents.wsgi:application
@@ -117,6 +123,8 @@ services:
       - --threads=${GUNICORN_THREADS:-4}
       - --timeout=${GUNICORN_TIMEOUT:-120}
       - --access-logfile=-
+      - --logger-class=epicurrents.gunicorn_logger.Logger
+      - '--access-logformat=%(h)s %(l)s %(u)s %(t)s "%(m)s %(U)s %(H)s" %(s)s %(b)s "%(a)s"'
       - --capture-output
     environment:
       - DJANGO_MODE=production

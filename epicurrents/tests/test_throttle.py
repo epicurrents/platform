@@ -120,6 +120,47 @@ def test_a_user_is_counted_alone_and_anyone_else_by_ip_token_and_session(rf, dja
     assert identity == hashlib.sha256(b"sess").hexdigest()[:32]
 
 
+def _token_bucket(rf, token, **extra):
+    request = rf.get("/api/v1/x", {"share_token": token}, **extra)
+    request.user = AnonymousUser()
+    return dict(throttle._identities(request)).get("token")
+
+
+def test_a_padded_token_is_the_same_bucket(rf):
+    # The resolver strips the token before it looks it up, so each padding reads the same object.
+    assert len({_token_bucket(rf, token) for token in ("tok", " tok", "tok  ", "\ttok\n")}) == 1
+    assert _token_bucket(rf, "   ") is None
+
+
+def test_two_tokens_from_one_client_are_two_buckets(rf):
+    assert _token_bucket(rf, "tok") != _token_bucket(rf, "other")
+
+
+def test_one_client_cannot_spend_a_tokens_budget_for_the_others(rf):
+    assert _token_bucket(rf, "tok", REMOTE_ADDR="192.0.2.1") != _token_bucket(rf, "tok", REMOTE_ADDR="192.0.2.2")
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        ("2001:db8:0:1::1", "2001:db8:0:1:ffff::2", True),
+        ("2001:db8:0:1::1", "2001:db8:0:2::1", False),
+        ("::ffff:192.0.2.1", "192.0.2.1", True),
+        ("::ffff:192.0.2.1", "::ffff:192.0.2.2", False),
+        ("192.0.2.1", "192.0.2.2", False),
+    ],
+)
+def test_an_ipv6_client_is_counted_by_its_64(rf, first, second, same):
+    def buckets(address):
+        request = rf.get("/api/v1/x", {"share_token": "tok"}, REMOTE_ADDR=address)
+        request.user = AnonymousUser()
+        return dict(throttle._identities(request))
+
+    one, other = buckets(first), buckets(second)
+    assert (one["ip"] == other["ip"]) is same
+    assert (one["token"] == other["token"]) is same
+
+
 def test_a_session_the_server_does_not_hold_is_no_identity(rf):
     request = _api_get(rf)
     request.session = _Session(session_key="madeupsession", known=set())
