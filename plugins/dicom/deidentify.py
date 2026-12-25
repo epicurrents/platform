@@ -60,18 +60,27 @@ its allowlist (``ingest.py``).
 
 import hashlib
 import hmac
+import struct
 
 from dicomanonymizer.dicomfields_selector import dicom_anonymization_database_selector
-from pydicom import Dataset, Sequence, dcmread
+from pydicom import DataElement, Dataset, Sequence
 from pydicom.datadict import DicomDictionary
 from pydicom.dataset import FileMetaDataset
+from pydicom.filereader import read_dataset, read_partial
 from pydicom.multival import MultiValue
 from pydicom.tag import Tag
-from pydicom.uid import UID
+from pydicom.uid import UID, DeflatedExplicitVRLittleEndian
+
+from plugins.dicom.reading import FileSlice, HeaderReader, checked_transfer_syntax
 
 #: Bumped with every change to what the pass writes. Stamped on each instance it rewrites. Version 2 stamps Patient
-#: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method.
-DICOM_DEIDENTIFICATION_VERSION = 2
+#: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method. Version 3 copies the
+#: pixel data from file to file without holding it; what it writes is what 2 wrote.
+DICOM_DEIDENTIFICATION_VERSION = 3
+
+#: The pixel data attributes, and the VR each has in an implicit VR file, which states none.
+_PIXEL_DATA = {0x7FE00008: "OF", 0x7FE00009: "OD", 0x7FE00010: "OW"}
+_UNDEFINED_LENGTH = 0xFFFFFFFF
 
 #: The dicom-anonymizer database module holding the Annex E table, named by the standard's edition.
 ANNEX_E_TABLE = "dicomfields_2026c"
@@ -381,6 +390,70 @@ def deidentify_dataset(
     return ds
 
 
+def _at_pixel_data(tag, vr, length) -> bool:
+    return tag in _PIXEL_DATA
+
+
+def _encapsulated_length(reader: HeaderReader) -> int:
+    """The bytes of the items from *reader*'s position up to their delimiter, which it is left behind."""
+    start = reader.tell()
+    while True:
+        head = reader.read_uncounted(8)
+        if head[:4] == b"\xfe\xff\xdd\xe0":  # Sequence Delimitation Item
+            return reader.tell() - len(head) - start
+        if len(head) < 8:
+            raise DeidentificationError("The compressed pixel data has no end.")
+        tag, length = head[:4], struct.unpack("<L", head[4:])[0]
+        if tag != b"\xfe\xff\x00\xe0" or length == _UNDEFINED_LENGTH:  # Item
+            raise DeidentificationError("The compressed pixel data is not a sequence of items.")
+        reader.seek(length, 1)
+
+
+def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: bool) -> DataElement | None:
+    """The pixel data element at *reader*'s position, its value left in the file; None where no such element is."""
+    order = "<" if little_endian else ">"
+    head = reader.read(8)
+    if len(head) < 8:
+        return None
+    group, element = struct.unpack(f"{order}HH", head[:4])
+    tag = Tag(group, element)
+    if tag not in _PIXEL_DATA:
+        return None
+    if implicit:
+        vr = _PIXEL_DATA[tag]
+        length = struct.unpack(f"{order}L", head[4:])[0]
+    else:
+        vr = head[4:6].decode("latin-1")
+        if vr == "UN":
+            vr = _PIXEL_DATA[tag]
+        if vr not in ("OB", "OW", "OF", "OD"):
+            raise DeidentificationError(f"The pixel data has VR {vr!r}.")
+        length = struct.unpack(f"{order}L", reader.read(4))[0]
+    start = reader.tell()
+    undefined = length == _UNDEFINED_LENGTH
+    if undefined:
+        length = _encapsulated_length(reader)
+    else:
+        length = min(length, reader.size - start)
+        reader.seek(start + length)
+    value = DataElement(tag, vr, FileSlice(reader.name, start, length))
+    value.is_undefined_length = undefined
+    return value
+
+
+def _read_without_pixels(reader: HeaderReader) -> Dataset:
+    """The whole dataset of *reader*'s file, except that its pixel data stays on disk until it is written."""
+    if checked_transfer_syntax(reader) == DeflatedExplicitVRLittleEndian:
+        return read_partial(reader)
+    ds = read_partial(reader, stop_when=_at_pixel_data)
+    implicit, little_endian = ds.original_encoding
+    while (element := _read_pixel_element(reader, implicit=implicit, little_endian=little_endian)) is not None:
+        ds[element.tag] = element
+        # What follows the pixels, a private group among it, is walked like the rest.
+        ds.update(read_dataset(reader, implicit, little_endian, stop_when=_at_pixel_data))
+    return ds
+
+
 def deidentify_file(
     source: str,
     target: str,
@@ -388,17 +461,25 @@ def deidentify_file(
     key: str,
     author_id: int,
     retain_patient_characteristics: bool = False,
+    max_header_size: int | None = None,
 ) -> None:
-    """Read the DICOM file at *source* in full, de-identify it and write the result to *target*.
+    """Read the DICOM file at *source*, de-identify it and write the result to *target*.
 
-    The keyword arguments are :func:`deidentify_dataset`'s. *target* must not be *source*: pydicom may read
-    deferred values from the source while writing.
+    The keyword arguments are :func:`deidentify_dataset`'s, and *max_header_size* bounds what is read into memory
+    (:class:`~plugins.dicom.reading.HeaderReader`): everything but the pixel data, which is copied from *source* while
+    *target* is written. *target* must therefore not be *source*.
     """
-    ds = dcmread(source)
-    deidentify_dataset(
-        ds,
-        key=key,
-        author_id=author_id,
-        retain_patient_characteristics=retain_patient_characteristics,
-    )
-    ds.save_as(target, enforce_file_format=True)
+    with HeaderReader(source, max_header_size) as reader:
+        ds = _read_without_pixels(reader)
+        try:
+            deidentify_dataset(
+                ds,
+                key=key,
+                author_id=author_id,
+                retain_patient_characteristics=retain_patient_characteristics,
+            )
+            ds.save_as(target, enforce_file_format=True)
+        finally:
+            for tag in _PIXEL_DATA:
+                if tag in ds and ds[tag].is_buffered:
+                    ds[tag].value.close()
