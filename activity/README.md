@@ -257,6 +257,7 @@ A guard decides on `rollback_target_state(change, existing_obj)`, the fields the
 | `annotations.code` | A row its vocabulary refuses now, or not in the vocabulary's stored spelling (5c-04). |
 | `federation.federatedpeer` | Any change to `public_key`, `public_key_next` or `is_trusted`. |
 | `federation.federationauditlog`, `compute.pipelinerunaudit` | Every rollback. Both are kept out of the change log; the guard covers copies written before. |
+| `media.mediafile` | One that would attach the file to a parent it does not have now: attaching shares the file, which the endpoint asks the share right for. |
 | `dicom.dicomstudy`, `dicom.dicominstance` | The study's `deidentification_version`, which the terms refusal reads (5d-02); an instance's file state. |
 
 ### Rollback execution
