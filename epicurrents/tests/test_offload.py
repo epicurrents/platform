@@ -187,6 +187,12 @@ class TestDeploymentPairing:
         # that topology is the only thing that should turn it on.
         assert "PROXY_FILE_OFFLOAD_ENABLED=True" in PROXY_COMPOSE.read_text()
 
+    def test_the_overlay_trusts_its_own_proxy_service_by_name(self):
+        source = PROXY_COMPOSE.read_text()
+        name = re.search(r"- TRUSTED_PROXIES=\$\{TRUSTED_PROXIES:-(\w+)\}", source)
+        assert name, "the overlay no longer defaults TRUSTED_PROXIES"
+        assert re.search(rf"^  {name.group(1)}:$", source, re.MULTILINE), "it names no service of the overlay"
+
     def test_offloaded_responses_are_not_cacheable(self):
         """SecurityHeadersMiddleware never runs on a response Django did not write."""
         block = re.search(r"handle_response @offload \{(.*?)\n\t\t\t\}", CADDYFILE.read_text(), re.DOTALL)

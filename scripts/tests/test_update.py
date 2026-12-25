@@ -2626,6 +2626,8 @@ class TestProgressLines:
     def test_a_failed_health_check_is_reported_on_a_line(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         fakebin.stub("curl", exit_code=1)
+        # The script polls for two minutes before it gives up; the waiting is not under test.
+        fakebin.stub("sleep")
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
         # A failed health check is a failed run: a caller that keys on the exit
         # status must not read it as success.

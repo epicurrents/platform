@@ -240,7 +240,7 @@ class AgreementGateMiddleware:
 
     def __call__(self, request):
         user = getattr(request, "user", None)
-        if user is None or not user.is_authenticated or not _gated(request.path, request.method):
+        if user is None or not user.is_authenticated or not _gated(request.path_info, request.method):
             return self.get_response(request)
         binding_pk = binding_agreement_pk()
         if binding_pk is None:
