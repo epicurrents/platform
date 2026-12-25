@@ -353,6 +353,12 @@ def _resolve_codeable_parent_or_400(content_type_id: int, object_id: str, user):
 _STANDARD_MAX_LENGTH = Code._meta.get_field("standard").max_length
 
 
+def _require_storable_standard(standard: str) -> None:
+    """Answer 422 to a code's *standard* that is empty or that its column cannot hold."""
+    if not standard or len(standard) > _STANDARD_MAX_LENGTH:
+        raise HttpError(422, f"a code's standard is 1 to {_STANDARD_MAX_LENGTH} characters")
+
+
 def _full_clean(instance) -> None:
     """Validate *instance* against its model, answering 422 with the model's messages rather than raising a 500."""
     try:
@@ -378,8 +384,7 @@ def _inline_codes(codes: dict | None, *, patch: dict | None = None) -> dict | No
     if codes is None:
         return None
     for standard, code in codes.items():
-        if not standard or len(standard) > _STANDARD_MAX_LENGTH:
-            raise HttpError(422, f"a code's standard is 1 to {_STANDARD_MAX_LENGTH} characters")
+        _require_storable_standard(standard)
         try:
             # The vocabulary's canonical spelling is what gets written.
             code.value = validate_code(standard, code.value, code.meta)
@@ -1325,6 +1330,7 @@ def create_code(request, payload: CodeIn):
     user = _require_auth(request)
     parent = _resolve_codeable_parent_or_400(payload.content_type_id, payload.object_id, user)
 
+    _require_storable_standard(payload.standard)
     try:
         payload.value = validate_code(payload.standard, payload.value, payload.meta)
     except ValueError as exc:
@@ -1365,6 +1371,7 @@ def update_code(request, code_id: int, payload: CodePatch):
     for field_name, field_value in patch.items():
         setattr(code, field_name, field_value)
 
+    _require_storable_standard(code.standard)
     try:
         code.value = validate_code(code.standard, code.value, code.meta)
     except ValueError as exc:
