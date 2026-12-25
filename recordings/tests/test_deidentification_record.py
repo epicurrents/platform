@@ -80,6 +80,7 @@ PINNED_SOURCE_DIGESTS = {
     9: "8f8b73b9cc4778b343808f276c223f4f88f5ec03c5323ecf9554fff53e7fe25a",
     10: "67999a2588c2b85e6c481cf2aedb4c4a516d529b1fb42ebd512dbd9dc6dfb157",
     11: "c121acac04c6088a77e245e9b0f817fb1e26f30fa988645b4ca646ff4deb33ec",
+    12: "cc6f79d99d7b52a2fad81e221a6dfd3d52c3751cb6efb2f6e41ee83c93e55add",
 }
 _TWO_FUNCTION_VERSIONS = frozenset({1, 2})
 
