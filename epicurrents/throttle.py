@@ -179,7 +179,7 @@ def check_request_throttle(request) -> int | None:
     try:
         from epicurrents.middleware import _API_PATH_RE
 
-        path = request.path
+        path = request.path_info
         if not _API_PATH_RE.match(path):
             return None
         scope = _scope_for_path(path)
