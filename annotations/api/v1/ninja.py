@@ -40,7 +40,7 @@ import json
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import CharField
 from django.db.models.functions import Cast
 from django.http import HttpResponse
@@ -1303,6 +1303,23 @@ def delete_label(request, object_hash: str):
 # ── Code endpoints ────────────────────────────────────────────────────────────
 
 
+def _save_code(code: Code) -> None:
+    """Save *code*, answering 409 where its annotation already carries another code of the standard.
+
+    The unique constraint decides, so of two requests at once the second is refused as well.
+    """
+    try:
+        with transaction.atomic():
+            code.save()
+    except IntegrityError as exc:
+        others = Code.objects.filter(
+            content_type_id=code.content_type_id, object_id=code.object_id, standard=code.standard
+        ).exclude(pk=code.pk)
+        if not others.exists():
+            raise
+        raise HttpError(409, "This annotation already has a code of that standard. Change that code instead.") from exc
+
+
 @codes_router.post("/", auth=None)
 def create_code(request, payload: CodeIn):
     user = _require_auth(request)
@@ -1322,7 +1339,7 @@ def create_code(request, payload: CodeIn):
         meta=payload.meta,
     )
     with transaction.atomic():
-        code.save()
+        _save_code(code)
         log_activity(verb="annotations.code.create", target=code)
     return _serialize_code(code)
 
@@ -1354,7 +1371,7 @@ def update_code(request, code_id: int, payload: CodePatch):
         raise HttpError(422, str(exc)) from exc
 
     with transaction.atomic():
-        code.save()
+        _save_code(code)
         log_activity(
             verb="annotations.code.update",
             target=code,

@@ -11,6 +11,7 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
+from activity.models import Activity
 from annotations.models import Code, Event
 from conftest import patch_json, post_json
 
@@ -147,3 +148,36 @@ class TestCodeMetaJson:
         code.refresh_from_db()
         assert code.meta == {"keep": True}
         assert code.value == "Seizure-cluster"
+
+
+@pytest.mark.django_db
+class TestOneCodePerStandard:
+    """An annotation carries one code per standard, and a second one is refused rather than failing on the constraint."""
+
+    def test_a_second_code_of_a_standard_is_refused(self, auth_client, event):
+        c, _user = auth_client
+        first = post_json(c, CODES_URL, _payload(event))
+        assert first.status_code == 200, first.content
+        before = Activity.objects.filter(verb="annotations.code.create").count()
+        resp = post_json(c, CODES_URL, _payload(event, value="Spike"))
+        assert resp.status_code == 409, resp.content
+        assert Code.objects.get().value == "Seizure"
+        assert Activity.objects.filter(verb="annotations.code.create").count() == before
+
+    def test_another_standard_is_accepted(self, auth_client, event):
+        c, _user = auth_client
+        for standard in ("hed", "snomed"):
+            assert post_json(c, CODES_URL, _payload(event, standard=standard)).status_code == 200
+
+    def test_a_code_does_not_move_to_a_standard_already_carried(self, auth_client, event):
+        c, _user = auth_client
+        ids = [post_json(c, CODES_URL, _payload(event, standard=name)).json()["id"] for name in ("hed", "snomed")]
+        resp = patch_json(c, f"{CODES_URL}{ids[1]}", {"standard": "hed"})
+        assert resp.status_code == 409, resp.content
+        assert Code.objects.get(pk=ids[1]).standard == "snomed"
+
+    def test_a_patch_that_names_the_codes_own_standard_is_accepted(self, auth_client, event):
+        c, _user = auth_client
+        code_id = post_json(c, CODES_URL, _payload(event)).json()["id"]
+        resp = patch_json(c, f"{CODES_URL}{code_id}", {"standard": "hed", "value": "Spike"})
+        assert resp.status_code == 200, resp.content
