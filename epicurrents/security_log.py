@@ -333,8 +333,12 @@ def log_security_event(event_type: str, **fields: Any) -> None:
 #: Seconds the addresses of a proxy named by host name are remembered, a failed lookup included.
 _PROXY_NAME_TTL = 30
 
-#: Host name -> (monotonic expiry, its addresses).
-_proxy_name_cache: dict[str, tuple[float, frozenset]] = {}
+#: Seconds since a name last resolved during which a failed lookup leaves its addresses standing. Not for ever: the
+#: address of a proxy that is gone can be given to another container.
+_PROXY_NAME_KEEP = 300
+
+#: Host name -> (monotonic expiry, its addresses, when they were found).
+_proxy_name_cache: dict[str, tuple[float, frozenset, float]] = {}
 
 
 def _parse_address(value: str | None):
@@ -350,7 +354,8 @@ def _named_proxy_addresses(name: str) -> frozenset:
     """The addresses the host *name* resolves to, remembered for ``_PROXY_NAME_TTL`` seconds.
 
     A container's address changes when it is recreated, which is why the name is looked up again rather than once.
-    A name that does not resolve is no address, with a logged warning.
+    A name that does not resolve keeps the addresses it had for ``_PROXY_NAME_KEEP`` seconds, since without them every
+    caller is taken for the proxy; after that, or if it never resolved, it is no address, with a logged warning.
     """
     now = time.monotonic()
     cached = _proxy_name_cache.get(name)
@@ -359,6 +364,9 @@ def _named_proxy_addresses(name: str) -> frozenset:
     try:
         found = {_parse_address(info[4][0]) for info in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)}
     except (OSError, UnicodeError):
+        if cached is not None and cached[1] and now - cached[2] < _PROXY_NAME_KEEP:
+            _proxy_name_cache[name] = (time.monotonic() + _PROXY_NAME_TTL, *cached[1:])
+            return cached[1]
         found = set()
         logger.warning(
             "Invalid TRUSTED_PROXIES entry %r (not a valid CIDR, and no host of that name resolves); this hop will be "
@@ -366,7 +374,7 @@ def _named_proxy_addresses(name: str) -> frozenset:
             name,
         )
     addresses = frozenset(address for address in found if address is not None)
-    _proxy_name_cache[name] = (time.monotonic() + _PROXY_NAME_TTL, addresses)
+    _proxy_name_cache[name] = (time.monotonic() + _PROXY_NAME_TTL, addresses, now)
     return addresses
 
 

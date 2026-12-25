@@ -208,6 +208,20 @@ class TestAProxyNamedByHost:
         clock[0] += security_log._PROXY_NAME_TTL
         assert get_client_ip(request) == "8.8.8.8"
 
+    def test_a_failed_lookup_leaves_the_last_answer_standing_for_a_while(self, settings, proxy_names, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(security_log.time, "monotonic", lambda: clock[0])
+        settings.TRUSTED_PROXIES = ["caddy"]
+        proxy_names["caddy"] = ["172.18.0.6"]
+        request = _FakeRequest(REMOTE_ADDR="172.18.0.6", HTTP_X_FORWARDED_FOR="8.8.8.8")
+        assert get_client_ip(request) == "8.8.8.8"
+        del proxy_names["caddy"]
+        while clock[0] + security_log._PROXY_NAME_TTL < 1000 + security_log._PROXY_NAME_KEEP:
+            clock[0] += security_log._PROXY_NAME_TTL
+            assert get_client_ip(request) == "8.8.8.8"
+        clock[0] += security_log._PROXY_NAME_TTL
+        assert get_client_ip(request) == "172.18.0.6"
+
     def test_a_request_without_the_header_looks_nothing_up(self, settings, monkeypatch):
         monkeypatch.setattr(security_log.socket, "getaddrinfo", lambda *a, **k: pytest.fail("looked up"))
         settings.TRUSTED_PROXIES = ["caddy"]
