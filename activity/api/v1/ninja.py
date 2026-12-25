@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from ninja import NinjaAPI, Query, Schema
 from ninja.errors import HttpError
 
@@ -28,6 +28,9 @@ from epicurrents.permissions import is_integer_key
 
 #: The listing a change-log cursor is issued for; see epicurrents/cursors.py.
 _CHANGES_CURSOR = "activity.changes"
+
+#: The 409 of a rollback the database refuses, such as a deleted row whose unique value another row has since taken.
+_ROLLBACK_CONFLICT = "This state conflicts with data written since, so it cannot be restored."
 
 api = NinjaAPI(
     title="Activity API",
@@ -395,6 +398,8 @@ def rollback_bulk_endpoint(request, payload: BulkRollbackIn):
         # transaction has already been rolled back by exit. Surface a 409
         # so the caller sees "row integrity issue, can't apply this rollback".
         raise HttpError(409, str(exc))
+    except IntegrityError as exc:
+        raise HttpError(409, _ROLLBACK_CONFLICT) from exc
     except ValueError as exc:
         # Non-restorable entry in the batch (erased row, erasure
         # record, vanished model); the transaction rolled back on exit.
@@ -435,6 +440,8 @@ def rollback_change_endpoint(request, change_id: int):
         raise HttpError(403, "You do not have permission to rollback this object state")
     except ChangeHashMismatch as exc:
         raise HttpError(409, str(exc))
+    except IntegrityError as exc:
+        raise HttpError(409, _ROLLBACK_CONFLICT) from exc
     except ValueError as exc:
         raise HttpError(400, str(exc))
 

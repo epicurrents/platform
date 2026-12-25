@@ -40,7 +40,7 @@ import json
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import CharField
 from django.db.models.functions import Cast
 from django.http import HttpResponse
@@ -353,6 +353,12 @@ def _resolve_codeable_parent_or_400(content_type_id: int, object_id: str, user):
 _STANDARD_MAX_LENGTH = Code._meta.get_field("standard").max_length
 
 
+def _require_storable_standard(standard: str) -> None:
+    """Answer 422 to a code's *standard* that is empty or that its column cannot hold."""
+    if not standard or len(standard) > _STANDARD_MAX_LENGTH:
+        raise HttpError(422, f"a code's standard is 1 to {_STANDARD_MAX_LENGTH} characters")
+
+
 def _full_clean(instance) -> None:
     """Validate *instance* against its model, answering 422 with the model's messages rather than raising a 500."""
     try:
@@ -378,8 +384,7 @@ def _inline_codes(codes: dict | None, *, patch: dict | None = None) -> dict | No
     if codes is None:
         return None
     for standard, code in codes.items():
-        if not standard or len(standard) > _STANDARD_MAX_LENGTH:
-            raise HttpError(422, f"a code's standard is 1 to {_STANDARD_MAX_LENGTH} characters")
+        _require_storable_standard(standard)
         try:
             # The vocabulary's canonical spelling is what gets written.
             code.value = validate_code(standard, code.value, code.meta)
@@ -1303,11 +1308,29 @@ def delete_label(request, object_hash: str):
 # ── Code endpoints ────────────────────────────────────────────────────────────
 
 
+def _save_code(code: Code) -> None:
+    """Save *code*, answering 409 where its annotation already carries another code of the standard.
+
+    The unique constraint decides, so of two requests at once the second is refused as well.
+    """
+    try:
+        with transaction.atomic():
+            code.save()
+    except IntegrityError as exc:
+        others = Code.objects.filter(
+            content_type_id=code.content_type_id, object_id=code.object_id, standard=code.standard
+        ).exclude(pk=code.pk)
+        if not others.exists():
+            raise
+        raise HttpError(409, "This annotation already has a code of that standard. Change that code instead.") from exc
+
+
 @codes_router.post("/", auth=None)
 def create_code(request, payload: CodeIn):
     user = _require_auth(request)
     parent = _resolve_codeable_parent_or_400(payload.content_type_id, payload.object_id, user)
 
+    _require_storable_standard(payload.standard)
     try:
         payload.value = validate_code(payload.standard, payload.value, payload.meta)
     except ValueError as exc:
@@ -1322,7 +1345,7 @@ def create_code(request, payload: CodeIn):
         meta=payload.meta,
     )
     with transaction.atomic():
-        code.save()
+        _save_code(code)
         log_activity(verb="annotations.code.create", target=code)
     return _serialize_code(code)
 
@@ -1348,13 +1371,14 @@ def update_code(request, code_id: int, payload: CodePatch):
     for field_name, field_value in patch.items():
         setattr(code, field_name, field_value)
 
+    _require_storable_standard(code.standard)
     try:
         code.value = validate_code(code.standard, code.value, code.meta)
     except ValueError as exc:
         raise HttpError(422, str(exc)) from exc
 
     with transaction.atomic():
-        code.save()
+        _save_code(code)
         log_activity(
             verb="annotations.code.update",
             target=code,

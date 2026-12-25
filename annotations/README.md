@@ -235,7 +235,7 @@ This is the same class of gap as bulk DML on tracked models — covered by the "
 
 ### `Code` uniqueness
 
-`Code` declares a `UniqueConstraint` on `(content_type, object_id, standard)`, enforcing the contract that the canonical write idiom `update_or_create(content_type=..., object_id=..., standard=..., defaults={...})` relies on. Without the constraint, two concurrent requests setting the same `standard` on the same target could both decide to INSERT and leave duplicate rows; with it, the second hits a constraint violation and the application can retry with the row that won.
+`Code` declares a `UniqueConstraint` on `(content_type, object_id, standard)`, enforcing the contract that the canonical write idiom `update_or_create(content_type=..., object_id=..., standard=..., defaults={...})` relies on. Without the constraint, two concurrent requests setting the same `standard` on the same target could both decide to INSERT and leave duplicate rows; with it, the second hits a constraint violation and the application can retry with the row that won. `POST /codes/`, and a `PATCH /codes/{id}` that changes the `standard`, answer 409 for a standard the annotation already carries, and 422 for one that is empty or longer than the column's 64 characters.
 
 ### Orphan-on-delete handling
 
