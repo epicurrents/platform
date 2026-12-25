@@ -140,6 +140,27 @@ def test_one_client_cannot_spend_a_tokens_budget_for_the_others(rf):
     assert _token_bucket(rf, "tok", REMOTE_ADDR="192.0.2.1") != _token_bucket(rf, "tok", REMOTE_ADDR="192.0.2.2")
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        ("2001:db8:0:1::1", "2001:db8:0:1:ffff::2", True),
+        ("2001:db8:0:1::1", "2001:db8:0:2::1", False),
+        ("::ffff:192.0.2.1", "192.0.2.1", True),
+        ("::ffff:192.0.2.1", "::ffff:192.0.2.2", False),
+        ("192.0.2.1", "192.0.2.2", False),
+    ],
+)
+def test_an_ipv6_client_is_counted_by_its_64(rf, first, second, same):
+    def buckets(address):
+        request = rf.get("/api/v1/x", {"share_token": "tok"}, REMOTE_ADDR=address)
+        request.user = AnonymousUser()
+        return dict(throttle._identities(request))
+
+    one, other = buckets(first), buckets(second)
+    assert (one["ip"] == other["ip"]) is same
+    assert (one["token"] == other["token"]) is same
+
+
 def test_a_session_the_server_does_not_hold_is_no_identity(rf):
     request = _api_get(rf)
     request.session = _Session(session_key="madeupsession", known=set())

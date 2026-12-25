@@ -8,6 +8,7 @@ their text.
 import json
 import logging
 import re
+from base64 import b64encode
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from django.conf import settings
 ROOT = Path(settings.BASE_DIR)
 
 
-def _access_line(path, decoded):
+def _access_line(path, decoded, **headers):
     pytest.importorskip("gunicorn.glogging")
     from gunicorn.config import Config
     from gunicorn.util import load_class
@@ -39,6 +40,7 @@ def _access_line(path, decoded):
         "HTTP_REFERER": f"https://host{url}",
         "HTTP_USER_AGENT": "probe",
         "REMOTE_ADDR": "192.0.2.1",
+        **headers,
     }
     response = SimpleNamespace(status="200 OK", sent=12, headers=[])
     logger = load_class(logger_class.group(1))(Config())
@@ -56,6 +58,14 @@ def test_a_url_cannot_forge_a_line_of_the_web_log():
     line = _access_line('/x%0A192.0.2.9 "GET', '/x\n192.0.2.9 "GET')
     assert "\n" not in line
     assert "/x%0A192.0.2.9" in line
+
+
+def test_a_basic_auth_user_name_cannot_forge_a_line_of_the_web_log():
+    credentials = b64encode(b'bob\n192.0.2.9 - admin "GET:pw').decode()
+    line = _access_line("/x", "/x", HTTP_AUTHORIZATION=f"Basic {credentials}")
+    assert line.startswith("192.0.2.1 - - [")
+    assert "\n" not in line
+    assert "192.0.2.9" not in line
 
 
 def test_the_web_error_log_names_a_failed_request_without_its_query(caplog):

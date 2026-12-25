@@ -111,7 +111,8 @@ services:
     #
     # --access-logformat is gunicorn's default without the query string and the
     # Referer: a ?share_token= is a credential, and both carry it. The logger
-    # class keeps %(U)s percent-encoded, so no URL can break a log line in two.
+    # class keeps %(U)s percent-encoded, so no URL can break a log line in two,
+    # and logs no Basic user name, which could.
     # The Caddyfile filters the proxy's log the same way.
     command:
       - gunicorn
