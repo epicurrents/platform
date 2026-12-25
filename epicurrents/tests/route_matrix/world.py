@@ -96,6 +96,7 @@ class World:
     folder: object
     d_item: object
     coll: object
+    other_coll: object
     c_item: object
     tag: object
     other_tag: object
@@ -222,6 +223,8 @@ def build_world(make_user, make_superuser, tmp_path, state: str) -> World:
     DatasetItem.objects.create(dataset=dataset, content_type=_ct(media), object_id=str(media.pk))
 
     coll = Collection.objects.create(author=author, name="collection-name-matrix")
+    # An empty one, so that moving R's item to it writes a row.
+    other_coll = Collection.objects.create(author=author, name="elsewhere-matrix")
     c_item = CollectionItem.objects.create(collection=coll, content_type=_ct(rec), object_id=str(rec.pk))
     tag = Tag.objects.create(author=author, name="tag-name-matrix")
     t_item = TaggedItem.objects.create(tag=tag, content_type=_ct(rec), object_id=str(rec.pk))
@@ -316,6 +319,7 @@ def build_world(make_user, make_superuser, tmp_path, state: str) -> World:
         folder=folder,
         d_item=d_item,
         coll=coll,
+        other_coll=other_coll,
         c_item=c_item,
         tag=tag,
         other_tag=other_tag,

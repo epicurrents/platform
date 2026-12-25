@@ -325,7 +325,7 @@ def _requests(method: str, url: str, op, w: World):
     elif url.endswith("/access/") and method == "POST":
         body = {"access_target_id": w.callers["unr"].pk, "can_read": True, "apply_middleware": False}
     elif "/collections/" in url and url.endswith("/move"):
-        body = {"target_collection_id": w.coll.pk}
+        body = {"target_collection_id": w.other_coll.pk}
     # Bulk routes name the world's objects, so the per-object check runs rather than a loop over nothing.
     elif url.endswith("/set-mains"):
         body = {"hashes": [w.rec_hash], "power_line_frequency": 50.0}

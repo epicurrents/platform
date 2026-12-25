@@ -22,6 +22,7 @@ from epicurrents.tests.route_matrix.harness import (
     NOT_NINJA,
     SPOOL_DIR_NAME,
     UNFILLED,
+    Cell,
     StateResult,
     parse_table,
     render_table,
@@ -126,13 +127,32 @@ def _needle_problems(state: str, world: World, result: StateResult) -> list[str]
     return problems
 
 
+#: Routes that answer a token that conveys nothing where ``anon`` is refused, and why that discloses nothing.
+ANSWERS_ANY_TOKEN: dict[tuple[str, str], str] = {
+    ("GET", "/recordings/api/v1/attachments/"): "a listing filtered per recording, empty for a token that reads none",
+}
+
+
 def _foreign_token_problems(result: StateResult) -> list[str]:
-    """``ntok`` presents a token that conveys nothing on the route, so it gets no planted string ``anon`` does not."""
-    return [
-        f"{method} {route} serves {', '.join(gained)} to a token that conveys nothing there"
-        for (method, route), cells in result.rows.items()
-        if (gained := sorted(set(cells["ntok"].leaks) - set(cells["anon"].leaks)))
+    """``ntok`` presents a token that conveys nothing on the route, so it gets nothing ``anon`` does not: no planted
+    string, and no answer but a refusal where ``anon`` is refused, which is all that shows on a route whose answer
+    carries none: a file's bytes, or the 409 of a recording found but not ready."""
+
+    def refused(cell) -> bool:
+        return cell.status in (401, 403, 404)
+
+    problems = [
+        f"ANSWERS_ANY_TOKEN names a route that no longer does: {method} {route}"
+        for method, route in ANSWERS_ANY_TOKEN
+        if (method, route) not in result.rows or refused(result.rows[method, route]["ntok"])
     ]
+    for (method, route), cells in result.rows.items():
+        foreign, anon = cells["ntok"], cells["anon"]
+        if gained := sorted(set(foreign.leaks) - set(anon.leaks)):
+            problems.append(f"{method} {route} serves {', '.join(gained)} to a token that conveys nothing there")
+        elif refused(anon) and not refused(foreign) and (method, route) not in ANSWERS_ANY_TOKEN:
+            problems.append(f"{method} {route} answers {foreign.status} to a token that conveys nothing there")
+    return problems
 
 
 def _write_table(state: str, result: StateResult) -> None:
@@ -193,6 +213,21 @@ def test_route_matrix(state, make_user, make_superuser, tmp_path, settings):
         problems += _compare(state, result, parse_table(table_path.read_text()))
 
     assert not problems, f"{len(problems)} route matrix disagreements in state {state}:\n" + "\n".join(problems)
+
+
+def test_a_foreign_token_answered_is_reported():
+    """Whatever the answer carries: a file's bytes and an empty body hold no planted string."""
+
+    def problems(route, anon, foreign):
+        listing = {"anon": Cell(401), "ntok": Cell(200)}
+        rows = {("GET", "/recordings/api/v1/attachments/"): listing, ("GET", route): {"anon": anon, "ntok": foreign}}
+        return _foreign_token_problems(StateResult(rows=rows, unfilled=[], get_writes=[]))
+
+    assert problems("/file", Cell(401), Cell(200)) == ["GET /file answers 200 to a token that conveys nothing there"]
+    assert len(problems("/file", Cell(401), Cell(409))) == 1
+    assert len(problems("/file", Cell(401), Cell(403, ("rhash",)))) == 1
+    assert problems("/file", Cell(401), Cell(403)) == []
+    assert problems("/health", Cell(200), Cell(200)) == []
 
 
 def test_defect_entries_are_well_formed():

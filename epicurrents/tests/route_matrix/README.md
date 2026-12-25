@@ -15,7 +15,7 @@ The world is a recording R with meta and a channel row, a media file M attached 
 
 The features a deployment opts into are on: remote maintenance (with the spool in the test's temporary directory, emptied after every cell), the public dataset listing, and `.pdf` in the media allowlist, so media bytes are served. OIDC stays off, since a configured provider would send the login routes to a network discovery document.
 
-The callers: `anon` (no session), `unr` (signed in, no grant), `stf` (staff), `rd` (de-identifying direct rows), `raw` (raw direct rows), `grp` (de-identifying group rows), `dsr` (read on D only), `rcr` (read on R only), `wr` (read and write), `wo` (write without read), `shr` (read and share), `tok` (the share token of R, M or D by route), `xtok` (the token of an object that shares the route's own: D's on R's and M's routes, R's on M's and D's), `ntok` (a token that conveys nothing on the route: M's on R's and D's, an empty dataset's on M's and the annotations'; the test fails where it is served a planted string `anon` is not), `auth` (author), `su` (superuser). The states: `ready`, `failed` (R FAILED), `trashed` (R trashed), `gated` (D release-gated, R unreleased), `media_trashed`, `ds_trashed`, `lapsed` (R and M were added to D by `rd`, who may not share them, so D conveys neither).
+The callers: `anon` (no session), `unr` (signed in, no grant), `stf` (staff), `rd` (de-identifying direct rows), `raw` (raw direct rows), `grp` (de-identifying group rows), `dsr` (read on D only), `rcr` (read on R only), `wr` (read and write), `wo` (write without read), `shr` (read and share), `tok` (the share token of R, M or D by route), `xtok` (the token of an object that shares the route's own: D's on R's and M's routes, R's on M's and D's), `ntok` (a token that conveys nothing on the route: M's on R's and D's, an empty dataset's on M's and the annotations'; the test fails where it is served a planted string `anon` is not, or answered with anything but a 401, 403 or 404 where `anon` is refused, outside the routes `ANSWERS_ANY_TOKEN` names), `auth` (author), `su` (superuser). The states: `ready`, `failed` (R FAILED), `trashed` (R trashed), `gated` (D release-gated, R unreleased), `media_trashed`, `ds_trashed`, `lapsed` (R and M were added to D by `rd`, who may not share them, so D conveys neither).
 
 ## Reading a cell
 
@@ -37,6 +37,8 @@ A cell is the status code, then `+db` when a write request changed a row outside
 Every needle is read back from the world's rows. In `ready` each must be served to somebody, or be named in `NEVER_SERVED` with the reason and be served to nobody in any state; a needle that can no longer fire fails the test.
 
 Objects the world does not build (federation peers and grants, maintenance jobs and packages, snapshots, OIDC providers, signal versions) are addressed by an identifier that does not exist, so their cells pin the tier check that runs before the lookup. Their own access rules are their apps' tests.
+
+Three deletes of something the world does not hold answer success and write for nobody, so only their status says who is allowed: a dataset's public listing, a reviewer's approval and the caller's push subscription.
 
 ## When the test fails
 
