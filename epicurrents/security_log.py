@@ -36,9 +36,14 @@ Event types in current use:
   prompt, and ``phase="enrolment"`` marks the confirmation step instead, where
   a wrong code is an unscanned QR rather than a guess.
 - ``auth.2fa_blocked`` — a code was submitted during an active lockout, the
-  second-factor counterpart of ``auth.login_blocked``. The lockout itself is
-  reported by the last ``auth.2fa_failed`` before it, whose ``attempts`` field
-  reaches the threshold.
+  second-factor counterpart of ``auth.login_blocked``.
+- ``auth.2fa_lockout`` — wrong second-factor codes reached the threshold, at
+  the login prompt, an enrolment's confirmation or a step-up. ``actor_id``;
+  ``lockouts`` counts the lockouts since the factor was last proven and
+  ``lockout_seconds`` is how long this one lasts, doubling each time. Whoever
+  causes one holds the account's password or a session of it, so one that is
+  not the holder's own is a stolen credential. The address is on the
+  ``auth.2fa_failed`` or ``auth.stepup_failed`` before it.
 - ``auth.2fa_backup_used`` — a login consumed a recovery code rather than a
   generated one. Expected occasionally and worth watching in bulk: ``remaining``
   carries how many are left, and a run of these across accounts is what
