@@ -397,7 +397,7 @@ Limiting accounts to vetted hospital domains is the boundary that bounds PHI spr
 | 2 | Entra "User assignment required" + per-hospital group assignment | Identity-provider side — Entra refuses to issue a token to an unassigned user | Documented, operator-configured |
 | 3 | `groups`-claim gate (membership of a "signed the confidentiality agreement" group) | Would request the `groups` claim and check it in `resolve_identity` | Documented, not implemented |
 
-Control #1 is enforced on every login (existing links included) and rejects guest / B2B accounts, whose UPN yields no home domain. It is a backstop, not the primary gate — a domain is a crude proxy for "vetted user". Prefer #2 (or #3) as the primary control and keep #1 as defence in depth. Implementing #3 means enabling the groups claim in the Entra app's token configuration and adding a membership check alongside the domain check.
+Control #1 is enforced on every login (existing links included) and rejects guest / B2B accounts. The domain is that of the `email` claim only when the token says the address is verified (`xms_edov`, or `email_verified` at other providers), and of the user principal name (`upn`, then `preferred_username`) otherwise: Entra's bare `email` is the mail attribute, which Microsoft documents as [unverified and not for authorisation](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference). It is a backstop, not the primary gate — a domain is a crude proxy for "vetted user". Prefer #2 (or #3) as the primary control and keep #1 as defence in depth. Implementing #3 means enabling the groups claim in the Entra app's token configuration and adding a membership check alongside the domain check.
 
 ### Settings
 
@@ -419,7 +419,7 @@ All read in [epicurrents/settings/common.py](../epicurrents/settings/common.py);
 
 1. **Register the app in Entra.** Microsoft Entra ID → App registrations → New registration. Supported account types: *Accounts in this organizational directory only (single tenant)*. Add a **Web** redirect URI of `https://<host>/api/v1/user/oidc/entra/callback`.
 2. **Collect credentials.** Note the Application (client) ID and Directory (tenant) ID. Under Certificates & secrets create a client secret and copy its value immediately.
-3. **Configure claims and permissions.** Under API permissions keep the delegated `openid`, `profile`, `email` Microsoft Graph scopes (grant admin consent if your tenant requires it). If you rely on the email allowlist or email linking, add `email` as an optional token claim under Token configuration.
+3. **Configure claims and permissions.** Under API permissions keep the delegated `openid`, `profile`, `email` Microsoft Graph scopes (grant admin consent if your tenant requires it). If you use the domain allowlist, add `upn`, `acct` and `xms_edov` to `email` as optional ID-token claims under Token configuration: `acct` marks a guest, and `xms_edov` is what lets an address count where the principal names are on another domain than the mail.
 4. **Fill `.env`.** Set `OIDC_ENABLED=true` and the `OIDC_ENTRA_*` values; set `OIDC_REDIRECT_URI` to the exact URI registered in step 1; set `OIDC_ENTRA_ALLOWED_DOMAINS` to the vetted hospital domains.
 5. **Install Authlib.** It is in [requirements.txt](../requirements.txt); rebuild the `web` and `celery` images so the dependency is present (it is imported lazily, so a missing install surfaces as a `provider_unavailable` login failure, not a boot crash).
 6. **Apply the migration.** `docker compose run --rm web python manage.py migrate user` (Postgres in the stack — never run this against the host SQLite database).
@@ -433,7 +433,7 @@ All read in [epicurrents/settings/common.py](../epicurrents/settings/common.py);
 - **Dev cross-origin.** The flow assumes the SPA and API share an origin (the production stack serves both from Django). With the Vite dev server on `:5173` and Django on `:8000`, the session cookie set by the callback is not sent back to the SPA origin. Test OIDC against the built, same-origin stack, not the dev server.
 - **`sub` is pseudonymous but still GDPR personal data.** It re-identifies the same person on every login, so `ExternalIdentity` rows fall under the same retention / erasure rules as `User` — it is not anonymous data.
 - **Provisioned users have no usable password.** They cannot use the password form or password reset; that is intended.
-- **Guest / B2B accounts are rejected by a non-empty allowlist.** Their UPN is mangled (`user_home.com#EXT#@tenant.onmicrosoft.com`) and yields no home domain.
+- **Guest / B2B accounts are rejected by a non-empty allowlist, once the token shows them as guests.** A guest's `email`, and usually `preferred_username`, is their own address, so `is_guest` goes by `acct`, an `idp` naming another directory, and the `#EXT#` of a guest's UPN. A guest whose token carries none of the three and whose own domain is on the list passes. Add `acct` as an optional claim, and try one guest account before opening the feature.
 
 ## Access review
 
