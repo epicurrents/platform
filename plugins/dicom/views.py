@@ -43,6 +43,8 @@ from django.core.exceptions import SuspiciousFileOperation
 from django.http import FileResponse, Http404, HttpResponse
 from django.utils._os import safe_join
 
+from epicurrents.csp import extend, replace, varied_policy
+
 # Types the OHIF dist depends on that the platform's mimetypes table may lack:
 # a .wasm module served as octet-stream fails WebAssembly.instantiateStreaming,
 # and a .mjs worker served as anything but JavaScript is refused as a module.
@@ -62,49 +64,19 @@ def demo_data_enabled() -> bool:
     return bool(settings.DEBUG and getattr(settings, "DICOM_OHIF_DEMO_DATA", False))
 
 
-def _extend(directives: list[str], name: str, source: str) -> None:
-    """Add *source* to directive *name*, deriving the directive from default-src when the policy has none.
-
-    Naming the directive keeps the addition from opening more than that one
-    fetch type, which widening default-src would.
-    """
-    for i, directive in enumerate(directives):
-        if directive.split()[0] == name:
-            if source not in directive.split():
-                directives[i] = f"{directive} {source}"
-            return
-    default = next((d for d in directives if d.split()[0] == "default-src"), "default-src 'self'")
-    directives.append(f"{name} {' '.join(default.split()[1:])} {source}")
-
-
-def _replace(directives: list[str], name: str, value: str) -> None:
-    """Set directive *name* to *value*, replacing the policy's own sources for it."""
-    for i, directive in enumerate(directives):
-        if directive.split()[0] == name:
-            directives[i] = f"{name} {value}"
-            return
-    directives.append(f"{name} {value}")
-
-
-def _ohif_csp() -> tuple[str, str] | None:
-    """Return the (header, value) pair for OHIF responses, or None when CSP is off."""
-    policy = (getattr(settings, "CONTENT_SECURITY_POLICY", "") or "").strip()
-    if not policy:
-        return None
-    directives = [d.strip() for d in policy.split(";") if d.strip()]
-    _extend(directives, "script-src", "'unsafe-eval'")
-    _extend(directives, "connect-src", "blob:")
-    _replace(directives, "frame-ancestors", "'self'")
+def _ohif_policy(directives: list[str]) -> None:
+    """Edit the platform's directives into the OHIF mount's: eval for the codec worker, OHIF's own inline scripts."""
+    extend(directives, "script-src", "'unsafe-eval'")
+    extend(directives, "script-src", "'unsafe-inline'")
+    extend(directives, "connect-src", "blob:")
+    replace(directives, "frame-ancestors", "'self'")
     if demo_data_enabled():
-        _extend(directives, "connect-src", DEMO_ORIGIN)
-    report_only = bool(getattr(settings, "CSP_REPORT_ONLY", True))
-    header = "Content-Security-Policy-Report-Only" if report_only else "Content-Security-Policy"
-    return header, "; ".join(directives)
+        extend(directives, "connect-src", DEMO_ORIGIN)
 
 
 def _with_csp(response):
     """Give an OHIF response the mount's policy: eval for the codec worker, framing by the platform's own pages."""
-    csp = _ohif_csp()
+    csp = varied_policy(_ohif_policy)
     if csp:
         response[csp[0]] = csp[1]
     response["X-Frame-Options"] = "SAMEORIGIN"

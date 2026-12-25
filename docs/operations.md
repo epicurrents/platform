@@ -306,7 +306,7 @@ Production emits, in addition to nosniff / X-Frame-Options:
 - **Permissions-Policy** denying browser features the platform does not use (camera, microphone, geolocation, …) — override with `PERMISSIONS_POLICY`.
 - **Content-Security-Policy** — see the rollout below.
 
-CSP is **enforced** in production (`CSP_REPORT_ONLY=False`). It shipped report-only while the policy had never been checked against a running deployment; that pass is done, and a control that is off unless an operator knows to turn it on is off nearly everywhere. The baseline permits no third-party origin at all — Pyodide's runtime is vendored same-origin under `/vendor/pyodide/<version>/`. `'unsafe-inline'` remains in `script-src` because the statically served `index.html` carries inline bootstrap scripts and has no per-request nonce injection point.
+CSP is **enforced** in production (`CSP_REPORT_ONLY=False`). It shipped report-only while the policy had never been checked against a running deployment; that pass is done, and a control that is off unless an operator knows to turn it on is off nearly everywhere. The baseline permits no third-party origin at all — Pyodide's runtime is vendored same-origin under `/vendor/pyodide/<version>/`. No inline script runs. The application's bootstrap is a file, [frontend/public/boot.js](../frontend/public/boot.js), and a view that renders a page with a script in it goes through `with_inline_scripts` in [epicurrents/csp.py](../epicurrents/csp.py), which gives the response a nonce. A `frontend/dist` built before `boot.js` existed has the scripts inline and does not start under this policy, so the frontend and the backend are deployed together.
 
 **Nothing collects violation reports server-side.** Reading them means a person with the browser console open, not a log to grep. That is the whole reason enforcement is the default: an enforced policy fails visibly, where report-only on a deployment nobody is watching reports to no one.
 
@@ -319,7 +319,7 @@ The tuning pass covered the base platform and an installed project plugin across
 
 Adding a `report-uri` / `report-to` directive to `CONTENT_SECURITY_POLICY` lets a collector gather violations instead, which is worth doing on a deployment with users you cannot ask.
 
-The baseline policy is in [epicurrents/settings/production.py](../epicurrents/settings/production.py); override it wholesale via the `CONTENT_SECURITY_POLICY` env var. Dropping `'unsafe-inline'` from `script-src` (the strongest hardening) requires moving the inline scripts out of `index.html` or hashing them — a frontend change, tracked separately.
+The baseline policy is in [epicurrents/settings/production.py](../epicurrents/settings/production.py); override it wholesale via the `CONTENT_SECURITY_POLICY` env var. An override written before this version may still name `'unsafe-inline'` in `script-src`; remove it, since with it the policy stops no injected script.
 
 #### The HSTS ramp
 

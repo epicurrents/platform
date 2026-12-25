@@ -98,7 +98,7 @@ PYPI_JSON = "https://pypi.org/pypi/{name}/json"
 #: seed the viewer SETUP. This command reads the settings value rather than carrying a
 #: fourth copy, and checks the frontend files agree.
 FRONTEND_VERSION_SITES = (
-    Path("frontend") / "index.html",
+    Path("frontend") / "public" / "boot.js",
     Path("frontend") / "src" / "App.vue",
 )
 

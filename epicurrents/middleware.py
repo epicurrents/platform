@@ -255,9 +255,8 @@ class SecurityHeadersMiddleware:
     report-only while the policy had never been checked against a running
     deployment; that pass is done and the baseline permits no third-party
     origin, Pyodide included — its runtime is vendored same-origin under
-    ``/vendor/pyodide/<version>/``. ``'unsafe-inline'`` remains in ``script-src``
-    for the inline bootstrap scripts in the statically served ``index.html``,
-    which has no per-request nonce injection point.
+    ``/vendor/pyodide/<version>/``. Inline scripts are refused; a view that
+    renders one goes through ``epicurrents.csp.with_inline_scripts``.
 
     A deployment that adds an origin — a project view calling out, or the dicom
     plugin's OHIF viewer, neither of which the tuning pass covered — should set
