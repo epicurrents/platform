@@ -346,6 +346,19 @@ class TestADatasetsMembers:
         shared["raw_row"].delete()
         assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200
 
+    def test_the_datasets_author_does_not_turn_raw_on_what_others_wrote(self, shared, make_user):
+        """The author reads the dataset raw whatever its rows say, and a member somebody else wrote on those rows."""
+        curator = shared["reader"]
+        dataset = _set(curator, shared["recording"], adder=shared["author"])
+        _grant(dataset, curator, target=shared["delegate"], can_share=True)
+        withheld = _grant(dataset, curator, group=_group(curator, name="withheld"))
+        _grant(dataset, curator, group=_group(curator, name="raw"), apply_middleware=False)
+        shared["row"].delete()
+        shared["raw_row"].delete()
+        assert not _raw(curator, shared["recording"])
+        assert _revoke(shared["delegate"], dataset, withheld) == 403
+        assert not _raw(curator, shared["recording"])
+
     def test_a_raw_dataset_without_the_member_is_no_reason(self, shared):
         shared["raw"].items.all().delete()
         assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200

@@ -50,9 +50,7 @@ def turns_raw_through_datasets(right: AccessRight, user: Any, obj: Any, content_
     adders = set(itself.values_list("added_by_id", flat=True))
     if adders and _turns_raw(right, user, itself, None if adders & changed else changed):
         return True
-    # The dataset's own raw rows are left out: whoever would be left to one reads the dataset itself raw, which its
-    # rows answer.
-    return isinstance(obj, Dataset) and _turns_raw(right, user, live.filter(dataset=obj), changed, besides=obj.pk)
+    return isinstance(obj, Dataset) and _turns_raw(right, user, live.filter(dataset=obj), changed)
 
 
 def _same_object(items):
@@ -60,13 +58,13 @@ def _same_object(items):
     return Exists(items.filter(content_type=OuterRef("content_type"), object_id=OuterRef("object_id")))
 
 
-def _turns_raw(right, user, held, people: set[int] | None, besides: int | None = None) -> bool:
+def _turns_raw(right, user, held, people: set[int] | None) -> bool:
     """:func:`turns_raw_through_datasets` for the objects the memberships *held* name and the accounts *people*,
-    ``None`` for anybody. *besides* is a dataset whose raw rows are not looked for."""
+    ``None`` for anybody."""
     dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
     on_datasets = AccessRight.objects.active().filter(content_type=dataset_ct)
 
-    # Nobody turns raw but by a raw row on another dataset with the object in it, which most readers do not hold.
+    # Nobody turns raw but by a raw row on a dataset with the object in it, which most readers do not hold.
     raw_rows = on_datasets.filter(can_read=True, apply_middleware=False)
     if people is not None:
         raw_rows = raw_rows.filter(
@@ -77,7 +75,7 @@ def _turns_raw(right, user, held, people: set[int] | None, besides: int | None =
         for row in raw_rows.exclude(access_target=None, access_target_group=None).values_list(
             "object_id", "access_target_id", "access_target_group_id"
         )
-        if is_integer_key(row[0]) and int(row[0]) != besides
+        if is_integer_key(row[0])
     ]
     raw_items = DatasetItem.objects.filter(
         dataset__in={int(object_id) for object_id, _, _ in raw_rows}, dataset__deleted_at__isnull=True
