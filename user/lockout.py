@@ -34,8 +34,9 @@ million codes are valid at any moment, so a fixed five-minute lockout allowed
 2,880 guesses a day, about one chance in four of a hit within a month. Its
 failures are therefore remembered for a day rather than five minutes, which
 otherwise let nine guesses per window go on for ever, and each lockout lasts
-twice as long as the one before, up to :data:`CODE_LOCKOUT_MAX_SECONDS`. Each
-one is logged as ``auth.2fa_lockout`` and mailed to the account's holder. The
+twice as long as the one before, up to :data:`CODE_LOCKOUT_MAX_SECONDS`, until
+a day has passed without one. The holder's own sign-in does not shorten the
+next: a daily one would hand the guesser a fresh run of short ones. Each one is logged as ``auth.2fa_lockout`` and mailed to the account's holder. The
 password's lockout stays short: anyone can cause that one, so letting it grow
 would let a stranger keep the holder out.
 
@@ -44,13 +45,15 @@ before this module existed is still honoured.
 """
 
 import hashlib
+import logging
 import math
 import time
 
 from django.core.cache import cache
-from django.db import transaction
 
 from epicurrents.security_log import log_security_event
+
+logger = logging.getLogger(__name__)
 
 #: Failures, on any surface, before the login form refuses the username.
 LOGIN_MAX_ATTEMPTS = 10
@@ -81,7 +84,7 @@ def login_2fa_keys(user_pk: int) -> tuple[str, str]:
 
 
 def login_2fa_run_key(user_pk: int) -> str:
-    """The key counting an account's second-factor lockouts since the factor was last proven."""
+    """The key counting an account's second-factor lockouts, forgotten a day after the last one ends or with the factor."""
     return f"login_2fa_lockouts:{user_pk}"
 
 
@@ -115,8 +118,10 @@ def _charge_second_factor(user) -> int:
     """Count one wrong second-factor code, and lock, log and mail at the threshold; return the new count."""
     attempt_key, lockout_key = login_2fa_keys(user.pk)
     attempts = _count(attempt_key, CODE_MEMORY_SECONDS)
-    if attempts < LOGIN_MAX_ATTEMPTS or cache.get(lockout_key):
-        # Locked already: a parallel request took the last guess, and the run counts one lockout for the two.
+    if attempts < LOGIN_MAX_ATTEMPTS:
+        return attempts
+    if not cache.add(lockout_key, int(time.time()) + LOCKOUT_SECONDS, timeout=LOCKOUT_SECONDS):
+        # Of two parallel wrong codes only one sets the lock, so the run counts one lockout for the two.
         return attempts
     run_key = login_2fa_run_key(user.pk)
     lockouts = _count(run_key, CODE_MEMORY_SECONDS)
@@ -131,10 +136,17 @@ def _charge_second_factor(user) -> int:
 
 
 def _mail_code_lockout(user_pk: int, minutes: int) -> None:
-    """Queue the mail that tells the holder. Robust, so that an unreachable broker does not turn the refusal into a 500."""
+    """Queue the mail that tells the holder; an unreachable broker does not turn the refusal into a 500.
+
+    At once and not on commit: a refusal raised inside a transaction rolls it back, and the mail would go with it. It
+    depends on nothing the transaction writes.
+    """
     from user.tasks import send_code_lockout_email
 
-    transaction.on_commit(lambda: send_code_lockout_email.delay(user_pk, minutes), robust=True)
+    try:
+        send_code_lockout_email.delay(user_pk, minutes)
+    except Exception:
+        logger.exception("Could not queue the second-factor lockout mail for account %s", user_pk)
 
 
 def login_locked(key: str) -> bool:
@@ -206,9 +218,15 @@ def clear_login(username: str) -> None:
 
 
 def clear_login_2fa(user_pk: int) -> None:
-    """Forget the second factor's counter, lockout and run of lockouts, once the factor was proven or removed."""
-    for cache_key in (*login_2fa_keys(user_pk), login_2fa_run_key(user_pk)):
+    """Forget the second factor's counter and lockout, once the factor was proven. The run of lockouts stands."""
+    for cache_key in login_2fa_keys(user_pk):
         cache.delete(cache_key)
+
+
+def forget_login_2fa(user_pk: int) -> None:
+    """Forget everything counted against the second factor, the run of lockouts included, once an operator removed it."""
+    clear_login_2fa(user_pk)
+    cache.delete(login_2fa_run_key(user_pk))
 
 
 def clear_stepup(user_pk: int) -> None:

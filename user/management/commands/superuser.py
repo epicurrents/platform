@@ -213,7 +213,7 @@ class Command(BaseCommand):
         credential = getattr(account, "two_factor", None)
         if credential is not None:
             credential.delete()
-            lockout.clear_login_2fa(account.pk)
+            lockout.forget_login_2fa(account.pk)
         unlinked = 0
         for identity in account.external_identities.all():
             # One at a time, so each removal goes through the audit signal.
@@ -252,7 +252,7 @@ class Command(BaseCommand):
 
     def _reset_2fa(self, account, **_):
         account.two_factor.delete()
-        lockout.clear_login_2fa(account.pk)
+        lockout.forget_login_2fa(account.pk)
         return f"The second factor of {account.username!r} is removed; it signs in with its password alone."
 
     def _set_password(self, account, *, password, **_):

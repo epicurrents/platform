@@ -816,7 +816,7 @@ def reset_account_two_factor(request, account_id: int, payload: StepUpIn | None 
     was_active = credential.confirmed_at is not None
     credential.delete()
     # The guesses were at a factor that is gone; the account may have to enrol a new one to sign in.
-    lockout.clear_login_2fa(account.pk)
+    lockout.forget_login_2fa(account.pk)
     log_activity(
         verb="user.account.2fa.reset",
         target=account,
