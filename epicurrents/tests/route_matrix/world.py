@@ -36,6 +36,9 @@ CALLERS: tuple[str, ...] = (
     "shr",  # read + share rows (de-identifying)
     "tok",  # share token: R's, M's or D's by route
     "xtok",  # another object's share token: D's on R's and M's routes, R's on M's and D's
+    # A share token that conveys nothing on the route: M's on R's and D's routes, an empty dataset's on M's and the
+    # annotations'.
+    "ntok",
     "auth",  # author of everything
     "su",  # superuser
 )
@@ -43,6 +46,8 @@ CALLERS: tuple[str, ...] = (
 STATES: tuple[str, ...] = ("ready", "failed", "trashed", "gated", "media_trashed", "ds_trashed", "lapsed")
 
 TOKENS = {"R": "tok-rec-matrix-0123456789", "M": "tok-med-matrix-0123456789", "D": "tok-ds-matrix-0123456789"}
+#: The token of a dataset that holds nothing, so that it conveys nothing whatever it is presented for.
+EMPTY_TOKEN = "tok-empty-matrix-0123456789"
 MEDIA_BYTES = b"%PDF-1.4 route-matrix"
 AUTHOR_EMAIL = "author-email@matrix.test"
 
@@ -91,8 +96,10 @@ class World:
     folder: object
     d_item: object
     coll: object
+    other_coll: object
     c_item: object
     tag: object
+    other_tag: object
     t_item: object
     event: object
     label: object
@@ -216,9 +223,16 @@ def build_world(make_user, make_superuser, tmp_path, state: str) -> World:
     DatasetItem.objects.create(dataset=dataset, content_type=_ct(media), object_id=str(media.pk))
 
     coll = Collection.objects.create(author=author, name="collection-name-matrix")
+    # An empty one, so that moving R's item to it writes a row.
+    other_coll = Collection.objects.create(author=author, name="elsewhere-matrix")
     c_item = CollectionItem.objects.create(collection=coll, content_type=_ct(rec), object_id=str(rec.pk))
     tag = Tag.objects.create(author=author, name="tag-name-matrix")
     t_item = TaggedItem.objects.create(tag=tag, content_type=_ct(rec), object_id=str(rec.pk))
+
+    # A second tag, on M alone: whoever reads M sees it and R does not carry it, so tagging R with it writes a row.
+    other_tag = Tag.objects.create(author=author, name="other-label-matrix")
+    TaggedItem.objects.create(tag=other_tag, content_type=_ct(media), object_id=str(media.pk))
+    _grant(Dataset.objects.create(author=author, name="nothing-inside"), author, token=EMPTY_TOKEN)
 
     on_rec = {"author": author, "target_content_type": _ct(rec), "target_object_id": str(rec.pk)}
     event = Event.objects.create(
@@ -305,8 +319,10 @@ def build_world(make_user, make_superuser, tmp_path, state: str) -> World:
         folder=folder,
         d_item=d_item,
         coll=coll,
+        other_coll=other_coll,
         c_item=c_item,
         tag=tag,
+        other_tag=other_tag,
         t_item=t_item,
         event=event,
         label=label,
