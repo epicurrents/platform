@@ -55,7 +55,9 @@ from ninja.errors import HttpError
 
 from epicurrents.models import AccessRight
 from epicurrents.permissions import (
+    CURRENT_ROWS,
     ROW_FIELDS,
+    RowView,
     _authors_of,
     _groups_reaching,
     can_modify_object,
@@ -380,9 +382,13 @@ def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) 
     The question is asked twice more than for the rows as they are now. At each later expiry, because a row that would
     stand in for *right* may expire before it. And without the rows *user* gave, because a delegate can always give a
     group of theirs a de-identified row to stand in for the author's; it would last only until it was removed or lapsed.
-    What else reaches a reader is taken as it is now, and a row's effect on other objects, a dataset's members for one,
-    is not asked about.
+
+    What the datasets then serve, of *obj* or of its members where it is one, is a question of its own
+    (``library.revocation.turns_raw_through_datasets``), asked in the same two ways. What reaches a reader through any
+    other extension is taken as it is now, and of *obj* alone.
     """
+    from library.revocation import turns_raw_through_datasets
+
     rows = list(AccessRight.objects.for_object(obj).active().values(*ROW_FIELDS, "expires_at"))
     # An empty map would read the author's own grants as a delegate's; *obj* may have come without its author loaded.
     authors = _authors_of(obj) or object_authors(content_type, [obj.pk])
@@ -391,7 +397,8 @@ def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) 
     # A row that reaches none of them, a share link or a plain reader's, changes nobody's standing, and an object can
     # hold thousands, each with an expiry of its own. A plain reader is asked about on these rows and their own.
     core = [row for row in rows if _reached(row, capping_groups) & capping]
-    readers = _changed_readers(right, rows, capping_groups) - capping
+    changed = _changed_readers(right, rows, capping_groups)
+    readers = changed - capping
     reader_groups = _groups_reaching(readers)
     members_of = {
         group_id: capping_groups.get(group_id, set()) | reader_groups.get(group_id, set())
@@ -421,6 +428,8 @@ def _widens_without(right: AccessRight, user: Any, obj: Any, content_type: Any) 
                 return True
             left_without |= deidentified - raw.keys()
     if user.pk in left_without:
+        return True
+    if turns_raw_through_datasets(right, user, obj, content_type, changed):
         return True
     others = get_user_model().objects.filter(pk__in=left_without)
     return any(reads_raw_without_rows(person, obj) for person in others)
@@ -503,7 +512,9 @@ def _revoke_fields(request: Any, user: Any, obj: Any) -> dict:
 # of the dataset at their next request.
 
 
-def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tuple[str, int], bool]:
+def standing_delegations(
+    content_type: Any, object_ids, grantor_ids, view: RowView | None = None
+) -> dict[tuple[str, int], bool]:
     """The objects each grantor may share onward now, with whether only de-identified, keyed by (object id, grantor id).
 
     A pair is present when the grantor may share the object: they are its author or a superuser, or they hold a
@@ -513,7 +524,7 @@ def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tup
     object on, which caps what they pass on: ``False`` for an author or a superuser, otherwise the capped terms of the
     row the direct resolver picks for them (their own user row, then the de-identifying group row). Rows only: a
     grantor's read through a dataset or another extension carries no ``can_share`` and conveys nothing onward. Expired
-    rows count for nothing, so the answer is the one for now.
+    rows count for nothing, so the answer is the one for now, or the one for the rows *view* names where it is given.
 
     A fixed number of queries whatever the size: the superusers among the grantors, the authors of the objects, the
     grantors' groups and the rows, plus the standing computation's three where a row comes from a delegate.
@@ -526,6 +537,7 @@ def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tup
     if not keys or not grantors:
         return {}
 
+    view = view or CURRENT_ROWS
     user_model = get_user_model()
     superusers = set(user_model._base_manager.filter(pk__in=grantors, is_superuser=True).values_list("pk", flat=True))
     authors = object_authors(content_type, keys)
@@ -540,12 +552,9 @@ def standing_delegations(content_type: Any, object_ids, grantor_ids) -> dict[tup
     if members_of:
         target_filter |= Q(access_target_group_id__in=list(members_of))
     rows = list(
-        AccessRight.objects.active()
-        .filter(content_type=content_type, object_id__in=keys)
-        .filter(target_filter)
-        .values(*ROW_FIELDS)
+        view.rows().filter(content_type=content_type, object_id__in=keys).filter(target_filter).values(*ROW_FIELDS)
     )
-    effects = settle_rows(content_type, rows, authors=authors)
+    effects = settle_rows(content_type, rows, authors=authors, view=view)
     # Per (object, grantor): whether a standing share row reaches them, their own read row's terms, and their group
     # read rows'.
     shares: set[tuple[str, int]] = set()
