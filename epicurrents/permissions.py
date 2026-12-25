@@ -52,6 +52,7 @@ metadata flag; this docstring just sets the orientation for code readers.
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from django.apps import apps
@@ -564,6 +565,27 @@ ROW_FIELDS = (
 
 
 @dataclass(frozen=True)
+class RowView:
+    """Which access rows a resolution counts: those active *at* a moment, now by default, *without* some of them by id.
+
+    For a caller asking what a change to the rows, or an expiry to come, would serve. Every resolver takes the default,
+    the rows as they are; nothing that decides a request passes another.
+    """
+
+    at: datetime | None = None
+    without: frozenset[int] = frozenset()
+
+    def rows(self):
+        """The ``AccessRight`` rows this view counts, as a queryset."""
+        rows = _resolve_read_permission_model().objects.active(self.at)
+        return rows.exclude(pk__in=self.without) if self.without else rows
+
+
+#: The rows as they are now.
+CURRENT_ROWS = RowView()
+
+
+@dataclass(frozen=True)
 class RowEffect:
     """What one standing ``AccessRight`` row conveys now.
 
@@ -650,7 +672,9 @@ def _given_unrestricted(row: dict, authors: dict[str, Any]) -> bool:
     return giver_id is not None and authors.get(str(row["object_id"])) == giver_id
 
 
-def settle_rows(content_type: Any, rows, authors: dict[str, Any] | None = None) -> dict[int, RowEffect]:
+def settle_rows(
+    content_type: Any, rows, authors: dict[str, Any] | None = None, view: RowView = CURRENT_ROWS
+) -> dict[int, RowEffect]:
     """The effect of each of *rows* that stands, keyed by row id; a row that does not stand is absent.
 
     *rows* are active rows on objects of *content_type*, as dicts carrying :data:`ROW_FIELDS`, typically the rows a
@@ -659,7 +683,7 @@ def settle_rows(content_type: Any, rows, authors: dict[str, Any] | None = None) 
     caller whose rows all come from the author pays nothing for the rule. *authors* maps object id to author id where
     the caller has the objects loaded; the authors of objects it leaves out are read in one query when a row needs
     them, so a caller that passes none pays that query. On a model with no ``author_id`` field every row conveys its
-    own flags (:func:`_authored`).
+    own flags (:func:`_authored`). *view* is the one *rows* were read with.
     """
     rows = list(rows)
     if not rows:
@@ -683,14 +707,16 @@ def settle_rows(content_type: Any, rows, authors: dict[str, Any] | None = None) 
         else:
             delegated.add(str(row["object_id"]))
     if delegated:
-        standing = standing_row_effects(content_type, delegated, authors=authors)
+        standing = standing_row_effects(content_type, delegated, authors=authors, view=view)
         for row in rows:
             if row["pk"] not in effects and row["pk"] in standing:
                 effects[row["pk"]] = standing[row["pk"]]
     return effects
 
 
-def standing_row_effects(content_type: Any, object_ids, authors: dict[str, Any] | None = None) -> dict[int, RowEffect]:
+def standing_row_effects(
+    content_type: Any, object_ids, authors: dict[str, Any] | None = None, view: RowView = CURRENT_ROWS
+) -> dict[int, RowEffect]:
     """Every active row on *object_ids* of *content_type* that stands now, with what it conveys, keyed by row id.
 
     A row stands when its giver is the object's author or a superuser, or when the giver is reached by a standing
@@ -702,17 +728,12 @@ def standing_row_effects(content_type: Any, object_ids, authors: dict[str, Any] 
     else de-identified where any group read row reaching them is, as the read resolver ranks rows.
 
     Three queries whatever the number of objects: the rows, the authors (unless *authors* is given) and the givers'
-    groups. Expired rows count for nothing.
+    groups. Expired rows count for nothing, and neither does a row *view* leaves out.
     """
-    permission_model = _resolve_read_permission_model()
     keys = {str(object_id) for object_id in object_ids}
-    if permission_model is None or not keys:
+    if _resolve_read_permission_model() is None or not keys:
         return {}
-    rows = list(
-        permission_model.objects.active()
-        .filter(content_type=content_type, object_id__in=sorted(keys))
-        .values(*ROW_FIELDS)
-    )
+    rows = list(view.rows().filter(content_type=content_type, object_id__in=sorted(keys)).values(*ROW_FIELDS))
     if not rows:
         return {}
     if not _authored(content_type):
@@ -1038,15 +1059,19 @@ def get_direct_read_terms(
 
 
 def _direct_read_terms(
-    caller: ReadCaller, content_type: Any, keys: list, authors: dict[str, Any] | None = None
+    caller: ReadCaller,
+    content_type: Any,
+    keys: list,
+    authors: dict[str, Any] | None = None,
+    view: RowView = CURRENT_ROWS,
 ) -> dict[str, ReadAccessTerms]:
     """The direct-row terms of *caller* on the objects of *content_type* named by *keys*.
 
     One query for the rows, then :func:`settle_rows` on them, which asks nothing more where every row comes from the
     object's author or a superuser. *authors* maps object id to author id where the caller has the objects loaded.
+    *view* names the rows that count.
     """
-    permission_model = _resolve_read_permission_model()
-    if permission_model is None or not keys:
+    if _resolve_read_permission_model() is None or not keys:
         return {}
     target_filter = Q()
     if caller.user_id is not None:
@@ -1060,12 +1085,12 @@ def _direct_read_terms(
     if not target_filter:
         return {}
     rows = list(
-        permission_model.objects.filter(content_type=content_type, object_id__in=keys, can_read=True)
-        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+        view.rows()
+        .filter(content_type=content_type, object_id__in=keys, can_read=True)
         .filter(target_filter)
         .values(*ROW_FIELDS)
     )
-    effects = settle_rows(content_type, rows, authors=authors)
+    effects = settle_rows(content_type, rows, authors=authors, view=view)
     rows_of: dict[str, list[dict]] = {}
     for row in rows:
         rows_of.setdefault(str(row["object_id"]), []).append(row)

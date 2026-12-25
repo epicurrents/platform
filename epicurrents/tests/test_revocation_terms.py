@@ -289,6 +289,227 @@ class TestNobodyElseIsWidened:
         assert settled.call_count == 4
 
 
+def _set(author, *members, adder=None):
+    """A dataset *author* wrote, holding *members*, each added by *adder* or its author."""
+    dataset = Dataset.objects.create(author=author, name="set")
+    for member in members:
+        DatasetItem.objects.create(
+            dataset=dataset,
+            content_type=ContentType.objects.get_for_model(member, for_concrete_model=False),
+            object_id=str(member.pk),
+            added_by=adder or author,
+        )
+    return dataset
+
+
+def _revoke_on(user, recording, right) -> int:
+    client = Client()
+    client.force_login(user)
+    return client.delete(f"/recordings/api/v1/{recording.stored_name.split('.')[0]}/access/{right.pk}/").status_code
+
+
+def _expires(right, days) -> None:
+    AccessRight.objects.filter(pk=right.pk).update(expires_at=timezone.now() + timedelta(days=days))
+
+
+class TestADatasetsMembers:
+    """A row on a dataset holds the terms its readers have on the members, which another dataset may give raw."""
+
+    @pytest.fixture
+    def shared(self, make_user):
+        """A recording in two datasets, *withheld* de-identified to the reader and *raw* raw, with a delegate on the
+        first."""
+        author, delegate, reader = make_user(), make_user(), make_user()
+        recording = _recording(author)
+        withheld, raw = _set(author, recording), _set(author, recording)
+        _grant(withheld, author, target=delegate, can_share=True)
+        return {
+            "author": author,
+            "delegate": delegate,
+            "reader": reader,
+            "recording": recording,
+            "withheld": withheld,
+            "raw": raw,
+            "row": _grant(withheld, author, target=reader),
+            "raw_row": _grant(raw, author, target=reader, apply_middleware=False),
+        }
+
+    def test_a_reader_does_not_turn_raw_on_a_member(self, shared):
+        assert not _raw(shared["reader"], shared["recording"])
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 403
+        assert not _raw(shared["reader"], shared["recording"])
+
+    def test_the_author_may_still_revoke_it(self, shared):
+        assert _revoke(shared["author"], shared["withheld"], shared["row"]) == 200
+
+    def test_a_reader_with_nothing_raw_elsewhere_is_revoked(self, shared):
+        shared["raw_row"].delete()
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200
+
+    def test_the_datasets_author_does_not_turn_raw_on_what_others_wrote(self, shared, make_user):
+        """The author reads the dataset raw whatever its rows say, and a member somebody else wrote on those rows."""
+        curator = shared["reader"]
+        dataset = _set(curator, shared["recording"], adder=shared["author"])
+        _grant(dataset, curator, target=shared["delegate"], can_share=True)
+        withheld = _grant(dataset, curator, group=_group(curator, name="withheld"))
+        _grant(dataset, curator, group=_group(curator, name="raw"), apply_middleware=False)
+        shared["row"].delete()
+        shared["raw_row"].delete()
+        assert not _raw(curator, shared["recording"])
+        assert _revoke(shared["delegate"], dataset, withheld) == 403
+        assert not _raw(curator, shared["recording"])
+
+    def test_a_raw_dataset_without_the_member_is_no_reason(self, shared):
+        shared["raw"].items.all().delete()
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200
+
+    def test_nor_is_one_in_the_trash(self, shared):
+        Dataset.objects.filter(pk=shared["raw"].pk).update(deleted_at=timezone.now())
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200
+
+    def test_nor_is_a_member_its_reader_wrote(self, shared):
+        type(shared["recording"]).objects.filter(pk=shared["recording"].pk).update(author=shared["reader"])
+        DatasetItem.objects.update(added_by=shared["reader"])
+        shared["recording"].refresh_from_db()
+        assert _raw(shared["reader"], shared["recording"])
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200
+
+    def test_nor_is_one_a_row_of_its_own_decides(self, shared):
+        _grant(shared["recording"], shared["author"], target=shared["reader"])
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200
+        assert not _raw(shared["reader"], shared["recording"])
+
+    def test_a_row_of_its_own_that_expires_does_not_decide_it_for_good(self, shared):
+        _expires(_grant(shared["recording"], shared["author"], target=shared["reader"]), 1)
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 403
+
+    @pytest.mark.parametrize(("days", "status"), [(None, 200), (1, 403)])
+    def test_a_third_dataset_stands_in_while_its_row_lasts(self, shared, days, status):
+        third = _set(shared["author"], shared["recording"])
+        row = _grant(third, shared["author"], target=shared["reader"])
+        if days:
+            _expires(row, days)
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == status
+        assert not _raw(shared["reader"], shared["recording"])
+
+    def test_a_dataset_the_delegate_shares_does_not_stand_in(self, shared):
+        """The delegate could take that row away right after, as its giver."""
+        third = _set(shared["author"], shared["recording"])
+        _grant(third, shared["author"], target=shared["delegate"], can_share=True)
+        _grant(third, shared["delegate"], target=shared["reader"])
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 403
+
+    def test_a_raw_row_that_starts_to_count_later_is_asked_about(self, shared):
+        """The reader's own row on the raw dataset outranks the group's withheld one, which decides once it ends."""
+        shared["row"].delete()
+        group_row = _grant(shared["withheld"], shared["author"], group=_group(shared["reader"], name="withheld"))
+        _expires(shared["raw_row"], 1)
+        _grant(shared["raw"], shared["author"], group=_group(shared["reader"], name="raw"), apply_middleware=False)
+        assert _raw(shared["reader"], shared["recording"])
+        assert _revoke(shared["delegate"], shared["withheld"], group_row) == 403
+
+    def test_a_row_that_lapses_with_another_is_asked_about(self, shared, make_user):
+        """The reader's row is one delegate's gift, and another removes the row that gift rests on."""
+        AccessRight.objects.filter(pk=shared["row"].pk).update(access_giver=shared["delegate"])
+        delegates = AccessRight.objects.get(access_target=shared["delegate"])
+        second = make_user()
+        _grant(shared["withheld"], shared["author"], target=second, can_share=True)
+        assert _revoke(second, shared["withheld"], delegates) == 403
+
+    def test_a_member_among_many_is_found(self, shared):
+        """Members the two sets share on other terms do not stand for the one that would turn raw."""
+        author, reader = shared["author"], shared["reader"]
+        for index in range(1, 6):
+            other = _recording(author, index=index)
+            _grant(other, author, target=reader)
+            for dataset in (shared["withheld"], shared["raw"]):
+                _set_add(dataset, other)
+        assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 403
+
+    def test_the_cost_does_not_grow_with_the_members(self, shared, django_assert_max_num_queries):
+        from recordings.models import Recording
+
+        Recording.objects.bulk_create(
+            Recording(author=shared["author"], stored_name=f"{index:064}.edf", file_size=1, status="ready")
+            for index in range(300)
+        )
+        for recording in Recording.objects.exclude(pk=shared["recording"].pk):
+            for dataset in (shared["withheld"], shared["raw"]):
+                _set_add(dataset, recording)
+        third = _set(shared["author"], *Recording.objects.all())
+        _grant(third, shared["author"], target=shared["reader"])
+        with django_assert_max_num_queries(90):
+            assert _revoke(shared["delegate"], shared["withheld"], shared["row"]) == 200
+
+
+def _set_add(dataset, member):
+    DatasetItem.objects.create(
+        dataset=dataset,
+        content_type=ContentType.objects.get_for_model(member, for_concrete_model=False),
+        object_id=str(member.pk),
+        added_by_id=member.author_id,
+    )
+
+
+class TestADatasetLeftToAReader:
+    """What a dataset leaves a reader of a recording whose own row is removed, now and once its rows expire."""
+
+    @pytest.fixture
+    def left(self, make_user):
+        author, delegate, reader = make_user(), make_user(), make_user()
+        recording = _recording(author)
+        _grant(recording, author, target=delegate, can_share=True)
+        _grant(_set(author, recording), author, target=reader, apply_middleware=False)
+        return {
+            "author": author,
+            "delegate": delegate,
+            "reader": reader,
+            "recording": recording,
+            "row": _grant(recording, author, target=reader),
+        }
+
+    @pytest.mark.parametrize(("days", "status"), [(None, 200), (1, 403)])
+    def test_a_withheld_dataset_row_stands_in_while_it_lasts(self, left, days, status):
+        withheld = _grant(_set(left["author"], left["recording"]), left["author"], target=left["reader"])
+        if days:
+            _expires(withheld, days)
+        assert _revoke_on(left["delegate"], left["recording"], left["row"]) == status
+        assert not _raw(left["reader"], left["recording"])
+
+    def test_a_right_that_ends_before_the_withheld_dataset_does_is_theirs_to_remove(self, left):
+        """The reader turns raw at the dataset row's end with the right or without it."""
+        withheld = _grant(_set(left["author"], left["recording"]), left["author"], target=left["reader"])
+        _expires(withheld, 2)
+        _expires(left["row"], 1)
+        assert _revoke_on(left["delegate"], left["recording"], left["row"]) == 200
+
+    def test_a_membership_that_lapses_with_the_row_is_asked_about(self, left, make_user):
+        """The withheld dataset conveys on its adder's right, so removing that leaves the reader the raw one."""
+        left["row"].delete()
+        adder = make_user()
+        adders = _grant(left["recording"], left["author"], target=adder, can_share=True)
+        withheld = _set(left["author"], left["recording"], adder=adder)
+        _grant(withheld, left["author"], target=left["reader"])
+        assert not _raw(left["reader"], left["recording"])
+        assert _revoke_on(left["delegate"], left["recording"], adders) == 403
+        assert not _raw(left["reader"], left["recording"])
+
+    def test_an_adders_terms_that_widen_later_are_asked_about(self, left, make_user):
+        """The other membership is withheld by its adder's own row, which expires before the group's raw one."""
+        adder = make_user()
+        own = _grant(left["recording"], left["author"], target=adder, can_share=True)
+        _expires(own, 1)
+        _grant(
+            left["recording"],
+            left["author"],
+            group=_group(adder, name="adders"),
+            can_share=True,
+            apply_middleware=False,
+        )
+        DatasetItem.objects.update(added_by=adder)
+        assert _revoke_on(left["delegate"], left["recording"], left["row"]) == 403
+
+
 class TestTheRowsAreLocked:
     def test_a_row_removed_since_it_was_looked_up_is_404(self, world, monkeypatch):
         """The endpoint finds the row, waits for the lock, and finds the other revocation has taken it."""
