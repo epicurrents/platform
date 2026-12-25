@@ -293,6 +293,8 @@ downstream rule set stays maintainable.
 
 import ipaddress
 import logging
+import socket
+import time
 from typing import Any
 
 logger = logging.getLogger("epicurrents.security")
@@ -328,45 +330,98 @@ def log_security_event(event_type: str, **fields: Any) -> None:
     )
 
 
-def _trusted_proxy_networks() -> list[ipaddress._BaseNetwork]:
-    """Parse ``settings.TRUSTED_PROXIES`` into ``ipaddress`` network objects.
+#: Seconds the addresses of a proxy named by host name are remembered, a failed lookup included.
+_PROXY_NAME_TTL = 30
 
-    Invalid CIDR entries are skipped with a logged warning rather than
-    raising — a misconfigured entry should disable that single trust hop,
-    not crash the request. Empty / unset setting returns an empty list,
-    which makes ``get_client_ip`` ignore ``X-Forwarded-For`` entirely.
+#: Seconds since a name last resolved during which a failed lookup leaves its addresses standing. Not for ever: the
+#: address of a proxy that is gone can be given to another container.
+_PROXY_NAME_KEEP = 300
+
+#: Host name -> (monotonic expiry, its addresses, when they were found).
+_proxy_name_cache: dict[str, tuple[float, frozenset, float]] = {}
+
+
+def _parse_address(value: str | None):
+    """*value* as an ``ipaddress`` address, an IPv4-mapped one as the IPv4 it carries, or ``None``."""
+    try:
+        address = ipaddress.ip_address((value or "").strip())
+    except ValueError:
+        return None
+    return getattr(address, "ipv4_mapped", None) or address
+
+
+def _named_proxy_addresses(name: str) -> frozenset:
+    """The addresses the host *name* resolves to, remembered for ``_PROXY_NAME_TTL`` seconds.
+
+    A container's address changes when it is recreated, which is why the name is looked up again rather than once.
+    A name that does not resolve keeps the addresses it had for ``_PROXY_NAME_KEEP`` seconds, since without them every
+    caller is taken for the proxy; after that, or if it never resolved, it is no address, with a logged warning.
+    """
+    now = time.monotonic()
+    cached = _proxy_name_cache.get(name)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    try:
+        found = {_parse_address(info[4][0]) for info in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError):
+        if cached is not None and cached[1] and now - cached[2] < _PROXY_NAME_KEEP:
+            _proxy_name_cache[name] = (time.monotonic() + _PROXY_NAME_TTL, *cached[1:])
+            return cached[1]
+        found = set()
+        logger.warning(
+            "Invalid TRUSTED_PROXIES entry %r (not a valid CIDR, and no host of that name resolves); this hop will be "
+            "treated as untrusted.",
+            name,
+        )
+    addresses = frozenset(address for address in found if address is not None)
+    _proxy_name_cache[name] = (time.monotonic() + _PROXY_NAME_TTL, addresses, now)
+    return addresses
+
+
+def _is_trusted_proxy(address) -> bool:
+    """Whether the parsed *address* belongs to an entry of ``settings.TRUSTED_PROXIES``, a CIDR range or a host name.
+
+    An entry that is neither disables that one hop, with a logged warning, rather than failing the request. Names are
+    looked up only once no range has matched.
     """
     from django.conf import settings
 
-    networks: list[ipaddress._BaseNetwork] = []
+    names = []
     for entry in getattr(settings, "TRUSTED_PROXIES", []) or []:
         try:
-            networks.append(ipaddress.ip_network(entry, strict=False))
+            network = ipaddress.ip_network(entry, strict=False)
         except (ValueError, TypeError):
-            logger.warning(
-                "Invalid TRUSTED_PROXIES entry %r (not a valid CIDR); this hop will be treated as untrusted.",
-                entry,
-            )
-    return networks
+            names.append(str(entry))
+            continue
+        if address in network:
+            return True
+    return any(address in _named_proxy_addresses(name) for name in names)
 
 
-def _is_trusted_proxy(remote_addr: str | None) -> bool:
-    if not remote_addr:
-        return False
-    try:
-        addr = ipaddress.ip_address(remote_addr)
-    except (ValueError, TypeError):
-        return False
-    return any(addr in net for net in _trusted_proxy_networks())
+def _forwarded_address(entry: str):
+    """The address in one ``X-Forwarded-For`` *entry*, without the port some proxies append, or ``None``."""
+    entry = entry.strip()
+    if entry.startswith("["):
+        entry = entry[1:].partition("]")[0]
+    elif entry.count(":") == 1:
+        entry = entry.partition(":")[0]
+    return _parse_address(entry)
 
 
 def get_client_ip(request) -> str | None:
     """Best-effort extraction of the client IP from a Django request.
 
     Trust model: ``X-Forwarded-For`` is honoured only when the immediate hop
-    (``REMOTE_ADDR``) falls inside one of the CIDR ranges in
-    ``settings.TRUSTED_PROXIES``. Otherwise ``REMOTE_ADDR`` is returned and
-    the header is ignored — even if the caller supplied one.
+    (``REMOTE_ADDR``) is one of ``settings.TRUSTED_PROXIES``. Otherwise
+    ``REMOTE_ADDR`` is returned and the header is ignored — even if the caller
+    supplied one.
+
+    The header is read from the right, since each proxy appends the address it
+    was called from: the answer is the first address that is not itself a
+    trusted proxy. Whatever stands to the left of it was in the request when it
+    reached the outermost proxy, so the caller may have written it. A chain of
+    proxies therefore needs every hop listed. An entry that is no address ends
+    the walk at the hop that passed it on.
 
     When ``TRUSTED_PROXIES`` is empty (default), every ``X-Forwarded-For``
     header is treated as caller-supplied and discarded. Operators behind
@@ -379,6 +434,19 @@ def get_client_ip(request) -> str | None:
     """
     remote_addr = request.META.get("REMOTE_ADDR")
     forwarded = request.META.get("HTTP_X_FORWARDED_FOR")
-    if forwarded and _is_trusted_proxy(remote_addr):
-        return forwarded.split(",")[0].strip()
-    return remote_addr
+    if not forwarded:
+        return remote_addr
+    hop = _parse_address(remote_addr)
+    if hop is None or not _is_trusted_proxy(hop):
+        return remote_addr
+    client = remote_addr
+    for entry in reversed(forwarded.split(",")):
+        if not entry.strip():
+            continue
+        address = _forwarded_address(entry)
+        if address is None:
+            break
+        client = str(address)
+        if not _is_trusted_proxy(address):
+            break
+    return client
