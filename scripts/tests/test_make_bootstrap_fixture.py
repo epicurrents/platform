@@ -104,7 +104,9 @@ def _stub_path(tmp_path, **stubs):
 
     The generated start.sh probes the host before it builds anything, so a test aimed
     at a later check has to answer those probes rather than inherit whatever the
-    machine running the suite happens to have installed.
+    machine running the suite happens to have installed. A container runtime the
+    test does not stub is masked out of the system directories: a Linux CI runner
+    ships a working /usr/bin/docker, which a Podman test would otherwise drive.
     """
     bindir = tmp_path / "stubbin"
     bindir.mkdir(exist_ok=True)
@@ -112,7 +114,7 @@ def _stub_path(tmp_path, **stubs):
         stub = bindir / name
         stub.write_text("#!/bin/sh\n" + body + "\n")
         stub.chmod(0o755)
-    return f"{bindir}:/usr/bin:/bin"
+    return f"{bindir}:{system_path(bindir, {'docker', 'podman'} - set(stubs))}"
 
 
 # Answers the two docker probes and fails anything else with a marker, so a test can
@@ -1231,9 +1233,9 @@ class TestPrepareHost:
         assert ". ./lib/install-docker.sh" in body
         assert "docker-ce docker-ce-cli" not in body
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason="running as root, so the refusal is not reachable")
     def test_refuses_to_run_unprivileged(self, tmp_path):
-        # The suite does not run as root, so this is the branch reachable here —
-        # and it is the one an operator hits by forgetting sudo.
+        # The branch an operator hits by forgetting sudo.
         dest = tmp_path / "dist"
         assert _run(dest, "--dist").returncode == 0
         result = subprocess.run(
