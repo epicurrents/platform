@@ -538,7 +538,7 @@ Mounted at `/recordings/api/v1/`. Full request/response detail in [api/v1/ninja.
 | `GET` | `/upload-extensions` | The extensions an upload is accepted with, as `{extension, modality}` rows: `.edf`, `.bdf` and each extension whose [converter](#format-converters) is installed, with the modality a command spec declares or `null`. The upload page filters a selection by it and flags one declared as another modality. A caller the [direct upload route](#api) is closed to gets `.edf` and `.bdf` only. |
 | `GET` | `/upload-policy` | Whether the direct upload route is open to the caller, and the extensions their upload may have. See [The direct upload route](#api). |
 | `POST` | `/set-mains` | Batch-set (or clear, with `null`) `power_line_frequency` across a list of recording hashes. Skips invalid hashes and recordings the caller cannot write; returns `{updated, skipped}`. |
-| `DELETE` | `/{hash}` | Soft-delete (sets `deleted_at`). |
+| `DELETE` | `/{hash}` | Soft-delete (sets `deleted_at`). Author or superuser: a write grant does not include trashing, since the purge destroys the recording. |
 | `GET` | `/{hash}/access/` | List the access rights granted on a recording. See [Access management](#access-management). |
 | `PATCH` | `/{hash}/access/{right_id}/` | Record, update or clear the sharer's contextual assessment on one access right. |
 | `DELETE` | `/{hash}/access/{right_id}` | Revoke one access right. |

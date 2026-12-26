@@ -52,6 +52,7 @@ from ninja.errors import HttpError
 from activity.audit import log_activity
 from epicurrents.api.schemas import AccessRightOut, access_right_out
 from epicurrents.assessment import assessment_visible
+from epicurrents.attachments import may_detach
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.granting import (
     conferrable_rights,
@@ -65,8 +66,10 @@ from epicurrents.granting import (
 from epicurrents.models import AccessRight
 from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
+    can_modify_object,
     can_read_object,
     can_write_object,
+    ensure_can_modify_object,
     ensure_can_write_object,
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
@@ -1059,20 +1062,45 @@ def open_study_viewer(request, content_hash: str):
 def delete_study(request, content_hash: str):
     """Soft-delete the study; the purge task removes rows and files later.
 
-    Requires write access (author, superuser, or a can_write grant). The
-    study disappears from every read surface immediately; after
+    Author or superuser only: the purge that follows destroys the study, which
+    a write grant does not delegate (5d-08). The study disappears from every read surface immediately; after
     ``DICOM_TRASH_RETENTION_DAYS`` the scheduled purge hard-deletes the rows
     and unlinks the stored files.
     """
     user = _require_auth(request)
     study = _get_study_or_404(content_hash, user)
-    ensure_can_write_object(user, study)
+    ensure_can_modify_object(user, study)
 
     with transaction.atomic():
         log_activity(verb="dicom.study.trash", target=study)
         study.deleted_at = timezone.now()
         study.save(update_fields=["deleted_at", "modified_at"])
 
+    return 204, None
+
+
+@api.delete(
+    "/dicom/studies/{content_hash}/attachment/",
+    response={204: None},
+    summary="Take a study off the recording it is attached to.",
+)
+def detach_study(request, content_hash: str):
+    """Detach the study from its recording, leaving the study and its own grants as they are.
+
+    For the study's author, the recording's author and superusers: attaching gave the study to the recording's
+    readers, and the recording's owner must be able to take it off (2c-06). A write grant on either is not enough,
+    since nothing attaches a study again but a new upload. A study attached to nothing answers 204 and is not changed.
+    """
+    user = _require_auth(request)
+    with transaction.atomic():
+        study = _get_study_or_404(content_hash, user)
+        if not may_detach(user, study, may=can_modify_object):
+            ensure_can_modify_object(user, study)
+        if study.attachment_content_type_id is not None:
+            log_activity(verb="dicom.study.detach", target=study)
+            study.attachment_content_type = None
+            study.attachment_object_id = ""
+            study.save(update_fields=["attachment_content_type", "attachment_object_id", "modified_at"])
     return 204, None
 
 

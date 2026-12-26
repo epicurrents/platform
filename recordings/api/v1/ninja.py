@@ -96,6 +96,7 @@ from epicurrents.permissions import (
     ReadAccessTerms,
     can_modify_object,
     can_read_object,
+    ensure_can_modify_object,
     ensure_can_write_object,
     get_federated_access_terms,
     get_federated_read_access_result,
@@ -3678,14 +3679,17 @@ def delete_recording(request, hash: str):
     the resulting ObjectChangeLog entry via POST /api/v1/rollback/{change_id}.
     The file is permanently removed by the purge_deleted_recordings background task
     once the configured retention window (RECORDINGS_TRASH_RETENTION_DAYS) elapses.
+
+    Author or superuser only: the purge that follows destroys the recording, which a write grant does not
+    delegate (2a-14).
     """
 
     user = _require_auth(request)
-    # Hidden before the write check: can_write_object asks no gate, and a 403 or a 200 would confirm a recording
-    # the caller may not see (2a-03, 6a-02).
+    # Hidden before the author check, which asks no gate: a 403 would confirm a recording the caller may not see
+    # (2a-03, 6a-02).
     recording = resolve_recording(hash, user)
 
-    ensure_can_write_object(user=user, obj=recording)
+    ensure_can_modify_object(user=user, obj=recording)
 
     with transaction.atomic():
         recording.deleted_at = timezone.now()
