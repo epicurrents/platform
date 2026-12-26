@@ -18,6 +18,8 @@ The program is `converter-emg2edf`, installed separately by one of the routes in
 
 A WAV states no calibration and a KeyPoint curve no rate; the program reads them at ±50,000 µV full scale and 24 kHz. A deployment whose exports differ assigns `RECORDING_CONVERTERS` entries of its own in its project settings, with `--full-scale-uv` or `--rate` in the command.
 
+**What a file can make it do.** Any signed-in account that may upload reaches the program with a file of its own making. It runs without the worker's environment, for at most five minutes, with 2 GiB of address space and no file over 1 GiB (the [spec](converter.py)), but as the worker's user, with the volumes the worker mounts. Install only a program you would run there.
+
 ## Narrowing the list
 
 Plugin and project settings merge into `RECORDING_CONVERTERS` key by key, so the registration stands beside any other plugin's. A project that wants the plugin without one of its formats maps the extension to `None`, spelled as the plugin spells it since `manage.py check` refuses two spellings of one extension, and clears the fallback the same way:
