@@ -37,7 +37,6 @@ Lifecycle management (enable / disable, submodule checkout) is handled by the
 
 from __future__ import annotations
 
-import importlib
 import os
 from pathlib import Path
 
@@ -46,7 +45,7 @@ from django.core.exceptions import ImproperlyConfigured
 # Reuse the project loader's merge-strategy key sets so plugin settings merge
 # exactly like project settings — one source of truth for "which settings
 # append vs. merge vs. replace".
-from epicurrents.project_loader import _DICT_KEYS, _LIST_KEYS
+from epicurrents.project_loader import _DICT_KEYS, _LIST_KEYS, import_optional_module
 
 # Absolute path to the repository root (parent of this file's package dir).
 _BASE_DIR = Path(__file__).resolve().parent.parent
@@ -107,9 +106,8 @@ def apply_plugin_settings(globs: dict) -> None:
         if plugin_app not in installed:
             installed.append(plugin_app)
 
-        try:
-            plugin_settings = importlib.import_module(f"plugins.{name}.settings")
-        except ModuleNotFoundError:
+        plugin_settings = import_optional_module(f"plugins.{name}.settings")
+        if plugin_settings is None:
             continue
 
         for key, value in vars(plugin_settings).items():
