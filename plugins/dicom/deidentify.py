@@ -65,8 +65,10 @@ import struct
 from dicomanonymizer.dicomfields_selector import dicom_anonymization_database_selector
 from pydicom import DataElement, Dataset, Sequence
 from pydicom.datadict import DicomDictionary
+from pydicom.dataelem import RawDataElement
 from pydicom.dataset import FileMetaDataset
-from pydicom.filereader import read_dataset, read_partial
+from pydicom.filereader import _is_implicit_vr, read_dataset, read_partial
+from pydicom.filewriter import correct_ambiguous_vr_element
 from pydicom.multival import MultiValue
 from pydicom.tag import Tag
 from pydicom.uid import UID, DeflatedExplicitVRLittleEndian
@@ -74,12 +76,12 @@ from pydicom.uid import UID, DeflatedExplicitVRLittleEndian
 from plugins.dicom.reading import FileSlice, HeaderReader, checked_transfer_syntax
 
 #: Bumped with every change to what the pass writes. Stamped on each instance it rewrites. Version 2 stamps Patient
-#: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method. Version 3 copies the
-#: pixel data from file to file without holding it; what it writes is what 2 wrote.
+#: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method.
+#: Version 3 copies the pixel data from file to file without holding it; what it writes is what 2 wrote.
 DICOM_DEIDENTIFICATION_VERSION = 3
 
 #: The pixel data attributes, and the VR each has in an implicit VR file, which states none.
-_PIXEL_DATA = {0x7FE00008: "OF", 0x7FE00009: "OD", 0x7FE00010: "OW"}
+_PIXEL_DATA = {0x7FE00008: "OF", 0x7FE00009: "OD", 0x7FE00010: "OB or OW"}
 _UNDEFINED_LENGTH = 0xFFFFFFFF
 
 #: The dicom-anonymizer database module holding the Annex E table, named by the standard's edition.
@@ -410,7 +412,10 @@ def _encapsulated_length(reader: HeaderReader) -> int:
 
 
 def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: bool) -> DataElement | None:
-    """The pixel data element at *reader*'s position, its value left in the file; None where no such element is."""
+    """The pixel data element at *reader*'s position, its value left in the file; None where no such element is.
+
+    An element without a VR in an explicit VR file is read as implicit, as pydicom reads it.
+    """
     order = "<" if little_endian else ">"
     head = reader.read(8)
     if len(head) < 8:
@@ -419,14 +424,14 @@ def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: 
     tag = Tag(group, element)
     if tag not in _PIXEL_DATA:
         return None
-    if implicit:
+    if implicit or not b"AA" <= head[4:6] <= b"ZZ":
         vr = _PIXEL_DATA[tag]
         length = struct.unpack(f"{order}L", head[4:])[0]
     else:
         vr = head[4:6].decode("latin-1")
         if vr == "UN":
             vr = _PIXEL_DATA[tag]
-        if vr not in ("OB", "OW", "OF", "OD"):
+        if vr not in ("OB", "OW", "OF", "OD", "OB or OW"):
             raise DeidentificationError(f"The pixel data has VR {vr!r}.")
         length = struct.unpack(f"{order}L", reader.read(4))[0]
     start = reader.tell()
@@ -441,16 +446,38 @@ def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: 
     return value
 
 
+def _dataset_encoding(reader: HeaderReader, ds: Dataset) -> tuple[bool, bool]:
+    """Whether the dataset is in implicit VR, and whether it is little endian; *ds* is what *reader* read so far.
+
+    The file meta may state one VR encoding and the dataset be in the other. pydicom goes by the dataset's first
+    element, so this does too: read by the wrong one, the pixel data would swallow the attributes behind it, which would
+    then be stored as they came.
+    """
+    implicit, little_endian = ds.original_encoding
+    for element in ds.values():
+        if isinstance(element, RawDataElement):  # not converted yet, so it still says how it was read
+            return element.is_implicit_VR, little_endian
+    here = reader.tell()
+    implicit = _is_implicit_vr(reader, implicit, little_endian, None, is_sequence=False)
+    reader.seek(here)
+    return implicit, little_endian
+
+
 def _read_without_pixels(reader: HeaderReader) -> Dataset:
     """The whole dataset of *reader*'s file, except that its pixel data stays on disk until it is written."""
     if checked_transfer_syntax(reader) == DeflatedExplicitVRLittleEndian:
         return read_partial(reader)
     ds = read_partial(reader, stop_when=_at_pixel_data)
-    implicit, little_endian = ds.original_encoding
+    implicit, little_endian = _dataset_encoding(reader, ds)
     while (element := _read_pixel_element(reader, implicit=implicit, little_endian=little_endian)) is not None:
         ds[element.tag] = element
-        # What follows the pixels, a private group among it, is walked like the rest.
-        ds.update(read_dataset(reader, implicit, little_endian, stop_when=_at_pixel_data))
+        # What follows the pixels, a private group among it, is walked like the rest. An implicit VR file is not
+        # at its top level here, or pydicom would look for a VR in the next element's length.
+        rest = read_dataset(reader, implicit, little_endian, stop_when=_at_pixel_data, at_top_level=not implicit)
+        ds.update(rest)
+    for tag in _PIXEL_DATA:
+        if tag in ds:
+            ds[tag] = correct_ambiguous_vr_element(ds[tag], ds, little_endian)
     return ds
 
 

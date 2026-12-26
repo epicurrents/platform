@@ -133,6 +133,45 @@ class TestPixelDataIsCopied:
         assert out.PixelData == b"\1" * 100
         assert b"DOE^JANE" not in (tmp_path / "out.dcm").read_bytes()
 
+    @pytest.mark.parametrize("pixels_first", [False, True])
+    @pytest.mark.parametrize("bits", [8, 16])
+    @pytest.mark.parametrize(
+        ("stated", "actual"),
+        [(ExplicitVRLittleEndian, ImplicitVRLittleEndian), (ImplicitVRLittleEndian, ExplicitVRLittleEndian)],
+    )
+    def test_a_dataset_in_another_encoding_than_the_meta_states(self, tmp_path, stated, actual, bits, pixels_first):
+        """Read as the meta says, the pixels would be refused, or would swallow the name behind them."""
+        ds = _dataset(actual)
+        ds.BitsAllocated = bits
+        ds.PixelData = b"\1" * 100
+        ds["PixelData"].VR = "OW"
+        ds.private_block(0x7FE1, "ACME", create=True).add_new(1, "LO", "DOE^JANE")
+        source = tmp_path / "in.dcm"
+        _save(ds, source)
+        meta_end = 144 + struct.unpack("<L", source.read_bytes()[140:144])[0]
+        body = source.read_bytes()[meta_end:]
+        if pixels_first:
+            start = body.index(b"\xe0\x7f\x10\x00")
+            end = body.index(b"\1" * 100) + 100
+            body = body[start:end] + body[:start] + body[end:]
+        _save(_dataset(stated), source)
+        meta_end = 144 + struct.unpack("<L", source.read_bytes()[140:144])[0]
+        source.write_bytes(source.read_bytes()[:meta_end] + body)
+        with pytest.warns(UserWarning, match="VR, but found"):
+            out = _run(str(source), tmp_path)
+        assert out.PixelData == b"\1" * 100
+        assert b"DOE^JANE" not in (tmp_path / "out.dcm").read_bytes()
+
+    def test_a_length_that_looks_like_a_vr_behind_the_pixels(self, tmp_path):
+        """0x4142 bytes: in implicit VR the length stands where a VR would, and reads as one."""
+        ds = _dataset(ImplicitVRLittleEndian)
+        ds.PixelData = b"\1" * 100
+        ds.add_new(0x7FE10010, "LO", "DOE^JANE".ljust(0x4142))
+        ds.add_new(0xFFFCFFFC, "OB", bytes(0x4142))
+        out = _run(_save(ds, tmp_path / "in.dcm"), tmp_path)
+        assert out.PixelData == b"\1" * 100
+        assert b"DOE^JANE" not in (tmp_path / "out.dcm").read_bytes()
+
 
 class TestMemory:
     @pytest.mark.parametrize("compressed", [False, True])
