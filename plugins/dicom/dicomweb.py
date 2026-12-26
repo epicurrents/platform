@@ -34,7 +34,7 @@ from pydicom.valuerep import IS, DSfloat
 
 from epicurrents.listings import READ_PAGE_CHUNK
 from epicurrents.models import AccessRight
-from epicurrents.permissions import get_read_access_results
+from epicurrents.permissions import can_read_object, get_read_access_results
 from plugins.dicom.models import DicomInstance, DicomSeries, DicomStudy
 
 # QIDO study search parameters this endpoint matches on. Any other attribute is
@@ -122,8 +122,22 @@ def listed_studies(user):
     return qs.filter(Q(author=user) | Q(pk__in=listed))
 
 
-def resolve_study(user, study_uid: str) -> DicomStudy | None:
-    """Return the copy of *study_uid* the caller reaches, or None when there is none they may read."""
+def named_copy(user, copy_hash: str) -> DicomStudy | None:
+    """Return the study a request names by hash (*copy_hash*), or None when it is gone or the caller may not read it."""
+    study = DicomStudy.objects.filter(content_hash=copy_hash, deleted_at__isnull=True).first()
+    if study is None or not (user.is_superuser or can_read_object(user, study)):
+        return None
+    return study
+
+
+def resolve_study(user, study_uid: str, copy: DicomStudy | None = None) -> DicomStudy | None:
+    """Return the copy of *study_uid* the caller reaches, or None when there is none they may read.
+
+    *copy* is the study the page was opened on (``named_copy``), which is the answer for its own UID whoever else
+    holds one under it. Without it the UID alone decides, and any author's copy may be the one.
+    """
+    if copy is not None and copy.study_instance_uid == study_uid:
+        return copy
     copies = list(DicomStudy.objects.filter(study_instance_uid=study_uid, deleted_at__isnull=True).order_by("pk"))
     own = next((s for s in copies if s.author_id == user.pk), None)
     if own is not None or not copies:
@@ -177,11 +191,20 @@ def _split(value: str) -> list[str]:
     return [v.strip() for v in value.replace("\\", ",").split(",") if v.strip()]
 
 
-def search_studies(user, params) -> list[DicomStudy]:
-    """Return one copy per study the caller may list, filtered by the QIDO parameters in *params*."""
+def search_studies(user, params, copy: DicomStudy | None = None) -> list[DicomStudy]:
+    """Return one copy per study the caller may list, filtered by the QIDO parameters in *params*.
+
+    Where the page was opened on a *copy*, no other study under its UID is listed in its place, and a search naming
+    that UID finds it even when the caller reads it only through its attachment or a dataset.
+    """
     qs = listed_studies(user)
+    uids = _split(params.get("StudyInstanceUID", ""))
+    if copy is not None:
+        qs = qs.exclude(Q(study_instance_uid=copy.study_instance_uid) & ~Q(pk=copy.pk))
+        if copy.study_instance_uid in uids:
+            qs = qs | DicomStudy.objects.filter(pk=copy.pk)
     if params.get("StudyInstanceUID"):
-        qs = qs.filter(study_instance_uid__in=_split(params["StudyInstanceUID"]))
+        qs = qs.filter(study_instance_uid__in=uids)
     for key, field in _TEXT_FIELDS.items():
         pattern = _text_pattern(params.get(key, ""))
         if pattern:

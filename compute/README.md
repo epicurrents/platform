@@ -65,7 +65,7 @@ Orientation:
 
 ### `LeadFieldCache`
 
-One row per `(montage_name, n_orient, grid_resolution_mm)` combination — those three fields form the unique constraint. A different orientation choice or grid resolution for the same montage is stored as a separate row.
+One row per montage, orientation, grid resolution and head model (`sphere_radius_m`, `sphere_center_m`), which together form the unique constraint. A lead field is only right for the head it was computed for, so a request that names no head gets the standard one or a 404, never a row computed for another.
 
 Identity:
 
@@ -111,9 +111,9 @@ Mounted at `/compute/api/v1/` (see [compute/urls.py](urls.py)).
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/eeg/leadfield/` | Staff | List all cached entries (metadata only). |
-| `POST` | `/eeg/leadfield/` | Staff (fresh) / Superuser (`force=true`) | Trigger a synchronous computation and cache the result. `201` on fresh create, `200` on `force=true` replace, `409` if the entry exists and `force=false`. Staff may create new entries; replacing an existing entry requires superuser. |
-| `GET` | `/eeg/leadfield/{montage_name}/` | Authenticated | Metadata for one entry. Query params: `n_orient`, `grid_resolution_mm`. |
-| `GET` | `/eeg/leadfield/{montage_name}/data/` | Authenticated | Binary download (`application/octet-stream`) of the lead field + source positions. |
+| `POST` | `/eeg/leadfield/` | Staff (fresh) / Superuser (`force=true`) | Trigger a synchronous computation and cache the result. `201` on fresh create, `200` on `force=true` replace, `409` if the entry exists and `force=false`, `422` if the solution would be over 64 MiB ([Storage](#storage)). Staff may create new entries; replacing an existing entry requires superuser. |
+| `GET` | `/eeg/leadfield/{montage_name}/` | Authenticated | Metadata for one entry. Query params: `n_orient`, `grid_resolution_mm`, `sphere_radius_m`, and `sphere_center_m` given three times; the standard head by default. |
+| `GET` | `/eeg/leadfield/{montage_name}/data/` | Authenticated | Binary download (`application/octet-stream`) of the lead field + source positions. Same query params. |
 
 ### Binary response layout
 
@@ -184,7 +184,9 @@ Always run inside the Docker stack so the command writes to PostgreSQL, not the 
 
 ## Storage
 
-For typical clinical EEG montages (19–64 channels, 200–2 000 source points) each row is well under 1 MB. High-density caps (256 channels, ~5 000 source points, free orientation) can reach ~10 MB — still within `bytea` limits. If a future module needs more, migrate the binary fields from `BinaryField` to `FileField` backed by a configurable storage backend.
+For typical clinical EEG montages (19–64 channels, 200–2 000 source points) each row is well under 1 MB. High-density caps (256 channels, ~5 000 source points, free orientation) can reach tens of MB — still within `bytea` limits. If a future module needs more, migrate the binary fields from `BinaryField` to `FileField` backed by a configurable storage backend.
+
+The API computes in the web worker, so it estimates the solution's size from the montage, the grid and the head before it starts, and refuses one over 64 MiB (`MAX_SOLUTION_BYTES`). MNE computes three orientations whatever is kept, and its peak memory is about six times the solution. Every standard montage fits at the default grid and head; for a larger one run [`compute_leadfield`](#management-command), which has no bound.
 
 ## Recording lifecycle
 
@@ -294,6 +296,14 @@ The pattern, in the order you build it:
 
 Steps 1–4 are what [`braindecode/`](braindecode/README.md) ships today; 5–7 are
 sketched in its "Serving path" section for whoever takes a workflow to always-on.
+
+### Before analysis runs get a launcher
+
+`launch_analysis_run` and `run_analysis_segment` have no caller in the platform. Three known defects are harmless until something calls them, and the first launcher has to fix them with it:
+
+- **A run can adopt an event a person wrote.** `_persist_finding` takes any `Event` with the finding's `(target, version_id, object_hash)`, and the text of a run's events is released to de-identified readers. Only rows authored by the system user may be adopted or exempted.
+- **Findings are written outside an audited scope,** so they have no change log rows and no rollback. `run_analysis_segment` needs `with_system_activity`.
+- **A run is keyed by its digests alone.** Two recordings with the same input digest share one run, and the second's findings land on the first. The recording belongs in the key.
 
 ## Adding a new compute module
 

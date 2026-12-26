@@ -334,7 +334,7 @@ class TestItemMembership:
         assert resp.status_code == 409
 
     def test_add_item_already_in_another_collection_returns_409(self, auth_client):
-        """A recording can belong to at most one collection (global unique constraint)."""
+        """A recording can belong to at most one collection of its author (partial unique constraint)."""
         c, user = auth_client
         col_a = baker.make(Collection, author=user)
         col_b = baker.make(Collection, author=user)
