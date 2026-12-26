@@ -1,8 +1,8 @@
 """Management command: deactivate_project
 
 Archives the active project's database tables by renaming them with a
-``_archived_<name>_`` prefix, then records the deactivation in
-``projects/.state.json``.
+``_archived_<name>_`` prefix, then records the deactivation, with the names
+of the archived tables, in ``projects/.state.json``.
 
 The archived tables are not dropped — they remain in the database and can be
 restored with ``activate_project <name>`` (default restore mode) or
@@ -35,11 +35,13 @@ from datetime import datetime, timezone
 
 from django.apps import apps
 from django.core.management.base import BaseCommand, CommandError
-from django.db import connection
+from django.db import connection, transaction
+from django.db.backends.utils import truncate_name
 
 from epicurrents.project_loader import (
     ARCHIVE_PREFIX,
     add_allow_production_argument,
+    archived_project_tables,
     get_active_project,
     get_project_state,
     refuse_in_production,
@@ -117,19 +119,26 @@ class Command(BaseCommand):
             return
 
         self.stdout.write(f"Archiving {len(to_archive)} table(s) for project {name!r}…")
-        with connection.cursor() as cursor:
+        # Tables archived earlier (a run that failed part-way, or before a fresh start) stay on the record.
+        tables, _ = archived_project_tables(name)
+        with transaction.atomic(), connection.cursor() as cursor:
             for table in to_archive:
-                archived_name = f"{ARCHIVE_PREFIX}{table}"
+                # Shortened the way Django shortens a table name. PostgreSQL would cut a longer one silently, and the
+                # record would then name a table that does not exist.
+                archived_name = truncate_name(f"{ARCHIVE_PREFIX}{table}", connection.ops.max_name_length())
                 rename_db_table(cursor, table, archived_name)
+                tables[archived_name] = table
                 self.stdout.write(f"  {table}  →  {archived_name}")
 
-        # Record deactivation.
-        state = get_project_state()
-        state[name] = {
-            "status": "archived",
-            "archived_at": datetime.now(timezone.utc).isoformat(),
-        }
-        set_project_state(state)
+            # Record deactivation, inside the transaction so that a state file that cannot be written leaves the
+            # tables live.
+            state = get_project_state()
+            state[name] = {
+                "status": "archived",
+                "archived_at": datetime.now(timezone.utc).isoformat(),
+                "tables": tables,
+            }
+            set_project_state(state)
 
         self.stdout.write(
             self.style.SUCCESS(

@@ -49,7 +49,7 @@ One row per auditable interaction. Lives in `activity_activity`. The row is crea
 | `method`, `path` | HTTP method and request path. Empty strings for `celery` / `command` rows. |
 | `status_code` | Filled in after the view returns. `NULL` for `celery` / `command` rows. |
 | `target_content_type`, `target_object_id`, `target_identifier` | Optional pointer to the object the request operated on. The middleware sets `target_object_id` from URL kwargs (`pk`, `id`, or `*_id`) on the way out, and only when the extraction produced a value — endpoints that resolve their target from the request body set the fields themselves via `log_activity(..., target=...)` and the middleware no longer clobbers the explicit value. `with_system_activity` callers pass `target=` directly. |
-| `project` | Filled from `EPICURRENTS_PROJECT` when the path contains `/project/api/`. Empty for core API requests. |
+| `project` | The active project's name when the path is under `/project/api/`, cut to 64 characters. Empty for core API requests, and on project requests recorded before 0.4.0, which `path` still identifies. |
 | `metadata` | `JSONField` for endpoint-specific context. **No enforced schema** — callers attach whatever shape is useful (current uses: `{"source_change_id": ...}` on rollback Activity rows). Convention: namespace ad-hoc keys to avoid future collisions (e.g. `{"federation": {"peer_id": ...}}` rather than top-level `peer_id`); never rely on a particular key being present when reading, since older rows may predate it. |
 | `created_at` | `auto_now_add`. Set by the database on insert; cannot be supplied by the caller. Contrasts with `ObjectChangeLog.created_at`, which is caller-supplied — see that field's note for the reason. |
 | `archived_at` | Set by `archive_old_activity`; `null` while the row is active. |
@@ -68,7 +68,7 @@ One row per tracked create / modify / delete / rollback. Lives in `activity_obje
 | `activity` | FK to the parent `Activity`. `SET_NULL` so deleting an old Activity doesn't cascade to its change entries (although in practice we don't delete Activity rows). |
 | `content_type`, `object_id`, `content_object` | Generic FK to the affected object. `content_type` cascades on delete (a removed model means the change log can no longer be replayed against it). |
 | `action` | `"create"` / `"modify"` / `"delete"` / `"rollback"`. |
-| `project` | Mirror of `Activity.project`; explicit so post-archive queries can still filter by project without joining. |
+| `project` | Mirror of `Activity.project`; explicit so post-archive queries can still filter by project without joining. Not backfilled on rows written before 0.4.0: a v4 row's hash covers it. |
 | `performed_by` | FK to user; `DO_NOTHING` with no database constraint. `performed_by_id` is in every hash and erased seal, so it never changes after the write; nulling it on the account's deletion broke verification of every row the account performed (S-H9). Rows nulled before that are repaired by [`restore_performer_keys`](#subject-erasure-gdpr-art-17). |
 | `before_state` | `JSONField`. For CREATE entries this stores the initial values (so rollback-of-rollback can recreate). For MODIFY/DELETE/ROLLBACK it stores the state at the start of the change. |
 | `changes` | `JSONField` of `{field: {"from": ..., "to": ...}}`. Populated only for MODIFY entries. |
@@ -835,7 +835,7 @@ What it does not do: host root can read the anchoring key as well as the hash ke
 | `ACTIVITY_HASH_UNKEYED_THROUGH` | unset | `.env` (shell-only) | Highest `ObjectChangeLog` id that may carry an unkeyed v1 hash or erased seal; past it a v1 row fails verification. `0` when the deployment was keyed from its first row, which `init_env` writes into a new `.env`; `audit_unkeyed_floor` prints the value. Once set, a row from before v4 rolls back only if `seal_audit_history` sealed it. Unset accepts every v1 row and raises `activity.W001`. See [Threat model](#threat-model). |
 | `ACTIVITY_DERIVED_CHECK_WINDOW_DAYS` | `7` | `.env` / `epicurrents/settings/common.py` | Sliding-window length for the derived-state phase of `verify_audit_integrity`. `0` skips that phase. Chain verification is always full-scope. |
 | `ACTIVITY_PATH_SKIP_LIST` | the health and readiness probes, the VAPID public key, the login-method discovery, the maintenance lock probe and the maintenance change token | `epicurrents/settings/common.py` | Exact-match paths that bypass `Activity`-row creation in `ApiActivityLoggingMiddleware`. Used for operational endpoints whose volume would drown the data-interaction signal. Per-endpoint policy in [`.review/exemptions/audit-trail-completeness.md`](../.review/exemptions/audit-trail-completeness.md). |
-| `EPICURRENTS_PROJECT` | `""` | `.env` | Read by `ApiActivityLoggingMiddleware`; populates `Activity.project` on requests to `/project/api/`. |
+| `EPICURRENTS_PROJECT` | `""` | `.env` | Environment variable, not a Django setting. Read by `ApiActivityLoggingMiddleware` through `get_active_project()`; populates `Activity.project` on requests to `/project/api/`. |
 
 ## Project plugin extension points
 

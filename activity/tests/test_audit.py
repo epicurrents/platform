@@ -15,12 +15,13 @@ from activity.audit import (
     diff_states,
     genesis_sentinel,
     hash_payload_state,
+    record_create_change,
     rollback_change,
     serialize_instance,
     verify_chain,
     verify_change_hash,
 )
-from activity.models import ObjectChangeLog
+from activity.models import Activity, ObjectChangeLog
 
 
 @pytest.mark.django_db
@@ -1071,3 +1072,18 @@ class TestChainVerification:
         result = verify_chain(ct)
         assert result.ok
         assert result.rows_checked == 3  # pre-chain row excluded
+
+
+@pytest.mark.django_db
+class TestProjectFromActivity:
+    """An explicitly recorded change names its request's project, as a signalled one does (review finding 5e-05)."""
+
+    def test_an_omitted_project_comes_from_the_activity(self, user):
+        activity = Activity.objects.create(actor=user, verb="clinic.import", project="clinic")
+        change = record_create_change(actor=user, obj=user, activity=activity)
+        assert change.project == "clinic"
+        assert verify_change_hash(change)
+
+    def test_a_named_project_wins(self, user):
+        activity = Activity.objects.create(actor=user, verb="clinic.import", project="clinic")
+        assert record_create_change(actor=user, obj=user, activity=activity, project="other").project == "other"

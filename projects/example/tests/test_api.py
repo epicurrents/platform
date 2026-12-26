@@ -251,3 +251,22 @@ class TestWritePath:
 def test_the_project_api_serves_no_docs_without_debug(client):
     assert client.get("/project/api/v1/openapi.json").status_code != 200
     assert client.get("/project/api/v1/docs").status_code != 200
+
+
+@pytest.mark.django_db
+class TestAuditStamp:
+    """The audit trail names the project that wrote, so it can still say so once the project is archived."""
+
+    @pytest.fixture(autouse=True)
+    def active(self, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PROJECT", "example")
+
+    def test_the_request_and_its_change_name_the_project(self, auth_client, recording, note_url):
+        from activity.models import Activity, ObjectChangeLog
+
+        c, _user = auth_client
+        assert _put(c, note_url, {"site_id": "S-1", "notes": "x"}).status_code == 200
+        assert Activity.objects.get(path=note_url).project == "example"
+        note = RecordingNote.objects.get()
+        changes = ObjectChangeLog.objects.filter(content_type__app_label="example", object_id=str(note.pk))
+        assert {change.project for change in changes} == {"example"}
