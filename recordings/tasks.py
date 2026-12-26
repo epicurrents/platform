@@ -426,8 +426,10 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
     Extracted so the outer task can manage the ``with_system_activity``
     contextmanager without nesting the entire body twice in a try/finally.
     """
+    from recordings.leftovers import CONVERT_PREFIX, upload_root, working_files
     from recordings.models import Recording
 
+    source_extension = recording.file_extension
     try:
         # ── Validate ──────────────────────────────────────────────────────────
         recording.status = Recording.Status.PROCESSING
@@ -454,9 +456,7 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
             write_original(recording, staging_path, reason=REASON_ALL)
 
         # ── Move to permanent storage ─────────────────────────────────────────
-        storage_root = Path(settings.RECORDINGS_UPLOAD_PATH)
-        if not storage_root.is_absolute():
-            storage_root = Path(settings.BASE_DIR) / storage_root
+        storage_root = upload_root()
         storage_root.mkdir(parents=True, exist_ok=True)
 
         permanent_path = storage_root / recording.stored_name
@@ -485,7 +485,7 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
             # ingest continues. See recordings/pipelines.py for the contract.
             dispatch_pre_convert(recording, permanent_path, ext)
 
-            convert_tmp = Path(tempfile.mkdtemp(prefix="epicurrents_convert_"))
+            convert_tmp = Path(tempfile.mkdtemp(prefix=CONVERT_PREFIX))
             try:
                 convert_result = converter(permanent_path, convert_tmp)
             except Exception as exc:
@@ -515,8 +515,10 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
 
             try:
                 permanent_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                # The upload as it came stays beside the stored file until ``sweep_recording_files`` or an operator
+                # removes it; the ingest itself is sound.
+                logger.error("process_recording: source file of recording %d not removed: %s", recording_id, exc)
 
             # Recompute file metrics from the converted EDF.
             edf_hasher = hashlib.sha256()
@@ -777,11 +779,8 @@ def _process_recording_body(*, recording, recording_id, staging_path, preserve_a
         from recordings.preservation import cleanup_pending_preservation
 
         cleanup_pending_preservation(recording_id)
-        # Remove staged file if it still exists (permanent path may not exist yet).
-        cleanup_root = Path(settings.RECORDINGS_UPLOAD_PATH)
-        if not cleanup_root.is_absolute():
-            cleanup_root = Path(settings.BASE_DIR) / cleanup_root
-        for path in (staging_path, cleanup_root / recording.stored_name):
+        # Remove the staged file if it still exists, and whatever the ingest had written in permanent storage.
+        for path in (staging_path, *working_files(recording.stored_name, source_extension=source_extension)):
             try:
                 if path.exists():
                     path.unlink()
@@ -852,8 +851,8 @@ def purge_deleted_recordings():
     (``verb="recordings.purge"``, ``interface=celery``).
 
     Recordings stuck in PENDING or PROCESSING status past the retention window, with an
-    ingest that never finished, are also purged — these represent orphaned rows from failed processing runs where
-    the file was already cleaned up (or never moved to permanent storage).
+    ingest that never finished, are also purged — these represent orphaned rows whose worker was killed. The file
+    is wherever the ingest had got to, in staging or in permanent storage (``recordings.leftovers``), and goes too.
 
     The host-controlled originals volume
     (``RECORDINGS_ORIGINALS_PATH``) is deliberately **never** read or
@@ -910,6 +909,7 @@ def _purge_deleted_recordings_body(*, cutoff, retention_days):
     ``pre_delete`` so each removal lands in ``ObjectChangeLog`` under
     the surrounding ``recordings.purge`` ``Activity`` row.
     """
+    from recordings.leftovers import sweep_ingest_scratch
     from recordings.linked import unlink_recording_file
     from recordings.models import Recording
 
@@ -952,8 +952,7 @@ def _purge_deleted_recordings_body(*, cutoff, retention_days):
         purged += 1
 
     # Orphaned rows: PENDING or PROCESSING recordings created before the cutoff
-    # whose ingest never finished. The worker that handled them either crashed
-    # or already deleted the staged file; the DB row is the only remnant. A
+    # whose ingest never finished, because the worker that handled them died. A
     # PROCESSING recording with ``ingested_at`` set is not one: its file is
     # final and its reconstruction stages are running or stuck, which is live
     # data, not a remnant.
@@ -964,28 +963,29 @@ def _purge_deleted_recordings_body(*, cutoff, retention_days):
     )
     orphaned_purged = 0
     for recording in orphaned_qs.iterator():
-        file_path = Path(recording.file_path)
-        file_existed_at_check = file_path.exists()
-        if file_existed_at_check:
-            try:
-                unlink_recording_file(recording)
-            except OSError as exc:
-                # File present but unlink failed (permission, I/O error).
-                # Preserve the DB row so a future run can retry; deleting
-                # the row now would leave the file orphaned on disk with
-                # nothing in the DB to remember it.
-                logger.error(
-                    "Could not delete file %s for orphan recording %d: %s — skipping row.",
-                    recording.file_path,
-                    recording.pk,
-                    exc,
-                )
-                errors += 1
-                continue
+        # Called whether or not ``file_path`` exists: a worker killed after the move leaves the upload in permanent
+        # storage while the row names the staging file, and the helper looks there too.
+        try:
+            unlink_recording_file(recording, missing_ok=True)
+        except OSError as exc:
+            # File present but unlink failed (permission, I/O error).
+            # Preserve the DB row so a future run can retry; deleting
+            # the row now would leave the file orphaned on disk with
+            # nothing in the DB to remember it.
+            logger.error(
+                "Could not delete file %s for orphan recording %d: %s — skipping row.",
+                recording.file_path,
+                recording.pk,
+                exc,
+            )
+            errors += 1
+            continue
         if not _delete_purged_row(recording):
             errors += 1
             continue
         orphaned_purged += 1
+
+    sweep_ingest_scratch()
 
     logger.info(
         "purge_deleted_recordings: purged=%d orphaned=%d errors=%d cutoff=%s retention_days=%d",

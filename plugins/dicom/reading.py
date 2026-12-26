@@ -9,7 +9,7 @@ import io
 import os
 import zlib
 
-_CHUNK = 64 * 1024
+CHUNK = 64 * 1024
 
 #: The most sequence items one file may hold. pydicom keeps about 1.2 kB for each, however few bytes it takes in the
 #: file, so the byte limit alone would let a small file cost gigabytes. An enhanced multi-frame image holds some ten
@@ -119,13 +119,13 @@ def checked_transfer_syntax(reader: HeaderReader):
     if syntax == DeflatedExplicitVRLittleEndian and reader.limit is not None:
         inflater = zlib.decompressobj(-zlib.MAX_WBITS)
         unpacked = 0
-        waiting = reader.read_uncounted(_CHUNK)
+        waiting = reader.read_uncounted(CHUNK)
         while waiting and not inflater.eof:
-            data = inflater.decompress(waiting, _CHUNK)
+            data = inflater.decompress(waiting, CHUNK)
             reader.count_items(data)
             unpacked += len(data)
             if unpacked > reader.limit:
                 raise HeaderTooLargeError(reader.limit)
-            waiting = inflater.unconsumed_tail or reader.read_uncounted(_CHUNK)
+            waiting = inflater.unconsumed_tail or reader.read_uncounted(CHUNK)
     reader.seek(0)
     return syntax, start

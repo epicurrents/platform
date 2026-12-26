@@ -7,6 +7,7 @@ a user removes their studies and unlinks the stored files through the
 """
 
 import pytest
+from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
 
 from epicurrents.models import AccessRight
@@ -69,6 +70,19 @@ class TestStudyCascade:
         )
         study.delete()
         assert not TaggedItem.objects.filter(pk=item.pk).exists()
+
+    @pytest.mark.parametrize("kind", ["Annotation", "Event", "Interruption", "Label"])
+    def test_delete_removes_annotations(self, user, make_user, make_study, kind):
+        model = apps.get_model("annotations", kind)
+        study = make_study(user)
+        fields = {"Annotation": {"content": {}}, "Label": {"name": "l", "value": "v"}}.get(
+            kind, {"timestamp": 0, "duration": 1}
+        )
+        row = model.objects.create(
+            author=make_user(), target_content_type=_study_ct(study), target_object_id=str(study.pk), **fields
+        )
+        study.delete()
+        assert not model.objects.filter(pk=row.pk).exists()
 
     def test_user_delete_cascades_and_unlinks_files(self, make_user, make_study, dicom_dirs):
         upload_dir, _ = dicom_dirs

@@ -288,6 +288,7 @@ def prepare_file(
         )
 
     from plugins.dicom.deidentify import DICOM_DEIDENTIFICATION_VERSION, deidentify_file
+    from plugins.dicom.encoding import MixedEncodingError
 
     review_required = pixel_review_required(ds)
     if review_required and not confirm_burned_in:
@@ -315,7 +316,8 @@ def prepare_file(
             pass
         if isinstance(exc, HeaderTooLargeError):
             raise
-        raise DeidentificationFailed("The file could not be de-identified.") from exc
+        message = str(exc) if isinstance(exc, MixedEncodingError) else "The file could not be de-identified."
+        raise DeidentificationFailed(message) from exc
     return PreparedFile(
         ds=cleaned,
         path=target_path,
