@@ -26,9 +26,9 @@ import {
 const mockGet = vi.mocked(http.get)
 
 /** Three study hashes, the second in upper case. */
-const A = 'a'.repeat(32)
-const B = 'B'.repeat(32)
-const C = '0123456789abcdef'.repeat(2)
+const A = 'a'.repeat(64)
+const B = 'B'.repeat(64)
+const C = '0123456789abcdef'.repeat(4)
 
 const study = (fields: Partial<DicomStudyOut>) => ({
     hash: 'abc',
@@ -50,7 +50,7 @@ describe('studyHashesFromQuery', () => {
 
     it('leaves out, with a warning, a value that is not a study hash', () => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        const hostile = ['../../../../api/v1/user/me', 'abc', `${A}0`, `${A.slice(1)}g`, `${A}/x`]
+        const hostile = ['../../../../api/v1/user/me', 'abc', A.slice(32), `${A}0`, `${A.slice(1)}g`, `${A}/x`]
         expect(studyHashesFromQuery({ dicom: [...hostile, A].join(',') })).toEqual([A])
         expect(warn).toHaveBeenCalledTimes(hostile.length)
         warn.mockRestore()

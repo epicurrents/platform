@@ -376,7 +376,7 @@ def write_plugin_original(
 _PENDING_STASHES: dict[int, dict] = {}
 
 
-def _stash_dir() -> Path:
+def stash_dir() -> Path:
     """Per-process stash directory under the OS temp dir.
 
     Distinct from ``RECORDINGS_ORIGINALS_PATH`` (the operator-controlled
@@ -387,7 +387,7 @@ def _stash_dir() -> Path:
 
 
 def _stash_path_for(recording_id: int) -> Path:
-    return _stash_dir() / str(recording_id)
+    return stash_dir() / str(recording_id)
 
 
 def _on_pre_convert(recording, source_path: Path, ext: str) -> None:
@@ -406,9 +406,9 @@ def stash_source_bytes(recording, source_path: Path) -> None:
     """
     if _current_mode() != MODE_FAILED:
         return
-    stash_dir = _stash_dir()
+    directory = stash_dir()
     try:
-        stash_dir.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
         stash_path = _stash_path_for(recording.pk)
         shutil.copy2(source_path, stash_path)
     except OSError as exc:

@@ -10,6 +10,8 @@
  * same convention as the base icons in `src/icons.ts`).
  */
 
+import drag_indicator from '@material-symbols/svg-400/outlined/drag_indicator.svg?raw'
+
 const icons: Record<string, string> = {
     // Radiology / DICOM viewer icon — a stylised CT cross-section.
     dicom: `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
@@ -17,6 +19,8 @@ const icons: Record<string, string> = {
         <path d="M5.5 5.5h5v5h-5z" opacity=".4"/>
         <path d="M7.5 4v8M4 7.5h8" stroke="currentColor" stroke-width="1" fill="none"/>
     </svg>`,
+    // Electrode contacts placed on a study's images.
+    'dicom-contacts': drag_indicator,
 }
 
 export default icons
