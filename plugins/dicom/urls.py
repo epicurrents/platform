@@ -22,6 +22,9 @@ GET    /dicomweb/studies/{uid}/series          QIDO-RS series of a study.
 GET    /dicomweb/studies/{uid}/metadata        WADO-RS metadata of a study.
 GET    /dicomweb/studies/{uid}/series/{uid}/metadata   WADO-RS metadata of a series.
 
+The WADO-URI and DICOMweb addresses exist a second time under ``copies/{hash}/`` (``/dicom/copies/{hash}/wado/``,
+``/dicomweb/copies/{hash}/studies…``), where the UID of the study the hash names means that study.
+
 Upload parses every file's header synchronously, rewrites it through the
 de-identification pass while ``DICOM_DEIDENTIFY_ON_INGEST`` is on, and creates
 the real study/series/instance rows before responding, so the returned study
@@ -52,6 +55,7 @@ from ninja.errors import HttpError
 from activity.audit import log_activity
 from epicurrents.api.schemas import AccessRightOut, access_right_out
 from epicurrents.assessment import assessment_visible
+from epicurrents.attachments import may_detach
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.granting import (
     conferrable_rights,
@@ -65,8 +69,10 @@ from epicurrents.granting import (
 from epicurrents.models import AccessRight
 from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
+    can_modify_object,
     can_read_object,
     can_write_object,
+    ensure_can_modify_object,
     ensure_can_write_object,
 )
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
@@ -91,6 +97,9 @@ from plugins.dicom.views import frameable
 from recordings.preservation import REASON_ALL, REASON_FAILED, should_preserve_failed, should_preserve_original
 
 logger = logging.getLogger(__name__)
+
+# The description of the parameter naming the study a page was opened on (``dicomweb.resolve_study``).
+COPY_HASH = "Hash of the copy the page was opened on, where its address names one."
 
 api = NinjaAPI(
     title="DICOM Plugin API",
@@ -415,9 +424,10 @@ def _build_ohif_json(study: DicomStudy) -> dict:
     root-relative, as the ``platform`` data source's ``wadoUriRoot`` is: an
     absolute one built from the request would say ``http:`` behind a TLS proxy
     that does not forward the scheme, and the browser would refuse it as mixed
-    content. The viewer and this endpoint share an origin.
+    content. The viewer and this endpoint share an origin. It names the study by hash, since another author's copy
+    may repeat its UIDs.
     """
-    wado_base = "/plugin/dicom/api/v1/dicom/wado/"
+    wado_base = f"/plugin/dicom/api/v1/dicom/copies/{study.content_hash}/wado/"
 
     study_node: dict = {
         "StudyInstanceUID": study.study_instance_uid,
@@ -1040,14 +1050,14 @@ def open_study_viewer(request, content_hash: str):
 
     The address names the study by hash, as every listing does, and the redirect turns it into the UID DICOMweb
     addresses a study by. That source is the one OHIF loads a multi-frame segmentation through; ``dicomjson`` cannot.
-    A UID resolves to the caller's own copy first (``dicomweb.resolve_study``), so where two copies share one, a
-    study stored as uploaded or uploaded twice by its author, the page may open the other. The response may be framed
+    A UID alone may name another author's copy too (``dicomweb.resolve_study``), so the address keeps the hash as
+    ``copy``, and the page's configuration sends every request for the study under it. The response may be framed
     by the platform's own pages, as the page it leads to may.
     """
     user = _require_auth(request)
     study = _get_study_or_404(content_hash, user)
     log_activity(verb="dicom.study.read.viewer", target=study)
-    query = urlencode({"StudyInstanceUIDs": study.study_instance_uid})
+    query = urlencode({"StudyInstanceUIDs": study.study_instance_uid, "copy": study.content_hash})
     return frameable(HttpResponseRedirect(f"/plugin/dicom/ohif/viewer?{query}"))
 
 
@@ -1059,20 +1069,45 @@ def open_study_viewer(request, content_hash: str):
 def delete_study(request, content_hash: str):
     """Soft-delete the study; the purge task removes rows and files later.
 
-    Requires write access (author, superuser, or a can_write grant). The
-    study disappears from every read surface immediately; after
+    Author or superuser only: the purge that follows destroys the study, which
+    a write grant does not delegate (5d-08). The study disappears from every read surface immediately; after
     ``DICOM_TRASH_RETENTION_DAYS`` the scheduled purge hard-deletes the rows
     and unlinks the stored files.
     """
     user = _require_auth(request)
     study = _get_study_or_404(content_hash, user)
-    ensure_can_write_object(user, study)
+    ensure_can_modify_object(user, study)
 
     with transaction.atomic():
         log_activity(verb="dicom.study.trash", target=study)
         study.deleted_at = timezone.now()
         study.save(update_fields=["deleted_at", "modified_at"])
 
+    return 204, None
+
+
+@api.delete(
+    "/dicom/studies/{content_hash}/attachment/",
+    response={204: None},
+    summary="Take a study off the recording it is attached to.",
+)
+def detach_study(request, content_hash: str):
+    """Detach the study from its recording, leaving the study and its own grants as they are.
+
+    For the study's author, the recording's author and superusers: attaching gave the study to the recording's
+    readers, and the recording's owner must be able to take it off (2c-06). A write grant on either is not enough,
+    since nothing attaches a study again but a new upload. A study attached to nothing answers 204 and is not changed.
+    """
+    user = _require_auth(request)
+    with transaction.atomic():
+        study = _get_study_or_404(content_hash, user)
+        if not may_detach(user, study, may=can_modify_object):
+            ensure_can_modify_object(user, study)
+        if study.attachment_content_type_id is not None:
+            log_activity(verb="dicom.study.detach", target=study)
+            study.attachment_content_type = None
+            study.attachment_object_id = ""
+            study.save(update_fields=["attachment_content_type", "attachment_object_id", "modified_at"])
     return 204, None
 
 
@@ -1139,14 +1174,18 @@ def clear_study_contacts(request, content_hash: str):
     response=DicomContactsOut,
     summary="The electrode contacts placed on the study a UID opens.",
 )
-def get_study_contacts(request, studyUID: str = Query(..., description="StudyInstanceUID of the open study.")):
+def get_study_contacts(
+    request,
+    studyUID: str = Query(..., description="StudyInstanceUID of the open study."),
+    copy_hash: str = Query("", description=COPY_HASH),
+):
     """Return the contact positions of the copy of *studyUID* the caller reaches.
 
-    Addressed by UID because that is all the viewer page knows of its study, and resolved as the DICOMweb endpoints
-    resolve it (``dicomweb.resolve_study``), so the positions are those of the copy the page shows.
+    Resolved as the DICOMweb endpoints resolve a study (``dicomweb.resolve_study``), so the positions are those of
+    the copy the page shows.
     """
     user = _require_auth(request)
-    study = _resolve_study_or_404(user, studyUID)
+    study = _resolve_study_or_404(user, studyUID, copy_hash)
     log_activity(verb="dicom.study.contacts.read", target=study, metadata={"count": len(study.contact_positions)})
     return {"contacts": study.contact_positions or []}
 
@@ -1268,6 +1307,7 @@ def wado_uri(
     studyUID: str = Query("", description="StudyInstanceUID; narrows the lookup."),
     seriesUID: str = Query("", description="SeriesInstanceUID; narrows the lookup."),
     requestType: str = Query("WADO", description="Must be WADO."),
+    copy_hash: str = Query("", description=COPY_HASH),
 ):
     """Return the raw DICOM file for the given SOP instance.
 
@@ -1276,8 +1316,10 @@ def wado_uri(
 
     SOP UIDs are unique per series, not globally — per-author study copies
     repeat them — so the lookup collects every matching READY instance and
-    picks the caller's own copy first, then the first copy the caller can
-    read. Missing instances and access denials both return 404.
+    picks one: the study *copy_hash* names, where it does and *studyUID* is
+    that study's or absent, else the one ``dicomweb.resolve_study`` picks, so
+    the pixels are those of the copy whose metadata was served, else the first
+    the caller can read. Missing instances and access denials both return 404.
 
     Cross-origin isolation headers (COOP/COEP/CORP) needed by OHIF's WASM
     decoders are set platform-wide by
@@ -1285,6 +1327,7 @@ def wado_uri(
     ``ENABLE_CROSS_ORIGIN_ISOLATION`` is true.
     """
     user = _require_auth(request)
+    copy = _named_copy_or_404(user, copy_hash)
 
     qs = DicomInstance.objects.select_related("series__study").filter(
         sop_instance_uid=objectUID,
@@ -1295,9 +1338,16 @@ def wado_uri(
         qs = qs.filter(series__study__study_instance_uid=studyUID)
     if seriesUID:
         qs = qs.filter(series__series_instance_uid=seriesUID)
+    pinned = copy is not None and studyUID in ("", copy.study_instance_uid)
+    if pinned:
+        qs = qs.filter(series__study=copy)
     candidates = list(qs.order_by("pk"))
 
-    inst = next((i for i in candidates if i.series.study.author_id == user.pk), None)
+    # The caller's access to a named copy is settled; any other candidate's is checked here.
+    inst = next((i for i in candidates if pinned or i.series.study.author_id == user.pk), None)
+    if inst is None and studyUID and len(candidates) > 1:
+        resolved = dicomweb.resolve_study(user, studyUID)
+        inst = next((i for i in candidates if i.series.study == resolved), None)
     if inst is None:
         inst = next(
             (i for i in candidates if user.is_superuser or can_read_object(user, i.series.study)),
@@ -1331,6 +1381,14 @@ def wado_uri(
     )
 
 
+@api.get("/dicom/copies/{copy_hash}/wado/", summary="WADO-URI under the copy a page was opened on.")
+def wado_uri_of_copy(
+    request, copy_hash: str, objectUID: str, studyUID: str = "", seriesUID: str = "", requestType: str = "WADO"
+):
+    """Answer as ``wado_uri`` does with *copy_hash*, at a root OHIF can be given: it adds a query of its own."""
+    return wado_uri(request, objectUID, studyUID, seriesUID, requestType, copy_hash)
+
+
 # ---------------------------------------------------------------------------
 # DICOMweb (QIDO-RS search, WADO-RS metadata) — see plugins/dicom/dicomweb.py
 # ---------------------------------------------------------------------------
@@ -1342,8 +1400,18 @@ def _dicom_json_response(body) -> HttpResponse:
     return HttpResponse(json.dumps(body), content_type=DICOM_JSON)
 
 
-def _resolve_study_or_404(user, study_uid: str) -> DicomStudy:
-    study = dicomweb.resolve_study(user, study_uid)
+def _named_copy_or_404(user, copy_hash: str) -> DicomStudy | None:
+    """Return the study a request's *copy_hash* names, None when it names none, or raise 404."""
+    if not copy_hash:
+        return None
+    study = dicomweb.named_copy(user, copy_hash)
+    if study is None:
+        raise HttpError(404, "Study not found.")
+    return study
+
+
+def _resolve_study_or_404(user, study_uid: str, copy_hash: str = "") -> DicomStudy:
+    study = dicomweb.resolve_study(user, study_uid, _named_copy_or_404(user, copy_hash))
     if study is None:
         raise HttpError(404, "Study not found.")
     return study
@@ -1369,7 +1437,7 @@ def _paging(request) -> tuple[int, int]:
 
 
 @api.get("/dicomweb/studies", summary="QIDO-RS: search the studies the caller may list.")
-def qido_studies(request):
+def qido_studies(request, copy_hash: str = Query("", description=COPY_HASH)):
     """Return one QIDO-RS study object per study the caller's study listing shows.
 
     Copies of one study held by different authors collapse to the copy a
@@ -1377,7 +1445,7 @@ def qido_studies(request):
     ``limit`` of 0 or absent means no limit.
     """
     user = _require_auth(request)
-    studies = dicomweb.search_studies(user, request.GET)
+    studies = dicomweb.search_studies(user, request.GET, _named_copy_or_404(user, copy_hash))
     offset, limit = _paging(request)
     page = studies[offset : offset + limit] if limit else studies[offset:]
     # Filter names only: a value is whatever the caller typed, a patient's name included.
@@ -1387,37 +1455,66 @@ def qido_studies(request):
 
 
 @api.get("/dicomweb/studies/{study_uid}/series", summary="QIDO-RS: the series of one study.")
-def qido_series(request, study_uid: str):
+def qido_series(request, study_uid: str, copy_hash: str = Query("", description=COPY_HASH)):
     """Return the QIDO-RS series objects of the study *study_uid* resolves to for the caller."""
     user = _require_auth(request)
-    study = _resolve_study_or_404(user, study_uid)
+    study = _resolve_study_or_404(user, study_uid, copy_hash)
     series = dicomweb.series_with_counts(study)
     log_activity(verb="dicom.series.list.qido", target=study, metadata={"count": len(series)})
     return _dicom_json_response([dicomweb.series_json(s, study) for s in series])
 
 
 @api.get("/dicomweb/studies/{study_uid}/metadata", summary="WADO-RS: instance metadata of a whole study.")
-def wado_study_metadata(request, study_uid: str):
+def wado_study_metadata(request, study_uid: str, copy_hash: str = Query("", description=COPY_HASH)):
     """Return WADO-RS metadata for every ready instance of the study *study_uid* resolves to."""
     user = _require_auth(request)
-    study = _resolve_study_or_404(user, study_uid)
+    study = _resolve_study_or_404(user, study_uid, copy_hash)
     body = dicomweb.study_metadata(study)
     log_activity(verb="dicom.study.read.metadata", target=study, metadata={"instances": len(body)})
     return _dicom_json_response(body)
 
 
 @api.get(
-    "/dicomweb/studies/{study_uid}/series/{series_uid}/metadata",
-    summary="WADO-RS: instance metadata of one series.",
+    "/dicomweb/studies/{study_uid}/series/{series_uid}/metadata", summary="WADO-RS: instance metadata of one series."
 )
-def wado_series_metadata(request, study_uid: str, series_uid: str):
+def wado_series_metadata(request, study_uid: str, series_uid: str, copy_hash: str = Query("", description=COPY_HASH)):
     """Return WADO-RS metadata for every ready instance of one series of the resolved study."""
     user = _require_auth(request)
-    study = _resolve_study_or_404(user, study_uid)
+    study = _resolve_study_or_404(user, study_uid, copy_hash)
     series = _series_or_404(study, series_uid)
     body = dicomweb.series_metadata(series, study)
     log_activity(verb="dicom.series.read.metadata", target=series, metadata={"instances": len(body)})
     return _dicom_json_response(body)
+
+
+# The same four under the copy a page was opened on, since OHIF takes a root and appends its paths and queries to it.
+
+
+@api.get("/dicomweb/copies/{copy_hash}/studies", summary="QIDO-RS study search under the copy a page was opened on.")
+def qido_studies_of_copy(request, copy_hash: str):
+    """Answer as ``qido_studies`` does with *copy_hash*."""
+    return qido_studies(request, copy_hash)
+
+
+@api.get("/dicomweb/copies/{copy_hash}/studies/{study_uid}/series", summary="QIDO-RS series under the copy.")
+def qido_series_of_copy(request, copy_hash: str, study_uid: str):
+    """Answer as ``qido_series`` does with *copy_hash*."""
+    return qido_series(request, study_uid, copy_hash)
+
+
+@api.get("/dicomweb/copies/{copy_hash}/studies/{study_uid}/metadata", summary="WADO-RS study metadata under the copy.")
+def wado_study_metadata_of_copy(request, copy_hash: str, study_uid: str):
+    """Answer as ``wado_study_metadata`` does with *copy_hash*."""
+    return wado_study_metadata(request, study_uid, copy_hash)
+
+
+@api.get(
+    "/dicomweb/copies/{copy_hash}/studies/{study_uid}/series/{series_uid}/metadata",
+    summary="WADO-RS series metadata under the copy.",
+)
+def wado_series_metadata_of_copy(request, copy_hash: str, study_uid: str, series_uid: str):
+    """Answer as ``wado_series_metadata`` does with *copy_hash*."""
+    return wado_series_metadata(request, study_uid, series_uid, copy_hash)
 
 
 # The platform mounts each enabled plugin with ``include("plugins.<name>.urls")``

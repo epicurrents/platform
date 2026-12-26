@@ -96,6 +96,7 @@ from epicurrents.permissions import (
     ReadAccessTerms,
     can_modify_object,
     can_read_object,
+    ensure_can_modify_object,
     ensure_can_write_object,
     get_federated_access_terms,
     get_federated_read_access_result,
@@ -2097,7 +2098,7 @@ def list_recordings(
     status: str | None = Query(None, description="Filter by status: pending, processing, available, ready, failed"),
     uncollected: bool = Query(
         False,
-        description="List only recordings not in any collection (the library root)",
+        description="List only recordings not in any of the caller's collections (the library root)",
     ),
 ):
     """List recordings visible to caller based on author/admin/read-access rights.
@@ -2105,7 +2106,8 @@ def list_recordings(
     Pass trash=true to browse the recycle bin. Only the recording's author and
     superusers can see deleted recordings; shared access does not extend to trash.
     Pass status=ready to show only recordings whose processing has fully settled. Pass
-    uncollected=true to list only recordings that sit in no collection.
+    uncollected=true to list only recordings the caller has filed in no collection; for a
+    superuser, who sees every collection, those nobody has filed.
     """
 
     user, fed = _require_auth_or_federated(request)
@@ -2134,8 +2136,12 @@ def list_recordings(
             )
         queryset = queryset.filter(status=normalized_status)
 
-    if uncollected:
-        # "Library root": recordings not filed in any *live* collection. A
+    if uncollected and user is not None:
+        # "Library root": recordings not filed in any *live* collection the caller
+        # can see: their own, or anyone's for a superuser. Collections are private, so
+        # counting another user's would let a grantee take a recording off its
+        # author's root by filing it. A peer has no collections and is narrowed by
+        # nobody's. A
         # membership in a trashed collection is soft-deleted, so a recording whose
         # only collection is in the trash surfaces at the root (and stays a
         # deletable, re-fileable object) until its collection is restored. Ids are
@@ -2145,11 +2151,10 @@ def list_recordings(
         from library.models import CollectionItem
 
         recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
-        live_collected_ids = list(
-            CollectionItem.objects.filter(content_type=recording_ct, deleted_at__isnull=True).values_list(
-                "object_id", flat=True
-            )
-        )
+        memberships = CollectionItem.objects.filter(content_type=recording_ct, deleted_at__isnull=True)
+        if not user.is_superuser:
+            memberships = memberships.filter(owner=user)
+        live_collected_ids = list(memberships.values_list("object_id", flat=True))
         queryset = queryset.exclude(pk__in=live_collected_ids)
 
     if fed is not None:
@@ -3674,14 +3679,17 @@ def delete_recording(request, hash: str):
     the resulting ObjectChangeLog entry via POST /api/v1/rollback/{change_id}.
     The file is permanently removed by the purge_deleted_recordings background task
     once the configured retention window (RECORDINGS_TRASH_RETENTION_DAYS) elapses.
+
+    Author or superuser only: the purge that follows destroys the recording, which a write grant does not
+    delegate (2a-14).
     """
 
     user = _require_auth(request)
-    # Hidden before the write check: can_write_object asks no gate, and a 403 or a 200 would confirm a recording
-    # the caller may not see (2a-03, 6a-02).
+    # Hidden before the author check, which asks no gate: a 403 would confirm a recording the caller may not see
+    # (2a-03, 6a-02).
     recording = resolve_recording(hash, user)
 
-    ensure_can_write_object(user=user, obj=recording)
+    ensure_can_modify_object(user=user, obj=recording)
 
     with transaction.atomic():
         recording.deleted_at = timezone.now()
