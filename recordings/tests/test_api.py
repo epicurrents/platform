@@ -441,7 +441,7 @@ class TestDeleteEndpoint:
         resp = c.delete(DELETE_URL.format(hash=hash_part))
         assert resp.status_code == 404
 
-    def test_user_with_write_access_right_can_delete(self, client, user, make_user):
+    def test_a_write_grantee_cannot_trash_the_authors_recording(self, client, user, make_user):
         writer = make_user()
         recording = _make_recording(user)
         ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
@@ -456,7 +456,9 @@ class TestDeleteEndpoint:
         hash_part = recording.stored_name.split(".")[0]
         client.force_login(writer)
         resp = client.delete(DELETE_URL.format(hash=hash_part))
-        assert resp.status_code == 200
+        assert resp.status_code == 403
+        recording.refresh_from_db()
+        assert recording.deleted_at is None
 
 
 @pytest.mark.django_db
