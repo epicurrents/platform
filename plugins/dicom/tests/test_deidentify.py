@@ -51,6 +51,7 @@ PINNED_SOURCE_DIGESTS = {
     2: "1caa8f2e4740401ad350a6e90d2d0c7dd3400bf27a2ed463279f4058b52c11ec",
     3: "dc4416e30eae30113a0cfe5ee7a9b2239adf91f38767a2ef55062c505dbd38ad",
     4: "8e603983cbd18496f2273e32d65b8b55889cafd791393460ab00ed3b60ebff00",
+    5: "a067243e88172b019f1b7228483ef1440da6d8eec13a6f3d145db55f9d046195",
 }
 
 
@@ -349,7 +350,83 @@ class TestUnlistedAttributes:
         assert [segment.SegmentLabel for segment in ds.SegmentSequence] == ["LA1", "LA2"]
         assert [segment.SegmentDescription for segment in ds.SegmentSequence] == ["", ""]
 
-    def test_unlisted_codes_strings_and_numbers_are_kept(self):
+    @pytest.mark.parametrize(
+        "keyword",
+        [
+            "PatientBirthDateInAlternativeCalendar",
+            "PatientDeathDateInAlternativeCalendar",
+            "ContactDisplayName",
+            "SubstanceAdministrationNotes",
+            "DeviceID",
+            "InstructionText",
+            "AcquisitionProtocolName",
+            "BoardingPassID",
+            "OwnerID",
+        ],
+    )
+    def test_an_unlisted_short_or_long_string_is_emptied(self, keyword):
+        assert getattr(self._clean_with(**{keyword: "Jane Doe 1980"}), keyword) == ""
+
+    def test_every_kept_string_is_one_the_table_leaves_to_the_pass(self):
+        from pydicom.datadict import DicomDictionary
+
+        for tag in deidentify.KEPT_SHORT_TEXT:
+            vr, _, _, _, keyword = DicomDictionary[tag]
+            assert vr in ("LO", "SH"), keyword
+            assert deidentify._action_for(tag, False) is None, keyword
+
+    @pytest.mark.parametrize(
+        ("tag", "declared"),
+        [
+            (0x00100033, "OB"),  # Patient's Birth Date in Alternative Calendar, an LO
+            (0x00142006, "OB"),  # Evaluator Name, a PN
+            (0x0040A040, "OB"),  # Value Type, a CS
+            (0x00180050, "OB"),  # Slice Thickness, a DS
+            (0x00180050, "LO"),
+            (0x0040A040, "SH"),
+            (0x00080070, "OB"),  # Manufacturer, an LO kept by its tag
+            (0x00080070, "UT"),
+            (0x00080070, "CS"),
+            (0x00081030, "OB"),  # Study Description, an LO kept by its tag
+            (0x00081030, "UT"),
+            (0x00100040, "OB"),  # Patient's Sex, a CS kept with the retain option
+            (0x00101010, "UT"),  # Patient's Age, an AS kept with it
+        ],
+    )
+    def test_another_declared_vr_keeps_no_text(self, tag, declared):
+        ds = _dataset()
+        ds.add_new(tag, declared, b"Jane Doe" if declared == "OB" else "Jane Doe")
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR, retain_patient_characteristics=True)
+        assert not ds[tag].value
+        buffer = io.BytesIO()
+        ds.save_as(buffer, enforce_file_format=True)
+        assert b"Jane Doe" not in buffer.getvalue()
+
+    def test_a_long_string_declared_as_a_short_one_is_kept(self):
+        ds = _dataset()
+        ds.add_new(0x00080070, "SH", "ACME")
+        assert deidentify_dataset(ds, key=KEY, author_id=AUTHOR).Manufacturer == "ACME"
+
+    def test_a_kept_uid_declared_as_text_keeps_registered_values_only(self):
+        ds = _dataset()
+        ds.add_new(0x00080062, "LO", [CT_IMAGE, "Jane Doe"])  # SOP Classes in Study
+        registered, replaced = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)[0x00080062].value
+        assert registered == CT_IMAGE
+        assert replaced.startswith("2.25.")
+
+    def test_a_kept_uid_declared_as_bytes_is_refused(self):
+        ds = _dataset()
+        ds.add_new(0x00080062, "OB", b"Jane Doe")
+        with pytest.raises(DeidentificationError):
+            deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
+
+    @pytest.mark.parametrize("tag", [0x00082218, 0x00081115, 0x00620002])
+    def test_an_unlisted_sequence_declared_as_bytes_is_removed(self, tag):
+        ds = _dataset()
+        ds.add_new(tag, "OB", b"\x10\x00\x10\x00\x08\x00\x00\x00Doe^Jane")
+        assert tag not in deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
+
+    def test_reviewed_strings_and_numbers_are_kept(self):
         ds = self._clean_with(SoftwareVersions="1.2.3", WindowCenterWidthExplanation="BRAIN", SliceThickness="5.0")
         assert (ds.SoftwareVersions, ds.WindowCenterWidthExplanation, ds.SliceThickness) == ("1.2.3", "BRAIN", 5.0)
 
