@@ -112,6 +112,32 @@ class TestEraseUserCommand:
         assert not version.exists()
         assert not ArtifactCacheEntry.objects.exists()
 
+    def test_what_the_user_called_things_is_erased(self, make_user):
+        """Names and descriptions go from every row, the ones the cascade writes included (6c-01)."""
+        from activity.audit import verify_chain
+        from library.models import Collection, Dataset, DatasetFolder, DatasetSnapshot, Tag
+
+        user, other = make_user(username=USERNAME, email=EMAIL), make_user()
+        with with_system_activity("tests.subject.setup", interface=Activity.Interface.COMMAND):
+            for author, word in ((user, "Subjectword"), (other, "Otherword")):
+                Collection.objects.create(author=author, name=f"{word} c", description=f"{word} cd")
+                Tag.objects.create(author=author, name=f"{word} t", description=f"{word} td")
+                dataset = Dataset.objects.create(author=author, name=f"{word} d", description=f"{word} dd")
+                DatasetSnapshot.objects.create(dataset=dataset, author=author, label=f"{word} s", manifest=[])
+                kept = DatasetFolder.objects.create(dataset=dataset, name=f"{word} f")
+                DatasetFolder.objects.create(dataset=dataset, name=f"{word} gone").delete()
+                kept.name = f"{word} renamed"
+                kept.save()
+
+        call_command("erase_user", USERNAME, "--yes", stdout=StringIO())
+
+        payloads = [json.dumps([row.before_state, row.changes]) for row in ObjectChangeLog.objects.all()]
+        assert not [payload for payload in payloads if "Subjectword" in payload]
+        for part in ("c", "cd", "t", "td", "d", "dd", "s", "f", "gone", "renamed"):
+            assert any(f'"Otherword {part}"' in payload for payload in payloads), part
+        for model in (Collection, Tag, Dataset, DatasetSnapshot, DatasetFolder):
+            assert verify_chain(ContentType.objects.get_for_model(model)).ok
+
     def test_dry_run_changes_nothing(self, make_user, tmp_path, client):
         user, recording_file, _ = _make_subject(make_user, tmp_path, client)
         out = StringIO()

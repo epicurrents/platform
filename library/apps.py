@@ -162,3 +162,12 @@ class LibraryConfig(AppConfig):
             owner_field="author_id",
             pii_fields={"assessment_reference"},
         )
+        # What a user called their collections, datasets, snapshots and tags is free text of theirs and goes from the
+        # trail with their account. A folder has no author of its own and goes with its dataset's.
+        named = {"name", "description"}
+        for label in ("library.collection", "library.dataset", "library.tag"):
+            register_subject_pii(label, owner_field="author_id", pii_fields=named)
+        register_subject_pii("library.datasetsnapshot", owner_field="author_id", pii_fields={"label"})
+        register_subject_pii(
+            "library.datasetfolder", owner_field="dataset_id", owner_through="library.dataset", pii_fields={"name"}
+        )

@@ -152,6 +152,27 @@ def check_subject_pii_registrations(app_configs, **kwargs):
                 )
             )
 
+        if spec.owner_through is not None:
+            owner = registered_subject_pii().get(spec.owner_through)
+            if (
+                spec.owner_field is None
+                or owner is None
+                or owner.owner_field is None
+                or owner.owner_through
+                or owner.historical
+            ):
+                errors.append(
+                    Error(
+                        f"register_subject_pii({label!r}) has owner_through={spec.owner_through!r}, "
+                        "which is not a registered model linked to a user.",
+                        hint=(
+                            "The rows are found through the owning model's rows, by that model's own owner_field. "
+                            "Register the owning model with its user field, and name the key that points at it here."
+                        ),
+                        id="activity.E007",
+                    )
+                )
+
         for field in sorted(spec.pii_fields - available):
             errors.append(
                 Error(

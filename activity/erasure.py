@@ -70,8 +70,10 @@ class SubjectPiiSpec:
 
     ``owner_field`` is the serialized attname that links a row's payload to
     the subject user (e.g. ``"user_id"``), or ``None`` for the user model
-    itself, where the link is the row's ``object_id``. ``pii_fields`` are
-    the payload keys scrubbed on erasure. ``historical`` marks a model that
+    itself, where the link is the row's ``object_id``. For a model that names
+    no user of its own, ``owner_through`` is the label of the registered model
+    it belongs to, and ``owner_field`` the key linking a row to that model's.
+    ``pii_fields`` are the payload keys scrubbed on erasure. ``historical`` marks a model that
     has since been dropped from the schema: its audit rows outlive it and
     still need scrubbing, so the registration must outlive it too.
     """
@@ -80,16 +82,24 @@ class SubjectPiiSpec:
     owner_field: str | None
     pii_fields: frozenset[str]
     historical: bool = False
+    owner_through: str | None = None
 
 
 _SUBJECT_PII: dict[str, SubjectPiiSpec] = {}
 
 
-def register_subject_pii(model_label: str, *, owner_field, pii_fields, historical: bool = False) -> None:
+def register_subject_pii(
+    model_label: str, *, owner_field, pii_fields, historical: bool = False, owner_through: str | None = None
+) -> None:
     """Register *model_label* (lowercase ``app_label.model_name``) for erasure.
 
     Re-registering a label replaces the previous spec, so an app can extend
     its own registration in tests without duplicate entries.
+
+    *owner_through* registers a model with no link to a user, whose rows are
+    the subject's because the object they belong to is: a dataset's folders are
+    found by ``owner_field="dataset_id", owner_through="library.dataset"``. The
+    owning model is registered itself, by its own user field.
 
     Set ``historical=True`` when the registered model has been removed from
     the schema. The scrub itself needs only the ContentType row, which
@@ -110,6 +120,7 @@ def register_subject_pii(model_label: str, *, owner_field, pii_fields, historica
         owner_field=owner_field,
         pii_fields=frozenset(pii_fields),
         historical=historical,
+        owner_through=owner_through,
     )
 
 
@@ -259,6 +270,51 @@ def _scrub_row(
     return True
 
 
+# Object ids per query; keeps the IN list inside SQLite's bound-parameter limit.
+_ID_CHUNK = 500
+
+
+def _content_type_of(model_label: str) -> ContentType | None:
+    app_label, _, model_name = model_label.partition(".")
+    return ContentType.objects.filter(app_label=app_label, model=model_name).first()
+
+
+def _subject_rows(spec: SubjectPiiSpec, user_pk) -> Iterable[ObjectChangeLog]:
+    """Yield the change-log rows of *spec*'s model that belong to the subject.
+
+    An owning object is looked for in the trail rather than among the live
+    rows, since erasure runs after the cascade. The deletion that took it left
+    its whole state there, the subject's key included.
+    """
+    content_type = _content_type_of(spec.model_label)
+    if content_type is None:
+        return
+    # Erasure records carry no subject PII (their payload is the
+    # scrub summary) and must never be re-tombstoned.
+    rows = ObjectChangeLog.objects.filter(content_type=content_type).exclude(action=ObjectChangeLog.ACTION_ERASE)
+    if spec.owner_field is None:
+        yield from rows.filter(object_id=str(user_pk)).iterator()
+        return
+    if spec.owner_through is None:
+        yield from rows.filter(**{f"before_state__{spec.owner_field}": user_pk}).iterator()
+        return
+    owner_type, owner_spec = _content_type_of(spec.owner_through), _SUBJECT_PII.get(spec.owner_through)
+    if owner_type is None or owner_spec is None:
+        return
+    to_key = owner_type.model_class()._meta.pk.to_python
+    owned = [
+        to_key(object_id)
+        for object_id in ObjectChangeLog.objects.filter(
+            content_type=owner_type, **{f"before_state__{owner_spec.owner_field}": user_pk}
+        )
+        .order_by()
+        .values_list("object_id", flat=True)
+        .distinct()
+    ]
+    for start in range(0, len(owned), _ID_CHUNK):
+        yield from rows.filter(**{f"before_state__{spec.owner_field}__in": owned[start : start + _ID_CHUNK]}).iterator()
+
+
 def erase_subject(user_pk, *, erased_by=None) -> dict:
     """Scrub a data subject's personal data from the audit trail.
 
@@ -271,7 +327,8 @@ def erase_subject(user_pk, *, erased_by=None) -> dict:
 
     Rows are matched actor-side and subject-side: the user model's own rows
     by ``object_id``, dependent models (external identities, push
-    subscriptions, …) by the serialized owner FK inside ``before_state``.
+    subscriptions, …) by the serialized owner FK inside ``before_state``, and
+    models that belong to one of those by its id (``owner_through``).
     Integer foreign keys referencing the user elsewhere in the trail are
     intentionally retained — once the account row and its payloads are
     erased, the bare pk no longer relates to an identifiable person.
@@ -294,24 +351,10 @@ def erase_subject(user_pk, *, erased_by=None) -> dict:
         # The caller's own deletions, recorded in this transaction, hold the subject's data too.
         write_waiting_changes()
         for spec in _SUBJECT_PII.values():
-            app_label, _, model_name = spec.model_label.partition(".")
-            content_type = ContentType.objects.filter(app_label=app_label, model=model_name).first()
-            if content_type is None:
+            if _content_type_of(spec.model_label) is None:
                 continue
-
-            if spec.owner_field is None:
-                rows = ObjectChangeLog.objects.filter(content_type=content_type, object_id=object_id)
-            else:
-                rows = ObjectChangeLog.objects.filter(
-                    content_type=content_type,
-                    **{f"before_state__{spec.owner_field}": user_pk},
-                )
-            # Erasure records carry no subject PII (their payload is the
-            # scrub summary) and must never be re-tombstoned.
-            rows = rows.exclude(action=ObjectChangeLog.ACTION_ERASE)
-
             scrubbed = 0
-            for row in rows.iterator():
+            for row in _subject_rows(spec, user_pk):
                 if _scrub_row(row, spec.pii_fields, performer_candidates=(user_pk,)):
                     scrubbed += 1
             summary[spec.model_label] = scrubbed
@@ -350,9 +393,6 @@ def erase_subject(user_pk, *, erased_by=None) -> dict:
 
 # A row scrub's reason is a code, never text, because the record of the run is permanent.
 _REASON_RE = re.compile(r"^[a-z][a-z0-9_.]{0,63}$")
-
-# Object ids per query; keeps the IN list inside SQLite's bound-parameter limit.
-_ID_CHUNK = 500
 
 
 @dataclass(frozen=True)

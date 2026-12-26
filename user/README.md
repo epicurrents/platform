@@ -509,7 +509,7 @@ The command, in order:
 1. **Unlinks owned recording and media files.** The `author` FK cascade removes the DB rows but never touches the filesystem; a bare `User.delete()` (admin, shell) strands PHI-bearing files on disk. A failed unlink aborts before any DB deletion; re-runs are safe.
 2. **Flushes the subject's DB sessions.**
 3. **Deletes the `User` row**, cascading to owned recordings, media, collections, datasets, tags, annotations, access rights, subscriptions, and identities — each cascade-deleted row audited per the usual signals under a `user.account.erase` Activity.
-4. **Scrubs the audit trail** via [`activity.erasure.erase_subject`](../activity/README.md#subject-erasure-gdpr-art-17): tombstones every change-log row carrying the subject's PII while preserving hash-chain verifiability, and appends a chained `erase` record.
+4. **Scrubs the audit trail** via [`activity.erasure.erase_subject`](../activity/README.md#subject-erasure-gdpr-art-17): tombstones every change-log row carrying the subject's PII while preserving hash-chain verifiability, and appends a chained `erase` record. That covers the names and descriptions the user gave their collections, datasets, folders, snapshots and tags. It does not cover the text of their annotations, which is clinical content of the recording and stays in the trail with it.
 
 For an account that was already deleted through another path, `erase_user --user-id <pk> --yes` runs the audit-trail scrub alone, and records it in the erasure record as scrub-only so a restore's re-erasure runs it again. Neither path removes the account's key from `Activity.actor` or `ObjectChangeLog.performed_by`: the first is the access log, the second is hashed.
 

@@ -99,6 +99,19 @@ class TestBadRegistrationsAreCaught:
         registry.register_subject_pii("user.userpreference", owner_field="nope", pii_fields={"alsonope"})
         assert _ids(check_subject_pii_registrations(None)) == ["activity.E002", "activity.E003"]
 
+    @pytest.mark.parametrize(
+        "owner", [None, {"owner_field": None}, {"owner_field": "dataset_id", "owner_through": "library.dataset"}]
+    )
+    def test_an_owning_model_that_leads_to_no_user(self, registry, owner):
+        """Unregistered, the user model itself, or one that is found through another in turn."""
+        registry._SUBJECT_PII.pop("library.dataset")
+        if owner is not None:
+            registry.register_subject_pii("library.dataset", pii_fields={"name"}, **owner)
+        registry.register_subject_pii(
+            "library.datasetfolder", owner_field="dataset_id", owner_through="library.dataset", pii_fields={"name"}
+        )
+        assert "activity.E007" in _ids(check_subject_pii_registrations(None))
+
     def test_a_bad_model_reports_once_and_stops(self, registry):
         """Field checks against a model that could not be resolved would be
         noise on top of the one error that matters."""
