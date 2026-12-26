@@ -8,6 +8,8 @@ from django.http import HttpResponse, HttpResponseNotFound, JsonResponse
 from django.middleware.csrf import get_token
 from django.views.static import serve
 
+from epicurrents.csp import with_inline_scripts
+
 FRONTEND_DIST = Path(settings.BASE_DIR) / "frontend" / "dist"
 VIEWER_DIST = Path(settings.BASE_DIR) / "frontend" / "viewer-dist"
 VENDOR_DIR = Path(settings.VENDOR_DIR)
@@ -139,10 +141,10 @@ _PUBLIC_VIEWER_TEMPLATE = """<!doctype html>
 </head>
 <body>
 <div id="epicurrents-viewer"></div>
-<script>window.__EPICURRENTS__={{EVENT_BUS:null,RUNTIME:null,SETUP:{setup}}};</script>
+<script nonce="{nonce}">window.__EPICURRENTS__={{EVENT_BUS:null,RUNTIME:null,SETUP:{setup}}};</script>
 <script src="{public_setup}"></script>
 <script src="{lib}{lib_file}"></script>
-<script>window.Epicurrents&&window.Epicurrents.createEpicurrentsApp&&window.Epicurrents.createEpicurrentsApp();</script>
+<script nonce="{nonce}">window.Epicurrents&&window.Epicurrents.createEpicurrentsApp&&window.Epicurrents.createEpicurrentsApp();</script>
 </body>
 </html>"""
 
@@ -174,13 +176,19 @@ def public_viewer_view(request, mode=""):
     setup = {"assetPath": config["lib_path"], **(config.get("setup") or {})}
     if settings.PYODIDE_ASSET_PATH:
         setup["pyodideAssetPath"] = settings.PYODIDE_ASSET_PATH
-    html = _PUBLIC_VIEWER_TEMPLATE.format(
-        lib=config["lib_path"],
-        lib_file=config.get("lib_file", _DEFAULT_LIB_FILE),
-        setup=json.dumps(setup),
-        public_setup=_PUBLIC_SETUP_SCRIPT,
-    )
-    response = HttpResponse(html, content_type="text/html; charset=utf-8")
+
+    def page(nonce):
+        html = _PUBLIC_VIEWER_TEMPLATE.format(
+            lib=config["lib_path"],
+            lib_file=config.get("lib_file", _DEFAULT_LIB_FILE),
+            nonce=nonce,
+            setup=json.dumps(setup),
+            public_setup=_PUBLIC_SETUP_SCRIPT,
+        )
+        return HttpResponse(html, content_type="text/html; charset=utf-8")
+
+    # The setup is generated here, so it cannot move to a file as the application's own bootstrap did.
+    response = with_inline_scripts(page)
     response["Cross-Origin-Opener-Policy"] = "same-origin"
     response["Cross-Origin-Embedder-Policy"] = "require-corp"
     response["Cross-Origin-Resource-Policy"] = "same-origin"

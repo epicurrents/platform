@@ -81,7 +81,7 @@ a DPA or controller arrangement.
 | Destination | Role | Data | Safeguard |
 |---|---|---|---|
 | Federated peer instances | Separate controller | Recording bytes (pseudonymised by default — header identification fields blanked, annotation text stripped; the signal itself is unchanged, so this is not anonymous data, see [anonymisation-compliance.md](anonymisation-compliance.md); raw only by explicit `--no-apply-middleware` / API opt-out), `display_name`, signal metadata; media bytes raw (ROADMAP); inbound: requesting user's pk as JWT `sub` | Per-peer trust gate, Ed25519 JWT auth, quotas, `FederationAuditLog`; grant default is de-identified |
-| SMTP relay (`EMAIL_HOST`) | Processor | Recipient address, password-reset links, account emails | TLS; failure logs carry hashed recipients only |
+| SMTP relay (`EMAIL_HOST`) | Processor | Recipient address, password-reset links, account emails, notices of a second-factor lockout | TLS; failure logs carry hashed recipients only |
 | Web-push services (Google / Mozilla / Apple) | Processor | Device endpoint + timing; payload is end-to-end encrypted; bodies name a recording by its hash-prefix handle only, never `display_name` or `original_name` | RFC 8291 encryption; endpoint scrubbed from audit on erasure |
 | OIDC provider (Microsoft Entra) | IdP / separate controller for its logs | Login events; inbound `sub`, email, name, tenant id | Tenant + nonce + audience checks; email-domain allowlist |
 | Tailscale (optional) | Infrastructure processor | Connection metadata only; traffic stays WireGuard-encrypted between operator nodes | Metadata-only exposure |

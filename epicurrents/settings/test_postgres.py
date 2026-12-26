@@ -18,7 +18,7 @@ from .test_platform import *
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.postgresql",
+        "ENGINE": "epicurrents.postgresql",
         "NAME": config("DB_NAME", default="epicurrents"),
         "USER": config("DB_USERNAME", default="epicurrents"),
         "PASSWORD": config("DB_PASSWORD", default="epicurrents"),
