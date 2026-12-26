@@ -166,3 +166,12 @@ def test_the_migration_names_every_items_owner(shared):
     for item in items:
         item.refresh_from_db()
         assert item.owner_id == item.collection.author_id
+
+
+@pytest.mark.parametrize("name", ["collection", "collection_id"])
+def test_a_partial_save_of_the_collection_takes_the_owner_along(shared, name):
+    item = CollectionItem.objects.create(collection=shared["owners"], content_type=_ct(), object_id="1")
+    item.collection = shared["grantees"]
+    item.save(update_fields=[name])
+    item.refresh_from_db()
+    assert item.owner_id == shared["grantees"].author_id

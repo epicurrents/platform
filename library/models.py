@@ -166,7 +166,8 @@ class CollectionItem(models.Model):
         """Save the membership with ``owner`` set to its collection's author."""
         self.owner_id = self.collection.author_id
         update_fields = kwargs.get("update_fields")
-        if update_fields is not None and "collection" in update_fields:
+        # Django takes either name of the key, and a rollback saves with the column's.
+        if update_fields is not None and not {"collection", "collection_id"}.isdisjoint(update_fields):
             kwargs["update_fields"] = {*update_fields, "owner"}
         super().save(*args, **kwargs)
 
