@@ -50,6 +50,7 @@ PINNED_SOURCE_DIGESTS = {
     2: "1caa8f2e4740401ad350a6e90d2d0c7dd3400bf27a2ed463279f4058b52c11ec",
     3: "dc4416e30eae30113a0cfe5ee7a9b2239adf91f38767a2ef55062c505dbd38ad",
     4: "b347a70ae413075c8d7b470c0d23cbf6d28243080a987fabac4a60e10eb81fac",
+    5: "e280aaf0563b9021e709122b73e4e2e236f00d4291ec200811d64ee14687d3c9",
 }
 
 
@@ -348,7 +349,58 @@ class TestUnlistedAttributes:
         assert [segment.SegmentLabel for segment in ds.SegmentSequence] == ["LA1", "LA2"]
         assert [segment.SegmentDescription for segment in ds.SegmentSequence] == ["", ""]
 
-    def test_unlisted_codes_strings_and_numbers_are_kept(self):
+    @pytest.mark.parametrize(
+        "keyword",
+        [
+            "PatientBirthDateInAlternativeCalendar",
+            "PatientDeathDateInAlternativeCalendar",
+            "ContactDisplayName",
+            "SubstanceAdministrationNotes",
+            "DeviceID",
+            "InstructionText",
+            "AcquisitionProtocolName",
+            "BoardingPassID",
+            "OwnerID",
+        ],
+    )
+    def test_an_unlisted_short_or_long_string_is_emptied(self, keyword):
+        assert getattr(self._clean_with(**{keyword: "Jane Doe 1980"}), keyword) == ""
+
+    def test_every_kept_string_is_one_the_table_leaves_to_the_pass(self):
+        from pydicom.datadict import DicomDictionary
+
+        for tag in deidentify.KEPT_SHORT_TEXT:
+            vr, _, _, _, keyword = DicomDictionary[tag]
+            assert vr in ("LO", "SH"), keyword
+            assert deidentify._action_for(tag, False) is None, keyword
+
+    @pytest.mark.parametrize(
+        ("tag", "declared"),
+        [
+            (0x00100033, "OB"),  # Patient's Birth Date in Alternative Calendar, an LO
+            (0x00142006, "OB"),  # Evaluator Name, a PN
+            (0x0040A040, "OB"),  # Value Type, a CS
+            (0x00180050, "OB"),  # Slice Thickness, a DS
+            (0x00180050, "LO"),
+            (0x0040A040, "SH"),
+        ],
+    )
+    def test_another_declared_vr_keeps_no_text(self, tag, declared):
+        ds = _dataset()
+        ds.add_new(tag, declared, b"Jane Doe" if declared == "OB" else "Jane Doe")
+        ds = deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
+        assert not ds[tag].value
+        buffer = io.BytesIO()
+        ds.save_as(buffer, enforce_file_format=True)
+        assert b"Jane Doe" not in buffer.getvalue()
+
+    @pytest.mark.parametrize("tag", [0x00082218, 0x00081115, 0x00620002])
+    def test_an_unlisted_sequence_declared_as_bytes_is_removed(self, tag):
+        ds = _dataset()
+        ds.add_new(tag, "OB", b"\x10\x00\x10\x00\x08\x00\x00\x00Doe^Jane")
+        assert tag not in deidentify_dataset(ds, key=KEY, author_id=AUTHOR)
+
+    def test_reviewed_strings_and_numbers_are_kept(self):
         ds = self._clean_with(SoftwareVersions="1.2.3", WindowCenterWidthExplanation="BRAIN", SliceThickness="5.0")
         assert (ds.SoftwareVersions, ds.WindowCenterWidthExplanation, ds.SliceThickness) == ("1.2.3", "BRAIN", 5.0)
 

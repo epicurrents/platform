@@ -26,9 +26,10 @@ What the pass does, wherever an attribute appears, top level or nested:
 - **Attributes the table does not list.** A public attribute with no action is decided by its VR, the dictionary's
   where the file declares another: a UID is replaced unless its tag names a class, a transfer syntax, a coding
   scheme, a context group or a mapping resource (``KEPT_UID_TAGS``) or its value is one the standard registers;
-  a person name and free text (LT, ST, UT, UC, UR) are emptied; a date or time takes the dummy; an attribute the
-  dictionary does not know, or one of VR UN, is removed. Codes, short strings, numbers and pixel data are kept, which
-  is what leaves the image and its geometry readable.
+  a person name and free text (LT, ST, UT, UC, UR) are emptied, and so is a short or long string (SH, LO) outside the
+  reviewed ``KEPT_SHORT_TEXT``; a date or time takes the dummy; an attribute the dictionary does not know, or one of
+  VR UN, is removed, as is a sequence declared as something else. Coded strings (CS), numbers and pixel data are
+  kept, which is what leaves the image and its geometry readable.
 - **Dummies.** ``X`` for text, the recording pass's fixed date ``19850101`` and a midnight time for every date and
   time, ``0`` for numbers. Dates are dummied for Z as well as D, so no date of the source survives in any form.
 - **UIDs.** ``2.25.`` followed by the decimal of the first 128 bits of HMAC-SHA256 over the source UID (PS3.5 B.2),
@@ -83,7 +84,9 @@ from plugins.dicom.reading import FileSlice, HeaderReader, checked_transfer_synt
 #: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method.
 #: Version 3 copies the pixel data from file to file without holding it; what it writes is what 2 wrote.
 #: Version 4 refuses a file that mixes VR encodings (``encoding.py``) and writes what 3 wrote for every other.
-DICOM_DEIDENTIFICATION_VERSION = 4
+#: Version 5 keeps a short or long string the table does not list only if ``KEPT_SHORT_TEXT`` names it, removes a
+#: sequence declared as something else, and empties any other attribute declared as bytes.
+DICOM_DEIDENTIFICATION_VERSION = 5
 
 #: The pixel data attributes, and the VR each has in an implicit VR file, which states none.
 _PIXEL_DATA = {0x7FE00008: "OF", 0x7FE00009: "OD", 0x7FE00010: "OB or OW"}
@@ -123,8 +126,9 @@ _BINARY_NUMBER_VRS = frozenset({"FD", "FL", "SL", "SS", "SV", "UL", "US", "UV", 
 _BYTES_VRS = frozenset({"OB", "OD", "OF", "OL", "OV", "OW", "UN"})
 _DATE_DUMMIES = {"DA": DUMMY_DATE, "TM": DUMMY_TIME, "DT": DUMMY_DATETIME}
 _FREE_TEXT_VRS = frozenset({"LT", "ST", "UT", "UC", "UR"})
+_SHORT_TEXT_VRS = frozenset({"LO", "SH"})
 #: The VRs the fallback acts on when the table is silent; every other VR is kept.
-_FALLBACK_VRS = frozenset({"UI", "PN", "UN"}) | _FREE_TEXT_VRS | frozenset(_DATE_DUMMIES)
+_FALLBACK_VRS = frozenset({"UI", "PN", "UN"}) | _FREE_TEXT_VRS | _SHORT_TEXT_VRS | frozenset(_DATE_DUMMIES)
 
 #: UID attributes the table does not list and the fallback keeps as uploaded: each names a SOP class, a transfer
 #: syntax, a coding scheme, a context group or a mapping resource, never an instance, study, series, device or
@@ -150,6 +154,127 @@ KEPT_UID_TAGS = frozenset(
         Tag(0x0400, 0x0510),  # Encrypted Content Transfer Syntax UID
         Tag(0x3010, 0x0052),  # Pertinent SOP Classes in Study
         Tag(0x3010, 0x0053),  # Pertinent SOP Classes in Series
+    }
+)
+
+#: The short and long strings (LO, SH) the table does not list and the pass keeps as uploaded, reviewed one by one: what
+#: a reader needs to make sense of the image, and what a machine rather than a person writes. Every other one is
+#: emptied, which is where the notes, contacts, device and booking identifiers and calendar dates of these VRs are.
+#: A name somebody typed into a kept attribute, a code's meaning or a segment's label, stays: the pass reads no value.
+KEPT_SHORT_TEXT = frozenset(
+    {
+        # Coding: the code, its scheme and its meaning, which a structured report and a segment are read by.
+        Tag(0x0008, 0x0101),  # Extended Code Value
+        Tag(0x0008, 0x0100),  # Code Value
+        Tag(0x0008, 0x0102),  # Coding Scheme Designator
+        Tag(0x0008, 0x0103),  # Coding Scheme Version
+        Tag(0x0008, 0x0104),  # Code Meaning
+        Tag(0x0008, 0x0112),  # Coding Scheme Registry
+        Tag(0x0008, 0x0122),  # Mapping Resource Name
+        # The equipment and software that made the object.
+        Tag(0x0008, 0x0070),  # Manufacturer
+        Tag(0x0008, 0x1090),  # Manufacturer's Model Name
+        Tag(0x0008, 0x0222),  # Manufacturer's Related Model Group
+        Tag(0x0018, 0x1020),  # Software Versions
+        Tag(0x0018, 0x1016),  # Secondary Capture Device Manufacturer
+        Tag(0x0018, 0x1018),  # Secondary Capture Device Manufacturer's Model Name
+        Tag(0x0018, 0x1019),  # Secondary Capture Device Software Versions
+        Tag(0x0018, 0x1017),  # Hardcopy Device Manufacturer
+        Tag(0x0018, 0x101A),  # Hardcopy Device Software Version
+        Tag(0x0018, 0x101B),  # Hardcopy Device Manufacturer's Model Name
+        Tag(0x0018, 0x1023),  # Digital Image Format Acquired
+        Tag(0x0018, 0x1022),  # Video Image Format Acquired
+        Tag(0x0018, 0x702A),  # Detector Manufacturer Name
+        Tag(0x0018, 0x702B),  # Detector Manufacturer's Model Name
+        Tag(0x0018, 0x9041),  # Receive Coil Manufacturer Name
+        Tag(0x0018, 0x9050),  # Transmit Coil Manufacturer Name
+        Tag(0x0018, 0x9524),  # Application Name
+        Tag(0x0018, 0x9525),  # Application Version
+        Tag(0x0018, 0x9526),  # Application Manufacturer
+        Tag(0x0020, 0x3404),  # Modifying Device Manufacturer
+        Tag(0x3010, 0x001A),  # Manufacturer's Model Version
+        # How the image was acquired and reconstructed.
+        Tag(0x0008, 0x2120),  # Stage Name
+        Tag(0x0008, 0x2127),  # View Name
+        Tag(0x0008, 0x2132),  # Event Timer Name(s)
+        Tag(0x0018, 0x0024),  # Sequence Name
+        Tag(0x0018, 0x9005),  # Pulse Sequence Name
+        Tag(0x0018, 0x0030),  # Radionuclide
+        Tag(0x0018, 0x0031),  # Radiopharmaceutical
+        Tag(0x0018, 0x1070),  # Radiopharmaceutical Route
+        Tag(0x0018, 0x0034),  # Intervention Drug Name
+        Tag(0x0018, 0x1040),  # Contrast/Bolus Route
+        Tag(0x0018, 0x0085),  # Imaged Nucleus
+        Tag(0x0018, 0x1061),  # Trigger Source or Type
+        Tag(0x0018, 0x1064),  # Cardiac Framing Type
+        Tag(0x0018, 0x1085),  # PVC Rejection
+        Tag(0x0018, 0x1160),  # Filter Type
+        Tag(0x0018, 0x1161),  # Type of Filters
+        Tag(0x0018, 0x1180),  # Collimator/grid Name
+        Tag(0x0018, 0x11A4),  # Paddle Description
+        Tag(0x0018, 0x11B0),  # Acquisition Mode
+        Tag(0x0018, 0x11B1),  # Dose Mode Name
+        Tag(0x0018, 0x1210),  # Convolution Kernel
+        Tag(0x0018, 0x1250),  # Receive Coil Name
+        Tag(0x0018, 0x1251),  # Transmit Coil Name
+        Tag(0x0018, 0x1260),  # Plate Type
+        Tag(0x0018, 0x1261),  # Phosphor Type
+        Tag(0x0018, 0x1401),  # Acquisition Device Processing Code
+        Tag(0x0018, 0x5000),  # Output Power
+        Tag(0x0018, 0x5010),  # Transducer Data
+        Tag(0x0018, 0x5020),  # Processing Function
+        Tag(0x0018, 0x5021),  # Postprocessing Function
+        Tag(0x0018, 0x9046),  # Multi-Coil Configuration
+        Tag(0x0018, 0x9047),  # Multi-Coil Element Name
+        Tag(0x0018, 0x9175),  # Applicable Safety Standard Description
+        Tag(0x0018, 0x9252),  # ASL Technique Description
+        Tag(0x0018, 0x925B),  # ASL Crusher Description
+        Tag(0x0018, 0x925E),  # ASL Bolus Cut-off Technique
+        Tag(0x0018, 0x9320),  # Image Filter
+        Tag(0x0018, 0x9433),  # Field of View Description
+        Tag(0x0018, 0x9528),  # Algorithm Description
+        Tag(0x0018, 0x9531),  # Reconstruction Description
+        Tag(0x0054, 0x0018),  # Energy Window Name
+        Tag(0x0054, 0x1101),  # Attenuation Correction Method
+        Tag(0x0054, 0x1103),  # Reconstruction Method
+        Tag(0x0054, 0x1104),  # Detector Lines of Response Used
+        Tag(0x0054, 0x1105),  # Scatter Correction Method
+        Tag(0x0048, 0x0106),  # Optical Path Identifier
+        Tag(0x006A, 0x000E),  # Referenced Optical Path Identifier
+        Tag(0x300A, 0x0226),  # Source Isotope Name
+        Tag(0x3010, 0x0005),  # Effective Dose Calculation Method Description
+        # Position, dimensions and frames.
+        Tag(0x0020, 0x1020),  # Reference
+        Tag(0x0020, 0x103F),  # Target Position Reference Indicator
+        Tag(0x0020, 0x1040),  # Position Reference Indicator
+        Tag(0x0020, 0x9056),  # Stack ID
+        Tag(0x0020, 0x9213),  # Dimension Index Private Creator
+        Tag(0x0020, 0x9238),  # Functional Group Private Creator
+        Tag(0x0020, 0x9421),  # Dimension Description Label
+        Tag(0x0020, 0x9453),  # Frame Label
+        Tag(0x0018, 0x2002),  # Frame Label Vector
+        Tag(0x0018, 0x2006),  # Display Window Label Vector
+        Tag(0x0070, 0x0310),  # Fiducial Identifier
+        # What a stored value means and how it is shown.
+        Tag(0x0028, 0x0A04),  # Pixel Spacing Calibration Description
+        Tag(0x0028, 0x1054),  # Rescale Type
+        Tag(0x0028, 0x1055),  # Window Center & Width Explanation
+        Tag(0x0028, 0x3003),  # LUT Explanation
+        Tag(0x0028, 0x3004),  # Modality LUT Type
+        Tag(0x0040, 0x9210),  # LUT Label
+        Tag(0x0022, 0x1454),  # Pixel Value Mapping Explanation
+        Tag(0x0060, 0x3010),  # Histogram Explanation
+        Tag(0x0070, 0x0227),  # Font Name
+        Tag(0x0070, 0x0229),  # CSS Font Name
+        Tag(0x0042, 0x0012),  # MIME Type of Encapsulated Document
+        Tag(0x0042, 0x0014),  # List of MIME Types
+        # Segments and surfaces. Electrode contacts are matched to segments by the segment's label.
+        Tag(0x0062, 0x0005),  # Segment Label
+        Tag(0x0062, 0x0009),  # Segment Algorithm Name
+        Tag(0x0066, 0x000B),  # Surface Processing Description
+        Tag(0x0066, 0x0031),  # Algorithm Version
+        Tag(0x0066, 0x0036),  # Algorithm Name
+        Tag(0x0066, 0x0106),  # Track Set Label
     }
 )
 
@@ -320,31 +445,40 @@ def _walk(ds: Dataset, key: bytes, retain_patient_characteristics: bool) -> None
             for item in element.value:
                 _walk(item, key, retain_patient_characteristics)
         elif action is None:
-            _fallback(element, key)
+            _fallback(ds, element, key)
 
 
-def _fallback(element, key: bytes) -> None:
+def _fallback(ds: Dataset, element, key: bytes) -> None:
     """Decide a dictionary attribute the table has no action for by its VR, so an unlisted identifier is not kept.
 
     The dictionary's VR decides where the file declares another, so an explicit-VR file cannot keep a person name
-    by calling it a long string.
+    by calling it a long string. A sequence declared under another VR is removed, and any other attribute declared as
+    bytes is emptied, since nothing here can read what such a value holds.
     """
     declared = DicomDictionary[element.tag][0]
+    if declared == "SQ":
+        del ds[element.tag]
+        return
     vr = declared if declared in _FALLBACK_VRS else element.VR
     if vr == "UI":
         if element.tag not in KEPT_UID_TAGS:
             _replace_uids(element, key, keep_registered=True)
     elif vr == "PN" or vr in _FREE_TEXT_VRS:
-        element.value = ""
+        _empty(ds, element)
     elif vr in _DATE_DUMMIES:
         element.value = _DATE_DUMMIES[vr]
+    elif vr in _SHORT_TEXT_VRS:
+        if element.tag not in KEPT_SHORT_TEXT:
+            _empty(ds, element)
+    elif vr in _BYTES_VRS and _BYTES_VRS.isdisjoint(declared.split(" or ")):
+        _empty(ds, element)
 
 
 def _mark(ds: Dataset, retain_patient_characteristics: bool) -> None:
     """Write the attributes that say what was done to the dataset (PS3.15 E.1.1, PS3.3 C.7.1.1).
 
     Patient Identity Removed is ``NO`` on every file, overwriting a value the source carried: the pass is a
-    best-effort failsafe over the header attributes, which keeps unlisted short and long strings and reads no pixel,
+    best-effort failsafe over the header attributes, which keeps coded strings and reviewed labels and reads no pixel,
     so the platform does not state that a file's identity was removed (the owner's ruling on finding 5d-01). The
     method, its codes and the temporal marking describe what the header pass did.
     """
