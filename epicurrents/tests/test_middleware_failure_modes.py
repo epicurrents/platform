@@ -200,3 +200,38 @@ def test_federated_inbound_request_logs_with_no_actor(client):
     # The response should be a federation auth failure (401), confirming
     # the view ran end-to-end and the assertion isn't paper over a 500.
     assert response.status_code in (401, 403)
+
+
+# ---------------------------------------------------------------------------
+# The project stamp
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestProjectStamp:
+    """``Activity.project`` names the active project (review finding 5e-05).
+
+    The middleware read a Django setting that nothing defined, so every project request was recorded with an empty name.
+    The paths resolve to nothing here; the row is written before the resolver runs.
+    """
+
+    @staticmethod
+    def _project_of(client, path):
+        client.get(path)
+        return Activity.objects.get(path=path).project
+
+    def test_a_project_request_names_the_active_project(self, client, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PROJECT", " clinic ")
+        assert self._project_of(client, "/project/api/v1/notes") == "clinic"
+
+    def test_a_core_request_names_none(self, client, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PROJECT", "clinic")
+        assert self._project_of(client, "/api/v1/activity/changes/") == ""
+
+    def test_no_active_project_is_empty(self, client, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PROJECT", "")
+        assert self._project_of(client, "/project/api/v1/notes") == ""
+
+    def test_a_name_longer_than_the_column_keeps_the_row(self, client, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PROJECT", "p" * 80)
+        assert self._project_of(client, "/project/api/v1/notes") == "p" * 64
