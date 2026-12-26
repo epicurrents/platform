@@ -97,6 +97,11 @@ The platform moves to 0.4.0 because a read-permission extension's answer changes
 
 - **`manage.py sync_prod_to_dev`.** On a stock Docker deployment its "development" and "production" databases are one, so the documented `scripts/manage.sh sync_prod_to_dev` flushed and reloaded the live database: every audit hash broke, user keys shifted under the integer references in the trail, and later erasures were misdirected (6c-02). No rebuild replaces it; copy production into a development stack, if at all, as a de-identified fixture (`scripts/make-bootstrap-fixture.sh --demo`).
 
+### Fixed
+
+- **A DICOM study opens from the study list again.** The viewer took a study hash in a `?dicom=` link to be 32 hex characters, where it is 64, so the View button on the DICOM studies page and every such link opened an empty viewer.
+- **The DICOM studies page shows no de-identification dummies.** A de-identified study was listed with the patient ID "X" and the date 1985-01-01, which the header pass writes over the real ones. `GET /plugin/dicom/api/v1/dicom/studies/` and the study detail now answer an empty `patient_id`, `study_date`, `study_time` and series `series_date` in their place, and the page shows no ID and a dash for the date. A study stored as uploaded keeps its values, and the OHIF and DICOMweb payloads are unchanged. On the same page the row actions other than View moved into a menu, and the row line and the Instances column are aligned with the rest of the table.
+
 ## [0.3.0] — 2026-12-09
 
 Every project and plugin moves its pin to `>=0.3,<0.4` after checking the points below that reach it: the change-log and annotation lists answer a page with a cursor, `attached_read_candidate_ids` answers with a queryset where it answered a set, `RECORDING_CONVERTERS` and `RECORDING_CHANNEL_RULES` extend the earlier layers rather than replacing them, a recording's modality can no longer change to or from `seeg`, and `manage.py check` warns of a read-permission extension registered without `candidate_ids` or `batch`.
