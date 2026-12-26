@@ -121,6 +121,16 @@ jobs:
           python-version: "3.14"
           cache: pip
       - run: pip install -r requirements.txt -r requirements-dev.txt -r requirements-test.txt
+      - name: Stub the built frontend
+        # The packager refuses to build without a frontend, and a runner cannot build one (see the
+        # frontend job). The packager and release-signing tests check what is packed, not what it
+        # renders, so stubs with the base UI's stamp stand in. Under CI those tests are never skipped
+        # (scripts/tests/conftest.py): without this step they fail.
+        run: |
+          mkdir -p frontend/dist frontend/viewer-dist
+          echo '<!doctype html><title>stub</title>' > frontend/dist/index.html
+          printf '{"project": "", "plugins": []}\n' > frontend/dist/build-info.json
+          echo '/* stub */' > frontend/viewer-dist/epicurrents-lib.umd.js
       # A bare pytest: conftest.py decides what the platform suite collects
       # (foreign project and plugin trees are pruned, FUSE tests skip themselves),
       # so there is no --ignore list here to drift from the README's.

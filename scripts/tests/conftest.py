@@ -64,6 +64,8 @@ def _frontend_dist_blocker() -> str | None:
     goes into any package, so that is what is required here. A test that wants a project-stamped
     bundle needs a condition of its own.
     """
+    if not (REPO_ROOT / "frontend" / "viewer-dist" / "epicurrents-lib.umd.js").exists():
+        return "frontend/viewer-dist has no builder edition — run 'manage.py vendor_viewer'"
     dist = REPO_ROOT / "frontend" / "dist"
     if not (dist / "index.html").exists():
         return "frontend/dist not built — run 'npm run build' in frontend/"
@@ -88,10 +90,15 @@ def _frontend_dist_blocker() -> str | None:
     return None
 
 
+# Set on every GitHub runner. The packager and release-signing tests skipped there from the day they were written,
+# with a green job (review finding B-06), so on a runner they are never skipped: the ``test`` job writes a stub
+# frontend for them, and if that goes missing they fail with the packager's own refusal.
+_ON_CI = bool(os.environ.get("CI"))
+
 _FRONTEND_DIST_BLOCKER = _frontend_dist_blocker()
 
 requires_built_frontend = pytest.mark.skipif(
-    _FRONTEND_DIST_BLOCKER is not None,
+    _FRONTEND_DIST_BLOCKER is not None and not _ON_CI,
     reason=_FRONTEND_DIST_BLOCKER or "",
 )
 
@@ -100,7 +107,7 @@ requires_built_frontend = pytest.mark.skipif(
 # services mirror CI on that image, so skip there; the CI runners and any
 # developer host have rsync, and the tests run for real.
 requires_rsync = pytest.mark.skipif(
-    shutil.which("rsync") is None,
+    shutil.which("rsync") is None and not _ON_CI,
     reason="rsync not installed — make-bootstrap-fixture.sh needs it",
 )
 
