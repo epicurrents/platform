@@ -77,6 +77,7 @@ from django.http import JsonResponse
 
 from activity.models import Activity
 from activity.request_context import reset_request_context, set_request_context
+from epicurrents.project_loader import get_active_project
 from epicurrents.throttle import check_request_throttle
 from maintenance.lock import PHASE_VERIFYING, current_lock
 
@@ -123,12 +124,12 @@ class ApiActivityLoggingMiddleware:
 
         # Identify the active project for requests to project-specific endpoints.
         # Project APIs are mounted at /project/api/v1/; the active project name
-        # is read from EPICURRENTS_PROJECT (set via environment / .env).
+        # is read from the environment, where the project loader and the URLconf
+        # read it too. There is no such setting (review finding 5e-05). Cut to the
+        # column: a name PostgreSQL refuses would cost the whole Activity row.
         project = ""
         if is_api and path.startswith("/project/api/"):
-            from django.conf import settings as django_settings
-
-            project = getattr(django_settings, "EPICURRENTS_PROJECT", "") or ""
+            project = get_active_project()[: Activity._meta.get_field("project").max_length]
 
         activity = None
         if is_api:
