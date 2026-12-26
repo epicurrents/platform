@@ -104,6 +104,7 @@ class TestCommand:
         out = io.StringIO()
         call_command("purge_orphaned_annotations", stdout=out)
         assert "1 event(s) on a deleted media.MediaFile" in out.getvalue()
+        assert "1 event(s) on a deleted contenttypes.ContentType: never removed here" in out.getvalue()
         assert "4 orphaned" in out.getvalue()
         assert _count() == 9
 
@@ -115,6 +116,12 @@ class TestCommand:
         assert activity.metadata["row_count"] == 4
         # The four annotations and the code on one of them.
         assert ObjectChangeLog.objects.filter(activity=activity, action=ObjectChangeLog.ACTION_DELETE).count() == 5
+
+    def test_annotations_on_an_undeclared_model_that_stands_are_not_listed(self, user):
+        _annotate(user, ContentType.objects.get_for_model(MediaFile))
+        out = io.StringIO()
+        call_command("purge_orphaned_annotations", stdout=out)
+        assert out.getvalue() == "0 orphaned annotation(s).\n"
 
     def test_a_target_id_that_is_no_key_is_left_alone(self, user):
         media = _media(user)
