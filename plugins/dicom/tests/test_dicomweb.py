@@ -364,6 +364,115 @@ class TestResolution:
 
 
 @pytest.mark.django_db
+class TestNamedCopy:
+    """A page opened on one study by hash is served that study, whoever else holds one under its UID (5d-06)."""
+
+    @pytest.fixture
+    def copies(self, auth_client, make_study, make_user):
+        """The caller's client, a study they read through its recording, and a stranger's under the same UID."""
+        client, user = auth_client
+        author, stranger = make_user(), make_user()
+        recording = baker.make(Recording, author=author)
+        _grant_read(recording, author, user)
+        genuine = _copy(make_study, author, "inherited")
+        DicomStudy.objects.filter(pk=genuine.pk).update(
+            attachment_content_type=ContentType.objects.get_for_model(Recording), attachment_object_id=str(recording.pk)
+        )
+        planted = _copy(make_study, stranger, "granted", contact_positions=[{"name": "X1", "position": [0, 0, 0]}])
+        _grant_read(planted, stranger, user)
+        return client, genuine, planted
+
+    @staticmethod
+    def _series(client, study):
+        response = client.get(f"{ROOT}/copies/{study.content_hash}/studies/{UID}/series")
+        return [_value(s, SERIES_UID) for s in json.loads(response.content)]
+
+    def test_the_named_copy_is_served_and_not_the_one_shared_directly(self, copies):
+        client, genuine, planted = copies
+        assert self._series(client, genuine) == [_series_uid("inherited")]
+        assert self._series(client, planted) == [_series_uid("granted")]
+        for path in (f"/studies/{UID}/metadata", f"/studies/{UID}/series/{_series_uid('inherited')}/metadata"):
+            response, body = _get(client, f"/copies/{genuine.content_hash}{path}")
+            assert response.status_code == 200
+            assert {_value(i, SERIES_UID) for i in body} == {_series_uid("inherited")}
+        planted_series = f"/copies/{genuine.content_hash}/studies/{UID}/series/{_series_uid('granted')}/metadata"
+        assert client.get(f"{ROOT}{planted_series}").status_code == 404
+
+    def test_the_named_copy_wins_over_the_callers_own(self, copies, make_study, auth_client):
+        client, genuine, _ = copies
+        _copy(make_study, auth_client[1], "mine")
+        assert self._series(client, genuine) == [_series_uid("inherited")]
+
+    def test_a_search_for_its_uid_finds_the_named_copy(self, copies):
+        client, genuine, _ = copies
+        _, body = _get(client, f"/copies/{genuine.content_hash}/studies", StudyInstanceUID=UID)
+        assert [_value(s, STUDY_DESCRIPTION) for s in body] == ["inherited"]
+        # A search that names no study lists what the study list does, without the copy it would be mistaken for.
+        _, body = _get(client, f"/copies/{genuine.content_hash}/studies")
+        assert body == []
+
+    def test_another_uid_resolves_as_it_does_without_a_copy(self, copies, make_study, auth_client):
+        client, genuine, _ = copies
+        other = make_study(auth_client[1], study_uid=f"{UID}.99")
+        path = f"/copies/{genuine.content_hash}/studies/{other.study_instance_uid}/series"
+        assert client.get(f"{ROOT}{path}").status_code == 200
+
+    def test_the_contacts_are_those_of_the_named_copy(self, copies):
+        client, genuine, planted = copies
+        url = "/plugin/dicom/api/v1/dicom/contacts/"
+        assert client.get(url, {"studyUID": UID, "copy_hash": genuine.content_hash}).json() == {"contacts": []}
+        named = client.get(url, {"studyUID": UID, "copy_hash": planted.content_hash}).json()["contacts"]
+        assert [c["name"] for c in named] == ["X1"]
+
+    @pytest.mark.parametrize("with_study_uid", [True, False])
+    def test_the_pixels_are_those_of_the_named_copy(self, copies, with_study_uid):
+        client, *studies = copies
+        for study in studies:
+            instance = DicomInstance.objects.filter(series__study=study).first()
+            DicomInstance.objects.filter(pk=instance.pk).update(sop_instance_uid=f"{UID}.500")
+        params = {"requestType": "WADO", "objectUID": f"{UID}.500", **({"studyUID": UID} if with_study_uid else {})}
+        for study in studies:
+            response = client.get(f"/plugin/dicom/api/v1/dicom/copies/{study.content_hash}/wado/", params)
+            assert response.status_code == 200
+            stored = DicomInstance.objects.get(series__study=study, sop_instance_uid=f"{UID}.500").stored_name
+            assert stored in response["Content-Disposition"]
+
+    def test_pixels_without_a_named_copy_match_the_metadata(self, copies):
+        """The instance comes from the study the UID resolves to, not from whichever copy has the lowest key."""
+        client, genuine, planted = copies
+        for study in (genuine, planted):
+            instance = DicomInstance.objects.filter(series__study=study).first()
+            DicomInstance.objects.filter(pk=instance.pk).update(sop_instance_uid=f"{UID}.500")
+        response = client.get("/plugin/dicom/api/v1/dicom/wado/", {"objectUID": f"{UID}.500", "studyUID": UID})
+        stored = DicomInstance.objects.get(series__study=planted, sop_instance_uid=f"{UID}.500").stored_name
+        assert stored in response["Content-Disposition"]
+
+    @pytest.mark.parametrize("gone", ["trashed", "unreadable", "unknown"])
+    def test_a_copy_the_caller_cannot_read_has_no_stand_in(self, copies, make_study, make_user, gone):
+        client, genuine, planted = copies
+        named = genuine.content_hash
+        if gone == "trashed":
+            DicomStudy.objects.filter(pk=genuine.pk).update(deleted_at=timezone.now())
+        elif gone == "unreadable":
+            named = _copy(make_study, make_user(), "theirs").content_hash
+        else:
+            named = "0" * 64
+        for path in ("/studies", f"/studies/{UID}/series", f"/studies/{UID}/metadata"):
+            assert client.get(f"{ROOT}/copies/{named}{path}").status_code == 404
+        wado = f"/plugin/dicom/api/v1/dicom/copies/{named}/wado/"
+        sop = DicomInstance.objects.filter(series__study=planted).first().sop_instance_uid
+        assert client.get(wado, {"objectUID": sop, "studyUID": UID}).status_code == 404
+        contacts = client.get("/plugin/dicom/api/v1/dicom/contacts/", {"studyUID": UID, "copy_hash": named})
+        assert contacts.status_code == 404
+
+    def test_unauthenticated_is_refused(self, client, copies):
+        from django.test import Client
+
+        _, genuine, _ = copies
+        assert Client().get(f"{ROOT}/copies/{genuine.content_hash}/studies").status_code == 401
+
+
+@pytest.mark.django_db
 class TestMetadata:
     @pytest.fixture
     def study(self, auth_client, make_study):
