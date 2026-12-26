@@ -317,9 +317,9 @@ class TestConfiguredVersion:
 
     def test_a_frontend_naming_another_version_warns(self, settings, index, vendor, tmp_path_factory, capsys):
         settings.BASE_DIR = tmp_path_factory.mktemp("base")
-        site = settings.BASE_DIR / "frontend"
+        site = settings.BASE_DIR / "frontend" / "public"
         site.mkdir(parents=True)
-        (site / "index.html").write_text("pyodideAssetPath: '/vendor/pyodide/0.0.1/',")
+        (site / "boot.js").write_text("pyodideAssetPath: '/vendor/pyodide/0.0.1/',")
         index.add_distribution_package("numpy")
         vendor(packages=[])
         assert "names Pyodide 0.0.1, not 1.2.3" in capsys.readouterr().out

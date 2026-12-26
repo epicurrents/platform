@@ -290,6 +290,8 @@ Three keys stay on the Python side for reasons of their own. `containerId` pairs
 
 Since the page is auth-free, the provider's second source — the compute API — is unreachable from it. The provider treats 401 and 403 there as "nothing for this caller" rather than an error, so a montage missing from the static bundle reads as unavailable instead of offering a retry that cannot succeed.
 
+The page's two inline scripts carry a nonce, because its setup is generated per request and cannot move to a file. `with_inline_scripts` in [csp.py](csp.py) makes the nonce and adds it to the policy of that one response; any other view that renders a script into its page uses it too, or the production policy refuses the script.
+
 Each mode in `PUBLIC_VIEWER_MODES` names a viewer lib (`lib_path`) and the deployment's half of the `setup` object injected into the page; the lib is loaded as a classic-script UMD that sets `window.Epicurrents`. The bundle's filename comes from the mode's optional `lib_file`, because the two viewer builds name theirs differently: the builder edition copied into `/viewer/` emits `epicurrents-lib.umd.js`, while the per-project builds under `/viewer/<project>/` emit `epicurrents-lib.umd.cjs` — which is the default when a mode omits the key. The built-in `public` mode loads the builder edition at `/viewer/`. A project's `settings.py` can add a mode or override `public` through the settings dict-merge — e.g. pointing `lib_path` at its own `/viewer/<project>/` build so the public page carries the project's setups, montages and trend derivations, which the generic build does not. The route's mode segment is built from the configured keys, so only configured modes resolve.
 
 ## Viewer config overrides

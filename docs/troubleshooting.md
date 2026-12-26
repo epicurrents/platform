@@ -519,7 +519,7 @@ The `vendor` service rather than `web`, and the production overlay rather than t
 
 The command is idempotent, so it is safe to run against a tree that is merely incomplete. `--check` reports what is wrong without downloading.
 
-If the error names a **different version** than the one you just vendored, the frontend and the backend disagree. The version appears in three places — `PUBLIC_VIEWER_MODES` in [epicurrents/settings/common.py](../epicurrents/settings/common.py), [frontend/index.html](../frontend/index.html) and [frontend/src/App.vue](../frontend/src/App.vue) — and the command warns when the frontend files name a version other than the one it is vendoring. Bring them into step and rebuild the frontend.
+If the error names a **different version** than the one you just vendored, the frontend and the backend disagree. The version appears in three places — `PUBLIC_VIEWER_MODES` in [epicurrents/settings/common.py](../epicurrents/settings/common.py), [frontend/public/boot.js](../frontend/public/boot.js) and [frontend/src/App.vue](../frontend/src/App.vue) — and the command warns when the frontend files name a version other than the one it is vendoring. Bring them into step and rebuild the frontend.
 
 A later failure — the runtime loads, then package installation fails on mne — means the tree was built for a different package set. Re-run without `--check`; the pruned lock and the wheels on disk are written together, so they cannot disagree after a successful run.
 
