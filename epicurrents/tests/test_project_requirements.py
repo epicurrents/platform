@@ -407,10 +407,7 @@ class TestFrontendBuildStopsAtTheFirstFailure:
         (bin_dir / "chown").chmod(0o755)
         # Drops its own options and runs the command, saying that it was asked to.
         (bin_dir / "setpriv").write_text(
-            "#!/bin/sh\n"
-            '[ "$1 $3 $5" = "--reuid --regid --clear-groups" ] || exit 9\n'
-            "shift 5\n"
-            'DROPPED=1 exec "$@"\n'
+            '#!/bin/sh\n[ "$1 $3 $5" = "--reuid --regid --clear-groups" ] || exit 9\nshift 5\nDROPPED=1 exec "$@"\n'
         )
         (bin_dir / "setpriv").chmod(0o755)
         script = self._script().replace("/repo/frontend", str(root))
