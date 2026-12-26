@@ -30,10 +30,13 @@
 #   - Sets USE_X_FORWARDED_PROTO so Django trusts caddy's X-Forwarded-Proto and
 #     SECURE_SSL_REDIRECT stops looping. That is safe *because* of the previous
 #     point: the header is client-supplied, and a client can no longer reach
-#     gunicorn to supply it. TRUSTED_PROXIES is still worth setting so the
-#     security log attributes the real client IP rather than caddy's, and so
-#     callers without an account are not all throttled as one — see
-#     .env.example.
+#     gunicorn to supply it.
+#
+#   - Sets TRUSTED_PROXIES to the caddy service, unless .env sets it, so that
+#     the security log and the throttle see each client's address rather than
+#     caddy's for everybody. By name because its address on the compose network
+#     is not fixed, and because the network's whole range would also cover the
+#     loopback binding and every other container.
 
 services:
   web:
@@ -50,6 +53,7 @@ services:
       # where this changes nothing.
       - DJANGO_MODE=production
       - USE_X_FORWARDED_PROTO=True
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-caddy}
       # Only true where a proxy is in front AND mounts the recordings volume —
       # both of which this overlay is. Django still authorises and audits every
       # request; only the byte transfer moves. Never applies to a

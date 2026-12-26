@@ -208,7 +208,7 @@ The auth key is single-use and **never written to disk**; only the device hostna
 
 `join` also disables Tailscale's stateful filtering, without which the node drops the replies to a container's outbound traffic: the container NATs out through the host, so the answer comes back looking unsolicited. Everything works when tested from the host and nothing works from a container, which is a slow thing to discover.
 
-For HTTPS to work end to end under `serve`, enable **HTTPS Certificates** in the tailnet admin console, add the node's MagicDNS name (`<hostname>.<your-tailnet>.ts.net`) to `ALLOWED_HOSTS`, and set `TRUSTED_PROXIES` (to the Docker network range) or `USE_X_FORWARDED_PROTO=True` so Django trusts the proxy's forwarded scheme and Secure cookies keep working. Check status with:
+For HTTPS to work end to end under `serve`, enable **HTTPS Certificates** in the tailnet admin console, add the node's MagicDNS name (`<hostname>.<your-tailnet>.ts.net`) to `ALLOWED_HOSTS`, and set `TRUSTED_PROXIES=tailscale` (the service name) or `USE_X_FORWARDED_PROTO=True` so Django trusts the proxy's forwarded scheme and Secure cookies keep working. Check status with:
 
 ```bash
 docker compose --profile tailnet exec tailscale tailscale status   # serve

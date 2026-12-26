@@ -30,6 +30,7 @@ from ninja.errors import HttpError
 from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.security_log import get_client_ip, log_security_event
+from user import lockout
 from user.models import TwoFactorCredential
 from user.stepup import check_stepup_lockout, confirm_step_up, record_password_recheck_failure
 from user.two_factor import (
@@ -189,6 +190,9 @@ def confirm_enrolment(request, payload: ConfirmIn):
     """Activate a pending enrolment and issue recovery codes.
 
     The codes are returned here and nowhere else; only their hashes are stored.
+    Wrong codes draw on the second factor's lockout: this endpoint asks for no
+    password, so without a limit whoever holds a session could guess their way
+    into an enrolment the user left unfinished and be handed its recovery codes.
     """
     user = _require_auth(request)
     credential = getattr(user, "two_factor", None)
@@ -197,12 +201,18 @@ def confirm_enrolment(request, payload: ConfirmIn):
     if credential.confirmed_at is not None:
         raise HttpError(409, "Two-factor authentication is already enabled.")
 
+    if lockout.login_2fa_locked(user.pk):
+        log_security_event("auth.2fa_blocked", ip=get_client_ip(request), actor_id=user.pk, phase="enrolment")
+        raise HttpError(429, lockout.code_lockout_message(user.pk))
+
     counter = verify_totp_code(credential.secret, payload.code)
     if counter is None:
+        attempts = lockout.record_code_failure(user)
         log_security_event(
             "auth.2fa_failed",
             ip=get_client_ip(request),
             actor_id=user.pk,
+            attempts=attempts,
             phase="enrolment",
         )
         raise HttpError(400, "That code did not match. Check your authenticator and try again.")
@@ -214,6 +224,7 @@ def confirm_enrolment(request, payload: ConfirmIn):
     credential.last_counter = counter
     credential.backup_codes = stored
     credential.save(update_fields=["confirmed_at", "last_counter", "backup_codes"])
+    lockout.clear_login_2fa(user.pk)
     log_activity(verb="user.2fa.confirm", target=user)
     log_security_event("auth.2fa_enrolled", ip=get_client_ip(request), actor_id=user.pk)
     return {"backup_codes": presented}
