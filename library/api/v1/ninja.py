@@ -1118,7 +1118,7 @@ def restore_collection(request, collection_id: int):
     the trash — exactly the rows trashed together with it, matched by the shared
     ``deleted_at`` timestamp (so a sub-collection trashed separately, earlier,
     stays trashed). A membership is skipped when the object has since been filed
-    into a live collection: an explicit re-filing wins over the restore, so the
+    into a live collection of the same author: an explicit re-filing wins over the restore, so the
     object stays where the user last put it.
     """
     user = _require_auth(request)
@@ -1138,10 +1138,11 @@ def restore_collection(request, collection_id: int):
         restored_items = 0
         skipped_items = 0
         for item in items:
-            # The object may have been re-filed into a live collection while this
+            # The author may have re-filed the object into a live collection while this
             # one sat in the trash; un-trashing would then breach the one-active-
             # membership rule, so leave it trashed — the re-filing wins.
             if CollectionItem.objects.filter(
+                owner_id=item.owner_id,
                 content_type_id=item.content_type_id,
                 object_id=item.object_id,
                 deleted_at__isnull=True,
@@ -1249,8 +1250,9 @@ def add_item(request, collection_id: int, payload: CollectionItemIn):
         with transaction.atomic():
             # A trashed membership in this same collection (e.g. skipped on a
             # restore) is revived rather than duplicated; otherwise a fresh one is
-            # created. The partial unique-per-object constraint makes either fail
-            # only when the object is already filed in another *live* collection.
+            # created. The partial unique-per-owner constraint makes either fail only
+            # when the object is already filed in another *live* collection of the
+            # same author.
             item = CollectionItem.objects.filter(
                 collection=collection,
                 content_type=ct,
@@ -1297,11 +1299,13 @@ def remove_item(request, collection_id: int, item_id: int):
 def move_item(request, collection_id: int, item_id: int, payload: MoveCollectionItemIn):
     """Move an item to a different collection.
 
-    Requires write access on both the source and target collections.  The
-    one-collection-per-recording invariant is preserved naturally by the
+    Requires write access on both the source and target collections.  Within one
+    author's tree the one-collection-per-object rule is preserved by the
     single-row update — no remove/add window where the recording belongs
-    to neither side.  Moving an item to its current collection is a no-op
-    (returns the existing row unchanged) so the call is idempotent.
+    to neither side.  A superuser's move into another author's collection
+    answers 409 when that author has already filed the object.  Moving an item
+    to its current collection is a no-op (returns the existing row unchanged)
+    so the call is idempotent.
     """
     user = _require_auth(request)
     source = _get_active_collection(collection_id)
@@ -1318,17 +1322,20 @@ def move_item(request, collection_id: int, item_id: int, payload: MoveCollection
     target = _get_active_collection(payload.target_collection_id)
     ensure_can_write_collection(user=user, collection=target)
 
-    with transaction.atomic():
-        item.collection = target
-        item.save(update_fields=["collection"])
-        log_activity(
-            verb="library.collection.item.move",
-            target=item,
-            metadata={
-                "source_collection_id": source.id,
-                "target_collection_id": target.id,
-            },
-        )
+    try:
+        with transaction.atomic():
+            item.collection = target
+            item.save(update_fields=["collection"])
+            log_activity(
+                verb="library.collection.item.move",
+                target=item,
+                metadata={
+                    "source_collection_id": source.id,
+                    "target_collection_id": target.id,
+                },
+            )
+    except IntegrityError:
+        raise HttpError(409, "This object is already in another collection")
 
     return _listed_collection_row(item, user)
 
