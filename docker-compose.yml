@@ -583,6 +583,38 @@ services:
     networks:
       - epicurrents
 
+  # ── frontend-links ─────────────────────────────────────────────────────────
+  # Links each project frontend's node_modules to the platform's, which is how a
+  # project resolves the platform's packages (frontend/scripts/link-projects.mjs
+  # does the same on a developer's machine). Runs before frontend-build, so that
+  # the container running npm packages can have projects/ read-only: what is
+  # written there is Python that the next image build bakes into the platform.
+  # Hence no code from frontend/ here and no network. The link is relative, so it
+  # resolves on the host too. A real directory is somebody's own install and is
+  # left alone.
+  frontend-links:
+    profiles: ["build"]
+    image: busybox:1.38.0
+    network_mode: none
+    command:
+      - sh
+      - -ec
+      - |
+        for frontend in /repo/projects/*/frontend; do
+            [ -f "$$frontend/package.json" ] || continue
+            link="$$frontend/node_modules"
+            if [ -L "$$link" ]; then
+                rm "$$link"
+            elif [ -e "$$link" ]; then
+                echo "$$link is a real directory, leaving it alone"
+                continue
+            fi
+            ln -s ../../../frontend/node_modules "$$link"
+            chown -h "$$(stat -c %u:%g "$$frontend")" "$$link"
+        done
+    volumes:
+      - ./projects:/repo/projects
+
   # ── frontend-build ─────────────────────────────────────────────────────────
   # On-demand Node.js builder for the platform frontend + viewer.
   # Gated behind the ``build`` profile so plain ``docker compose up`` never
@@ -597,16 +629,24 @@ services:
   # the canonical build step on the deploy host (see scripts/update.sh).
   frontend-build:
     profiles: ["build"]
-    image: node:20-bookworm-slim
+    # Node 24, the major frontend/package.json declares and CI runs. Pinned to a
+    # digest because every package the frontend installs runs in it. Bump the tag
+    # and the digest together, by hand: Dependabot reads Dockerfiles only.
+    image: node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
     working_dir: /repo/frontend
-    # Runs as root inside the container so npm can write to the named
-    # node_modules volumes (which start out root-owned on a fresh deploy).
-    # The final chown puts the host-visible build outputs back under the
-    # deployment account so the bind-mounted dist directories don't end up
-    # owned by root on the deploy host. This shape also works under rootless
-    # Podman, where a `user:` directive would clash with the user namespace
-    # mapping.
+    depends_on:
+      frontend-links:
+        condition: service_completed_successfully
+    # Starts as root only to hand the node_modules volumes, which start out
+    # root-owned, and what an earlier build as root left in the tree, to the
+    # account that owns ./frontend. Every npm command then runs as that account.
+    # Read from the tree rather than from EPICURRENTS_UID because under rootless
+    # Podman, and on Docker Desktop, the tree is root's inside the container, and
+    # another uid could not write it.
+    # The final chown puts the build outputs under the deployment account, where
+    # that is not the tree's owner.
     environment:
+      - HOME=/tmp
       # NODE_CA_BUNDLE_PATH points at the host's CA bundle when the deploy
       # is behind a TLS-intercepting proxy with a private CA (common on
       # corporate networks; the bundle on RHEL hosts already contains the
@@ -624,6 +664,11 @@ services:
     # owned correctly, or absent in unusual partial-build modes). A flat
     # `... && chown ... || true` chain instead would let `|| true` swallow
     # earlier failures and ship a clean exit with broken or stale bundles.
+    # npm installs without the packages' install scripts, which are the first
+    # thing a compromised release runs. No package in the platform's lockfile
+    # needs its own: esbuild's finds the binary it already has as a dependency,
+    # protobufjs's prints a notice, and fsevents is for macOS. A package that
+    # does need one gets an explicit `npm rebuild <name>` line.
     # Keep one command per line: set -e ignores a failure of any member of an
     # && list but the last, so `cd viewer && npm ci && ...` let a failed npm ci
     # through to a clean exit (TestFrontendBuildStopsAtTheFirstFailure).
@@ -639,14 +684,17 @@ services:
       - sh
       - -ec
       - |
-        npm ci
+        owner="$$(stat -c %u:%g /repo/frontend)"
+        find /repo/frontend -path /repo/frontend/scripts -prune -o ! -user "$${owner%:*}" -exec chown -h "$$owner" {} +
+        as_owner() { setpriv --reuid "$${owner%:*}" --regid "$${owner#*:}" --clear-groups "$$@"; }
+        as_owner npm ci --ignore-scripts
         cd viewer
-        npm ci
-        npm run build:tsc-all
+        as_owner npm ci --ignore-scripts
+        as_owner npm run build:tsc-all
         cd /repo/frontend
-        if [ ! -s viewer-dist/epicurrents-lib.umd.js ]; then npm run build:edition; fi
-        npm run build:viewer
-        npm run build
+        if [ ! -s viewer-dist/epicurrents-lib.umd.js ]; then as_owner npm run build:edition; fi
+        as_owner npm run build:viewer
+        as_owner npm run build
         chown -R ${EPICURRENTS_UID:-1000}:${EPICURRENTS_GID:-1000} /repo/frontend/dist /repo/frontend/viewer-dist 2>/dev/null || true
     # The mount layout mirrors the repository rather than mounting frontend/ on
     # its own, because a project's Vue plugin lives at projects/<name>/frontend/
@@ -657,13 +705,15 @@ services:
     # frontend/ alone leaves ../projects outside the container entirely and the
     # build fails on an alias it cannot resolve.
     #
-    # projects/ is writable because the frontend postinstall symlinks
-    # node_modules into each project frontend. Those links are relative
-    # (frontend/scripts/link-projects.mjs), so one written here still resolves
-    # on the host.
+    # projects/ is read-only: a package that went bad in the lockfile could
+    # otherwise write a project's Python, which the next image build copies into
+    # the platform (review finding B-03). frontend-links above makes the links the
+    # build needs there. frontend/scripts is read-only for the same reason, since
+    # link-projects.mjs in it runs on developers' machines with projects/ writable.
     volumes:
       - ./frontend:/repo/frontend
-      - ./projects:/repo/projects
+      - ./frontend/scripts:/repo/frontend/scripts:ro
+      - ./projects:/repo/projects:ro
       - frontend-node-modules:/repo/frontend/node_modules
       - frontend-viewer-node-modules:/repo/frontend/viewer/node_modules
       - ${NODE_CA_BUNDLE_PATH:-/dev/null}:/usr/local/share/ca-cert.crt:ro

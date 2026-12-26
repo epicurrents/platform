@@ -29,6 +29,7 @@ ModuleNotFoundError on both while keeping mne, scipy and numpy.
 """
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -298,12 +299,74 @@ class TestFrontendBuildSeesTheProject:
             "working_dir does not point at where frontend/ is mounted"
         )
 
-    def test_the_projects_mount_is_writable(self):
-        """The frontend postinstall symlinks node_modules into each project
-        frontend; a read-only mount fails the install rather than the build."""
-        for mount in self._frontend_build()["volumes"]:
-            if mount.startswith("./projects"):
-                assert not mount.endswith(":ro"), "projects/ is mounted read-only, so link:projects cannot run"
+    def test_npm_packages_cannot_write_what_runs_elsewhere(self):
+        """A package that can write projects/ writes Python the next image build bakes in (review finding B-03)."""
+        mounts = self._frontend_build()["volumes"]
+        assert "./projects:/repo/projects:ro" in mounts
+        assert "./frontend/scripts:/repo/frontend/scripts:ro" in mounts
+
+    def test_the_links_are_made_first_by_a_service_that_runs_no_package(self):
+        assert self._frontend_build()["depends_on"] == {
+            "frontend-links": {"condition": "service_completed_successfully"}
+        }
+        links = _services()["frontend-links"]
+        assert links["volumes"] == ["./projects:/repo/projects"]
+        assert links["profiles"] == self._frontend_build()["profiles"]
+        assert links["network_mode"] == "none"
+
+    def test_the_node_version_is_the_declared_one_and_pinned(self):
+        declared = json.loads((REPO / "frontend" / "package.json").read_text())["engines"]["node"]
+        major = re.fullmatch(r"\^(\d+)\.\d+\.\d+", declared).group(1)
+        assert re.fullmatch(
+            rf"node:{major}\.\d+\.\d+-bookworm-slim@sha256:[0-9a-f]{{64}}", self._frontend_build()["image"]
+        )
+        workflow = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())
+        setup = [step for step in workflow["jobs"]["frontend"]["steps"] if "setup-node" in step.get("uses", "")]
+        assert [step["with"]["node-version"] for step in setup] == [major]
+
+
+class TestFrontendLinks:
+    """The service's own script, run against a stand-in for projects/."""
+
+    def _run(self, projects):
+        import subprocess
+
+        command = _services()["frontend-links"]["command"]
+        assert command[:2] == ["sh", "-ec"]
+        script = command[2].replace("$$", "$").replace("/repo/projects", str(projects))
+        return subprocess.run(["sh", "-ec", script], capture_output=True, text=True, check=False)
+
+    def _project(self, projects, name):
+        frontend = projects / name / "frontend"
+        frontend.mkdir(parents=True)
+        (frontend / "package.json").write_text("{}")
+        return frontend
+
+    def test_each_project_frontend_is_linked_and_a_rerun_is_harmless(self, tmp_path):
+        projects = tmp_path / "projects"
+        modules = tmp_path / "frontend" / "node_modules"
+        modules.mkdir(parents=True)
+        frontend = self._project(projects, "clinic")
+        (projects / "backend_only").mkdir()
+        for _ in range(2):
+            result = self._run(projects)
+            assert result.returncode == 0, result.stderr
+        assert (frontend / "node_modules").is_symlink()
+        assert (frontend / "node_modules").resolve() == modules
+        assert not (projects / "backend_only" / "frontend").exists()
+
+    def test_a_real_directory_is_left_and_the_rest_are_linked(self, tmp_path):
+        projects = tmp_path / "projects"
+        own = self._project(projects, "a_own") / "node_modules"
+        own.mkdir()
+        other = self._project(projects, "b_other") / "node_modules"
+        assert self._run(projects).returncode == 0
+        assert not own.is_symlink()
+        assert other.is_symlink()
+
+    def test_no_projects_is_no_error(self, tmp_path):
+        (tmp_path / "projects").mkdir()
+        assert self._run(tmp_path / "projects").returncode == 0
 
 
 class TestFrontendBuildStopsAtTheFirstFailure:
@@ -319,7 +382,8 @@ class TestFrontendBuildStopsAtTheFirstFailure:
     def _script() -> str:
         command = _services()["frontend-build"]["command"]
         assert command[:2] == ["sh", "-ec"], "the build no longer runs under sh -ec"
-        return command[2]
+        # Compose reads `$$` as an escaped `$`.
+        return command[2].replace("$$", "$")
 
     def _run(self, tmp_path, fail_on: str):
         """Run the script with ``npm`` logging ``<dir>: npm <args>`` and failing on the call logged as ``fail_on``."""
@@ -333,6 +397,7 @@ class TestFrontendBuildStopsAtTheFirstFailure:
         (bin_dir / "npm").write_text(
             "#!/bin/sh\n"
             'call="$(basename "$PWD"): npm $*"\n'
+            '[ -n "$DROPPED" ] || call="$call as root"\n'
             f'echo "$call" >> {log}\n'
             f'[ "$call" = "{fail_on}" ] && exit 1\n'
             "exit 0\n"
@@ -340,6 +405,14 @@ class TestFrontendBuildStopsAtTheFirstFailure:
         (bin_dir / "npm").chmod(0o755)
         (bin_dir / "chown").write_text(f'#!/bin/sh\necho "chown" >> {log}\n')
         (bin_dir / "chown").chmod(0o755)
+        # Drops its own options and runs the command, saying that it was asked to.
+        (bin_dir / "setpriv").write_text(
+            "#!/bin/sh\n"
+            '[ "$1 $3 $5" = "--reuid --regid --clear-groups" ] || exit 9\n'
+            "shift 5\n"
+            'DROPPED=1 exec "$@"\n'
+        )
+        (bin_dir / "setpriv").chmod(0o755)
         script = self._script().replace("/repo/frontend", str(root))
         result = subprocess.run(
             ["sh", "-ec", script],
@@ -356,8 +429,9 @@ class TestFrontendBuildStopsAtTheFirstFailure:
         code, calls = self._run(tmp_path, fail_on="none")
         assert code == 0
         assert calls[-1] == "chown"
-        assert "viewer: npm ci" in calls
+        assert "viewer: npm ci --ignore-scripts" in calls
         assert "frontend: npm run build" in calls
+        assert not [call for call in calls if call.endswith("as root")]
 
     @pytest.mark.parametrize("index", range(6))
     def test_a_failing_step_is_the_last_one_run(self, tmp_path, index):

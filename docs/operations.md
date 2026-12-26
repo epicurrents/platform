@@ -740,13 +740,15 @@ export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
 
 ### The `frontend-build` service
 
-A Node 20 container defined in `docker-compose.yml` under the `build` profile. Profile-gated so it never starts with `docker compose up`. Invoke explicitly:
+A Node 24 container defined in `docker-compose.yml` under the `build` profile. Profile-gated so it never starts with `docker compose up`. Invoke explicitly:
 
 ```bash
 docker compose --profile build run --rm frontend-build
 ```
 
-Runs `npm ci` in `frontend/`, then the same in `frontend/viewer/`, then `npm run build:viewer && npm run build`. Outputs `frontend/dist` and `frontend/viewer-dist` directly to the host filesystem via bind-mount. node_modules go to named volumes (`frontend-node-modules`, `frontend-viewer-node-modules`) so the container's linux-x64 binaries don't collide with the host's npm install if a developer also runs npm locally.
+Runs `npm ci --ignore-scripts` in `frontend/`, then the same in `frontend/viewer/`, then `npm run build:viewer && npm run build`. Outputs `frontend/dist` and `frontend/viewer-dist` directly to the host filesystem via bind-mount. node_modules go to named volumes (`frontend-node-modules`, `frontend-viewer-node-modules`) so the container's linux-x64 binaries don't collide with the host's npm install if a developer also runs npm locally.
+
+npm runs as the account that owns `./frontend`, without the packages' install scripts, and sees `projects/` read-only, so a compromised npm package cannot write the Python that the next image build copies into the platform. It can still change the rest of `frontend/`, the bundle the browser loads included. The links a project's frontend needs in `projects/` are made by the `frontend-links` service, which compose runs first; do not pass `--no-deps`. The image is pinned by digest in `docker-compose.yml` and bumped by hand.
 
 **Two use cases:**
 
