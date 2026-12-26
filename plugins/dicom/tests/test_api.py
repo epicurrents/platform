@@ -548,7 +548,7 @@ class TestStudyListingAndDetail:
         assert body["studies"][0]["StudyInstanceUID"] == study.study_instance_uid
         url = body["studies"][0]["series"][0]["instances"][0]["url"]
         # Root-relative: a scheme and host taken from the request would be wrong behind a TLS proxy.
-        assert url.startswith("dicomweb:/plugin/dicom/api/v1/dicom/wado/?")
+        assert url.startswith(f"dicomweb:/plugin/dicom/api/v1/dicom/copies/{study.content_hash}/wado/?")
         assert f"studyUID={study.study_instance_uid}" in url
 
     def test_ohif_json_leaves_out_instances_that_are_not_ready(self, auth_client, make_study):
@@ -617,9 +617,9 @@ class TestStudyListingAndDetail:
 
 @pytest.mark.django_db
 class TestStudyViewer:
-    """The study's viewer address redirects to OHIF's DICOMweb source by UID, framed like the OHIF mount."""
+    """The study's viewer address redirects to OHIF's DICOMweb source by UID and hash, framed like the OHIF mount."""
 
-    def test_redirects_to_the_platform_source_by_uid(self, auth_client, make_study):
+    def test_redirects_to_the_platform_source_by_uid_and_hash(self, auth_client, make_study):
         from urllib.parse import parse_qs, urlsplit
 
         client, user = auth_client
@@ -628,7 +628,10 @@ class TestStudyViewer:
         assert response.status_code == 302
         location = urlsplit(response["Location"])
         assert location.path == "/plugin/dicom/ohif/viewer"
-        assert parse_qs(location.query) == {"StudyInstanceUIDs": [study.study_instance_uid]}
+        assert parse_qs(location.query) == {
+            "StudyInstanceUIDs": [study.study_instance_uid],
+            "copy": [study.content_hash],
+        }
 
     def test_may_be_framed_by_the_platform_only(self, auth_client, make_study):
         client, user = auth_client

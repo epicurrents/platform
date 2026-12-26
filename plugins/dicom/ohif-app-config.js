@@ -8,7 +8,8 @@
  * Two data sources, both same-origin, both carrying the session cookie:
  *
  * - `platform` (the default) is the plugin's DICOMweb surface. Its QIDO-RS search is the study list at the bare
- *   mount, listing the studies the caller may list, and a study opens at /plugin/dicom/ohif/viewer?StudyInstanceUIDs=…
+ *   mount, listing the studies the caller may list, and a study opens at /plugin/dicom/ohif/viewer?StudyInstanceUIDs=…,
+ *   with `&copy=<hash>` naming the copy where the platform opened it.
  *   Metadata comes from WADO-RS, pixels from the WADO-URI endpoint (`imageRendering: 'wadouri'`).
  * - `dicomjson` opens one study by hash from the platform's study list:
  *   /plugin/dicom/ohif/viewer/dicomjson?url=<ohif-json endpoint>. It accepts any origin in `?url=` when OHIF has no
@@ -55,6 +56,15 @@
  * (plugins/dicom/README.md, Runtime changes to OHIF).
  */
 const framed = window.parent !== window;
+
+/**
+ * The study the page was opened on, by hash, where its address names one: the platform's own links always do
+ * (`GET /dicom/studies/{hash}/viewer/`). DICOMweb asks for a study by UID, which another author's copy may repeat, so
+ * every request goes to addresses under this hash, where the UID means this copy. A study opened from OHIF's own list
+ * has another UID, which resolves there as it does without a copy.
+ */
+const openedCopy = /^[0-9a-f]{64}$/.exec(new URLSearchParams(window.location.search).get('copy') ?? '')?.[0] ?? '';
+const copyPath = openedCopy ? `/copies/${openedCopy}` : '';
 
 /**
  * Volume rendering presets added to Cornerstone's own list. OHIF applies a preset by looking its name up in
@@ -348,7 +358,8 @@ const loadContacts = () => {
     if (!uid) {
       return Promise.resolve(new Map());
     }
-    contactsRequest = fetch(`${CONTACTS_URL}?${new URLSearchParams({ studyUID: uid })}`, {
+    const query = new URLSearchParams({ studyUID: uid, ...(openedCopy && { copy_hash: openedCopy }) });
+    contactsRequest = fetch(`${CONTACTS_URL}?${query}`, {
       credentials: 'same-origin',
     })
       .then(response => (response.ok ? response.json() : { contacts: [] }))
@@ -825,9 +836,9 @@ window.config = {
       configuration: {
         friendlyName: 'Epicurrents',
         name: 'platform',
-        qidoRoot: '/plugin/dicom/api/v1/dicomweb',
-        wadoRoot: '/plugin/dicom/api/v1/dicomweb',
-        wadoUriRoot: '/plugin/dicom/api/v1/dicom/wado/',
+        qidoRoot: `/plugin/dicom/api/v1/dicomweb${copyPath}`,
+        wadoRoot: `/plugin/dicom/api/v1/dicomweb${copyPath}`,
+        wadoUriRoot: `/plugin/dicom/api/v1/dicom${copyPath}/wado/`,
         imageRendering: 'wadouri',
         thumbnailRendering: 'wadouri',
         // The search answers a fixed attribute set and ignores includefield.
