@@ -74,6 +74,7 @@ def test_a_project_that_lifts_the_form_field_cap_still_holds_the_anonymous_calle
 
 @pytest.mark.django_db
 def test_an_unreadable_length_stores_nothing(client, spooled):
+    # Django reads such a body as empty, which is why the guard may let it pass; this fails if that ever changes.
     client.post("/recordings/api/v1/upload", {"file": _file(LIMIT + 1)}, CONTENT_LENGTH="many")
     assert spooled == []
 

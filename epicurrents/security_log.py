@@ -278,6 +278,7 @@ are named here so that no application event takes either.
   was read. Field: ``declared_bytes``. A signed-in user whose session
   expired mid-work causes one; a run of them from one address is somebody
   trying to fill the disk.
+
 - ``system.heartbeat`` — periodic liveness signal, emitted by
   ``epicurrents.tasks.emit_security_heartbeat`` on a schedule. Alone among
   these it reports that nothing is wrong, and it exists because an
