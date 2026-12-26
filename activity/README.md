@@ -670,6 +670,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `recordings.download` | `download_recording`, `_serve_version_file` |
 | `recordings.download.signal` | `read_version_signal` |
 | `recordings.download.slice` | `slice_recording` |
+| `recordings.files.sweep` | `handle` † |
 | `recordings.import` | `_run_job` † |
 | `recordings.job.list` | `list_recording_jobs` |
 | `recordings.job.update` | `update_recording_jobs` |
