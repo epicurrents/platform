@@ -989,7 +989,7 @@ def render_csv(result: ExportResult, metadata: dict) -> str:
 
     buffer = io.StringIO()
     for line in _metadata_comment_lines(metadata, type_name):
-        buffer.write(f"# {line}\n" if line else "#\n")
+        buffer.write(f"# {_comment_text(line)}\n" if line else "#\n")
 
     writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
@@ -1034,9 +1034,20 @@ def _metadata_comment_lines(metadata: dict, type_name: str) -> list[str]:
 
 #: Where a spreadsheet starts reading a formula: a cell's first character, in its full-width form too. A cell can also
 #: start inside a value, after a line break, a tab or a semicolon, because a spreadsheet set to a language that writes
-#: decimals with a comma separates cells by semicolons and does not see the quotes around the value.
-_FORMULA_START = re.compile(r"(\A|[;\t\r\n])( *[=+\-@＝＋－＠])")
-_PLAIN_NUMBER = re.compile(r"[+-]?[0-9]+(\.[0-9]+)?")
+#: decimals with a comma separates cells by semicolons and does not see the quotes around the value. It may then drop
+#: a quote that starts such a cell, so quotes there are looked past like spaces.
+_FORMULA_START = re.compile(r"(\A *|[;\t\r\n][ \"]*)([=+\-@＝＋－＠])")
+_PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+([.,][0-9]+)?|[.,][0-9]+)([eE][+-]?[0-9]+)?")
+#: The same in a comment line, which is not quoted, so that a comma starts a cell too.
+_COMMENT_FORMULA_START = re.compile(r"([,;\t][ \"]*)([=+\-@＝＋－＠])")
+
+
+def _comment_text(line: str) -> str:
+    """Return *line* of the metadata header on one line, with nothing in it a spreadsheet would run.
+
+    It repeats filter values from the request, and a link to the export can be made by somebody else.
+    """
+    return _COMMENT_FORMULA_START.sub(r"\1'\2", " ".join(line.splitlines()))
 
 
 def _csv_cell(value):

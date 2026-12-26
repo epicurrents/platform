@@ -1651,22 +1651,61 @@ class TestFormulaCells:
             ("-2+3", "'-2+3"),
             ("@SUM(A1)", "'@SUM(A1)"),
             ("\t=1+1", "\t'=1+1"),
-            ("  =1+1", "'  =1+1"),
+            ("  =1+1", "  '=1+1"),
             ("＝1+1", "'＝1+1"),
             ("sharp wave;=1+1", "sharp wave;'=1+1"),
             ("sharp wave\r\n=1+1", "sharp wave\r\n'=1+1"),
+            ('sharp wave;"=1+1;', "sharp wave;\"'=1+1;"),
+            ('sharp wave; " "=1+1;', 'sharp wave; " "\'=1+1;'),
+            ("-1e5+A1", "'-1e5+A1"),
             ({"note": "a;=1+1"}, '{"note":"a;\'=1+1"}'),
         ],
     )
     def test_a_formula_is_text(self, value, cell):
         assert _csv_cell(value) == cell
 
-    @pytest.mark.parametrize("value", ["Fp1-F3", "a=b", "-70", "+1.5", "", "left; right - both", -70, 1.5, [1, -2]])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Fp1-F3",
+            "a=b",
+            '"=" sign',
+            "-70",
+            "+1.5",
+            "-1e5",
+            "-.5",
+            "-70,5",
+            "",
+            "left; right - both",
+            -70,
+            1.5,
+            [1, -2],
+        ],
+    )
     def test_anything_else_is_unchanged(self, value):
         assert _csv_cell(value) == ("[1,-2]" if value == [1, -2] else value)
 
     def test_a_long_run_of_separators_is_quick(self):
         assert len(_csv_cell("\n" * 1_000_000 + "=")) == 1_000_002
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize(
+        ("version_id", "line"),
+        [
+            ("x\n=1+1", "version_id=x =1+1"),
+            ("x\r\u2028=1+1", "version_id=x  =1+1"),
+            ("x;=1+1", "version_id=x;'=1+1"),
+            ("x,=1+1", "version_id=x,'=1+1"),
+            ('x, "=1+1"', 'version_id=x, "\'=1+1"'),
+        ],
+    )
+    def test_a_filter_value_starts_no_cell_in_the_header(self, client, make_user, version_id, line):
+        """The value comes from the URL, and the exporter may be following somebody else's link."""
+        client.force_login(_staff(make_user))
+        text = client.get(EXPORT_URL, {"format": "csv", "types": "events", "version_id": version_id}).content.decode()
+        header = text[: text.index("author_id")].splitlines()
+        assert [entry for entry in header if entry.endswith(line)]
+        assert all(entry.startswith("#") for entry in header[:-1])
 
     @pytest.mark.django_db
     def test_the_export_says_so_and_json_keeps_the_name(self, client, make_user):
