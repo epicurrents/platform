@@ -545,6 +545,15 @@ class TestRepoMode:
         run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
         assert fakebin.has_call("--profile build run --rm frontend-build")
 
+    def test_the_viewer_packages_follow_the_submodule_before_the_build(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo"])
+        calls = fakebin.calls()
+        submodules = _index_of(calls, "git submodule update --init --recursive")
+        packages = _index_of(calls, "git stub-fetch-viewer-packages")
+        build = _index_of(calls, "--profile build run --rm frontend-build")
+        assert 0 <= submodules < packages < build
+
     def test_the_active_project_is_pulled_before_anything_is_built_from_it(self, fakebin, tmp_path):
         """The project is a separate clone, not a submodule, so neither the
         platform pull nor `submodule update` reaches it. Left un-pulled it stays

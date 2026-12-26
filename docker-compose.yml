@@ -589,9 +589,11 @@ services:
   # does the same on a developer's machine). Runs before frontend-build, so that
   # the container running npm packages can have projects/ read-only: what is
   # written there is Python that the next image build bakes into the platform.
-  # Hence no code from frontend/ here and no network. The link is relative, so it
+  # Hence no code from frontend/ is run here, and no network. The link is relative, so it
   # resolves on the host too. A real directory is somebody's own install and is
   # left alone.
+  # Also makes the two directories the node_modules volumes are mounted on. The
+  # runtime would create them as root's, in the way of an npm run on the host.
   frontend-links:
     profiles: ["build"]
     image: busybox:1.38.0
@@ -612,7 +614,13 @@ services:
             ln -s ../../../frontend/node_modules "$$link"
             chown -h "$$(stat -c %u:%g "$$frontend")" "$$link"
         done
+        for parent in /repo/frontend /repo/frontend/viewer; do
+            [ -d "$$parent" ] || continue
+            [ -e "$$parent/node_modules" ] || mkdir "$$parent/node_modules"
+            chown -h "$$(stat -c %u:%g /repo/frontend)" "$$parent/node_modules"
+        done
     volumes:
+      - ./frontend:/repo/frontend
       - ./projects:/repo/projects
 
   # ── frontend-build ─────────────────────────────────────────────────────────
@@ -669,6 +677,10 @@ services:
     # needs its own: esbuild's finds the binary it already has as a dependency,
     # protobufjs's prints a notice, and fsevents is for macOS. A package that
     # does need one gets an explicit `npm rebuild <name>` line.
+    # The viewer's packages are built in full when the pinned set is not the one
+    # built last: the platform reads their worker bundles and the interface's
+    # declarations, which build:tsc-all does not produce. The copy that says so
+    # lies in the interface's output, so it goes when the output does.
     # Keep one command per line: set -e ignores a failure of any member of an
     # && list but the last, so `cd viewer && npm ci && ...` let a failed npm ci
     # through to a clean exit (TestFrontendBuildStopsAtTheFirstFailure).
@@ -684,12 +696,20 @@ services:
       - sh
       - -ec
       - |
+        if [ ! -f viewer/epicurrents/core/package.json ]; then
+            echo "frontend/viewer holds no packages. Run scripts/fetch-viewer-packages.sh on the host first." >&2
+            exit 1
+        fi
         owner="$$(stat -c %u:%g /repo/frontend)"
         find /repo/frontend -path /repo/frontend/scripts -prune -o ! -user "$${owner%:*}" -exec chown -h "$$owner" {} +
         as_owner() { setpriv --reuid "$${owner%:*}" --regid "$${owner#*:}" --clear-groups "$$@"; }
         as_owner npm ci --ignore-scripts
         cd viewer
         as_owner npm ci --ignore-scripts
+        if ! cmp -s ../viewer-packages.txt interface/dist/.built-packages; then
+            as_owner npm run build:assets
+            as_owner cp ../viewer-packages.txt interface/dist/.built-packages
+        fi
         as_owner npm run build:tsc-all
         cd /repo/frontend
         if [ ! -s viewer-dist/epicurrents-lib.umd.js ]; then as_owner npm run build:edition; fi

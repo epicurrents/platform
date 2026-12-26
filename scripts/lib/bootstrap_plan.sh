@@ -85,7 +85,7 @@ bootstrap_env_state() {
 #: Declare the progress steps every runtime shares. Each caller declares its own
 #: prerequisite steps first, so those render above these in the checklist.
 bootstrap_plan_common() {
-    progress_step subs   "Initialise submodules (viewer + docs)"
+    progress_step subs   "Initialise submodules (viewer + docs) and fetch the viewer packages"
     if [ -z "${SKIP_DEV_TOOLS_INSTALL:-}" ]; then
         progress_step devtools "Install dev tooling (git hooks + AI-tool symlinks)"
     fi

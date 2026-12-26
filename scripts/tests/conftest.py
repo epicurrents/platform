@@ -332,6 +332,9 @@ def stage_script(script_name: str, cwd: Path) -> Path:
     if script_name != "install-dev-tools.sh":
         (target_scripts / "install-dev-tools.sh").write_text("#!/bin/sh\nexit 0\n")
         (target_scripts / "install-dev-tools.sh").chmod(0o755)
+    # Clones from GitHub. Leaves a line in the call log through the git stub.
+    if script_name != "fetch-viewer-packages.sh":
+        (target_scripts / "fetch-viewer-packages.sh").write_text("#!/bin/sh\ngit stub-fetch-viewer-packages\n")
     return target
 
 

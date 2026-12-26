@@ -12,7 +12,7 @@
 #   1. Installs git if missing (Ubuntu/Debian only).
 #   2. Installs Docker Engine 25+ if missing (Ubuntu/Debian only).
 #   3. Adds the current user to the docker group on Linux.
-#   4. Initialises submodules (viewer + docs).
+#   4. Initialises submodules (viewer + docs) and fetches the viewer's packages.
 #   5. Builds the Python image.
 #   6. Generates .env (first run only) — pauses for the operator to review.
 #   7. Builds the frontend bundles via the on-demand frontend-build service.
