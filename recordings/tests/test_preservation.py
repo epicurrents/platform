@@ -585,7 +585,7 @@ class TestProcessRecordingPreservationWithConverter:
 
     def test_stash_cleaned_up_after_task_completes(self, user, tmp_path):
         """No stash files left behind on disk after the task finishes."""
-        from recordings.preservation import _PENDING_STASHES, _stash_dir
+        from recordings.preservation import _PENDING_STASHES, stash_dir
 
         staging = tmp_path / "staging"
         uploads = tmp_path / "uploads"
@@ -607,7 +607,7 @@ class TestProcessRecordingPreservationWithConverter:
         assert recording.pk not in _PENDING_STASHES
         # Stash file on disk gone (best-effort — stash dir may not exist
         # at all on a clean test, which is also fine).
-        stash_file = _stash_dir() / str(recording.pk)
+        stash_file = stash_dir() / str(recording.pk)
         assert not stash_file.exists()
 
     def test_mode_none_does_not_stash_for_converter(self, user, tmp_path):

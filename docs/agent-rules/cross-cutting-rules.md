@@ -210,7 +210,7 @@ The reference-row types in core that need a reverse relation on every target are
 | `library.TaggedItem` | `tagged_items = GenericRelation("library.TaggedItem")` | [library/models.py](../../library/models.py) |
 | `annotations.Annotation` / `Event` / `Interruption` / `Label` | `annotations` / `events` / `interruptions` / `labels = GenericRelation(..., object_id_field="target_object_id", content_type_field="target_content_type")` | [annotations/models.py](../../annotations/models.py) |
 
-Core models that already declare the full set: `Recording` ([recordings/models.py](../../recordings/models.py)) and `Dataset` ([library/models.py](../../library/models.py)). `Collection` declares everything except the `AccessRight` relation — deliberately, since collections are author-private and no row may target them.
+Core models that already declare the full set: `Recording` ([recordings/models.py](../../recordings/models.py)), `MediaFile` ([media/models.py](../../media/models.py)) and `Dataset` ([library/models.py](../../library/models.py)). `Collection` declares everything except the `AccessRight` relation — deliberately, since collections are author-private and no row may target them.
 
 Audit-trail rows (`activity.ObjectChangeLog`, `activity.Activity` target, `federation.FederationAuditLog` target) intentionally have **no** reverse `GenericRelation` on their targets — they must outlive the rows they reference.
 
@@ -228,7 +228,7 @@ When applying this exception, document the reasoning inline on the target model 
 
 **Soft-delete is unaffected.** The cascade only runs when Django actually removes the target row. Setting `deleted_at` on a soft-deleted target leaves the row in place, so reference rows are also untouched.
 
-Cascade tests live next to the affected app's other tests: see [recordings/tests/test_cascade.py](../../recordings/tests/test_cascade.py) and [library/tests/test_cascade.py](../../library/tests/test_cascade.py) for the canonical patterns. Add one per (target, reference-row-type) pair when introducing a new target model.
+Cascade tests live next to the affected app's other tests: see [recordings/tests/test_cascade.py](../../recordings/tests/test_cascade.py) and [library/tests/test_cascade.py](../../library/tests/test_cascade.py) for the canonical patterns. Add one per (target, reference-row-type) pair when introducing a new target model. [annotations/tests/test_orphans.py](../../annotations/tests/test_orphans.py) fails a core model that takes access grants without declaring the annotation relations.
 
 ## Log security-related activity
 
