@@ -130,7 +130,7 @@ class TestPass:
 
         path = tmp_path / "linked.edf"
         path.write_bytes(_edf(SOURCE))
-        result = read_linked_edf(path, path.read_bytes(), modality="")
+        result, _digest = read_linked_edf(path, modality="")
         assert [info.label for info in result.signal_infos][:6] == SENSORS[:6]
 
     def test_a_file_of_axes_votes_itself_accelerometry(self, tmp_path):

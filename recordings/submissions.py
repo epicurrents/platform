@@ -49,6 +49,8 @@ import hashlib
 import json
 import logging
 import math
+import mmap
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -322,7 +324,7 @@ def public_profile(profile: IngestProfile) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _read(data: bytes, offset: int, width: int) -> str:
+def _read(data: bytes | mmap.mmap, offset: int, width: int) -> str:
     return data[offset : offset + width].decode("ascii", errors="replace").strip()
 
 
@@ -387,7 +389,7 @@ def _forbidden_keys_in(value: Any, forbidden: frozenset[str], path: str = "") ->
     return found
 
 
-def validate_file(profile: IngestProfile, data: bytes) -> list[Violation]:
+def validate_file(profile: IngestProfile, data: bytes | mmap.mmap) -> list[Violation]:
     """Check the recording bytes against ``profile``. Reads nothing but the header."""
     from recordings.processors.edf import EdfParseError, parse_edf_header, parse_signal_infos
 
@@ -515,7 +517,7 @@ def validate_file(profile: IngestProfile, data: bytes) -> list[Violation]:
 
 
 def validate_sidecar(
-    profile: IngestProfile, sidecar: Any, data: bytes, *, server_built: bool = False
+    profile: IngestProfile, sidecar: Any, data: bytes | mmap.mmap, *, server_built: bool = False
 ) -> list[Violation]:
     """Check the sidecar's shape, its forbidden keys and its declared hash, then ask the profile.
 
@@ -623,7 +625,12 @@ def validate_subject_fields(schema: list[dict], sidecar: Any) -> list[Violation]
 
 
 def validate_submission(
-    profile: IngestProfile, data: bytes, sidecar: Any, *, server_built: bool = False, subject_schema: list[dict] = ()
+    profile: IngestProfile,
+    data: bytes | mmap.mmap,
+    sidecar: Any,
+    *,
+    server_built: bool = False,
+    subject_schema: list[dict] = (),
 ) -> list[Violation]:
     """Every violation of ``profile`` and the pool's *subject_schema* by the pair. Empty means it may be accepted."""
     return (
@@ -796,6 +803,18 @@ def spool_held_file(source: Path, extension: str) -> HeldFileCopy:
     return HeldFileCopy(path=path, extension=extension)
 
 
+def _mapped(path: Path) -> bytes | mmap.mmap:
+    """The bytes of the spooled copy at *path*, mapped rather than read, so that the gate holds none of the file.
+
+    Only for a file the platform wrote and nothing else touches: a map of a file that shrinks ends the process. It is
+    not closed, since an error on its way out may still hold a view of it, and goes with the last reference.
+    """
+    with path.open("rb") as handle:
+        if os.fstat(handle.fileno()).st_size == 0:
+            return b""  # The gate's to refuse; an empty file cannot be mapped.
+        return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+
+
 def accept_submission(
     dataset: Any,
     contributor: Any,
@@ -845,7 +864,7 @@ def accept_submission(
     path = held.path if held is not None else None
     try:
         if held is not None:
-            data = held.path.read_bytes()
+            data = _mapped(held.path)
             if isinstance(sidecar, dict):
                 sidecar = {**sidecar, DECLARED_HASH_KEY: hashlib.sha256(data).hexdigest()}
         profile = get_ingest_profile(dataset.submission_profile)
