@@ -1039,15 +1039,17 @@ def _metadata_comment_lines(metadata: dict, type_name: str) -> list[str]:
 _FORMULA_START = re.compile(r"(\A *|[;\t\r\n][ \"]*)([=+\-@＝＋－＠])")
 _PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+([.,][0-9]+)?|[.,][0-9]+)([eE][+-]?[0-9]+)?")
 #: The same in a comment line, which is not quoted, so that a comma starts a cell too.
-_COMMENT_FORMULA_START = re.compile(r"([,;\t][ \"]*)([=+\-@＝＋－＠])")
+_COMMENT_FORMULA_START = re.compile(r"([,;\t] *)([=+\-@＝＋－＠])")
 
 
 def _comment_text(line: str) -> str:
     """Return *line* of the metadata header on one line, with nothing in it a spreadsheet would run.
 
-    It repeats filter values from the request, and a link to the export can be made by somebody else.
+    It repeats filter values from the request, and a link to the export can be made by somebody else. A double quote
+    becomes a single one: behind a separator it would open a quoted cell that runs on into the rows, and invert the
+    quoting there.
     """
-    return _COMMENT_FORMULA_START.sub(r"\1'\2", " ".join(line.splitlines()))
+    return _COMMENT_FORMULA_START.sub(r"\1'\2", " ".join(line.splitlines()).replace('"', "'"))
 
 
 def _csv_cell(value):

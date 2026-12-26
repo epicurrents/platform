@@ -1696,7 +1696,7 @@ class TestFormulaCells:
             ("x\r\u2028=1+1", "version_id=x  =1+1"),
             ("x;=1+1", "version_id=x;'=1+1"),
             ("x,=1+1", "version_id=x,'=1+1"),
-            ('x, "=1+1"', 'version_id=x, "\'=1+1"'),
+            ('x, "=1+1"', "version_id=x, '=1+1'"),
         ],
     )
     def test_a_filter_value_starts_no_cell_in_the_header(self, client, make_user, version_id, line):
@@ -1706,6 +1706,18 @@ class TestFormulaCells:
         header = text[: text.index("author_id")].splitlines()
         assert [entry for entry in header if entry.endswith(line)]
         assert all(entry.startswith("#") for entry in header[:-1])
+
+    @pytest.mark.django_db
+    def test_a_quote_in_the_header_leaves_the_rows_quoting_alone(self, client, make_user):
+        """An open quote there would run on to the first quoted cell, and commas inside names would start cells."""
+        author = make_user()
+        client.force_login(_staff(make_user))
+        recording = _make_recording(author)
+        _make_event(author, recording, name="x,=1+1,")
+        query = {"format": "csv", "types": "events", "recording": [recording.content_hash, 'a,"']}
+        rows = list(csv.reader(io.StringIO(client.get(EXPORT_URL, query).content.decode())))
+        assert "x,=1+1," in rows[-1]
+        assert not [cell for row in rows for cell in row if cell.startswith("=")]
 
     @pytest.mark.django_db
     def test_the_export_says_so_and_json_keeps_the_name(self, client, make_user):
