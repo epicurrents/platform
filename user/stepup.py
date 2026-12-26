@@ -76,7 +76,9 @@ def confirm_step_up(request, user, *, password: str | None = None, totp_code: st
     rather than the request is the problem. A wrong or missing credential
     answers 400 without saying which, counts toward the lockout — and toward the
     login lockout guarding the same credential — and is logged; five failures
-    lock the account out of step-up for five minutes and answer 429.
+    lock the account out of step-up for five minutes and answer 429. Wrong
+    codes also count towards the second factor's own lockout, which grows (see
+    :mod:`user.lockout`).
     """
     method = step_up_method(user)
     if method is None:
@@ -95,7 +97,7 @@ def confirm_step_up(request, user, *, password: str | None = None, totp_code: st
         # here too; otherwise its ten guesses would come on top of these five.
         if lockout.login_2fa_locked(user.pk):
             log_security_event("auth.stepup_failed", ip=get_client_ip(request), actor_id=user.pk, reason="locked_out")
-            raise HttpError(429, "Too many failed confirmations. Try again later.")
+            raise HttpError(429, lockout.code_lockout_message(user.pk))
         code = (totp_code or "").strip()
         if not code or not (consume_totp(credential, code) or consume_backup_code(credential, code)):
             _fail(request, user, "second_factor")

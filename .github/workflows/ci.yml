@@ -125,7 +125,8 @@ jobs:
       # (foreign project and plugin trees are pruned, FUSE tests skip themselves),
       # so there is no --ignore list here to drift from the README's.
       # pytest.ini deselects the route matrix; it runs in its own job below.
-      - run: pytest --cov --cov-fail-under=70 -q
+      # One worker per core; worksteal because the shell script tests are far slower than the rest.
+      - run: pytest --cov --cov-fail-under=70 -q -n auto --dist worksteal
 
   test-postgresql:
     # The audit trail's locks, its waiting rows and the deadlock they prevent exist on PostgreSQL only; the suite above
@@ -172,7 +173,7 @@ jobs:
           python-version: "3.14"
           cache: pip
       - run: pip install -r requirements.txt -r requirements-dev.txt -r requirements-test.txt
-      - run: pytest -q -m route_matrix epicurrents/tests/test_route_matrix.py
+      - run: pytest -q -n auto --dist worksteal -m route_matrix epicurrents/tests/test_route_matrix.py
 
   test-example:
     # The example project's suite runs under its own settings module, which adds

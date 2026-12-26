@@ -84,8 +84,11 @@ Two paths, pick whichever fits your machine.
 **Host (fastest on Linux):**
 
 ```bash
-pytest
+pytest -n auto --dist worksteal   # one worker per core, as CI runs it
+pytest                            # one process, for a debugger or readable output
 ```
+
+A test must not depend on what another test left behind or on a fixed path outside `tmp_path`: each worker runs its share of the suite in its own process with its own database, in no fixed order.
 
 Collection policy lives in the root [`conftest.py`](../conftest.py) rather than a remembered set of flags: each project/plugin's own test tree is excluded from the default sweep there, and `require_fuse`-marked tests (e.g. `federation/tests/test_fuse_fs.py`) skip automatically when `fuse` does not import — no manual `--ignore` needed.
 
@@ -114,7 +117,7 @@ docker compose run --rm test-postgres --ds=epicurrents.settings.test_postgres me
 
 It reuses [`test_platform`](../epicurrents/settings/test_platform.py)'s fast configuration (eager Celery, deterministic audit keys, fast hasher) with only the database swapped to PostgreSQL, via [`epicurrents/settings/test_postgres.py`](../epicurrents/settings/test_postgres.py). It `depends_on` a healthy `db`, and pytest-django creates a throwaway `test_<DB_NAME>` so the dev data is untouched. When overriding the command with a path subset, repeat the `--ds` flag — it is pytest-django's highest-precedence settings selector. CI runs `activity/tests` this way on every pull request, since the audit trail's locks exist on PostgreSQL only; the rest of the suite runs there by hand.
 
-**Test-only deps** live in [`requirements-test.txt`](../requirements-test.txt) (pytest, pytest-django, pytest-cov, pytest-httpserver, model-bakery); production deps stay in [`requirements.txt`](../requirements.txt). The Dockerfile installs both in one layer for dev/test; a future lean-prod multi-stage build can install only `requirements.txt`. Lint / audit deps (ruff, pip-audit) live in [`requirements-dev.txt`](../requirements-dev.txt) and run on the host.
+**Test-only deps** live in [`requirements-test.txt`](../requirements-test.txt) (pytest, pytest-django, pytest-cov, pytest-xdist, pytest-httpserver, model-bakery); production deps stay in [`requirements.txt`](../requirements.txt). The Dockerfile installs both in one layer for dev/test; a future lean-prod multi-stage build can install only `requirements.txt`. Lint / audit deps (ruff, pip-audit) live in [`requirements-dev.txt`](../requirements-dev.txt) and run on the host.
 
 ### Running project plugin tests
 

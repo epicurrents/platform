@@ -55,6 +55,7 @@ from activity.audit import log_activity, record_modify_change, serialize_instanc
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.models import AccessRight
 from epicurrents.security_log import get_client_ip, log_security_event
+from user import lockout
 from user.affiliations import AFFILIATION_KIND
 from user.audit_digests import GROUP_MEMBERSHIP_DIGEST_KEY, compute_group_membership_digest
 from user.dedicated_groups import dedicated_group, dedicated_groups
@@ -814,6 +815,8 @@ def reset_account_two_factor(request, account_id: int, payload: StepUpIn | None 
 
     was_active = credential.confirmed_at is not None
     credential.delete()
+    # The guesses were at a factor that is gone; the account may have to enrol a new one to sign in.
+    lockout.forget_login_2fa(account.pk)
     log_activity(
         verb="user.account.2fa.reset",
         target=account,

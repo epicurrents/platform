@@ -153,11 +153,11 @@ async function submitCode () {
     } catch (err) {
         input.code = ''
         if (axios.isAxiosError(err) && err.response?.status === 429) {
-            // The lockout and the half-finished login expire on the same clock,
-            // so leaving the code prompt up would offer an input that cannot
+            // The lockout lasts at least as long as the half-finished login, so
+            // leaving the code prompt up would offer an input that cannot
             // succeed again in this attempt. Send them back to the password.
             mode.value = 'signin'
-            error.value = t('Too many incorrect codes. Please wait a few minutes and sign in again.', SCOPE)
+            error.value = t('Too many incorrect codes. Please wait before you sign in again; each further lockout lasts longer, up to four hours.', SCOPE)
         } else {
             error.value = t('That code was not accepted. Check your authenticator and try again.', SCOPE)
             focusCodeInput()

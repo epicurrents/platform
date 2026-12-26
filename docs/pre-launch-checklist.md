@@ -95,7 +95,7 @@ grep -oE 'CSP_REPORT_ONLY.*default=[A-Za-z]+' epicurrents/settings/production.py
 
 The tuning pass removed the one third-party origin the baseline still allowed. `https://cdn.jsdelivr.net` sat in `script-src` and `connect-src`, left from before Pyodide was vendored, and the audit that removed it found the SPA's inline bootstrap still naming a jsdelivr URL pinned to a runtime nine major versions behind the one the deployment serves. Nothing had broken, because `App.vue` overrides the value after boot — allowing the origin is exactly what would have let any path reaching it first fetch quietly. The baseline now permits no external origin at all.
 
-Verified with the browser console against the base platform and one project across the SPA, viewer, upload and library views: no violations. `'unsafe-inline'` remains in `script-src` and is the residual weakness — `index.html` is static and has no per-request nonce point. Removing it means moving or hashing the inline bootstrap scripts, tracked in [ROADMAP.md](../ROADMAP.md).
+Verified with the browser console against the base platform and one project across the SPA, viewer, upload and library views: no violations. `'unsafe-inline'` has since been removed from `script-src`; the bootstrap moved from `index.html` to `frontend/public/boot.js`.
 
 Two configurations were not covered and should run report-only for a cycle before trusting the default: the **dicom plugin**, whose OHIF viewer is a submodule that was not checked out when the policy was tuned, and any **project whose own views reach an external origin**. Both can extend `CONTENT_SECURITY_POLICY` from their own `settings.py`. Procedure in [operations.md](operations.md#security-headers).
 
