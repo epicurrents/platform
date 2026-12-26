@@ -39,9 +39,9 @@ _BASE_DIR = Path(__file__).resolve().parent.parent
 # Path to the project lifecycle state registry.
 STATE_FILE = _BASE_DIR / "projects" / ".state.json"
 
-# Table-name prefix used by deactivate_project to archive project tables,
-# and matched by activate_project / remove_project_data when restoring or
-# dropping them.  Defined once here so the three commands cannot drift
+# Table-name prefix used by deactivate_project to archive project tables.
+# Which archived table is whose is answered by archived_project_tables(), not
+# by the prefix alone.  Defined once here so the three commands cannot drift
 # apart.
 ARCHIVE_PREFIX = "_archived_"
 
@@ -139,7 +139,8 @@ def apply_project_settings(globs: dict) -> None:
 #   {
 #     "<project_name>": {
 #       "status": "archived" | "active",
-#       "archived_at": "<ISO-8601 timestamp> | null"
+#       "archived_at": "<ISO-8601 timestamp> | null",
+#       "tables": {"<archived table>": "<original table>"}   (absent when none is archived)
 #     }
 #   }
 
@@ -162,6 +163,57 @@ def get_project_state() -> dict:
 def set_project_state(state: dict) -> None:
     """Write *state* to ``projects/.state.json``."""
     STATE_FILE.write_text(json.dumps(state, indent=2, default=str) + "\n")
+
+
+def archived_project_tables(name: str) -> tuple[dict[str, str], list[str]]:
+    """Return project *name*'s archived tables as ``{archived: original}``, and the tables that only look like them.
+
+    ``deactivate_project`` records the tables it renames in the state file, and a record that names a table still in
+    the database is the answer. Without one (an archive older than the record, or a lost state file) the tables are
+    found by their prefix. That prefix also matches the tables of every project whose name begins ``<name>_``
+    (review finding 5e-06), so a table another project's record names, or that carries the prefix of a longer app
+    label in the migration history or the state file, is left out and returned in the second value instead.
+
+    A table found by its prefix must follow Django's ``<app_label>_<model>`` naming. One with a custom
+    ``Meta.db_table`` is found through the record only.
+    """
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        existing = set(connection.introspection.table_names(cursor))
+        labels = set()
+        if "django_migrations" in existing:
+            cursor.execute("SELECT DISTINCT app FROM django_migrations")
+            labels = {row[0] for row in cursor.fetchall()}
+    state = get_project_state()
+
+    recorded = {
+        archived: original
+        for archived, original in state.get(name, {}).get("tables", {}).items()
+        if archived in existing
+    }
+    if recorded:
+        return recorded, []
+
+    claimed = {table for other, entry in state.items() if other != name for table in entry.get("tables", {})}
+    longer = tuple(f"{ARCHIVE_PREFIX}{label}_" for label in labels | set(state) if label.startswith(f"{name}_"))
+    found, left_out = {}, []
+    for table in sorted(existing):
+        if not table.startswith(f"{ARCHIVE_PREFIX}{name}_"):
+            continue
+        if table in claimed or table.startswith(longer):
+            left_out.append(table)
+        else:
+            found[table] = table.removeprefix(ARCHIVE_PREFIX)
+    return found, left_out
+
+
+def left_out_notice(name: str, tables: list[str]) -> str:
+    """The warning for archived tables that match *name*'s prefix and were taken for another project's."""
+    return (
+        f"{len(tables)} archived table(s) match the name {name!r} but look like another project's, and were left "
+        "alone:\n" + "\n".join(f"  {table}" for table in tables)
+    )
 
 
 #: The option that lets a project lifecycle command run under production settings.

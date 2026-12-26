@@ -47,8 +47,10 @@ from epicurrents.project_loader import (
     _BASE_DIR,
     ARCHIVE_PREFIX,
     add_allow_production_argument,
+    archived_project_tables,
     get_active_project,
     get_project_state,
+    left_out_notice,
     plugin_app_labels,
     refuse_in_production,
     rename_db_table,
@@ -108,9 +110,13 @@ class Command(BaseCommand):
         else:
             self._activate_restore(name)
 
-        # Update state file.
+        # Update state file. A fresh start leaves the archived tables where they
+        # are, so it keeps the record that names them.
+        archived, _ = archived_project_tables(name)
         state = get_project_state()
         state[name] = {"status": "active", "archived_at": None}
+        if archived:
+            state[name]["tables"] = archived
         set_project_state(state)
         self.stdout.write(self.style.SUCCESS(f"Project {name!r} is now active."))
 
@@ -161,26 +167,19 @@ class Command(BaseCommand):
     def _activate_restore(self, name: str) -> None:
         """Rename archived tables back to their original names, then migrate.
 
-        Archive detection assumes the project's tables follow Django's
-        default ``<app_label>_<model>`` naming.  A project that overrides
-        ``Meta.db_table`` to a name that does NOT start with the project's
-        app label will produce archived tables this prefix match misses,
-        and the restore will silently leave them archived.  Operators
-        using custom ``db_table`` should restore those tables manually
-        via SQL ``ALTER TABLE`` before running ``activate_project``.
+        ``archived_project_tables`` decides which tables are this project's.
+        One archived before the record existed, under a custom
+        ``Meta.db_table``, is not found and has to be renamed by hand
+        (``ALTER TABLE``) before running ``activate_project``.
         """
-        with connection.cursor() as cursor:
-            all_tables = connection.introspection.table_names(cursor)
-
-        prefix = f"{ARCHIVE_PREFIX}{name}_"
-        archived = [t for t in all_tables if t.startswith(prefix)]
+        archived, left_out = archived_project_tables(name)
+        if left_out:
+            self.stderr.write(self.style.WARNING(left_out_notice(name, left_out)))
 
         if archived:
             self.stdout.write(f"Restoring {len(archived)} archived table(s) for project {name!r}…")
             with connection.cursor() as cursor:
-                for table in archived:
-                    # Strip the leading ARCHIVE_PREFIX to get the original name.
-                    original = table[len(ARCHIVE_PREFIX) :]
+                for table, original in archived.items():
                     rename_db_table(cursor, table, original)
                     self.stdout.write(f"  {table}  →  {original}")
         else:

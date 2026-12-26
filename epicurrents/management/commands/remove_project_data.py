@@ -7,7 +7,8 @@ To prevent accidental data loss the command requires you to type the project
 name as a confirmation prompt.  Pass ``--yes`` to skip the prompt in
 non-interactive scripts (use with care).
 
-Only archived tables (prefixed with ``_archived_<name>_``) are affected.
+Only the project's archived tables are affected, as ``deactivate_project``
+recorded them; see ``archived_project_tables`` for an archive without a record.
 Live tables (i.e. those belonging to a currently active project) are never
 touched by this command.
 
@@ -29,9 +30,10 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connection
 
 from epicurrents.project_loader import (
-    ARCHIVE_PREFIX,
     add_allow_production_argument,
+    archived_project_tables,
     get_project_state,
+    left_out_notice,
     refuse_in_production,
     set_project_state,
 )
@@ -63,11 +65,9 @@ class Command(BaseCommand):
         skip_confirm = options["yes"]
 
         # Discover archived tables.
-        prefix = f"{ARCHIVE_PREFIX}{name}_"
-        with connection.cursor() as cursor:
-            all_tables = connection.introspection.table_names(cursor)
-
-        archived = [t for t in all_tables if t.startswith(prefix)]
+        archived, left_out = archived_project_tables(name)
+        if left_out:
+            self.stderr.write(self.style.WARNING(left_out_notice(name, left_out)))
 
         if not archived:
             state = get_project_state().get(name, {})
@@ -104,12 +104,14 @@ class Command(BaseCommand):
         with connection.cursor() as cursor:
             # Identifier quoting goes through connection.ops.quote_name so a
             # pathological character in a table name (only reachable via custom
-            # Meta.db_table since the prefix match would otherwise filter it
-            # out) cannot break out of the identifier and inject SQL.
-            quote = connection.ops.quote_name
-            for table in archived:
-                cursor.execute(f"DROP TABLE IF EXISTS {quote(table)}")
-                self.stdout.write(f"  Dropped {table}")
+            # Meta.db_table) cannot break out of the identifier and inject SQL.
+            quoted = [connection.ops.quote_name(table) for table in archived]
+            # One statement on PostgreSQL, which refuses to drop a table that another one still references.
+            # SQLite takes one table at a time and does not mind.
+            for tables in [", ".join(quoted)] if connection.vendor == "postgresql" else quoted:
+                cursor.execute(f"DROP TABLE IF EXISTS {tables}")
+        for table in archived:
+            self.stdout.write(f"  Dropped {table}")
 
         self._clear_state(name)
         self.stdout.write(self.style.SUCCESS(f"Archived data for project {name!r} removed."))
