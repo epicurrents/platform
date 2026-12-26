@@ -98,3 +98,56 @@ class TestProductionCspBaseline:
     def test_object_src_is_none_and_frames_are_denied(self):
         assert self._directive("object-src") == "object-src 'none'"
         assert self._directive("frame-ancestors") == "frame-ancestors 'none'"
+
+    def test_no_inline_script_runs(self):
+        assert self._directive("script-src") == "script-src 'self' 'wasm-unsafe-eval'"
+
+    def test_the_applications_page_has_no_script_the_policy_would_refuse(self):
+        """An inline script or handler added to index.html would work on the dev server and fail in production only."""
+        import re
+        from pathlib import Path
+
+        from django.conf import settings
+
+        frontend = Path(settings.BASE_DIR) / "frontend"
+        html = (frontend / "index.html").read_text()
+        tags = re.findall(r"<script\b[^>]*>", html)
+        assert tags
+        assert all(" src=" in tag for tag in tags)
+        assert not re.search(r"\son\w+=", html)
+        assert "/boot.js" in html
+        assert (frontend / "public" / "boot.js").is_file()
+
+
+class TestInlineScriptNonce:
+    @staticmethod
+    def _page(**overrides):
+        from epicurrents.csp import with_inline_scripts
+
+        with override_settings(**overrides):
+            return with_inline_scripts(lambda nonce: HttpResponse(nonce))
+
+    def test_the_policy_names_the_nonce_the_page_was_given(self):
+        policy = "default-src 'self'; script-src 'self'; object-src 'none'"
+        first = self._page(CONTENT_SECURITY_POLICY=policy, CSP_REPORT_ONLY=False)
+        second = self._page(CONTENT_SECURITY_POLICY=policy, CSP_REPORT_ONLY=False)
+        nonce = first.content.decode()
+        assert len(nonce) >= 22
+        assert nonce != second.content.decode()
+        assert first["Content-Security-Policy"] == (
+            f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; object-src 'none'"
+        )
+
+    def test_report_only_stays_report_only(self):
+        response = self._page(CONTENT_SECURITY_POLICY="script-src 'self'", CSP_REPORT_ONLY=True)
+        assert "'nonce-" in response["Content-Security-Policy-Report-Only"]
+        assert "Content-Security-Policy" not in response
+
+    def test_a_deployment_that_allows_inline_scripts_is_left_as_it_is(self):
+        """A nonce would make the browser ignore the allowance."""
+        policy = "script-src 'self' 'unsafe-inline'"
+        response = self._page(CONTENT_SECURITY_POLICY=policy, CSP_REPORT_ONLY=False)
+        assert response["Content-Security-Policy"] == policy
+
+    def test_no_policy_adds_none(self):
+        assert "Content-Security-Policy" not in self._page(CONTENT_SECURITY_POLICY="", CSP_REPORT_ONLY=False)
