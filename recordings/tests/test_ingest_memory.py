@@ -78,6 +78,40 @@ def test_too_many_records_are_refused(tmp_path, monkeypatch):
         process_edf_file(path, modality="eeg")
 
 
+def test_the_record_limit_holds_after_a_split(tmp_path, monkeypatch):
+    """Two records of three seconds are stored as six, so a few long records must not pass for a small file."""
+    path = _large_file(tmp_path / "x.edf", rec_duration=3.0, n_records=2)
+    before = path.read_bytes()
+    monkeypatch.setattr(edf, "MAX_DATA_RECORDS", 5)
+    with pytest.raises(EdfParseError, match="one-second data records"):
+        process_edf_file(path, modality="eeg")
+    assert path.read_bytes() == before
+    monkeypatch.setattr(edf, "MAX_DATA_RECORDS", 6)
+    assert process_edf_file(path, modality="eeg").header.data_record_count == 6
+
+
+@pytest.mark.parametrize(("rec_duration", "n_records"), [(1.0, 200_000), (100.0, 2_000), (0.5, 400_000)])
+def test_the_pass_holds_little_per_record(tmp_path, rec_duration, n_records):
+    """200,000 records as stored: a list of their onsets alone is over 6 MiB."""
+    path = tmp_path / "x.edf"
+    signals = [{"label": "EEG Fp1", "sample_count": int(2 * rec_duration)}]
+    header = _make_edf_header(signals=signals, n_records=n_records, rec_duration=rec_duration)
+    path.write_bytes(header + bytes(n_records * int(2 * rec_duration) * 2))
+    assert _peak(lambda: process_edf_file(path, strip_annotation_text=True, modality="eeg")) < 5
+
+
+def test_too_many_gaps_are_refused(tmp_path, monkeypatch):
+    path = tmp_path / "x.edf"
+    content = _make_edfplus_file(n_records=4, discontinuous=True, onsets=[0.0, 5.0, 10.0, 15.0])
+    path.write_bytes(content)
+    monkeypatch.setattr(edf, "MAX_GAPS", 2)
+    with pytest.raises(EdfParseError, match="gaps"):
+        process_edf_file(path, modality="eeg")
+    assert path.read_bytes() == content
+    monkeypatch.setattr(edf, "MAX_GAPS", 3)
+    assert len(process_edf_file(path, modality="eeg").gaps) == 3
+
+
 def test_a_footer_past_the_limit_is_refused_unread(tmp_path, monkeypatch):
     reserved = "EDF EC:512:2"
     path = tmp_path / "x.edf"

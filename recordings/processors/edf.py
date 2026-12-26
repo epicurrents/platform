@@ -85,8 +85,9 @@ import os
 import re
 import shutil
 import unicodedata
+from array import array
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import accumulate
@@ -302,18 +303,29 @@ def wall_clock_to_data_position(onset: float, gaps: GapMap) -> float:
 
     Pure and monotonic; with no gaps it is the identity.
     """
-    if not gaps:
-        return onset
-    shift = 0.0  # wall-clock time accumulated in gaps already passed
-    for position in sorted(gaps):
-        gap_start = position + shift  # where this gap opens in wall clock
-        if onset < gap_start:
-            break
-        gap_end = gap_start + gaps[position]
-        if onset < gap_end:
-            return position  # inside dead time: collapse onto the splice
-        shift += gaps[position]
-    return onset - shift
+    return data_position_lookup(gaps)(onset)
+
+
+def data_position_lookup(gaps: GapMap) -> Callable[[float], float]:
+    """Return :func:`wall_clock_to_data_position` for one recording's *gaps*, for translating many onsets.
+
+    The gaps are sorted and summed once here, so a file with many annotations and many gaps does not cost their
+    product.
+    """
+    positions = sorted(gaps)
+    starts: list[float] = []  # where each gap opens in wall clock
+    shifts = [0.0]  # wall-clock time accumulated in the gaps before each position
+    for position in positions:
+        starts.append(position + shifts[-1])
+        shifts.append(shifts[-1] + gaps[position])
+
+    def translate(onset: float) -> float:
+        passed = bisect.bisect_right(starts, onset)
+        if passed and onset < starts[passed - 1] + gaps[positions[passed - 1]]:
+            return positions[passed - 1]  # inside dead time: collapse onto the splice
+        return onset - shifts[passed]
+
+    return translate
 
 
 # Version of the de-identification pass — ``_build_clean_header`` for the
@@ -365,15 +377,18 @@ def wall_clock_to_data_position(onset: float, gaps: GapMap) -> float:
 # lead at two digits, a longer number falling to ``MISC_<n>``. From this version the digest covers the ingest entry
 # point and the strip as well as the header and channel-block passes.
 # Version 12 reads the file through a memory map and writes a restructured one record by record, where 11 held both
-# whole in memory. It refuses a file with more annotations or data records than ``MAX_ANNOTATIONS`` and
-# ``MAX_DATA_RECORDS``; every other file it writes as 11 wrote it.
+# whole in memory. It refuses a file with more annotations, data records or gaps than ``MAX_ANNOTATIONS``,
+# ``MAX_DATA_RECORDS`` and ``MAX_GAPS``; every other file it writes as 11 wrote it.
 DEIDENTIFICATION_VERSION = 12
 
-#: The most text annotations and data records a file may hold. Each costs memory of its own while the file is read, so
-#: without a limit a file made of nothing else outgrows any worker. Both are far past a real study: ten million records
-#: are 115 days in one-second records.
+#: The most text annotations, data records and gaps a file may hold. Each costs memory of its own while the file is
+#: read, so without a limit a file made of nothing else outgrows any worker. All are far past a real study: ten million
+#: records are 115 days in one-second records, and a gap at every record, which a recorder whose clock drifts can write,
+#: reaches the limit after 27 hours of them. The record limit holds for the file as stored too, since splitting long
+#: records multiplies their number. A gap costs a database row as well, hence the lower limit.
 MAX_ANNOTATIONS = 1_000_000
 MAX_DATA_RECORDS = 10_000_000
+MAX_GAPS = 100_000
 
 #: How many records :func:`unnamed_annotation_signals` compares at a time.
 _SCAN_RECORDS = 65_536
@@ -958,7 +973,7 @@ def parse_annotations(
     *gap_duration* is how many seconds are missing.
 
     Gap detection is only active for EDF+D / BDF+D (discontinuous) recordings.
-    Raises :class:`EdfParseError` past ``MAX_ANNOTATIONS``.
+    Raises :class:`EdfParseError` past ``MAX_ANNOTATIONS`` or ``MAX_GAPS``.
     """
     if not signal_infos:
         return [], {}
@@ -1014,6 +1029,8 @@ def parse_annotations(
                 # data_position = position in data time (gaps excluded)
                 data_pos = r * header.data_record_duration
                 gap_map[data_pos] = diff
+                if len(gap_map) > MAX_GAPS:
+                    raise EdfParseError(f"The file holds more than {MAX_GAPS} gaps.")
                 prior_offset += diff
                 gap_recorded_this_record = True
             elif diff < -1e-9 and not _floats_nearly_equal(record_onset, expected_start):
@@ -1236,15 +1253,16 @@ def _encode_tal_record(
 # ---------------------------------------------------------------------------
 
 
-def _compute_record_onsets(n_records: int, record_duration: float, gap_map: GapMap) -> list[float]:
+def _compute_record_onsets(n_records: int, record_duration: float, gap_map: GapMap) -> array[float]:
     """Return the wall-clock onset (seconds) for each data record.
 
     For continuous recordings the onset of record *r* is simply
     ``r * record_duration``.  For discontinuous recordings (EDF+D) each gap
     in *gap_map* adds to the cumulative offset so the onset reflects the
-    actual clock time at which that record was acquired.
+    actual clock time at which that record was acquired. Packed, not a list:
+    eight bytes a record, where a float object and its reference take 32.
     """
-    onsets: list[float] = []
+    onsets = array("d")
     cumulative_gap = 0.0
     for r in range(n_records):
         data_pos = r * record_duration
@@ -1295,7 +1313,8 @@ def normalise_edf_records(
     If *strip_annotation_text* is ``True``, text TALs are omitted from the
     output; only timekeeping TALs are written.
 
-    Returns ``True`` if the file was rewritten, ``False`` otherwise.
+    Returns ``True`` if the file was rewritten, ``False`` otherwise. Raises :class:`EdfParseError`, with nothing
+    written, when a split would store more than ``MAX_DATA_RECORDS``.
     """
     D = header.data_record_duration
     N = header.data_record_count
@@ -1321,6 +1340,8 @@ def normalise_edf_records(
             return False  # non-integer record duration
         factor = round(D)  # each original record → factor output records
         new_N = N * factor
+        if new_N > MAX_DATA_RECORDS:
+            raise EdfParseError(f"The file would hold more than {MAX_DATA_RECORDS} one-second data records.")
     else:
         inv_D = 1.0 / D
         if abs(inv_D - round(inv_D)) > 1e-9:
@@ -1352,19 +1373,15 @@ def normalise_edf_records(
     # ── Wall-clock onsets and per-output-record annotation assignment ─────────
     original_onsets = _compute_record_onsets(N, D, gaps)
 
-    output_onsets: list[float] = []
-    if is_splitting:
-        for orig_r in range(N):
-            for sub_j in range(factor):
-                output_onsets.append(original_onsets[orig_r] + sub_j)
-    else:
-        for k in range(new_N):
-            output_onsets.append(original_onsets[k * factor])
+    def output_onset(out_r: int) -> float:
+        if is_splitting:
+            return original_onsets[out_r // factor] + out_r % factor
+        return original_onsets[out_r * factor]
 
     # Each annotation goes into the output record with the largest onset ≤ anno.onset.
     output_anno_map: dict[int, list[AnnotationEntry]] = {}
     for anno in annotations:
-        idx = bisect.bisect_right(output_onsets, anno.onset) - 1
+        idx = bisect.bisect_right(range(new_N), anno.onset, key=output_onset) - 1
         if 0 <= idx < new_N:
             output_anno_map.setdefault(idx, []).append(anno)
 
@@ -1374,7 +1391,7 @@ def normalise_edf_records(
     if has_anno:
         max_tal_bytes = 0
         for out_r in range(new_N):
-            needed = len(_encode_timekeeping_tal(output_onsets[out_r]))
+            needed = len(_encode_timekeeping_tal(output_onset(out_r)))
             if not strip_annotation_text:
                 for anno in output_anno_map.get(out_r, []):
                     needed += len(_encode_tal_entry(anno.onset, anno.duration, anno.label))
@@ -1416,7 +1433,7 @@ def normalise_edf_records(
 
                     if s.is_annotation_channel:
                         record[dst_start:dst_end] = _encode_tal_record(
-                            output_onsets[out_r],
+                            output_onset(out_r),
                             output_anno_map.get(out_r, []),
                             new_chan_bytes[i],
                             strip_text=strip_annotation_text,
