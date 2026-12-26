@@ -243,7 +243,7 @@ class TestPass:
 
         path = tmp_path / "linked.edf"
         path.write_bytes(_edf(IMPLANT))
-        result = read_linked_edf(path, path.read_bytes(), modality="seeg")
+        result, _digest = read_linked_edf(path, modality="seeg")
         assert [info.label for info in result.signal_infos][:-1] == CONTACTS
 
 

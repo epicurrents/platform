@@ -1,14 +1,24 @@
 """What the ingest passes hold in memory: a block of the file, never the file (2a-05)."""
 
+import hashlib
 import tracemalloc
+from types import SimpleNamespace
 
 import pytest
 
-from recordings import container
+from recordings import container, linked
 from recordings.container import ContainerError, detach_footer
+from recordings.linked import LinkedSourceError, read_linked_edf
 from recordings.processors import edf, redither
-from recordings.processors.edf import EdfParseError, process_edf_file
+from recordings.processors.edf import (
+    EdfParseError,
+    parse_annotations,
+    parse_edf_header,
+    parse_signal_infos,
+    process_edf_file,
+)
 from recordings.processors.redither import redither_edf
+from recordings.tests.test_annotation_text_fail_closed import build_edf
 from recordings.tests.test_edf_processor import _make_edf_header, _make_edfplus_file, _make_tal
 
 MIB = 1024 * 1024
@@ -48,6 +58,45 @@ def test_the_redither_does_not_hold_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(redither, "_BLOCK_BYTES", 256 * 1024)
     path = _large_file(tmp_path / "large.edf", rec_duration=1.0, n_records=3000)
     assert _peak(lambda: redither_edf(path)) < 8
+
+
+def test_reading_a_linked_file_does_not_hold_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(linked, "_BLOCK_BYTES", 256 * 1024)
+    path = _large_file(tmp_path / "large.edf", rec_duration=1.0, n_records=3000)
+    read_linked_edf(path, modality="eeg")  # imports and caches first
+    assert _peak(lambda: read_linked_edf(path, modality="eeg")) < 4
+
+
+@pytest.mark.parametrize("block", [1, 100, 4 * MIB])
+@pytest.mark.parametrize(
+    "content",
+    [
+        build_edf(annotation_labels=("EDF Annotations", "EDF Annotations"), text_in=(0, 1), records=5),
+        _make_edfplus_file(n_records=4, discontinuous=True, onsets=[0.0, 5.0, 10.0, 15.0]),
+    ],
+    ids=["two-annotation-signals", "gaps"],
+)
+def test_a_linked_file_read_in_blocks_answers_as_one_read_whole(tmp_path, monkeypatch, content, block):
+    monkeypatch.setattr(linked, "_BLOCK_BYTES", block)
+    path = tmp_path / "x.edf"
+    path.write_bytes(content)
+    result, digest = read_linked_edf(path, modality="eeg")
+    header = parse_edf_header(content)
+    annotations, gaps = parse_annotations(content, header, parse_signal_infos(content, header))
+    assert annotations or gaps
+    assert (result.annotations, result.gaps) == (annotations, gaps)
+    assert digest == hashlib.sha256(content).hexdigest()
+    assert result.header.header_record_bytes == header.header_record_bytes
+
+
+def test_a_linked_file_that_shrinks_while_it_is_read_is_refused(tmp_path, monkeypatch):
+    path = _large_file(tmp_path / "x.edf", rec_duration=1.0, n_records=4)
+    size = path.stat().st_size
+    monkeypatch.setattr(linked.os, "fstat", lambda fd: SimpleNamespace(st_size=size))
+    with path.open("r+b") as handle:
+        handle.truncate(size - 100)
+    with pytest.raises(LinkedSourceError, match="changed while"):
+        read_linked_edf(path, modality="eeg")
 
 
 def test_a_restructured_file_that_cannot_be_written_leaves_the_original(tmp_path, monkeypatch):
