@@ -731,7 +731,7 @@ def materialise_version(recording, manifest: Manifest, data: bytes, *, reproduci
 
 
 def versions_kept() -> int:
-    """How many versions of one recording the cache keeps (``COMPUTE_VERSIONS_PER_RECORDING``), at least the default."""
+    """How many versions of one recording the cache keeps (``COMPUTE_VERSIONS_PER_RECORDING``), at least one."""
     return max(1, getattr(settings, "COMPUTE_VERSIONS_PER_RECORDING", 4))
 
 
