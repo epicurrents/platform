@@ -247,6 +247,12 @@ CELERY_BEAT_SCHEDULE = {
         # ACTIVITY_DERIVED_CHECK_WINDOW_DAYS (default 7).
         "schedule": 24 * 60 * 60,
     },
+    "seal-activity-days": {
+        "task": "activity.tasks.seal_activity_days",
+        # A few times a day, so that a day is sealed soon after its 24-hour delay wherever the scheduler was started.
+        # A run with no finished day to seal does nothing.
+        "schedule": 6 * 60 * 60,
+    },
     "publish-chain-anchor": {
         "task": "activity.tasks.publish_chain_anchor",
         # Every 5 minutes, and returns at once unless ACTIVITY_ANCHOR_ENABLED. The cadence is the security parameter

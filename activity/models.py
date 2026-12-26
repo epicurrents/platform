@@ -119,6 +119,22 @@ class Activity(models.Model):
         ]
 
 
+class ActivityDigest(models.Model):
+    """The digest over one finished UTC day of :class:`Activity` rows, written once by ``activity.digests``.
+
+    The row's own creation in the change log is the seal, and what the integrity check compares the day with; this
+    table only says which days are done.
+    """
+
+    day = models.DateField(unique=True)
+    row_count = models.PositiveIntegerField()
+    digest = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self) -> str:
+        return f"ActivityDigest({self.day}: {self.row_count} rows)"
+
+
 class ObjectChangeLog(models.Model):
     """Destructive-change audit record with before-state and integrity hash."""
 

@@ -1,8 +1,8 @@
 """Run the audit-trail integrity check from a shell, or as a maintenance job.
 
 The same walk the ``verify_audit_integrity`` beat task performs every day:
-every chain shard is verified and the derived-state digests of the recent
-window recomputed. Anomalies are emitted as security events as they are found;
+every chain shard is verified, the derived-state digests of the recent window
+recomputed and every sealed day of activity compared with its digest. Anomalies are emitted as security events as they are found;
 the command prints the summary and exits non-zero when there was any, so a
 maintenance job running it reads as failed rather than as a clean pass with a
 number to inspect.
@@ -38,6 +38,8 @@ class Command(BaseCommand):
             + summary["verification_errors"]
             + summary["derived_mismatches"]
             + int(summary["user_sequence_behind"])
+            + summary["activity_day_mismatches"]
+            + summary["activity_days_missing"]
         )
         if anomalies:
             raise CommandError(f"{anomalies} anomalies found in the audit trail")

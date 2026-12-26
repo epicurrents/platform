@@ -81,6 +81,10 @@ One row per tracked create / modify / delete / rollback. Lives in `activity_obje
 | `extra_payload` | `JSONField` carrying caller-supplied derived-state digests (see [Derived-row digests](#derived-row-digests)). Empty dict for signal-driven rows. Mixed into `after_hash` so naive tampering with the column breaks chain verification; the live derived state is checked separately by `verify_derived_state`. |
 | `created_at` | Set explicitly by the writer (not `auto_now_add`). Required because the same timestamp value is fed into `compute_audit_hash` — if Django generated it server-side at insert time, the hash on the row would never match a recompute. Also lets reconstructed-history imports preserve original timestamps. |
 
+### `ActivityDigest`
+
+One finished UTC day of `Activity` rows: `day` (unique), `row_count` and a SHA-256 `digest` over them. Written by `seal_activity_days`, never changed and never rolled back; see [activity digests](#activity-digests).
+
 ## Action types
 
 | Action | When | `before_state` | `changes` | Rollback effect |
@@ -462,6 +466,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | Verb | Emitted by |
 |---|---|
 | `activity.changelog.list` | `list_change_logs` |
+| `activity.digest.seal` | `seal_activity_days` † |
 | `activity.history.restore_performers` | `restore_performer_keys` † |
 | `activity.history.seal` | `seal_audit_history` † |
 | `activity.rollback` | `rollback_change_endpoint` |
@@ -799,14 +804,24 @@ Scheduled by [Celery Beat](../epicurrents/settings/common.py) under `archive-old
 
 ## Periodic integrity check
 
-The `verify_audit_integrity` Celery task ([tasks.py](tasks.py)) runs daily and proactively walks the audit trail looking for tamper. Two phases share one task invocation:
+The `verify_audit_integrity` Celery task ([tasks.py](tasks.py)) runs daily and proactively walks the audit trail looking for tamper. Three phases share one task invocation:
 
 1. **Chain verification.** For every `content_type` that has any row, the task calls `verify_chain`, then verifies each row outside the chain (v1, v2) on its own, and emits security events for any anomaly: `audit.chain_break` (content tamper or link break), `audit.chain_gap` (missing `sequence_no`), `audit.genesis_invalid` (lifted shard), `audit.unchained_row_invalid` (a row outside the chain that does not verify, or is unkeyed past the floor), `audit.hash_key_missing` (key version absent from `settings.ACTIVITY_HASH_KEYS`) and `audit.verification_error` (any other error in one shard, which no longer stops the walk for the rest). Through S-H8 only shards with v3 rows were walked, so a shard rewritten as v1 rows left the check entirely (0b-02). Rows are streamed, so memory does not grow with the largest shard (0b-17).
 2. **Derived-state recompute.** For each row in a sliding window (`ACTIVITY_DERIVED_CHECK_WINDOW_DAYS`, default 7) with a non-empty `extra_payload`, the task calls `verify_derived_state` and emits `audit.derived_state_mismatch` per diverging digest. Older rows are covered by chain verification (which catches tampering with the stored digest); the recompute layer additionally catches tampering with the *dependent* rows the digest covers and is bounded to recent rows because the digester cost is per-row.
+3. **Activity digests.** Every sealed day of `Activity` rows is recomputed; see [activity digests](#activity-digests).
 
 Clean runs log a single INFO line. Anomalies emit one `epicurrents.security` WARNING per class via `log_security_event`, plus a WARNING summary line at end-of-run. The event-type set is enumerated in [epicurrents/security_log.py](../epicurrents/security_log.py) and pinned by the security-log taxonomy test. SIEM rules pivot on `security_event_type=audit.*`.
 
 The function is also callable directly for ad-hoc forensics: `python manage.py shell` → `from activity.integrity_check import run_integrity_check; run_integrity_check(derived_window_days=30)`.
+
+## Activity digests
+
+`Activity` rows are the only record of reads, downloads and logins, and a single row carries no hash. Every six hours `seal_activity_days` takes each finished UTC day that has no digest, 24 hours after it ended, and writes an `ActivityDigest` over its rows ([digests.py](digests.py)). The write is audited, so the count and the digest stand in an `ObjectChangeLog` row of the shard `activity.activitydigest`: inside the hash chain, under its key, and published with its head where [anchoring](#chain-head-anchoring) is on. `verify_audit_integrity` recomputes every sealed day against that row and reports `audit.activity_digest_mismatch` for a day whose rows were changed, removed or added since, and `audit.activity_digest_missing` for days nothing sealed.
+
+- **It names the day, not the row.** Equal counts mean a row was changed, unequal ones that rows were added or removed. A backup from around that day shows which.
+- **It vouches from the seal on.** A row changed in the day or two before is not detected, and the first run after an upgrade seals the whole history as it finds it. A chain over the table would close that window, but every request would wait for its tail.
+- **Every column is covered but `archived_at`**, which the archiving sets, and the metadata keys `email_digest`, `email_hash` and `query_hash`, which an erasure and `rekey_digests` remove. A command that changes old rows in any other way makes their days fail, so do not write one. Deleting a content type (`remove_stale_contenttypes`) clears it from the rows that targeted it and does the same.
+- **Cost.** Every sealed day is read on every run, about 90,000 rows a second when measured on PostgreSQL.
 
 ## Chain-head anchoring
 

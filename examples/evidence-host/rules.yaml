@@ -104,7 +104,7 @@ groups:
         expr: |
           sum(count_over_time(
             {host="epicurrents-app"} | json
-              | security_event_type=~"audit\\.(chain_break|hash_verification_failed|genesis_invalid|chain_gap)"
+              | security_event_type=~"audit\\.(chain_break|hash_verification_failed|genesis_invalid|chain_gap|activity_digest_mismatch)"
             [5m]
           )) > 0
         for: 0m
