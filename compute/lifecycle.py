@@ -31,11 +31,13 @@ import json
 import logging
 import os
 from collections.abc import Iterable
+from datetime import timedelta
 from pathlib import Path
 
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from recordings.pipeline import SOURCE_VERSION_ID, Manifest, reconstruction_stages, stage_application
@@ -45,6 +47,9 @@ logger = logging.getLogger(__name__)
 
 #: File extensions the reconstruction stages operate on. A stage's contract is EDF bytes in, EDF bytes out.
 EDF_EXTENSIONS = frozenset({".edf", ".bdf"})
+
+#: How exactly a version's last read is kept.
+_ACCESS_RESOLUTION = timedelta(minutes=10)
 
 #: Longest error text kept on a ledger row.
 _ERROR_LIMIT = 1000
@@ -228,7 +233,8 @@ class ComputeLifecycle:
         Raises ``LookupError`` for a stage the recording does not have, ``ValueError`` for an order that is not a
         permutation of its stages or puts a stage before one it requires (``signal-pipeline-plan.md`` §4: the order
         is partial, not free), and ``RuntimeError`` while a stage is running, since changing the plan under a
-        running phase would leave its ledger describing a run that never happened. An unchanged request reruns a
+        running phase would leave its ledger describing a run that never happened, or where the change needs a new
+        version and the cache is full of versions that may not be evicted. An unchanged request reruns a
         recording with a failed stage, so it doubles as a retry.
         """
         from compute.models import RecordingJob
@@ -266,6 +272,14 @@ class ComputeLifecycle:
             changed = RecordingJob.objects.filter(recording=recording, state=RecordingJob.State.FAILED).exists()
         if changed:
             recording.refresh_from_db()
+            planned = default_manifest(recording)
+            held = _materialised(recording).filter(Q(pinned=True) | Q(reproducible=False))
+            if (
+                not planned.is_source()
+                and held.count() >= versions_kept()
+                and not held.filter(version_id=planned.version_id).exists()
+            ):
+                raise RuntimeError("The recording holds as many versions that cannot be rebuilt as are kept.")
             self.plan(recording)
         return changed
 
@@ -553,6 +567,7 @@ def _reconstruct(recording) -> dict:
             for label, stages_ in modified_by.items()
         ]
         materialise_version(recording, manifest, data, reproducible=reproducible, channels=channels)
+        evict_versions(recording, keep=manifest.version_id)
     # A plan made against other stage settings than the ones that ran points its jobs at a version nobody built.
     DeriveJob.objects.filter(recording=recording, state=DeriveJob.State.QUEUED).exclude(
         input_version_id=manifest.version_id
@@ -568,8 +583,6 @@ def release_stale_stages(recording) -> int:
     refused while a stage runs. Past the threshold the row is taken as abandoned: failed, which lets the recording
     settle and the author rerun it.
     """
-    from datetime import timedelta
-
     from compute.models import RecordingJob
 
     hours = getattr(settings, "COMPUTE_STAGE_STALE_HOURS", 6)
@@ -683,6 +696,7 @@ def materialise_version(recording, manifest: Manifest, data: bytes, *, reproduci
         "size_bytes": len(data),
         "reproducible": reproducible,
         "disposition": ArtifactCacheEntry.Disposition.MATERIALISED,
+        "last_accessed_at": timezone.now(),
     }
     from recordings.models import Recording
 
@@ -716,6 +730,54 @@ def materialise_version(recording, manifest: Manifest, data: bytes, *, reproduci
     return entry
 
 
+def versions_kept() -> int:
+    """How many versions of one recording the cache keeps (``COMPUTE_VERSIONS_PER_RECORDING``), at least the default."""
+    return max(1, getattr(settings, "COMPUTE_VERSIONS_PER_RECORDING", 4))
+
+
+def _materialised(recording):
+    from compute.models import ArtifactCacheEntry
+
+    return ArtifactCacheEntry.objects.filter(
+        recording=recording, disposition=ArtifactCacheEntry.Disposition.MATERIALISED
+    ).exclude(storage_path="")
+
+
+def evict_versions(recording, *, keep: str) -> int:
+    """Drop the versions of *recording* over the number the cache keeps, least recently read first; returns how many.
+
+    *keep* is the version just built, the one the recording opens in. A pinned version stays, and so does one that
+    could not be built again; ``ComputeLifecycle.update_jobs`` refuses a new version where those fill the cache. An
+    evicted version leaves the listing, and enabling its stages again rebuilds it under the same id. Its row and the
+    CREATE carrying its manifest remain. The files go after the commit, so a failure leaves a file no row names, which
+    ``sweep_artifact_cache`` removes, and never a row naming a file that is gone.
+    """
+    from django.db.models.functions import Coalesce
+
+    from compute.models import ArtifactCacheEntry
+
+    with transaction.atomic():
+        entries = list(
+            _materialised(recording)
+            .select_for_update()
+            .order_by(Coalesce("last_accessed_at", "created_at"), "pk")
+            .values_list("pk", "version_id", "storage_path", "pinned", "reproducible")
+        )
+        excess = len(entries) - versions_kept()
+        evictable = [
+            (pk, path) for pk, version_id, path, pinned, again in entries if version_id != keep and again and not pinned
+        ]
+        evicted = evictable[: max(0, excess)]
+        ArtifactCacheEntry.objects.filter(pk__in=[pk for pk, _path in evicted]).update(
+            disposition=ArtifactCacheEntry.Disposition.EVICTED, storage_path="", size_bytes=0
+        )
+        for _pk, path in evicted:
+            transaction.on_commit(lambda path=path: Path(path).unlink(missing_ok=True), robust=True)
+    if evicted:
+        logger.info("compute: evicted %d versions of recording %d.", len(evicted), recording.pk)
+    return len(evicted)
+
+
 # ---------------------------------------------------------------------------
 # Derive
 # ---------------------------------------------------------------------------
@@ -745,7 +807,13 @@ def version_file(recording, version_id: str) -> Path | None:
     if entry is None or not entry.storage_path:
         return None
     path = Path(entry.storage_path)
-    return path if path.exists() else None
+    if not path.exists():
+        return None
+    # The order versions are evicted in. A signal is read in many windows, so a recent read is not written again.
+    now = timezone.now()
+    if entry.last_accessed_at is None or now - entry.last_accessed_at > _ACCESS_RESOLUTION:
+        ArtifactCacheEntry.objects.filter(pk=entry.pk).update(last_accessed_at=now)
+    return path
 
 
 @shared_task(name="compute.run_derive_job")
@@ -805,8 +873,6 @@ def sweep_artifact_cache() -> int:
     write in progress outlasts) is unlinked when no row names it, and an emptied recording directory goes with it.
     Filesystem housekeeping only, so no audited scope; the count is logged, never a name.
     """
-    from datetime import timedelta
-
     from compute.models import ArtifactCacheEntry
 
     root = artifact_cache_root()
