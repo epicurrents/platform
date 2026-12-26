@@ -236,3 +236,15 @@ def test_the_pyodide_setting_wins_over_a_mode():
 def test_an_empty_pyodide_setting_leaves_the_viewer_default():
     body = public_viewer_view(RequestFactory().get("/viewer/public"), mode="public").content.decode()
     assert "pyodideAssetPath" not in _rendered_setup(body)
+
+
+@pytest.mark.django_db
+@override_settings(ENABLE_PUBLIC_VIEWER=True, CONTENT_SECURITY_POLICY="script-src 'self'", CSP_REPORT_ONLY=False)
+def test_every_inline_script_carries_the_nonce_of_its_response(client):
+    import re
+
+    response = client.get("/viewer/public")
+    nonce = re.search(r"'nonce-([^']+)'", response["Content-Security-Policy"]).group(1)
+    inline = [tag for tag in re.findall(r"<script\b[^>]*>", response.content.decode()) if " src=" not in tag]
+    assert inline == [f'<script nonce="{nonce}">'] * 2
+    assert "no-store" in response["Cache-Control"]

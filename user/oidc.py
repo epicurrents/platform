@@ -13,7 +13,8 @@ user, and which user:
    email-domain allowlist. This is PHI-containment control #1 (the only one
    implemented in code; controls #2/#3 are identity-provider-side and are
    documented in user/README.md). It fails **closed**: an absent / unparseable
-   domain is rejected when an allowlist is configured.
+   domain, a guest account, and an address the provider has not verified are
+   rejected when an allowlist is configured.
 3. :func:`resolve_identity` — find-or-create keyed on the pairwise ``sub``
    claim, applying the auto-create and verified-email linking policy. A
    first login links to an existing account only when exactly one active
@@ -109,19 +110,46 @@ def get_provider(name: str) -> dict:
 # ── Domain allowlist (PHI-containment control #1) ────────────────────────────
 
 
-def identity_domain(claims: dict) -> str:
-    """Best-effort email domain for the signed-in identity.
+def _claim_is_true(value) -> bool:
+    """Whether a boolean claim is set, in the spellings providers use. ``bool("false")`` is true, hence not ``bool``."""
+    return value is True or str(value).strip().lower() in ("1", "true")
 
-    Prefers the verified ``email`` claim, falling back to ``preferred_username``
-    / ``upn`` (UPN-shaped). Returns ``""`` when no domain can be determined —
-    callers treat that as "not allowed" when an allowlist is configured.
-    Guest / B2B accounts whose UPN is mangled
-    (``user_home.com#EXT#@tenant.onmicrosoft.com``) do not yield a usable home
-    domain and are therefore rejected by a strict allowlist.
+
+def is_guest(claims: dict) -> bool:
+    """Whether the token says its account is a guest of the tenant rather than one of its members.
+
+    Entra gives a guest's own address as ``email`` and usually as ``preferred_username`` too, so neither tells. What
+    does: ``acct`` (an optional claim, ``1`` for a guest), an ``idp`` naming another directory than the token's own
+    ``tid``, and the ``#EXT#`` a guest's UPN carries in the inviting tenant (``_EXT_`` where the app asks for it
+    without the hash).
     """
-    candidate = claims.get("email") or claims.get("preferred_username") or claims.get("upn") or ""
-    candidate = candidate.strip().lower()
-    if "#ext#" in candidate or candidate.count("@") != 1:
+    if _claim_is_true(claims.get("acct")):
+        return True
+    idp, tenant = claims.get("idp"), claims.get("tid")
+    if idp and tenant and idp != claims.get("iss") and str(tenant).lower() not in str(idp).lower():
+        return True
+    names = (str(claims.get(claim) or "").lower() for claim in ("upn", "preferred_username", "email"))
+    return any("#ext#" in name or "_ext_@" in name for name in names)
+
+
+def identity_domain(claims: dict) -> str:
+    """The domain that vouches for the signed-in identity, or ``""`` when none does.
+
+    The ``email`` claim counts only when the provider says it verified it: ``email_verified``, or Entra's ``xms_edov``.
+    Entra's bare ``email`` is the account's mail attribute, which it documents as unverified and not for authorisation.
+    Without that, the domain is that of the user principal name (``upn``, then ``preferred_username``), whose domain
+    has to be one the tenant has proven. A guest (:func:`is_guest`) has no domain here, and is refused first because
+    ``xms_edov`` is true for a guest's own address too. Callers treat ``""`` as "not allowed" when an allowlist is
+    configured.
+    """
+    if is_guest(claims):
+        return ""
+    email_vouched = _claim_is_true(claims.get("email_verified")) or _claim_is_true(claims.get("xms_edov"))
+    candidate = (
+        (claims.get("email") if email_vouched else None) or claims.get("upn") or claims.get("preferred_username")
+    )
+    candidate = str(candidate or "").strip().lower()
+    if candidate.count("@") != 1:
         return ""
     return candidate.rsplit("@", 1)[1]
 
@@ -264,7 +292,7 @@ def resolve_identity(provider_name: str, provider_cfg: dict, claims: dict):
     issuer = claims["iss"]
     subject = claims["sub"]
     email = (claims.get("email") or "").strip()
-    email_verified = bool(claims.get("email_verified", False))
+    email_verified = _claim_is_true(claims.get("email_verified"))
 
     existing = ExternalIdentity.objects.filter(provider=provider_name, issuer=issuer, subject=subject).first()
     if existing is not None:

@@ -181,7 +181,7 @@ def _save_edf_results(recording, result, *, events_from_sidecar: bool = False) -
     from annotations.models import Annotation, Interruption
     from epicurrents.system_user import get_system_user
     from recordings.models import RecordingMeta, SignalInfo
-    from recordings.processors.edf import wall_clock_to_data_position
+    from recordings.processors.edf import data_position_lookup
 
     header = result.header
     signal_infos = result.signal_infos
@@ -276,7 +276,8 @@ def _save_edf_results(recording, result, *, events_from_sidecar: bool = False) -
     # data-position interruption put the same file's annotations and its gaps on
     # two different timelines, and every event after the first gap landed on
     # signal it did not describe.
-    positioned = [(anno, wall_clock_to_data_position(anno.onset, result.gaps)) for anno in result.annotations]
+    data_position = data_position_lookup(result.gaps)
+    positioned = [(anno, data_position(anno.onset)) for anno in result.annotations]
     # A TAL is text without a vendor type, so every one is a source annotation to
     # the translation; a vendor's exported EDF still names its events in the text.
     # A converter's sidecar carries the same events with their types, and then

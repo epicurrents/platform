@@ -44,6 +44,10 @@ _RESERVED_WIDTH = 44
 _FIXED_HEADER = 256
 _SIGNAL_HEADER = 256
 
+#: The largest footer ingest reads. It is parsed whole, at many times its size in memory; the viewer's own footers
+#: are a few KiB.
+_MAX_FOOTER_KIB = 16 * 1024
+
 #: The container marker, as the viewer's encoder writes it into the reserved field.
 _MARKER = re.compile(r"^(?P<format>EDF|BDF)(?P<plus>\+[CD])?\s+EC:(?P<total>\d+):(?P<kib>\d+)$")
 
@@ -99,6 +103,8 @@ def detach_footer(path: Path) -> dict | None:
     plain, total, kib = marker
     if kib < 1:
         raise ContainerError("container marker names a zero-length footer")
+    if kib > _MAX_FOOTER_KIB:
+        raise ContainerError(f"container footer is larger than {_MAX_FOOTER_KIB} KiB")
     size = path.stat().st_size
     footer_end = total + kib * 1024
     if footer_end != size:

@@ -1,5 +1,7 @@
 """Test settings — fast, self-contained, no external services required."""
 
+import os
+
 from .common import *
 
 # Deterministic HMAC key for the v2+ audit-trail algorithm. 32 bytes of
@@ -36,11 +38,13 @@ CACHES = {
     }
 }
 
-# Use temp-agnostic placeholders; individual tests override via tmp_path.
-RECORDINGS_STAGING_PATH = "/tmp/epicurrents_test_staging"
-RECORDINGS_UPLOAD_PATH = "/tmp/epicurrents_test_uploads"
+# Use temp-agnostic placeholders; individual tests override via tmp_path. Each pytest-xdist worker gets its own, so a
+# test that does write there cannot meet another worker's files.
+_worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+RECORDINGS_STAGING_PATH = f"/tmp/epicurrents_test_staging_{_worker}"
+RECORDINGS_UPLOAD_PATH = f"/tmp/epicurrents_test_uploads_{_worker}"
 # Never the checkout's own spool, whose records a restore would replay. Absent: a test that needs one makes it.
-MAINTENANCE_SPOOL_PATH = "/tmp/epicurrents_test_spool"
+MAINTENANCE_SPOOL_PATH = f"/tmp/epicurrents_test_spool_{_worker}"
 
 # No VAPID keys in tests — push tasks short-circuit silently.
 WEBPUSH_VAPID_PRIVATE_KEY = ""
