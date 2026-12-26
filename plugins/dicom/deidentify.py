@@ -28,7 +28,8 @@ What the pass does, wherever an attribute appears, top level or nested:
   scheme, a context group or a mapping resource (``KEPT_UID_TAGS``) or its value is one the standard registers;
   a person name and free text (LT, ST, UT, UC, UR) are emptied, and so is a short or long string (SH, LO) outside the
   reviewed ``KEPT_SHORT_TEXT``; a date or time takes the dummy; an attribute the dictionary does not know, or one of
-  VR UN, is removed, as is a sequence declared as something else. Coded strings (CS), numbers and pixel data are
+  VR UN, is removed, as is a sequence declared as something else. A tag named here keeps its value only under its own
+  VR. Coded strings (CS), numbers and pixel data are
   kept, which is what leaves the image and its geometry readable.
 - **Dummies.** ``X`` for text, the recording pass's fixed date ``19850101`` and a midnight time for every date and
   time, ``0`` for numbers. Dates are dummied for Z as well as D, so no date of the source survives in any form.
@@ -44,6 +45,7 @@ What the pass does, wherever an attribute appears, top level or nested:
   needs. The primary key is never written anywhere by the pass.
 - **Kept.** Study and series descriptions (``KEPT``), against the profile's X: ingest runs them through the text
   hygiene check instead. With ``retain_patient_characteristics``, the attributes in ``PATIENT_CHARACTERISTICS``.
+  Either is emptied where the file declares it under a VR other than its own.
 - **Removed.** Every private attribute, private creators included, and the 128-byte preamble, which a dual-format
   file uses for a header of its own.
 - **Marked.** De-identification Method naming this version, the Annex E codes of what was applied to the header, and
@@ -85,7 +87,8 @@ from plugins.dicom.reading import FileSlice, HeaderReader, checked_transfer_synt
 #: Version 3 copies the pixel data from file to file without holding it; what it writes is what 2 wrote.
 #: Version 4 refuses a file that mixes VR encodings (``encoding.py``) and writes what 3 wrote for every other.
 #: Version 5 keeps a short or long string the table does not list only if ``KEPT_SHORT_TEXT`` names it, removes a
-#: sequence declared as something else, and empties any other attribute declared as bytes.
+#: sequence declared as something else, empties any other attribute declared as bytes, and keeps an attribute by its tag
+#: only where the file declares it under its own VR.
 DICOM_DEIDENTIFICATION_VERSION = 5
 
 #: The pixel data attributes, and the VR each has in an implicit VR file, which states none.
@@ -414,6 +417,16 @@ def _empty(ds: Dataset, element) -> None:
         element.value = ""
 
 
+def _has_its_vr(element) -> bool:
+    """Whether the file declares *element* under the VR the dictionary gives it, a short and a long string being alike.
+
+    An attribute kept by its tag was reviewed as what the dictionary says it holds. Under another VR it can be text of
+    any length, or bytes nothing here can read.
+    """
+    expected = DicomDictionary[element.tag][0]
+    return element.VR == expected or (element.VR in _SHORT_TEXT_VRS and expected in _SHORT_TEXT_VRS)
+
+
 def _walk(ds: Dataset, key: bytes, retain_patient_characteristics: bool) -> None:
     """Apply the table to every attribute of *ds* and, recursively, of every sequence item it holds.
 
@@ -430,7 +443,7 @@ def _walk(ds: Dataset, key: bytes, retain_patient_characteristics: bool) -> None
         action = _action_for(tag, retain_patient_characteristics)
         if action == "X":
             del ds[tag]
-        elif action == "Z":
+        elif action == "Z" or (action == "K" and not _has_its_vr(element)):
             _empty(ds, element)
         elif action == "D":
             _dummy(ds, element, key)
@@ -441,7 +454,7 @@ def _walk(ds: Dataset, key: bytes, retain_patient_characteristics: bool) -> None
         elif action is None and (tag not in DicomDictionary or element.VR == "UN"):
             del ds[tag]
         elif element.VR == "SQ":
-            # K, U* on a sequence, or no rule: keep the sequence and clean what it holds.
+            # U* on a sequence, or no rule: keep the sequence and clean what it holds.
             for item in element.value:
                 _walk(item, key, retain_patient_characteristics)
         elif action is None:
@@ -452,7 +465,7 @@ def _fallback(ds: Dataset, element, key: bytes) -> None:
     """Decide a dictionary attribute the table has no action for by its VR, so an unlisted identifier is not kept.
 
     The dictionary's VR decides where the file declares another, so an explicit-VR file cannot keep a person name
-    by calling it a long string. A sequence declared under another VR is removed, and any other attribute declared as
+    by calling it a long string. An attribute kept by its tag is kept only under its own VR. A sequence declared under another VR is removed, and any other attribute declared as
     bytes is emptied, since nothing here can read what such a value holds.
     """
     declared = DicomDictionary[element.tag][0]
@@ -461,14 +474,14 @@ def _fallback(ds: Dataset, element, key: bytes) -> None:
         return
     vr = declared if declared in _FALLBACK_VRS else element.VR
     if vr == "UI":
-        if element.tag not in KEPT_UID_TAGS:
+        if element.tag not in KEPT_UID_TAGS or not _has_its_vr(element):
             _replace_uids(element, key, keep_registered=True)
     elif vr == "PN" or vr in _FREE_TEXT_VRS:
         _empty(ds, element)
     elif vr in _DATE_DUMMIES:
         element.value = _DATE_DUMMIES[vr]
     elif vr in _SHORT_TEXT_VRS:
-        if element.tag not in KEPT_SHORT_TEXT:
+        if element.tag not in KEPT_SHORT_TEXT or not _has_its_vr(element):
             _empty(ds, element)
     elif vr in _BYTES_VRS and _BYTES_VRS.isdisjoint(declared.split(" or ")):
         _empty(ds, element)
