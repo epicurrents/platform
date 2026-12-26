@@ -24,8 +24,9 @@ environment of its own rather than the worker's, which holds the database passwo
 in ``_PASSED_VARIABLES``, a scratch ``HOME`` and ``TMPDIR`` removed after the run, and whichever others the spec names
 under ``environment``. ``memory_mb`` and ``output_mb`` bound its address space and the size of any file it writes;
 neither is set by default, since a long recording may need any amount of both. When it ends, or at the timeout, the
-processes it started are killed with it, all but one that opened a session of its own. This keeps secrets from a program by default and a bad file from taking the worker down. It is no
-sandbox: a program out to do harm can still read what the worker's user can, its mounted volumes and ``/proc`` included.
+processes it started are killed with it, all but one that opened a session of its own. This keeps secrets from a
+program by default and a bad file from taking the worker down. It is no sandbox: a program out to do harm can still
+read what the worker's user can, its mounted volumes and ``/proc`` included.
 
 Two more keys describe a program registered for an extension it shares with other formats.
 ``declined_status`` is the exit status the program gives a file that is not one of its
