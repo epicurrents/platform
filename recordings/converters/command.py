@@ -23,8 +23,8 @@ each one. ``timeout`` bounds the run in seconds, defaulting to an hour.
 environment of its own rather than the worker's, which holds the database password and ``SECRET_KEY``: the variables
 in ``_PASSED_VARIABLES``, a scratch ``HOME`` and ``TMPDIR`` removed after the run, and whichever others the spec names
 under ``environment``. ``memory_mb`` and ``output_mb`` bound its address space and the size of any file it writes;
-neither is set by default, since a long recording may need any amount of both. At the timeout every process it started
-is killed with it. This keeps secrets from a program by default and a bad file from taking the worker down. It is no
+neither is set by default, since a long recording may need any amount of both. When it ends, or at the timeout, the
+processes it started are killed with it, all but one that opened a session of its own. This keeps secrets from a program by default and a bad file from taking the worker down. It is no
 sandbox: a program out to do harm can still read what the worker's user can, its mounted volumes and ``/proc`` included.
 
 Two more keys describe a program registered for an extension it shares with other formats.
@@ -54,6 +54,7 @@ stream, so the command's output is scrubbed of the path before it is quoted.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import logging
@@ -63,6 +64,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -164,6 +166,11 @@ def run_command(spec: dict, input_path: Path, output_dir: Path) -> tuple[Path, d
         result = _run_limited(spec, argv, timeout)
     except subprocess.TimeoutExpired as error:
         raise CommandConverterError(f"The converter did not finish within {timeout} seconds.") from error
+    except subprocess.SubprocessError as error:
+        # What setting the limits raised, which subprocess does not pass on.
+        raise CommandConverterError(
+            "The converter's limits could not be set; one may exceed the worker's own."
+        ) from error
     except OSError as error:
         raise CommandConverterError(f"Could not run the converter: {error.strerror or error}") from error
 
@@ -189,7 +196,7 @@ def run_command(spec: dict, input_path: Path, output_dir: Path) -> tuple[Path, d
 def _run_limited(spec: dict, argv: list[str], timeout: float) -> subprocess.CompletedProcess:
     """Run *argv* in its own environment, process group and limits, and return its status and the start of its output.
 
-    Raises ``subprocess.TimeoutExpired`` at *timeout*, with the whole group killed. The output goes to files rather
+    The whole group is killed when the program ends, and at *timeout*, which raises ``subprocess.TimeoutExpired``. The output goes to files rather
     than pipes: a program that prints without end fills no memory of the worker's, and one that leaves a process
     behind holding its output cannot keep the worker waiting.
     """
@@ -221,17 +228,29 @@ def _run_limited(spec: dict, argv: list[str], timeout: float) -> subprocess.Comp
             preexec_fn=limit,  # noqa: PLW1509 - the celery workers fork processes, and run no other thread here.
         )
         try:
-            returncode = process.wait(timeout=timeout)
-        except BaseException:
-            # The program is not reaped yet, so its group is certainly still its own.
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            raise
+            _wait_unreaped(process, timeout)
+        finally:
+            # After a normal end too, for what the program left running. It is not reaped yet, so the group is
+            # certainly still its own; macOS answers EPERM for a group whose only member has ended.
+            with contextlib.suppress(PermissionError, ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            returncode = process.wait()
         texts = []
         for stream in (stdout, stderr):
             stream.seek(0)
             texts.append(stream.read(_OUTPUT_READ_BYTES).decode("utf-8", errors="replace"))
     return subprocess.CompletedProcess(argv, returncode, *texts)
+
+
+def _wait_unreaped(process: subprocess.Popen, timeout: float) -> None:
+    """Wait for *process* to end and leave it unreaped, which keeps its process group's number from being reused."""
+    deadline = time.monotonic() + timeout
+    delay = 0.001
+    while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(delay)
+        delay = min(delay * 2, 0.05)
 
 
 def _substitute(part: str, input_path: Path, output_dir: Path) -> str:

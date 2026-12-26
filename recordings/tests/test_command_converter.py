@@ -340,6 +340,29 @@ class TestWhatTheProgramIsGiven:
         build(_spec(_stub(tmp_path, body)))(source, tmp_path / "out")
         assert time.monotonic() - started < 4
 
+    def test_a_process_left_behind_is_killed_when_the_program_ends(self, tmp_path, source):
+        beat = tmp_path / "beat"
+        body = f"""
+            import pathlib, subprocess, time
+            loop = "i=0; while :; do i=$((i+1)); echo $i > {beat}; sleep 0.05; done"
+            subprocess.Popen(["sh", "-c", loop])
+            while not pathlib.Path("{beat}").exists():
+                time.sleep(0.01)
+            (out / "a.edf").write_bytes(b"x")
+        """
+        build(_spec(_stub(tmp_path, body)))(source, tmp_path / "out")
+        last = beat.read_text()
+        time.sleep(0.3)
+        assert beat.read_text() == last
+
+    def test_a_limit_above_the_workers_own_is_named(self, tmp_path, source, monkeypatch):
+        def refuse(*_args):
+            raise ValueError("not allowed to raise maximum limit")
+
+        monkeypatch.setattr("recordings.converters.command.resource.setrlimit", refuse)
+        with pytest.raises(CommandConverterError, match="limits could not be set"):
+            build(_spec(_stub(tmp_path, "pass")))(source, tmp_path / "out")
+
     @pytest.mark.parametrize(
         "extra",
         [{"memory_mb": 0}, {"memory_mb": True}, {"output_mb": "1"}, {"environment": "PATH"}, {"environment": [1]}],
