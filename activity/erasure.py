@@ -51,6 +51,7 @@ from .audit import (
     compute_erased_hash,
     create_chained_change_log,
     current_erased_hash_version,
+    write_waiting_changes,
 )
 from .models import Activity, ObjectChangeLog
 
@@ -290,6 +291,8 @@ def erase_subject(user_pk, *, erased_by=None) -> dict:
 
     summary: dict[str, int] = {}
     with transaction.atomic():
+        # The caller's own deletions, recorded in this transaction, hold the subject's data too.
+        write_waiting_changes()
         for spec in _SUBJECT_PII.values():
             app_label, _, model_name = spec.model_label.partition(".")
             content_type = ContentType.objects.filter(app_label=app_label, model=model_name).first()
@@ -435,6 +438,7 @@ def scrub_rows(
     fields: dict[str, set[str]] = {}
     shards: dict[str, ContentType] = {}
     with transaction.atomic():
+        write_waiting_changes()
         for scrub, content_type in zip(scrubs, content_types, strict=True):
             scrubbed = 0
             for start in range(0, len(scrub.object_ids), _ID_CHUNK):

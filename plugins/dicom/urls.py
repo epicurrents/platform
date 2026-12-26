@@ -85,6 +85,7 @@ from plugins.dicom.ingest import (
     require_uid_key,
 )
 from plugins.dicom.models import DicomInstance, DicomStudy
+from plugins.dicom.reading import HeaderTooLargeError
 from plugins.dicom.views import frameable
 from recordings.preservation import REASON_ALL, REASON_FAILED, should_preserve_failed, should_preserve_original
 
@@ -717,14 +718,16 @@ def upload_dicom(
                 )
             )
             return
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, HeaderTooLargeError):
+                logger.warning("DICOM upload refused: %s", exc)
             _unlink_quietly(staging_file)
             file_reports.append(
                 DicomUploadFileOut(
                     index=index,
                     filename=original_name,
                     accepted=False,
-                    error="Not a parseable DICOM file.",
+                    error=str(exc) if isinstance(exc, HeaderTooLargeError) else "Not a parseable DICOM file.",
                 )
             )
             return

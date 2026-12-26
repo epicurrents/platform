@@ -78,7 +78,7 @@ STRICT = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src '
 
 @pytest.mark.django_db
 class TestOhifContentSecurityPolicy:
-    """The codec worker needs 'unsafe-eval'; only responses from the OHIF mount get it."""
+    """The codec worker needs 'unsafe-eval' and OHIF's page 'unsafe-inline'; only the OHIF mount's responses get them."""
 
     @pytest.fixture(autouse=True)
     def enforced_policy(self, settings):
@@ -89,7 +89,7 @@ class TestOhifContentSecurityPolicy:
     def test_ohif_responses_allow_eval_in_scripts_only(self, client, ohif_dist, subpath):
         policy = client.get(f"{VIEWER_URL}{subpath}")["Content-Security-Policy"]
         directives = dict(d.strip().split(" ", 1) for d in policy.split(";"))
-        assert directives["script-src"] == "'self' 'wasm-unsafe-eval' 'unsafe-eval'"
+        assert directives["script-src"] == "'self' 'wasm-unsafe-eval' 'unsafe-eval' 'unsafe-inline'"
         assert directives["default-src"] == "'self'"
         assert directives["object-src"] == "'none'"
 
@@ -106,7 +106,7 @@ class TestOhifContentSecurityPolicy:
         settings.CONTENT_SECURITY_POLICY = "default-src 'self'"
         policy = client.get(f"{VIEWER_URL}viewer")["Content-Security-Policy"]
         assert policy == (
-            "default-src 'self'; script-src 'self' 'unsafe-eval'; connect-src 'self' blob:; frame-ancestors 'self'"
+            "default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline'; connect-src 'self' blob:; frame-ancestors 'self'"
         )
 
     def test_ohif_responses_allow_blob_addresses_for_connections_only(self, client, ohif_dist):

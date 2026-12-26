@@ -498,7 +498,7 @@ ACTIVITY_ARCHIVE_AFTER_DAYS = config("ACTIVITY_ARCHIVE_AFTER_DAYS", default=90, 
 # API paths that match the audit middleware's _API_PATH_RE but should NOT
 # produce an Activity row.  Used for operational endpoints whose volume would
 # drown the data-interaction signal (health checks, the publicly-served VAPID
-# key, etc.).  The list is exact-match against ``request.path``.
+# key, etc.).  The list is exact-match against ``request.path_info``.
 #
 # The per-endpoint policy reasoning is documented in
 # .review/exemptions/audit-trail-completeness.md.  When adding an entry here,
@@ -572,9 +572,9 @@ ACTIVITY_HASH_UNKEYED_THROUGH: int | None = config(
 DIGEST_KEY: str = config("DIGEST_KEY", default="")
 
 
-# CIDR ranges whose REMOTE_ADDR is treated as a trusted reverse proxy.
+# CIDR ranges and host names whose REMOTE_ADDR is treated as a trusted reverse proxy.
 # ``epicurrents.security_log.get_client_ip`` honours X-Forwarded-For only when
-# the immediate hop (REMOTE_ADDR) falls inside one of these networks; otherwise
+# the immediate hop (REMOTE_ADDR) is one of these; otherwise
 # it returns REMOTE_ADDR regardless of header presence. Empty default = XFF is
 # ignored entirely, which is the right stance when the app is exposed directly.
 # Operators behind nginx / Traefik / Cloudflare must opt in by listing the

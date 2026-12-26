@@ -12,8 +12,27 @@ than being lumped under a single parametrized case.
 """
 
 import logging
+import socket
 
+import pytest
+
+from epicurrents import security_log
 from epicurrents.security_log import get_client_ip
+
+
+@pytest.fixture(autouse=True)
+def proxy_names(monkeypatch):
+    """Host names the resolver knows, by name: the tests look nothing up on the network and share no cached answer."""
+    known: dict[str, list[str]] = {}
+
+    def lookup(name, *args, **kwargs):
+        if name not in known:
+            raise socket.gaierror(socket.EAI_NONAME, "unknown")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)) for address in known[name]]
+
+    monkeypatch.setattr(security_log.socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(security_log, "_proxy_name_cache", {})
+    return known
 
 
 class _FakeRequest:
@@ -140,3 +159,70 @@ class TestGetClientIpInvalidConfig:
             HTTP_X_FORWARDED_FOR="198.51.100.99",
         )
         assert get_client_ip(req) == "not-an-ip"
+
+
+class TestTheChainIsReadFromTheRight:
+    @pytest.mark.parametrize(
+        ("remote", "forwarded", "expected"),
+        [
+            # A proxy that appends: what the client sent stands to the left.
+            ("10.0.0.1", "1.2.3.4, 198.51.100.99", "198.51.100.99"),
+            # Two listed proxies, the client's own claim in front.
+            ("10.0.0.1", "1.2.3.4, 198.51.100.99, 10.0.0.2", "198.51.100.99"),
+            # A caller claiming a proxy's address gains nothing by it.
+            ("10.0.0.1", "10.0.0.9, 198.51.100.99", "198.51.100.99"),
+            # Everybody in the chain is inside a listed range: the far end is the client.
+            ("10.0.0.1", "10.0.0.7, 10.0.0.2", "10.0.0.7"),
+            # An entry that is no address stops the walk at the hop that passed it on.
+            ("10.0.0.1", "198.51.100.99, unknown", "10.0.0.1"),
+            ("10.0.0.1", "198.51.100.99, unknown, 10.0.0.2", "10.0.0.2"),
+            ("10.0.0.1", " , ,", "10.0.0.1"),
+            # Ports, IPv6 and IPv4 in IPv6.
+            ("10.0.0.1", "198.51.100.99:51234", "198.51.100.99"),
+            ("10.0.0.1", "[2001:db8::1]:443", "2001:db8::1"),
+            ("10.0.0.1", "2001:db8::1", "2001:db8::1"),
+            ("::ffff:10.0.0.1", "198.51.100.99", "198.51.100.99"),
+        ],
+    )
+    def test_the_first_address_that_is_no_listed_proxy_is_the_client(self, settings, remote, forwarded, expected):
+        settings.TRUSTED_PROXIES = ["10.0.0.0/8"]
+        assert get_client_ip(_FakeRequest(REMOTE_ADDR=remote, HTTP_X_FORWARDED_FOR=forwarded)) == expected
+
+
+class TestAProxyNamedByHost:
+    def test_the_named_host_is_trusted_and_its_neighbour_is_not(self, settings, proxy_names):
+        proxy_names["caddy"] = ["172.18.0.5"]
+        settings.TRUSTED_PROXIES = ["caddy"]
+        assert get_client_ip(_FakeRequest(REMOTE_ADDR="172.18.0.5", HTTP_X_FORWARDED_FOR="8.8.8.8")) == "8.8.8.8"
+        assert get_client_ip(_FakeRequest(REMOTE_ADDR="172.18.0.1", HTTP_X_FORWARDED_FOR="8.8.8.8")) == "172.18.0.1"
+
+    def test_a_recreated_proxy_is_found_again_once_the_answer_is_stale(self, settings, proxy_names, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(security_log.time, "monotonic", lambda: clock[0])
+        settings.TRUSTED_PROXIES = ["caddy"]
+        request = _FakeRequest(REMOTE_ADDR="172.18.0.6", HTTP_X_FORWARDED_FOR="8.8.8.8")
+        # The proxy starts after the web container, so its first lookup may fail.
+        assert get_client_ip(request) == "172.18.0.6"
+        proxy_names["caddy"] = ["172.18.0.6"]
+        assert get_client_ip(request) == "172.18.0.6"
+        clock[0] += security_log._PROXY_NAME_TTL
+        assert get_client_ip(request) == "8.8.8.8"
+
+    def test_a_failed_lookup_leaves_the_last_answer_standing_for_a_while(self, settings, proxy_names, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(security_log.time, "monotonic", lambda: clock[0])
+        settings.TRUSTED_PROXIES = ["caddy"]
+        proxy_names["caddy"] = ["172.18.0.6"]
+        request = _FakeRequest(REMOTE_ADDR="172.18.0.6", HTTP_X_FORWARDED_FOR="8.8.8.8")
+        assert get_client_ip(request) == "8.8.8.8"
+        del proxy_names["caddy"]
+        while clock[0] + security_log._PROXY_NAME_TTL < 1000 + security_log._PROXY_NAME_KEEP:
+            clock[0] += security_log._PROXY_NAME_TTL
+            assert get_client_ip(request) == "8.8.8.8"
+        clock[0] += security_log._PROXY_NAME_TTL
+        assert get_client_ip(request) == "172.18.0.6"
+
+    def test_a_request_without_the_header_looks_nothing_up(self, settings, monkeypatch):
+        monkeypatch.setattr(security_log.socket, "getaddrinfo", lambda *a, **k: pytest.fail("looked up"))
+        settings.TRUSTED_PROXIES = ["caddy"]
+        assert get_client_ip(_FakeRequest(REMOTE_ADDR="203.0.113.5")) == "203.0.113.5"

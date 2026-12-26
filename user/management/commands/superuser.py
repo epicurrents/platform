@@ -50,6 +50,7 @@ from django.db.models import Q
 from activity.models import Activity
 from activity.system_activity import with_system_activity
 from epicurrents.security_log import log_security_event
+from user import lockout
 from user.identity import is_externally_authenticated, provider_label
 
 ACTIONS = ("list", "promote", "demote", "deactivate", "activate", "set-email", "set-password", "reset-2fa")
@@ -212,6 +213,7 @@ class Command(BaseCommand):
         credential = getattr(account, "two_factor", None)
         if credential is not None:
             credential.delete()
+            lockout.forget_login_2fa(account.pk)
         unlinked = 0
         for identity in account.external_identities.all():
             # One at a time, so each removal goes through the audit signal.
@@ -250,6 +252,7 @@ class Command(BaseCommand):
 
     def _reset_2fa(self, account, **_):
         account.two_factor.delete()
+        lockout.forget_login_2fa(account.pk)
         return f"The second factor of {account.username!r} is removed; it signs in with its password alone."
 
     def _set_password(self, account, *, password, **_):

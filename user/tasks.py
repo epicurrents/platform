@@ -191,3 +191,37 @@ def send_welcome_email(self, user_id: int):
         from_email=settings.DEFAULT_FROM_EMAIL,
         recipient_list=[user.email],
     )
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60)
+def send_code_lockout_email(self, user_id: int, minutes: int):
+    """Tell an account's holder that wrong second-factor codes have paused it for ``minutes``.
+
+    Guessing codes takes the account's password or a signed-in session, so a lockout the holder did not cause means one
+    of the two is in other hands, and the holder is the only one who can tell.
+    """
+    from django.conf import settings
+    from django.contrib.auth import get_user_model
+
+    if _refuse_undeliverable(self):
+        return
+    try:
+        user = get_user_model().objects.get(pk=user_id, is_active=True)
+    except get_user_model().DoesNotExist:
+        return
+    if not user.email:
+        return
+
+    _deliver(
+        self,
+        subject="Wrong verification codes on your Epicurrents account",
+        message=(
+            f"Several wrong two-step verification codes were entered for your account at {settings.FRONTEND_URL}, so "
+            f"codes are not accepted for the next {minutes} minutes.\n\n"
+            "If this was you, wait and try again. If it was not, someone has your password or is signed in as you: "
+            "choose a new password with the forgotten-password link on the sign-in page, which also signs out every "
+            "device, and tell your administrator."
+        ),
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[user.email],
+    )
