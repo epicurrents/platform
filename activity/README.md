@@ -130,7 +130,11 @@ The `before_state → changes → after_hash` triple is enough to (a) reconstruc
 
 **Anchoring is what answers the rewrite-to-the-tail row.** A forger holding the key re-seals the chain and `verify_chain` passes, but a head already published off-host still names the old hash. See [chain-head anchoring](#chain-head-anchoring).
 
-**Write-path serialisation.** Chained rows acquire a Postgres advisory lock per content_type during write (`pg_advisory_xact_lock(namespace, content_type_id)`), so the read-tail-then-insert sequence is serialised against concurrent writers on the same shard. SQLite is a no-op (whole-DB write serialisation already provides the property). Lock contention is bounded by per-shard write rate; shards do not block each other.
+**Write-path serialisation.** A chained row is written under a Postgres advisory lock on its content type (`pg_advisory_xact_lock(namespace, content_type_id)`), held until the transaction ends, so that reading the tail and inserting after it is serialised per shard. The locks are taken once, just before the outermost transaction commits: every row the transaction recorded waits until then, the locks of all their shards are taken in ascending order, and the rows are inserted in the order they were recorded. Taken at each write instead, they deadlocked two requests on unrelated objects that wrote the same two models in opposite order, and a long transaction stalled every writer of the models it had touched (0b NV-2). SQLite has no such lock, and its rows are written at once.
+
+What this asks of code inside a transaction: a query does not find the rows that transaction has recorded so far, and the instance `create_chained_change_log` returns has no primary key or hash yet. A caller that has to read or scrub them first calls `write_waiting_changes`, as the erasure helpers do; its locks are then held to the end. A change and its row still commit or roll back together, and a row that cannot be written fails the commit. The moment before the commit comes from the platform's database backend, [`epicurrents.postgresql`](../epicurrents/postgresql/base.py); a settings module that names Django's own PostgreSQL backend keeps the old order of writing, and `manage.py check` warns about it (`activity.W003`).
+
+A receiver on `ObjectChangeLog` runs while those rows are written, so a tracked change it makes would come too late for a row of its own. The commit is refused with a `RuntimeError` instead. Make such a change in `transaction.on_commit`.
 
 ## Subject erasure (GDPR Art. 17)
 

@@ -275,7 +275,7 @@ The well-known event types (the authoritative per-event field list lives in the 
 
 | Prefix | Event types | Signal |
 |---|---|---|
-| `auth.*` | `login_failed`, `login_lockout`, `login_blocked`, `password_reset_rate_limited` | Credential attacks, brute force |
+| `auth.*` | `login_failed`, `login_lockout`, `login_blocked`, `password_reset_rate_limited`, `2fa_lockout` | Credential attacks, brute force |
 | `permission.*` | `denied` | IDOR probing, escalation attempts |
 | `federation.*` | `auth_failed` | Cross-instance auth probing or a misconfigured/compromised peer |
 | `notifications.*` | `subscription_rejected` | SSRF probe via a push endpoint |
@@ -306,7 +306,7 @@ Production emits, in addition to nosniff / X-Frame-Options:
 - **Permissions-Policy** denying browser features the platform does not use (camera, microphone, geolocation, …) — override with `PERMISSIONS_POLICY`.
 - **Content-Security-Policy** — see the rollout below.
 
-CSP is **enforced** in production (`CSP_REPORT_ONLY=False`). It shipped report-only while the policy had never been checked against a running deployment; that pass is done, and a control that is off unless an operator knows to turn it on is off nearly everywhere. The baseline permits no third-party origin at all — Pyodide's runtime is vendored same-origin under `/vendor/pyodide/<version>/`. `'unsafe-inline'` remains in `script-src` because the statically served `index.html` carries inline bootstrap scripts and has no per-request nonce injection point.
+CSP is **enforced** in production (`CSP_REPORT_ONLY=False`). It shipped report-only while the policy had never been checked against a running deployment; that pass is done, and a control that is off unless an operator knows to turn it on is off nearly everywhere. The baseline permits no third-party origin at all — Pyodide's runtime is vendored same-origin under `/vendor/pyodide/<version>/`. No inline script runs. The application's bootstrap is a file, [frontend/public/boot.js](../frontend/public/boot.js), and a view that renders a page with a script in it goes through `with_inline_scripts` in [epicurrents/csp.py](../epicurrents/csp.py), which gives the response a nonce. A `frontend/dist` built before `boot.js` existed has the scripts inline and does not start under this policy, so the frontend and the backend are deployed together.
 
 **Nothing collects violation reports server-side.** Reading them means a person with the browser console open, not a log to grep. That is the whole reason enforcement is the default: an enforced policy fails visibly, where report-only on a deployment nobody is watching reports to no one.
 
@@ -319,7 +319,7 @@ The tuning pass covered the base platform and an installed project plugin across
 
 Adding a `report-uri` / `report-to` directive to `CONTENT_SECURITY_POLICY` lets a collector gather violations instead, which is worth doing on a deployment with users you cannot ask.
 
-The baseline policy is in [epicurrents/settings/production.py](../epicurrents/settings/production.py); override it wholesale via the `CONTENT_SECURITY_POLICY` env var. Dropping `'unsafe-inline'` from `script-src` (the strongest hardening) requires moving the inline scripts out of `index.html` or hashing them — a frontend change, tracked separately.
+The baseline policy is in [epicurrents/settings/production.py](../epicurrents/settings/production.py); override it wholesale via the `CONTENT_SECURITY_POLICY` env var. An override written before this version may still name `'unsafe-inline'` in `script-src`; remove it, since with it the policy stops no injected script.
 
 #### The HSTS ramp
 
@@ -361,7 +361,7 @@ A global request-rate throttle ([epicurrents/throttle.py](../epicurrents/throttl
 
 The key design point is that it never keys naively on client IP. Deployments serve NAT'd shared-egress groups — a classroom annotating from one access point, a hospital behind a corporate proxy — that all present as a single address, so a per-IP throttle would lock out a whole room for one user. A signed-in caller is counted per account alone. A caller without an account is counted against the client IP always (an IPv6 client by its /64, since it picks its own addresses within one), and in addition against the `share_token` they present from that IP and against their session when the server holds it; the IP tier is the one that shares a ceiling across a NAT, and the one that binds an enumeration, since a token or a cookie is whatever the caller sends. Plugin API mounts (`/plugin/<name>/api/vN/`) are throttled like any other.
 
-**Behind a proxy, set `TRUSTED_PROXIES`.** The bundled proxy overlay included, a deployment that leaves it unset sees every request come from the proxy's own address, so all callers without an account share one IP bucket and one bucket per share token: 1000 requests a minute between them, which one client can spend for everyone. Signed-in callers are unaffected. Set it to the source range of the proxy, for the overlay the compose network's subnet (`docker network inspect`). A proxy named there must set `X-Forwarded-For` itself and discard what the client sent, as the bundled one does: the platform takes the leftmost address in the header, so a proxy that appends to the client's own lets every request claim a new address, and with it a new bucket, and a false address in the security log.
+**Behind a proxy of your own, set `TRUSTED_PROXIES`.** A deployment that leaves it unset sees every request come from the proxy's own address, so all callers without an account share one IP bucket and one bucket per share token: 1000 requests a minute between them, which one client can spend for everyone. Signed-in callers are unaffected. The bundled proxy overlay sets it to its own `caddy` service. An entry is a CIDR range or a host name, which is looked up again every 30 seconds. The client is the last address in `X-Forwarded-For` that is not itself listed, so every hop of a chain, a CDN's ranges included, has to be listed; with one missing, that hop is taken for the client. Addresses further left are the client's own claim and are never used. List the proxies' own addresses, never a range that clients connect from too, such as all of `10.0.0.0/8` on an institutional network: a client inside a listed range is taken for a proxy, and behind a proxy that appends it can then claim any address.
 
 It is **on by default in production**, off in development, gated by `API_THROTTLE_ENABLED`. Limits:
 

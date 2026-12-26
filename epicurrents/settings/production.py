@@ -25,7 +25,7 @@ CACHES = {
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.postgresql",
+        "ENGINE": "epicurrents.postgresql",
         "NAME": config("DB_NAME", default="epicurrents"),
         "USER": config("DB_USERNAME", default="epicurrents"),
         "PASSWORD": config("DB_PASSWORD", default="epicurrents"),
@@ -131,10 +131,13 @@ SECURE_REFERRER_POLICY = config("SECURE_REFERRER_POLICY", default="same-origin")
 # docs/operations.md → Security headers covers how to go back to report-only,
 # which is what a deployment adding an origin should do first. The baseline is tuned
 # for: the self-hosted SPA; WebAwesome's inline component styles
-# ('unsafe-inline' in style-src); the two inline bootstrap scripts in the
-# statically served index.html ('unsafe-inline' in script-src — a static file
-# has no per-request nonce); Pyodide WASM ('wasm-unsafe-eval'); and the
+# ('unsafe-inline' in style-src); Pyodide WASM ('wasm-unsafe-eval'); and the
 # data:/blob: image and worker sources the viewer uses.
+#
+# No inline script runs: the application's bootstrap is a file
+# (frontend/public/boot.js), and a page rendered with scripts of its own takes a
+# nonce through epicurrents.csp.with_inline_scripts.
+#
 # frame-ancestors 'none' / base-uri 'self' / object-src 'none' add clickjacking
 # and injection hardening that the existing headers do not cover.
 #
@@ -151,7 +154,7 @@ CONTENT_SECURITY_POLICY = config(
     "CONTENT_SECURITY_POLICY",
     default=(
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
+        "script-src 'self' 'wasm-unsafe-eval'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; "
         "font-src 'self' data:; "
