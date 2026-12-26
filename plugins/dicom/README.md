@@ -201,7 +201,8 @@ All endpoints are mounted at `/plugin/dicom/api/v1/`.
 | `GET` | `/dicom/studies/{hash}/` | Study detail with per-series instance counts. |
 | `GET` | `/dicom/studies/{hash}/ohif-json/` | DICOMweb JSON consumed by OHIF. |
 | `GET` | `/dicom/studies/{hash}/viewer/` | Redirect to the study's OHIF page on the `platform` source, by UID; the address the [embedded view](#embedded-view) frames. |
-| `DELETE` | `/dicom/studies/{hash}/` | Trash a study (soft delete; author, superuser, or can_write grant). |
+| `DELETE` | `/dicom/studies/{hash}/` | Trash a study (soft delete; author or superuser). |
+| `DELETE` | `/dicom/studies/{hash}/attachment/` | Detach a study from its recording (the author of either, or a superuser). |
 | `PUT` | `/dicom/studies/{hash}/contacts/` | Place the study's contacts from the 3D Slicer markups file in the body, replacing those placed before; optional `type` and `radius` query params give every contact of the file one. Write access; a refused file answers 400 and changes nothing. See [Contact positions](#contact-positions). |
 | `DELETE` | `/dicom/studies/{hash}/contacts/` | Remove the study's contact positions (write access). |
 | `GET` | `/dicom/contacts/` | The contact positions of the study `studyUID` opens, resolved as the DICOMweb endpoints resolve a UID: what the framed viewer reads. |
@@ -311,7 +312,7 @@ Bulk-imports an existing DICOM directory tree through the same [ingest.py](inges
 
 **A study stored without the header pass is given to nobody who reads it under `apply_middleware`**, however the grant is reached: a dataset, an attachment or a direct row. The plugin registers that as a terms refusal (`register_terms_refusal` in [epicurrents/permissions.py](../../epicurrents/permissions.py)), so every surface that resolves a study inherits it; the study's own author is exempt, and a dataset listing leaves such a study out before it pages (`withheld_under_middleware` on the item type) for a reader who would be refused it, while the dataset's author and superusers are listed every member so one can be removed and a row carries `platform_pass` (`none` or `dicom-header`) for the interface's "stored as uploaded" cue, which [tests/test_dataset_members.py](tests/test_dataset_members.py) pins to the refusal. The study list and the [DICOMweb](#dicomweb) search decide the studies a caller holds a direct row on through `get_read_access_results`, a chunk at a time (`listed_studies` in [dicomweb.py](dicomweb.py)), so they inherit the refusal with every other rule of the per-object check; [tests/test_dicomweb.py](tests/test_dicomweb.py) holds them to its answer with rows written through the ORM, no endpoint writing a de-identifying one today. No DICOM path de-identifies per grant, so a de-identifying grant changes two things for a study: what the platform knows to be raw is withheld rather than served, and annotation text on the study written by someone else is withheld, as on a recording. A study reached through its attachment is read on the terms the caller reads the parent on.
 
-Write access (trash, future patch) requires authorship, superuser status, or a `can_write` grant; sharing requires authorship, superuser status, or a `can_share` grant. Series and instances are not independently shareable; access is always inherited from the study. Trashed studies are hidden from every surface — including attachment inheritance — and direct hash lookups return 404 rather than 403, so access denials are indistinguishable from missing studies.
+Trashing requires authorship or superuser status, since the purge destroys the study. Detaching a study is for its author, the recording's author and superusers, since no endpoint or rollback attaches it again. Write access (the contact positions) requires authorship, superuser status, or a `can_write` grant. Sharing requires authorship, superuser status, or a `can_share` grant. Series and instances are not independently shareable; access is always inherited from the study. Trashed studies are hidden from every surface — including attachment inheritance — and direct hash lookups return 404 rather than 403, so access denials are indistinguishable from missing studies.
 
 **Granting** follows the dataset rules through `epicurrents.granting`, so a study and a dataset are shared alike: managing access needs authorship, superuser status or a `can_share` grant; a delegated grant confers only what its holder has; a target that already holds a right answers 409; and the author's own row is revocable only by the author or a superuser. The study list carries `can_share` per study, and the Share dialog in [DicomStudiesView.vue](../../frontend/src/plugins/dicom/DicomStudiesView.vue) is the shared `AccessRightsPanel` with only the user mode offered.
 
@@ -412,6 +413,7 @@ A † marks a verb emitted from a Celery task or management command rather than 
 | `dicom.study.contacts.read` | `get_study_contacts` |
 | `dicom.study.contacts.update` | `set_study_contacts` |
 | `dicom.series.read.metadata` | `wado_series_metadata` |
+| `dicom.study.detach` | `detach_study` |
 | `dicom.study.list` | `list_studies` |
 | `dicom.study.list.qido` | `qido_studies` |
 | `dicom.study.read.ohif_json` | `get_ohif_json` |
@@ -437,7 +439,7 @@ A † marks a verb emitted from a Celery task or management command rather than 
 - **Derived series ask for a confirmation**: reformats, ADC maps, dose reports and anything else whose Image Type does not begin `ORIGINAL`, `PRIMARY` are held for the uploader even under CT, MR or PET, as is a file with no Image Type. See [Burned-in text](#burned-in-text).
 - **Re-uploading a downloaded file**: a file fetched from the platform already carries replaced UIDs, which the pass replaces again, so it arrives as a new study rather than joining the one it came from.
 - **Dummied dates**: every stored date is `19850101`, so QIDO date filters and the date in OHIF's study list say nothing about when a study was acquired, and the platform's own study list shows none. A deliberate result of [de-identification](#de-identification), not a fault.
-- **Attaching after upload**: a study is attached to a recording only by the upload's `attached_to_type` / `attached_to_id`; there is no endpoint to attach, move or detach one later.
+- **Attaching after upload**: a study is attached to a recording only by the upload's `attached_to_type` / `attached_to_id`; it can be detached later, but not attached or moved.
 - **Keyboard inside the frame**: the viewer's shortcuts do not reach a focused OHIF frame. That is the isolation working; click outside the frame to use them.
 - **Duplicate uploads**: Re-uploading an instance that is already `ready` in the same study is rejected per file (DICOM identity semantics — same SOP UID means same object; replacing bytes under an already-served instance would be a silent mutation). Re-uploading a `pending`/`failed` instance replaces it.
 
@@ -474,7 +476,7 @@ The [burned-in text](#burned-in-text) gate rests on the uploader's confirmation.
 
 ### 🟢 Attach after upload
 
-A study can be attached to a recording only at upload. An endpoint to attach, move or detach one, mirroring the media app's `PATCH attached_to`, would let a study uploaded first be paired with its recording later.
+A study can be attached to a recording only at upload. An endpoint to attach or move one, mirroring the media app's `PATCH attached_to`, would let a study uploaded first be paired with its recording later.
 
 ### 🟢 Safe private attributes
 

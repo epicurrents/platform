@@ -130,3 +130,70 @@ def test_an_edit_locks_the_file_so_that_it_writes_back_no_attachment_taken_off(c
     with CaptureQueriesContext(connection) as queries:
         assert patch_json(client, f"/media/api/v1/{media.content_hash}", {"display_name": "x"}).status_code == 200
     assert any("FOR UPDATE" in q["sql"] and "media_mediafile" in q["sql"] for q in queries)
+
+
+class TestTheParentsOwnerDetaches:
+    """A recording's writer takes off a file somebody else attached, and does nothing else to it (2c-06)."""
+
+    @pytest.fixture
+    def attached(self, client, user, world):
+        media, recording, delegate = world
+        _grant(recording, delegate, target=user, can_write=True)
+        client.force_login(user)
+        assert _attach(client, media, recording) == (200, True)
+        client.force_login(delegate)
+        return media, recording, delegate
+
+    DETACH = {"attached_to": {"type": "", "id": ""}}
+
+    def _patch(self, client, media, body):
+        status = patch_json(client, f"/media/api/v1/{media.content_hash}", body).status_code
+        media.refresh_from_db()
+        return status
+
+    def test_the_recordings_author_detaches(self, client, attached):
+        media, _recording_, _delegate = attached
+        assert self._patch(client, media, self.DETACH) == 200
+        assert media.attachment_object_id == ""
+
+    @pytest.mark.parametrize(
+        "extra",
+        [{"display_name": "x"}, {"time_offset": None}, {"media_type": "video"}],
+        ids=lambda body: next(iter(body)),
+    )
+    def test_and_changes_nothing_else(self, client, attached, extra):
+        media, recording, _delegate = attached
+        assert self._patch(client, media, self.DETACH | extra) == 403
+        assert self._patch(client, media, extra) == 403
+        assert media.attachment_object_id == str(recording.pk)
+
+    def test_nor_moves_or_trashes_it(self, client, attached):
+        media, recording, delegate = attached
+        other = _recording(delegate, stored_name=f"{'D' * 32}.edf")
+        assert _attach(client, media, other) == (403, False)
+        assert client.delete(f"/media/api/v1/{media.content_hash}").status_code == 403
+        media.refresh_from_db()
+        assert (media.attachment_object_id, media.deleted_at) == (str(recording.pk), None)
+
+    def test_a_reader_of_the_recording_does_not(self, client, attached, make_user):
+        media, recording, delegate = attached
+        reader = make_user()
+        _grant(recording, delegate, target=reader)
+        client.force_login(reader)
+        assert self._patch(client, media, self.DETACH) == 403
+
+    def test_a_writer_the_recording_is_hidden_from_does_not(self, client, user, attached, make_user):
+        media, recording, delegate = attached
+        writer = make_user()
+        _grant(recording, delegate, target=writer, can_write=True)
+        type(recording).objects.filter(pk=recording.pk).update(status="failed")
+        client.force_login(writer)
+        assert self._patch(client, media, self.DETACH) == 403
+
+
+def test_a_write_grantee_does_not_trash_a_file(client, user, world):
+    media, _recording_, delegate = world
+    _grant(media, user, target=delegate, can_write=True)
+    assert client.delete(f"/media/api/v1/{media.content_hash}").status_code == 403
+    media.refresh_from_db()
+    assert media.deleted_at is None
