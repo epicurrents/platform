@@ -127,6 +127,34 @@ jobs:
       # pytest.ini deselects the route matrix; it runs in its own job below.
       - run: pytest --cov --cov-fail-under=70 -q
 
+  test-postgresql:
+    # The audit trail's locks, its waiting rows and the deadlock they prevent exist on PostgreSQL only; the suite above
+    # runs on SQLite. The server is the version docker-compose.yml pins.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DJANGO_SETTINGS_MODULE: epicurrents.settings.test_postgres
+      DB_HOSTNAME: 127.0.0.1
+    services:
+      postgres:
+        image: postgres:17.11
+        env:
+          POSTGRES_USER: epicurrents
+          POSTGRES_PASSWORD: epicurrents
+          POSTGRES_DB: epicurrents
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U epicurrents" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt -r requirements-dev.txt -r requirements-test.txt
+      - run: pytest activity/tests -q
+
   route-matrix:
     # Every mounted operation × caller class × object state against the tables in
     # epicurrents/tests/route_matrix/expected/. About a minute per state, so it runs

@@ -13,9 +13,13 @@ removal.
 
 import pytest
 from django.core.checks import run_checks
+from django.db import connections
+from django.db.backends.postgresql import base as postgresql
+from django.db.backends.sqlite3 import base as sqlite3
 
 from activity import erasure
-from activity.checks import check_subject_pii_registrations
+from activity.checks import check_chain_write_backend, check_subject_pii_registrations
+from epicurrents.postgresql.base import DatabaseWrapper
 
 
 @pytest.fixture
@@ -177,3 +181,24 @@ class TestTheCheckIsWiredIn:
             "ActivityConfig.ready no longer imports activity.checks, so the erasure-registry "
             "system checks never register and a bad registration passes manage.py check silently"
         )
+
+
+class TestTheDatabaseEngine:
+    """Django's own PostgreSQL backend offers no moment before the commit, and the write path falls back in silence."""
+
+    @staticmethod
+    def _ids(monkeypatch, connection):
+        monkeypatch.setattr("django.db.connection", connection)
+        return [message.id for message in check_chain_write_backend(None)]
+
+    def test_djangos_own_backend_is_named(self, monkeypatch):
+        settings = {**connections["default"].settings_dict, "ENGINE": "django.db.backends.postgresql"}
+        assert self._ids(monkeypatch, postgresql.DatabaseWrapper(settings)) == ["activity.W003"]
+
+    def test_the_platforms_backend_passes(self, monkeypatch):
+        settings = {**connections["default"].settings_dict, "ENGINE": "epicurrents.postgresql"}
+        assert self._ids(monkeypatch, DatabaseWrapper(settings)) == []
+
+    def test_another_database_passes(self, monkeypatch):
+        settings = {**connections["default"].settings_dict, "ENGINE": "django.db.backends.sqlite3"}
+        assert self._ids(monkeypatch, sqlite3.DatabaseWrapper(settings)) == []

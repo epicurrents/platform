@@ -23,7 +23,9 @@ class BeforeCommitMixin:
         """Have *run* called with *item* before the open transaction commits, unless its savepoint is rolled back.
 
         Items given for the same *run* reach it in one list, in the order they were given. An exception from *run*
-        rolls the transaction back and is raised from the outermost ``atomic()`` block.
+        rolls the transaction back and is raised from the outermost ``atomic()`` block. An item given while *run* is
+        writing is refused in the same way, since nothing would run it: work that follows from such a write belongs in
+        ``transaction.on_commit``.
         """
         self._before_commit.append((set(self.savepoint_ids), run, item))
 
@@ -47,6 +49,12 @@ class BeforeCommitMixin:
         if self.connection is not None:
             try:
                 self.run_before_commit()
+                if self._before_commit:
+                    # A second round would take its locks after the first round's, and could deadlock. See before_commit.
+                    raise RuntimeError(
+                        "A tracked change was made while the transaction's audit rows were being written, and would have "
+                        "no audit row. Make it in transaction.on_commit instead."
+                    )
             except BaseException:
                 # atomic() rolls back on a DatabaseError only, and would leave the transaction open on anything else.
                 self.rollback()

@@ -11,6 +11,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.db import connection, connections, transaction
+from django.db.models.signals import post_save
 from django.test import Client
 from model_bakery import baker
 
@@ -125,6 +126,26 @@ class TestRowsWaitForTheCommit:
         assert not Dataset.objects.filter(name="unrecorded").exists()
         Dataset.objects.create(author=user, name="recorded")
         assert Dataset.objects.filter(name="recorded").exists()
+
+    def test_a_change_made_while_the_rows_are_written_is_refused(self, waiting, scope, make_user):
+        """It would come too late for a row of its own, so it may not commit without one."""
+        user = make_user()
+
+        def react(instance, **kwargs):
+            if instance.content_type.model == "dataset":
+                Collection.objects.create(author=user, name="late")
+
+        post_save.connect(react, sender=ObjectChangeLog)
+        try:
+            with pytest.raises(RuntimeError, match="on_commit"), transaction.atomic():
+                Dataset.objects.create(author=user, name="first")
+        finally:
+            post_save.disconnect(react, sender=ObjectChangeLog)
+        assert not Dataset.objects.exists()
+        assert not Collection.objects.exists()
+        Dataset.objects.create(author=user, name="next")
+        assert ObjectChangeLog.objects.filter(content_type__model="dataset").count() == 1
+        _assert_chains_hold()
 
     def test_an_erasure_reaches_rows_of_its_own_transaction(self, waiting, scope, make_user):
         """An account's deletion records its state, which the erasure in the same transaction has to scrub."""
