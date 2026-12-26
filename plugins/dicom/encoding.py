@@ -19,7 +19,7 @@ from pydicom.datadict import dictionary_VR
 from pydicom.uid import DeflatedExplicitVRLittleEndian, ExplicitVRBigEndian
 from pydicom.valuerep import EXPLICIT_VR_LENGTH_16, EXPLICIT_VR_LENGTH_32
 
-from plugins.dicom.reading import HeaderTooLargeError
+from plugins.dicom.reading import CHUNK, MAX_ITEMS, HeaderTooLargeError
 
 PIXEL_DATA_TAGS = frozenset({0x7FE00008, 0x7FE00009, 0x7FE00010})
 
@@ -61,6 +61,7 @@ class _Walk:
         order = "<" if little_endian else ">"
         self.tag_format, self.short, self.long = f"{order}HH", f"{order}H", f"{order}L"
         self.total = 0
+        self.items = 0
 
     def bytes_at(self, position: int, count: int, end: int) -> bytes:
         if position + count > end:
@@ -176,6 +177,7 @@ class _Walk:
                 raise MixedEncodingError
             position += length
             if not pixels:
+                self.count_item()
                 self.count(length)
 
     def sequence(self, position: int, end: int, implicit: bool, *, delimited: bool) -> int:
@@ -188,6 +190,7 @@ class _Walk:
                 return position
             if tag != _ITEM:
                 raise MixedEncodingError
+            self.count_item()
             length = struct.unpack(self.long, header[4:])[0]
             stop = end if length == _UNDEFINED else position + length
             if stop > end:
@@ -201,6 +204,28 @@ class _Walk:
         if self.limit is not None and self.total > self.limit:
             raise HeaderTooLargeError(self.limit)
 
+    def count_item(self) -> None:
+        """Count one item, which :meth:`count` does not see: an empty one costs its reader far more than its bytes."""
+        self.items += 1
+        if self.limit is not None and self.items > MAX_ITEMS:
+            raise HeaderTooLargeError(MAX_ITEMS, "sequence items")
+
+
+def _unpacked(file: BinaryIO, limit: int | None) -> io.BytesIO:
+    """The deflated dataset *file* stands at, unpacked. Neither what it unpacks to nor what lies behind it is read past
+    *limit*: bytes behind the end of the stream belong to no element."""
+    inflater = zlib.decompressobj(-zlib.MAX_WBITS)
+    unpacked = io.BytesIO()
+    waiting = file.read(CHUNK)
+    while waiting and not inflater.eof:
+        unpacked.write(inflater.decompress(waiting, CHUNK))
+        if limit is not None and unpacked.tell() > limit:
+            raise HeaderTooLargeError(limit)
+        waiting = inflater.unconsumed_tail or file.read(CHUNK)
+    if not inflater.eof:
+        raise zlib.error("incomplete deflated dataset")
+    return unpacked
+
 
 def check_encoding(path: str, start: int, syntax: str | None, limit: int | None = None) -> None:
     """Raise :class:`MixedEncodingError` unless every element can be read in the encoding pydicom reads it in.
@@ -208,14 +233,13 @@ def check_encoding(path: str, start: int, syntax: str | None, limit: int | None 
     The dataset of the file at *path* begins at *start*, where its file meta, stating the transfer syntax *syntax*,
     ends. What an element header states has to fit the item, sequence or file it is in, pixel data at the end of a
     cut-off file excepted. *limit* is the one :class:`~plugins.dicom.reading.HeaderReader` takes, and passing it raises
-    the same error. A deflated file is unpacked whole, so its unpacked size must have been checked first
-    (:func:`~plugins.dicom.reading.checked_transfer_syntax`).
+    the same error; its limit on items holds with it.
     """
     with open(path, "rb") as file:
         stream: BinaryIO = file
         if syntax == DeflatedExplicitVRLittleEndian:
             file.seek(start)
-            stream, start = io.BytesIO(zlib.decompress(file.read(), -zlib.MAX_WBITS)), 0
+            stream, start = _unpacked(file, limit), 0
         size = stream.seek(0, io.SEEK_END)
         walk = _Walk(stream, size, syntax != ExplicitVRBigEndian, limit)
         walk.dataset(start, size, walk.is_implicit(start, size), item=False)

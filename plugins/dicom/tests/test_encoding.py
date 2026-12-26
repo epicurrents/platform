@@ -4,13 +4,16 @@ The files are built byte by byte, since pydicom writes no such mixture.
 """
 
 import struct
+import tracemalloc
+import zlib
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from pydicom import dcmread
 
+from plugins.dicom import encoding
 from plugins.dicom.deidentify import deidentify_file
-from plugins.dicom.encoding import MixedEncodingError
+from plugins.dicom.encoding import MixedEncodingError, check_encoding
 from plugins.dicom.ingest import DeidentificationFailed, prepare_file
 from plugins.dicom.reading import HeaderTooLargeError
 from plugins.dicom.tests.conftest import UPLOAD_URL
@@ -18,6 +21,8 @@ from plugins.dicom.tests.conftest import UPLOAD_URL
 IMPLICIT = "1.2.840.10008.1.2"
 EXPLICIT = "1.2.840.10008.1.2.1"
 BIG_ENDIAN = "1.2.840.10008.1.2.2"
+DEFLATED = "1.2.840.10008.1.2.1.99"
+MIB = 1024 * 1024
 CT_IMAGE = b"1.2.840.10008.5.1.4.1.1.2\0"
 NAME = b"DOE^JANE"
 
@@ -187,6 +192,54 @@ def test_the_header_limit_holds_for_the_walk(write, run):
     run(source, max_header_size=10_000)
     with pytest.raises(HeaderTooLargeError):
         run(source, max_header_size=4000)
+
+
+def _deflate(data: bytes) -> bytes:
+    deflater = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return deflater.compress(data) + deflater.flush()
+
+
+@pytest.mark.parametrize("behind", [False, True])
+def test_a_deflated_file_costs_the_limit_at_most(tmp_path, behind):
+    """Neither what it unpacks to nor the bytes behind the end of the stream, which no size check sees, are held."""
+    path = tmp_path / "in.dcm"
+    if behind:
+        path.write_bytes(_deflate(_uids(False)) + bytes(16 * MIB))
+    else:
+        path.write_bytes(_deflate(_uids(False) + _explicit(PIXELS, "OW", bytes(16 * MIB))))
+    tracemalloc.start()
+    try:
+        if behind:
+            check_encoding(str(path), 0, DEFLATED, MIB)
+        else:
+            with pytest.raises(HeaderTooLargeError):
+                check_encoding(str(path), 0, DEFLATED, MIB)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 3 * MIB
+
+
+def test_a_deflated_file_cut_off_is_refused(tmp_path):
+    path = tmp_path / "in.dcm"
+    path.write_bytes(_deflate(_uids(False))[:-4])
+    with pytest.raises(zlib.error):
+        check_encoding(str(path), 0, DEFLATED, MIB)
+
+
+@pytest.mark.parametrize("syntax", [IMPLICIT, EXPLICIT])
+def test_the_walk_stops_at_the_limit_on_items(tmp_path, monkeypatch, syntax):
+    """The refusal is the walk's own: empty items take too few bytes for the limit on those to end it early."""
+    implicit = syntax == IMPLICIT
+    items = _item(b"") * 11
+    sequence = _implicit(0x00081140, items) if implicit else _explicit(0x00081140, "SQ", items)
+    path = tmp_path / "in.dcm"
+    path.write_bytes(_uids(implicit) + sequence)
+    check_encoding(str(path), 0, syntax, MIB)
+    monkeypatch.setattr(encoding, "MAX_ITEMS", 10)
+    with pytest.raises(HeaderTooLargeError, match="sequence items"):
+        check_encoding(str(path), 0, syntax, MIB)
+    check_encoding(str(path), 0, syntax)
 
 
 @pytest.mark.django_db

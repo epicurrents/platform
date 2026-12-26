@@ -6,8 +6,8 @@ is the only thing between an uploaded study's identifying tags and every grantee
 an attached recording. A dropped action, a nested sequence the walk skips, a UID left as uploaded or a dummy that
 reads as a real value serves the patient's identity to all of them with every surface's own tests still green. The
 contract test is ``plugins/dicom/tests/test_deidentify.py``; ``DICOM_DEIDENTIFICATION_VERSION`` is pinned there to a
-digest of this module's definitions, of the Annex E table it applies and of the upload gate's allowlist in
-``ingest.py``, so a behaviour change without a version bump fails
+digest of this module's definitions, of the Annex E table it applies, of the upload gate's allowlist in
+``ingest.py`` and of the encoding check in ``encoding.py``, so a behaviour change without a version bump fails
 the suite. Never re-pin an existing version: studies stamped with it were written by the old code.
 
 The tag table is the one dicom-anonymizer ships for the 2026c edition of the standard (``ANNEX_E_TABLE``). Its
