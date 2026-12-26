@@ -49,7 +49,7 @@ CI job `migrations`. These settings use an in-memory SQLite database, so neither
 ## Section 3 — Python test suites (several minutes)
 
 ```
-.venv/bin/python -m pytest --cov --cov-fail-under=70 -q
+.venv/bin/python -m pytest --cov --cov-fail-under=70 -q -n auto --dist worksteal
 DJANGO_SETTINGS_MODULE=projects.example.settings_test .venv/bin/python manage.py check
 DJANGO_SETTINGS_MODULE=projects.example.settings_test .venv/bin/python -m pytest projects/example/tests/ -q
 DJANGO_SETTINGS_MODULE=plugins.dicom.settings_test .venv/bin/python manage.py check

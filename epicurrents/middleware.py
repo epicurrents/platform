@@ -106,7 +106,10 @@ class ApiActivityLoggingMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        path = getattr(request, "path", "") or ""
+        # ``path_info``, not ``path``: the resolver routes by it, and under a
+        # script prefix (SCRIPT_NAME, FORCE_SCRIPT_NAME) ``path`` carries the
+        # prefix as well and stops matching while the endpoint still answers.
+        path = getattr(request, "path_info", "") or ""
         # Operational endpoints (health checks, public-key publication, etc.)
         # match _API_PATH_RE but are exempt from the data-interaction audit
         # trail. Treating them as non-API here skips both Activity-row
@@ -357,7 +360,7 @@ def maintenance_verdict(lock, request) -> bool:
     it goes the audit row of every read made in the window. Anything the flag
     says that is not one of those phases is treated as ``updating``.
     """
-    path = request.path
+    path = request.path_info
     method = request.method.upper()
     safe = method in _SAFE_METHODS
     if path in _LOCK_EXEMPT_PATHS:
