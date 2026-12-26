@@ -103,9 +103,10 @@ class FileSlice(io.BufferedReader):
 
 
 def checked_transfer_syntax(reader: HeaderReader):
-    """Return the transfer syntax of *reader*'s file, refusing a deflated one that unpacks past the limit.
+    """Return the transfer syntax of *reader*'s file and where its file meta ends.
 
-    pydicom unpacks a deflated file whole before it reads the first element, and a megabyte can unpack to a gigabyte.
+    A deflated file that unpacks past the limit is refused: pydicom unpacks one whole before it reads the first element,
+    and a megabyte can unpack to a gigabyte.
     The reader is left at the start of the file.
     """
     # Imported here for the same reason as in ingest.py: the app loads without pydicom installed.
@@ -114,6 +115,7 @@ def checked_transfer_syntax(reader: HeaderReader):
 
     read_preamble(reader, False)
     syntax = getattr(_read_file_meta_info(reader), "TransferSyntaxUID", None)
+    start = reader.tell()
     if syntax == DeflatedExplicitVRLittleEndian and reader.limit is not None:
         inflater = zlib.decompressobj(-zlib.MAX_WBITS)
         unpacked = 0
@@ -126,4 +128,4 @@ def checked_transfer_syntax(reader: HeaderReader):
                 raise HeaderTooLargeError(reader.limit)
             waiting = inflater.unconsumed_tail or reader.read_uncounted(_CHUNK)
     reader.seek(0)
-    return syntax
+    return syntax, start

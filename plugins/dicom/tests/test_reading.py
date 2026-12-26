@@ -162,6 +162,41 @@ class TestPixelDataIsCopied:
         assert out.PixelData == b"\1" * 100
         assert b"DOE^JANE" not in (tmp_path / "out.dcm").read_bytes()
 
+    @pytest.mark.parametrize("pixels_first", [False, True])
+    def test_one_element_without_a_vr_behind_the_pixels(self, tmp_path, pixels_first):
+        """It is read as implicit by itself; the elements after it, which have a VR, are not."""
+        ds = _dataset()
+        source = tmp_path / "in.dcm"
+        _save(ds, source)
+        head = source.read_bytes()
+        pixels = b"\xe0\x7f\x10\x00OW\0\0" + struct.pack("<L", 100) + b"\1" * 100
+        rows = b"\x28\x00\x10\x00" + struct.pack("<LH", 2, 2)
+        columns = b"\x28\x00\x11\x00US" + struct.pack("<HH", 2, 4)
+        patient = b"\x10\x00\x10\x00PN\x08\0DOE^JANE" + b"\x10\x00\x20\x00LO\x08\0SECRET77"
+        if pixels_first:
+            # Behind nothing but the character set, which pydicom converts as it reads it.
+            meta_end = 144 + struct.unpack("<L", head[140:144])[0]
+            charset = b"\x08\x00\x05\x00CS\x0a\0ISO_IR 192"
+            source.write_bytes(head[:meta_end] + charset + pixels + rows + columns + patient + head[meta_end:])
+        else:
+            source.write_bytes(head + pixels + rows + columns + patient)
+        out = _run(str(source), tmp_path)
+        assert (out.Rows, out.Columns, out.PixelData) == (2, 4, b"\1" * 100)
+        written = (tmp_path / "out.dcm").read_bytes()
+        assert b"DOE^JANE" not in written
+        assert b"SECRET77" not in written
+
+    def test_a_character_set_behind_the_pixels_applies_to_the_whole_file(self, tmp_path):
+        ds = _dataset()
+        ds.StudyDescription = "x"
+        source = tmp_path / "in.dcm"
+        _save(ds, source)
+        description = "Tähystys ".encode()
+        content = source.read_bytes().replace(b"LO\x02\0x ", b"LO" + struct.pack("<H", len(description)) + description)
+        pixels = b"\xe0\x7f\x10\x00OW\0\0" + struct.pack("<L", 100) + b"\1" * 100
+        source.write_bytes(content + pixels + b"\x08\x00\x05\x00CS\x0a\0ISO_IR 192")
+        assert _run(str(source), tmp_path).StudyDescription == "Tähystys"
+
     def test_a_length_that_looks_like_a_vr_behind_the_pixels(self, tmp_path):
         """0x4142 bytes: in implicit VR the length stands where a VR would, and reads as one."""
         ds = _dataset(ImplicitVRLittleEndian)
