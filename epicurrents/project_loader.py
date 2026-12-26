@@ -30,6 +30,7 @@ import json
 import os
 import re
 from pathlib import Path
+from types import ModuleType
 
 from django.core.exceptions import ImproperlyConfigured
 
@@ -78,6 +79,21 @@ def get_active_project() -> str:
     return os.getenv("EPICURRENTS_PROJECT", "").strip()
 
 
+def import_optional_module(dotted_path: str) -> ModuleType | None:
+    """Import *dotted_path*, or return ``None`` when the module itself does not exist.
+
+    A project or plugin may leave out its ``settings.py``, ``urls.py`` or ``public_urls.py``. An import that fails
+    *inside* a module that is there propagates: read as absence, a missing dependency booted the process without the
+    project's settings or its API, and said nothing (review finding 5e-04).
+    """
+    try:
+        return importlib.import_module(dotted_path)
+    except ModuleNotFoundError as error:
+        if error.name != dotted_path:
+            raise
+        return None
+
+
 def apply_project_settings(globs: dict) -> None:
     """Merge the active project's settings into *globs*.
 
@@ -86,7 +102,8 @@ def apply_project_settings(globs: dict) -> None:
 
     1. Validates that ``projects/<name>/`` exists.
     2. Appends ``"projects.<name>"`` to ``INSTALLED_APPS``.
-    3. Imports ``projects.<name>.settings`` (if present) and merges its public
+    3. Imports ``projects.<name>.settings`` (if present; an import that fails
+       inside it propagates) and merges its public
        names into *globs* using the list / dict / scalar strategy described at
        the top of this module.
 
@@ -111,9 +128,8 @@ def apply_project_settings(globs: dict) -> None:
         installed.append(project_app)
 
     # Merge project settings (optional — projects without a settings.py are valid).
-    try:
-        proj_mod = importlib.import_module(f"projects.{name}.settings")
-    except ModuleNotFoundError:
+    proj_mod = import_optional_module(f"projects.{name}.settings")
+    if proj_mod is None:
         return
 
     for key, value in vars(proj_mod).items():
