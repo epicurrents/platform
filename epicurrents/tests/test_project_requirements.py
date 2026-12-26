@@ -325,6 +325,15 @@ class TestFrontendBuildSeesTheProject:
         assert [step["with"]["node-version"] for step in setup] == [major]
 
 
+# An owner that no machine running the suite has, so that a hand-over always has work to do.
+_STAT = '#!/bin/sh\n[ "$1 $2" = "-c %u:%g" ] || exit 9\necho 1234:1235\n'
+
+
+def _executable(path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(0o755)
+
+
 class TestFrontendLinks:
     """The service's own script, run against a stand-in for projects/."""
 
@@ -334,7 +343,18 @@ class TestFrontendLinks:
         command = _services()["frontend-links"]["command"]
         assert command[:2] == ["sh", "-ec"]
         script = command[2].replace("$$", "$").replace("/repo/projects", str(projects))
-        return subprocess.run(["sh", "-ec", script], capture_output=True, text=True, check=False)
+        # BSD stat has no -c, and handing a file to another account takes root.
+        bin_dir = projects.parent / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        _executable(bin_dir / "stat", _STAT)
+        _executable(bin_dir / "chown", f'#!/bin/sh\necho "$*" >> {projects.parent}/chown.log\n')
+        return subprocess.run(
+            ["sh", "-ec", script],
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
     def _project(self, projects, name):
         frontend = projects / name / "frontend"
@@ -353,6 +373,8 @@ class TestFrontendLinks:
             assert result.returncode == 0, result.stderr
         assert (frontend / "node_modules").is_symlink()
         assert (frontend / "node_modules").resolve() == modules
+        # The link belongs to whoever owns the project's frontend.
+        assert (tmp_path / "chown.log").read_text().splitlines() == [f"-h 1234:1235 {frontend}/node_modules"] * 2
         assert not (projects / "backend_only" / "frontend").exists()
 
     def test_a_real_directory_is_left_and_the_rest_are_linked(self, tmp_path):
@@ -394,22 +416,25 @@ class TestFrontendBuildStopsAtTheFirstFailure:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         log = tmp_path / "calls.log"
-        (bin_dir / "npm").write_text(
+        _executable(
+            bin_dir / "npm",
             "#!/bin/sh\n"
             'call="$(basename "$PWD"): npm $*"\n'
             '[ -n "$DROPPED" ] || call="$call as root"\n'
             f'echo "$call" >> {log}\n'
             f'[ "$call" = "{fail_on}" ] && exit 1\n'
-            "exit 0\n"
+            "exit 0\n",
         )
-        (bin_dir / "npm").chmod(0o755)
-        (bin_dir / "chown").write_text(f'#!/bin/sh\necho "chown" >> {log}\n')
-        (bin_dir / "chown").chmod(0o755)
+        _executable(bin_dir / "stat", _STAT)
+        _executable(bin_dir / "chown", f'#!/bin/sh\necho "chown $1 $2" >> {log}\n')
         # Drops its own options and runs the command, saying that it was asked to.
-        (bin_dir / "setpriv").write_text(
-            '#!/bin/sh\n[ "$1 $3 $5" = "--reuid --regid --clear-groups" ] || exit 9\nshift 5\nDROPPED=1 exec "$@"\n'
+        _executable(
+            bin_dir / "setpriv",
+            "#!/bin/sh\n"
+            '[ "$1 $2 $3 $4 $5" = "--reuid 1234 --regid 1235 --clear-groups" ] || exit 9\n'
+            "shift 5\n"
+            'DROPPED=1 exec "$@"\n',
         )
-        (bin_dir / "setpriv").chmod(0o755)
         script = self._script().replace("/repo/frontend", str(root))
         result = subprocess.run(
             ["sh", "-ec", script],
@@ -425,7 +450,8 @@ class TestFrontendBuildStopsAtTheFirstFailure:
     def test_a_clean_run_reaches_every_step(self, tmp_path):
         code, calls = self._run(tmp_path, fail_on="none")
         assert code == 0
-        assert calls[-1] == "chown"
+        assert calls[0] == "chown -h 1234:1235", "the tree is handed over before npm runs"
+        assert calls[-1].startswith("chown -R ")
         assert "viewer: npm ci --ignore-scripts" in calls
         assert "frontend: npm run build" in calls
         assert not [call for call in calls if call.endswith("as root")]
@@ -433,7 +459,7 @@ class TestFrontendBuildStopsAtTheFirstFailure:
     @pytest.mark.parametrize("index", range(6))
     def test_a_failing_step_is_the_last_one_run(self, tmp_path, index):
         _code, clean = self._run(tmp_path / "clean", fail_on="none")
-        steps = [c for c in clean if c != "chown"]
+        steps = [c for c in clean if not c.startswith("chown")]
         assert len(steps) == 6, f"the build has {len(steps)} npm steps now; update the parametrisation"
         code, calls = self._run(tmp_path / "failing", fail_on=steps[index])
         assert code != 0, f"the build exited 0 after {steps[index]} failed"
