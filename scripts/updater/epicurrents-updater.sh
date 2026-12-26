@@ -55,7 +55,7 @@ set -euo pipefail
 # the files it publishes into the spool set their own mode.
 umask 077
 
-AGENT_VERSION=9
+AGENT_VERSION=10
 PROTOCOL=1
 OPERATION_UPDATE="platform.update"
 OPERATION_BACKUP="platform.backup"
@@ -130,6 +130,10 @@ STATE_HEARTBEAT="$STATE_DIR/agent.json"
 # absent between runs.
 RUN_DEADLINE="$STATE_DIR/run-deadline"
 STATE_CONFIGURATION="$STATE_DIR/configuration.json"
+# The highest version that has been in place here with no job in flight. An
+# update below it is refused, since a rollback lowers the installed version and
+# with it what counts as newer.
+VERSION_FLOOR="$STATE_DIR/version-floor"
 # A snapshot name as update.sh writes them: a label, a UTC date and a time.
 SNAPSHOT_NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]{8}-[0-9]{6}$'
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -2110,6 +2114,69 @@ installed_tree_version() {
     clean "${version:0:32}"
 }
 
+is_version() {
+    [[ "$1" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]]
+}
+
+version_gt() {
+    # $1 > $2, both plain MAJOR.MINOR.PATCH, as in update.sh.
+    local a b i
+    IFS=. read -r -a a <<< "$1"
+    IFS=. read -r -a b <<< "$2"
+    for i in 0 1 2; do
+        if [ "${a[i]}" -gt "${b[i]}" ]; then return 0; fi
+        if [ "${a[i]}" -lt "${b[i]}" ]; then return 1; fi
+    done
+    return 1
+}
+
+raise_version_floor() {
+    # Records the installed version when it is the highest seen. Called at the
+    # start of a tick, before any request or marker is read, and only while no
+    # job is in flight: a release in its verification window, or one that
+    # failed and is being rolled back, was never confirmed, and recording it
+    # would refuse the lower-numbered release that replaces it. An update.sh
+    # from a shell is waited out for the same reason. A floor that does not
+    # read as a version is left for a person to look at.
+    local installed floor tmp
+    if in_flight_elsewhere "" || update_sh_running; then
+        return 0
+    fi
+    installed="$(installed_tree_version)"
+    is_version "$installed" || return 0
+    if [ -f "$VERSION_FLOOR" ]; then
+        floor="$(cat "$VERSION_FLOOR" 2>/dev/null || true)"
+        if ! is_version "$floor" || ! version_gt "$installed" "$floor"; then
+            return 0
+        fi
+    fi
+    if tmp="$(mktemp "$STATE_DIR/.version-floor.XXXXXX")" \
+        && printf '%s\n' "$installed" > "$tmp" && mv -f "$tmp" "$VERSION_FLOOR"; then
+        log "version $installed is the lowest an update from the platform may install from now on"
+    else
+        [ -z "$tmp" ] || rm -f "$tmp"
+        log "the version floor could not be written to $VERSION_FLOOR; trying again on the next tick"
+    fi
+    return 0
+}
+
+below_version_floor() {
+    # $1 = the package's version. 0, with the reason printed, when it is below
+    # the floor or the floor cannot be read; 1 when it may be installed.
+    local floor
+    [ -f "$VERSION_FLOOR" ] || return 1
+    floor="$(cat "$VERSION_FLOOR" 2>/dev/null || true)"
+    if ! is_version "$floor"; then
+        printf '%s holds no version, so the package cannot be compared with the releases that ran here' "$VERSION_FLOOR"
+        return 0
+    fi
+    if is_version "$1" && ! version_gt "$floor" "$1"; then
+        return 1
+    fi
+    printf 'the package is version %s and this deployment has run %s; after a rollback the platform may install only that release or a later one. To allow an older one, delete %s as root, or apply it from a shell with update.sh' \
+        "$(clean "$1")" "$floor" "$VERSION_FLOOR"
+}
+
 accept_update() {
     # $1 = the request copy.
     local request="$1" sha work copy have size rc token key err
@@ -2163,6 +2230,10 @@ accept_update() {
     fi
     JOB_INSTALLED_BEFORE="$(fact installed)"
     JOB_TARGET="$(fact version)"
+    if err="$(below_version_floor "$JOB_TARGET")"; then
+        refuse version_not_newer "$err"
+        return
+    fi
     JOB_STEP=""
     # The package verified. A signature by the successor key is what settles
     # a rotation: from here on that key is the current one. And a manifest
@@ -3049,6 +3120,7 @@ in_flight_elsewhere() {
 
 tick() {
     local path id state
+    raise_version_floor
     # Requests first, oldest first, so a queue drains in order; a request
     # while another job is in flight waits for its turn. One request per
     # tick: the next is looked at once this one has reached a state that

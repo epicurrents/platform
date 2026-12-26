@@ -1765,6 +1765,108 @@ class TestStandaloneRollback:
         assert staged.status(job_id)["state"] == "rollback_failed"
 
 
+class TestVersionFloor:
+    """A rollback does not reopen the way to an old release (review finding 3b-06).
+
+    ``--require-newer`` compares with the installed version, which a rollback lowers, so any signed package between the
+    snapshot and the release that ran would install.
+    """
+
+    def _install(self, staged: Staged, version: str) -> None:
+        """Stand in for what puts a release in place: the agent, a rollback or a shell."""
+        (staged.root / "epicurrents" / "version.py").write_text(f'__version__ = "{version}"\n')
+        (staged.fake_dir / "installed").write_text(version)
+        (staged.fake_dir / "running-version").write_text(version)
+
+    def _floor(self, staged: Staged) -> str:
+        path = staged.state_dir / "version-floor"
+        return path.read_text().strip() if path.exists() else ""
+
+    def _ask(self, staged: Staged, version: str) -> dict:
+        (staged.fake_dir / "package").write_text(version)
+        job_id = _request(staged, _package(staged, version.encode()))
+        result = _run(staged)
+        assert result.returncode == 0, result.stderr
+        return {**staged.status(job_id), "log": staged.log(job_id)}
+
+    def _rolled_back(self, tmp_path, fakebin) -> Staged:
+        """A deployment that ran 0.10.0 and was rolled back to 0.2.0."""
+        staged = _stage(tmp_path, fakebin, installed="0.10.0")
+        _run(staged)
+        self._install(staged, "0.2.0")
+        _run(staged)
+        assert self._floor(staged) == "0.10.0"
+        return staged
+
+    def test_a_release_older_than_one_that_ran_is_refused(self, fakebin, tmp_path):
+        staged = self._rolled_back(tmp_path, fakebin)
+        status = self._ask(staged, "0.9.0")
+        assert status["state"] == "failed" and status["reason"] == "refused_version_not_newer"
+        assert "this deployment has run 0.10.0" in status["log"]
+        assert not any("--archive" in call for call in staged.job_calls())
+        assert staged.flag() is None
+
+    @pytest.mark.parametrize("version", ["0.10.0", "0.10.1", "1.0.0"])
+    def test_the_release_that_ran_and_later_ones_install(self, fakebin, tmp_path, version):
+        staged = self._rolled_back(tmp_path, fakebin)
+        assert self._ask(staged, version)["state"] == "awaiting_verification"
+
+    def test_a_first_request_after_the_floor_is_introduced_installs(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin, installed="0.2.0")
+        assert self._ask(staged, "0.3.0")["state"] == "awaiting_verification"
+        assert self._floor(staged) == "0.2.0"
+
+    def test_a_release_nobody_confirmed_sets_no_floor(self, fakebin, tmp_path):
+        # The release that replaces a rejected one may carry a lower number than it.
+        staged = _stage(tmp_path, fakebin, installed="0.2.0")
+        assert self._ask(staged, "0.4.0")["state"] == "awaiting_verification"
+        self._install(staged, "0.4.0")
+        _run(staged)
+        assert self._floor(staged) == "0.2.0"
+
+    def test_a_confirmed_release_is_the_floor_before_a_late_rollback(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin, installed="0.2.0")
+        job_id = self._ask(staged, "0.4.0")["job_id"]
+        self._install(staged, "0.4.0")
+        (staged.jobs / f"{job_id}.verify").write_text("")
+        _run(staged)
+        assert staged.status(job_id)["state"] == "succeeded"
+        # What the stand-in for update.sh reports as restored.
+        (staged.fake_dir / "installed").write_text("0.2.0")
+        (staged.jobs / f"{job_id}.rollback").write_text("")
+        _run(staged)
+        assert staged.status(job_id)["state"] == "rolled_back", staged.log(job_id)
+        assert self._floor(staged) == "0.4.0"
+
+    def test_a_disabled_agent_still_records(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin, enabled=False, installed="0.10.0")
+        _run(staged)
+        assert self._floor(staged) == "0.10.0"
+
+    def test_nothing_is_recorded_while_update_sh_runs_from_a_shell(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin, installed="0.10.0")
+        lock = staged.root / "backups" / ".update.lock"
+        lock.parent.mkdir(exist_ok=True)
+        lock.write_text("")
+        inode = lock.stat().st_ino
+        (staged.fake_dir / "proc-locks").write_text(f"1: FLOCK  ADVISORY  WRITE 4242 08:01:{inode} 0 EOF\n")
+        _run(staged)
+        assert self._floor(staged) == ""
+
+    def test_a_floor_that_is_no_version_refuses_and_is_left(self, fakebin, tmp_path):
+        staged = _stage(tmp_path, fakebin)
+        staged.state_dir.mkdir(exist_ok=True)
+        (staged.state_dir / "version-floor").write_text("latest\n")
+        status = self._ask(staged, "0.2.0")
+        assert status["reason"] == "refused_version_not_newer"
+        assert self._floor(staged) == "latest"
+
+    def test_deleting_the_file_lowers_the_floor(self, fakebin, tmp_path):
+        staged = self._rolled_back(tmp_path, fakebin)
+        (staged.state_dir / "version-floor").unlink()
+        assert self._ask(staged, "0.9.0")["state"] == "awaiting_verification"
+
+
 class TestKeyRotation:
     """A release may announce its successor key inside the signed manifest;
     the agent installs it beside the current key and promotes it the first
@@ -2285,7 +2387,7 @@ def test_the_agent_and_installer_parse_and_carry_a_version():
     for script in (AGENT, INSTALLER):
         subprocess.run(["bash", "-n", str(script)], check=True)
     body = AGENT.read_text()
-    assert "AGENT_VERSION=9" in body
+    assert "AGENT_VERSION=10" in body
     assert 'OPERATION_UPDATE="platform.update"' in body
     assert 'OPERATION_BACKUP="platform.backup"' in body and 'OPERATION_ROLLBACK="platform.rollback"' in body
 
