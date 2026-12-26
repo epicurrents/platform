@@ -138,8 +138,9 @@ def identity_domain(claims: dict) -> str:
     The ``email`` claim counts only when the provider says it verified it: ``email_verified``, or Entra's ``xms_edov``.
     Entra's bare ``email`` is the account's mail attribute, which it documents as unverified and not for authorisation.
     Without that, the domain is that of the user principal name (``upn``, then ``preferred_username``), whose domain
-    has to be one the tenant has proven. Callers treat ``""`` as "not allowed" when an allowlist is configured, and a
-    guest (:func:`is_guest`) has no domain here.
+    has to be one the tenant has proven. A guest (:func:`is_guest`) has no domain here, and is refused first because
+    ``xms_edov`` is true for a guest's own address too. Callers treat ``""`` as "not allowed" when an allowlist is
+    configured.
     """
     if is_guest(claims):
         return ""
