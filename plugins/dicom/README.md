@@ -79,7 +79,7 @@ One row per DICOM study **per author**. The same `StudyInstanceUID` uploaded by 
 | `content_hash` | SHA-256 over `SECRET_KEY : author PK : study_instance_uid`. The public URL identifier; never expose the integer PK. |
 | `attachment_content_type` + `attachment_object_id` | Optional GenericForeignKey to a parent object (today: a `Recording`). An attached study inherits the parent's read access — see [Access control](#access-control). |
 | `deleted_at` | Soft delete; non-null rows are hidden from every read surface and hard-deleted by the purge task after the retention window. |
-| `access_rights`, `collection_memberships`, `dataset_memberships`, `tagged_items` | Reverse `GenericRelation`s per the GenericFK target cascade pattern in AGENTS.md. |
+| `access_rights`, `collection_memberships`, `dataset_memberships`, `tagged_items`, `annotations`, `events`, `interruptions`, `labels` | Reverse `GenericRelation`s per the GenericFK target cascade pattern in AGENTS.md. |
 
 ### `DicomSeries`
 

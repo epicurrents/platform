@@ -663,7 +663,7 @@ The security fixes in 0.4 add operator steps. Several of them trust the database
 5. **Seal the history.** `seal_audit_history` seals every older row that now verifies, rows erased before the upgrade included.
 6. **Set the floor.** `audit_unkeyed_floor` prints the line; add it to `.env` and restart.
 7. **Record a clean baseline.** `verify_audit_integrity` should report no anomaly. A row it names is an integrity alarm, not an upgrade leftover.
-8. **Read the reports**, in any order. Each reads only and lists by hash or id. `lapsed_dataset_members` lists the memberships that stopped conveying with migration `library.0008`, and in a second table those that convey only through a superuser adder. `overcap_grants` lists the grants the delegation cap would refuse today; its `giver_may_not_share` rows are the delegated grants that lapsed with this release, and each comes back if its giver may share again. `weak_share_tokens` lists share links the platform did not generate. `check_stored_recordings` lists recordings an older de-identification pass left text in. `sweep_recording_files` lists uploads left on disk by an ingest whose worker was killed; run it again with `--delete` once the list is accounted for.
+8. **Read the reports**, in any order. Each reads only and lists by hash or id. `lapsed_dataset_members` lists the memberships that stopped conveying with migration `library.0008`, and in a second table those that convey only through a superuser adder. `overcap_grants` lists the grants the delegation cap would refuse today; its `giver_may_not_share` rows are the delegated grants that lapsed with this release, and each comes back if its giver may share again. `weak_share_tokens` lists share links the platform did not generate. `check_stored_recordings` lists recordings an older de-identification pass left text in. `sweep_recording_files` lists uploads left on disk by an ingest whose worker was killed; run it again with `--delete` once the list is accounted for. `purge_orphaned_annotations` counts the annotations left behind by media files and DICOM studies already purged or erased, and removes them with `--delete`.
 9. **Downstream projects** move their pin to `>=0.4,<0.5` after checking each read extension's answer (a bare `True` now grants de-identified read) and the `AccessRight` rows they write, and move off the old recording lookup helper names before 0.5. The [CHANGELOG](../CHANGELOG.md) names each.
 
 ```bash
@@ -681,6 +681,7 @@ docker compose run --rm web python manage.py lapsed_dataset_members
 docker compose run --rm web python manage.py overcap_grants
 docker compose run --rm web python manage.py weak_share_tokens
 docker compose run --rm web python manage.py check_stored_recordings
+docker compose run --rm web python manage.py purge_orphaned_annotations
 docker compose run --rm web python manage.py sweep_recording_files
 ```
 

@@ -27,7 +27,8 @@ Supported media types are `document` (markdown, HTML, PDF — rendered by the vi
 
 Reverse `GenericRelation`s match `Recording` so the same library / access /
 audit-trail plumbing applies: `access_rights`, `collection_memberships`,
-`dataset_memberships`, `tagged_items`.
+`dataset_memberships`, `tagged_items`, `annotations`, `events`,
+`interruptions`, `labels`.
 
 ## Storage
 
