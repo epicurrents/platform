@@ -1,5 +1,7 @@
 """The ``hed`` validator: what a code's value may carry under the rules that keep it a confined vocabulary."""
 
+from itertools import permutations
+
 import pytest
 
 from annotations.redaction import textless_code_value
@@ -7,14 +9,17 @@ from annotations.vocabularies import validate_code
 from plugins.hedscore.schema import SCHEMA_PIN, load_schema
 from plugins.hedscore.validation import (
     MAX_DEPTH,
+    MAX_DERIVATIONS,
     MAX_LENGTH,
     MAX_NUMBERS,
+    MAX_SENSOR_LISTS,
     MAX_TAGS,
     NUMERIC_CLASS,
     NUMERIC_DOMAINS,
     canonicalise_hed,
     validate_hed,
 )
+from recordings.processors.channel_labels import CANONICAL_EEG_ORDER, canonicalise_label
 
 PIN = SCHEMA_PIN.as_meta()
 
@@ -106,6 +111,10 @@ class TestPlaceholderValues:
     )
     def test_a_number_has_one_spelling(self, number):
         refuses(f"Feature-amplitude/{number} uV", "written plainly|written in")
+
+    @pytest.mark.parametrize("number", ["1\u0665\u0660", "\uff11\uff15\uff10"])
+    def test_a_digit_is_an_ascii_digit(self, number):
+        refuses(f"Feature-amplitude/{number} uV", "")
 
     @pytest.mark.parametrize(
         ("value", "match"),
@@ -251,6 +260,36 @@ class TestSensorList:
     def test_an_empty_entry_is_refused(self):
         refuses("Sensor-list/F7;;T7", "not a canonical channel label")
 
+    def test_a_list_may_name_every_electrode(self):
+        accepts(f"Spike, Sensor-list/{';'.join(CANONICAL_EEG_ORDER)}")
+
+    def test_the_lists_of_a_string_are_capped(self):
+        lists = [f"Sensor-list/{label}" for label in CANONICAL_EEG_ORDER]
+        accepts(", ".join(lists[:MAX_SENSOR_LISTS]))
+        refuses(", ".join(lists[: MAX_SENSOR_LISTS + 1]), "sensor lists")
+
+    def test_the_pairs_of_a_string_are_capped_across_its_lists(self):
+        pairs = [f"Fp1-{label}" for label in CANONICAL_EEG_ORDER if label not in ("Fp1", "A1", "A2", "M1", "M2")]
+        accepts(f"Sensor-list/{';'.join(pairs[:MAX_DERIVATIONS])}")
+        halves = pairs[: MAX_DERIVATIONS // 2], pairs[MAX_DERIVATIONS // 2 : MAX_DERIVATIONS + 1]
+        refuses(", ".join(f"Sensor-list/{';'.join(half)}" for half in halves), "pairs of electrodes")
+
+    def test_text_written_in_channel_labels_is_refused_or_lost(self):
+        """The review's encoding (5c-02): each choice of an entry not yet used is a digit of the text."""
+        singles = list(CANONICAL_EEG_ORDER)
+        pairs = [f"{a}-{b}" for a in singles for b in singles if a != b]
+        alphabet = singles + [pair for pair in pairs if canonicalise_label(pair) == pair]
+        written = []
+        for text in ("Jane Roe, MRN 12345, b. 1985-03-12, left temporal", "Jane Roe"):
+            number, pool, labels = int.from_bytes(text.encode(), "big"), list(alphabet), []
+            while number:
+                number, index = divmod(number, len(pool))
+                labels.append(pool.pop(index))
+            written.append(labels)
+        refuses(f"Sensor-list/{';'.join(written[0])}", "pairs of electrodes")
+        stored = {canonicalise_hed(f"Sensor-list/{';'.join(order)}") for order in permutations(written[1][:5])}
+        assert len(stored) == 1
+
 
 class TestStructure:
     @pytest.mark.parametrize("value", ["Spike,", ", Spike", "Spike,,Left", "()", "Spike, ()"])
@@ -291,6 +330,8 @@ class TestCanonicalForm:
             ("((Spike))", "Spike"),
             ("(Spike, (Left), ((Sensor-list/F7)))", "(Spike, Left, Sensor-list/F7)"),
             ("(Spike, (Left, (Greater-than, Right)))", "(Spike, (Left, (Greater-than, Right)))"),
+            ("Sensor-list/T7;O1;F7-T7;F7;Fp1", "Sensor-list/Fp1;F7;F7-T7;T7;O1"),
+            ("(Sensor-list/T7;F7, Sensor-list/F7;T7)", "Sensor-list/F7;T7"),
         ],
     )
     def test_one_spelling_per_meaning(self, written, canonical):
