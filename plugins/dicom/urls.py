@@ -285,14 +285,14 @@ def _visible_study_created_at(study: DicomStudy, user) -> datetime:
 def _without_dummy(study: DicomStudy, value: str, dummy: str) -> str:
     """Return *value* as the study endpoints serve it: empty where the header pass wrote *dummy* in its place.
 
-    Only a study every file of which went through the pass is blanked. One
-    stored as uploaded keeps its own values, a real date equal to the dummy
-    among them. The OHIF and DICOMweb payloads are not blanked: they describe
-    the stored files, which carry the dummies.
+    A study with any ready file stored as uploaded keeps its own values, a
+    real date equal to the dummy among them. One with no ready file is blanked
+    too: its version is null because there is no file to take it from, not
+    because one is stored as uploaded. The OHIF and DICOMweb payloads are not
+    blanked: they describe the stored files, which carry the dummies.
     """
-    if study.deidentification_version is not None and value == dummy:
-        return ""
-    return value
+    stored_as_uploaded = study.num_instances > 0 and study.deidentification_version is None
+    return "" if value == dummy and not stored_as_uploaded else value
 
 
 def _study_out(study: DicomStudy, user, *, can_share: bool | None = None) -> DicomStudyOut:

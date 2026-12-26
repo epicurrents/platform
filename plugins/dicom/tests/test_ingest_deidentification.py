@@ -80,6 +80,19 @@ class TestUploadStoresTheCleanedFile:
             assert (served["patient_id"], served["study_date"], served["study_time"]) == ("", "", "")
         assert detail["series"][0]["series_date"] == ""
 
+    def test_no_dummy_is_served_when_no_file_reached_storage(self, auth_client, make_dicom_bytes, monkeypatch):
+        def full_disk(*args, **kwargs):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr("plugins.dicom.urls.shutil.move", full_disk)
+        client, _ = auth_client
+        _upload(client, _payload(make_dicom_bytes))
+        study = DicomInstance.objects.get().series.study
+        assert (study.num_instances, study.deidentification_version, study.patient_id) == (0, None, "X")
+
+        (listed,) = client.get("/plugin/dicom/api/v1/dicom/studies/").json()
+        assert (listed["patient_id"], listed["study_date"]) == ("", "")
+
     def test_the_two_digests_describe_the_two_files(self, auth_client, make_dicom_bytes, dicom_dirs):
         client, _ = auth_client
         upload_dir, _ = dicom_dirs
