@@ -124,6 +124,67 @@ class TestDomainAllowlist:
         assert identity_domain(claims) == "hospital-a.org"
 
 
+class TestTheDomainIsVouchedFor:
+    """1-06: Entra's bare ``email`` claim is the mail attribute, which nobody verified, and a guest's own address."""
+
+    ALLOWED = provider(allowed_domains=["hospital-a.org"])
+
+    @staticmethod
+    def entra(**claims):
+        """The claims Entra issues, which hold no ``email_verified``."""
+        base = make_claims(**claims)
+        if "email_verified" not in claims:
+            del base["email_verified"]
+        return base
+
+    @pytest.mark.parametrize(
+        ("claims", "allowed"),
+        [
+            # An address alone vouches for nothing.
+            ({}, False),
+            # A member with somebody else's address in the mail attribute.
+            ({"upn": "bob@elsewhere.org"}, False),
+            ({"preferred_username": "bob@elsewhere.org"}, False),
+            # A member by the principal name, whatever the mail attribute says.
+            ({"upn": "alice@hospital-a.org", "email": "alice@gmail.com"}, True),
+            ({"preferred_username": "alice@hospital-a.org"}, True),
+            # The claim Entra has for a verified address, in the spellings it comes in.
+            ({"xms_edov": True, "upn": "alice@tenant.onmicrosoft.com"}, True),
+            ({"xms_edov": "1"}, True),
+            ({"xms_edov": False}, False),
+            ({"xms_edov": "false"}, False),
+            ({"email_verified": "false"}, False),
+        ],
+    )
+    def test_only_a_vouched_address_or_the_principal_name_counts(self, claims, allowed):
+        assert email_domain_allowed(self.entra(**claims), self.ALLOWED) is allowed
+
+    @pytest.mark.parametrize(
+        "claims",
+        [
+            {"preferred_username": "alice_hospital-a.org#EXT#@tenant.onmicrosoft.com"},
+            {"upn": "alice_hospital-a.org_EXT_@hospital-a.org"},
+            {"acct": 1},
+            {"acct": "1"},
+            {"idp": "https://sts.windows.net/another-tenant/"},
+            {"idp": "live.com"},
+        ],
+    )
+    def test_a_guest_is_refused_even_with_a_verified_address_in_the_list(self, claims):
+        claims = {"xms_edov": True, "preferred_username": "alice@hospital-a.org", **claims}
+        assert not email_domain_allowed(self.entra(**claims), self.ALLOWED)
+
+    @pytest.mark.parametrize(
+        "idp", ["https://login.microsoftonline.com/tenant-guid/v2.0", "https://sts.windows.net/tenant-guid/"]
+    )
+    def test_a_member_whose_idp_is_the_tenant_itself_is_no_guest(self, idp):
+        claims = self.entra(idp=idp, acct=0, preferred_username="alice@hospital-a.org")
+        assert email_domain_allowed(claims, self.ALLOWED)
+
+    def test_an_empty_allowlist_still_lets_guests_in(self):
+        assert email_domain_allowed(self.entra(acct=1), provider())
+
+
 # ── resolve_identity (find-or-create) ────────────────────────────────────────
 
 
@@ -174,6 +235,12 @@ class TestResolveIdentity:
         with pytest.raises(OIDCAuthError) as exc:
             resolve_identity("entra", provider(), make_claims(email_verified=False))
         assert exc.value.reason == "auto_create_disabled"
+
+    @override_settings(OIDC_AUTO_CREATE_USERS=False, OIDC_LINK_BY_VERIFIED_EMAIL=True)
+    def test_a_claim_spelled_as_the_string_false_does_not_link(self):
+        get_user_model().objects.create_user(username="alice", email="alice@hospital-a.org", password="x")
+        with pytest.raises(OIDCAuthError):
+            resolve_identity("entra", provider(), make_claims(email_verified="false"))
 
 
 @pytest.mark.django_db
