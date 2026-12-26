@@ -30,6 +30,7 @@ import json
 import os
 import re
 from pathlib import Path
+from types import ModuleType
 
 from django.core.exceptions import ImproperlyConfigured
 
@@ -39,9 +40,9 @@ _BASE_DIR = Path(__file__).resolve().parent.parent
 # Path to the project lifecycle state registry.
 STATE_FILE = _BASE_DIR / "projects" / ".state.json"
 
-# Table-name prefix used by deactivate_project to archive project tables,
-# and matched by activate_project / remove_project_data when restoring or
-# dropping them.  Defined once here so the three commands cannot drift
+# Table-name prefix used by deactivate_project to archive project tables.
+# Which archived table is whose is answered by archived_project_tables(), not
+# by the prefix alone.  Defined once here so the three commands cannot drift
 # apart.
 ARCHIVE_PREFIX = "_archived_"
 
@@ -78,6 +79,21 @@ def get_active_project() -> str:
     return os.getenv("EPICURRENTS_PROJECT", "").strip()
 
 
+def import_optional_module(dotted_path: str) -> ModuleType | None:
+    """Import *dotted_path*, or return ``None`` when the module itself does not exist.
+
+    A project or plugin may leave out its ``settings.py``, ``urls.py`` or ``public_urls.py``. An import that fails
+    *inside* a module that is there propagates: read as absence, a missing dependency booted the process without the
+    project's settings or its API, and said nothing (review finding 5e-04).
+    """
+    try:
+        return importlib.import_module(dotted_path)
+    except ModuleNotFoundError as error:
+        if error.name != dotted_path:
+            raise
+        return None
+
+
 def apply_project_settings(globs: dict) -> None:
     """Merge the active project's settings into *globs*.
 
@@ -86,7 +102,8 @@ def apply_project_settings(globs: dict) -> None:
 
     1. Validates that ``projects/<name>/`` exists.
     2. Appends ``"projects.<name>"`` to ``INSTALLED_APPS``.
-    3. Imports ``projects.<name>.settings`` (if present) and merges its public
+    3. Imports ``projects.<name>.settings`` (if present; an import that fails
+       inside it propagates) and merges its public
        names into *globs* using the list / dict / scalar strategy described at
        the top of this module.
 
@@ -111,9 +128,8 @@ def apply_project_settings(globs: dict) -> None:
         installed.append(project_app)
 
     # Merge project settings (optional — projects without a settings.py are valid).
-    try:
-        proj_mod = importlib.import_module(f"projects.{name}.settings")
-    except ModuleNotFoundError:
+    proj_mod = import_optional_module(f"projects.{name}.settings")
+    if proj_mod is None:
         return
 
     for key, value in vars(proj_mod).items():
@@ -139,7 +155,8 @@ def apply_project_settings(globs: dict) -> None:
 #   {
 #     "<project_name>": {
 #       "status": "archived" | "active",
-#       "archived_at": "<ISO-8601 timestamp> | null"
+#       "archived_at": "<ISO-8601 timestamp> | null",
+#       "tables": {"<archived table>": "<original table>"}   (absent when none is archived)
 #     }
 #   }
 
@@ -162,6 +179,71 @@ def get_project_state() -> dict:
 def set_project_state(state: dict) -> None:
     """Write *state* to ``projects/.state.json``."""
     STATE_FILE.write_text(json.dumps(state, indent=2, default=str) + "\n")
+
+
+def archived_project_tables(name: str) -> tuple[dict[str, str], list[str]]:
+    """Return project *name*'s archived tables as ``{archived: original}``, and the tables that only look like them.
+
+    ``deactivate_project`` records the tables it renames in the state file, and a record that names a table still in
+    the database is the answer. Without one (an archive older than the record, or a lost state file) the tables are
+    found by their prefix. That prefix also matches the tables of every project whose name begins ``<name>_``
+    (review finding 5e-06), so a table another project's record names, or that carries the prefix of a longer app
+    label in the migration history or the state file, is left out and returned in the second value instead.
+    So is a table that references ``_archived_<name>``: that table can only be the ``Demo`` model of ``clinic``
+    when *name* is ``clinic_demo``, and what references it is most likely the model's many-to-many table.
+
+    A table found by its prefix must follow Django's ``<app_label>_<model>`` naming. One with a custom
+    ``Meta.db_table`` is found through the record only.
+    """
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        existing = set(connection.introspection.table_names(cursor))
+        labels = set()
+        if "django_migrations" in existing:
+            cursor.execute("SELECT DISTINCT app FROM django_migrations")
+            labels = {row[0] for row in cursor.fetchall()}
+    state = get_project_state()
+
+    recorded = {
+        archived: original
+        for archived, original in state.get(name, {}).get("tables", {}).items()
+        if archived in existing
+    }
+    if recorded:
+        return recorded, []
+
+    model_table = f"{ARCHIVE_PREFIX}{name}"
+    referencing = set()
+    if model_table in existing:
+        with connection.cursor() as cursor:
+            for table in existing:
+                if table.startswith(f"{model_table}_"):
+                    relations = connection.introspection.get_relations(cursor, table)
+                    if any(target[1] == model_table for target in relations.values()):
+                        referencing.add(table)
+
+    claimed = referencing | {
+        table for other, entry in state.items() if other != name for table in entry.get("tables", {})
+    }
+    longer = tuple(f"{ARCHIVE_PREFIX}{label}_" for label in labels | set(state) if label.startswith(f"{name}_"))
+    found, left_out = {}, []
+    for table in sorted(existing):
+        if not table.startswith(f"{ARCHIVE_PREFIX}{name}_"):
+            continue
+        if table in claimed or table.startswith(longer):
+            left_out.append(table)
+        else:
+            found[table] = table.removeprefix(ARCHIVE_PREFIX)
+    return found, left_out
+
+
+def left_out_notice(name: str, tables: list[str]) -> str:
+    """The warning for archived tables that match *name*'s prefix and were taken for another project's."""
+    return (
+        f"{len(tables)} archived table(s) match the name {name!r} but look like another project's, and were left "
+        "alone:\n" + "\n".join(f"  {table}" for table in tables)
+    )
 
 
 #: The option that lets a project lifecycle command run under production settings.

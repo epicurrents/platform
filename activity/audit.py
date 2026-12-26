@@ -1329,7 +1329,10 @@ def create_chained_change_log(
     to the surrounding parent without threading it through every call
     site. The signal-driven path always passes its resolved activity
     value explicitly; the fallback only triggers for callers that don't
-    bother (or for tests that want default behaviour).
+    bother (or for tests that want default behaviour). An omitted
+    ``project`` is taken from the activity in the same way, so a bulk write
+    recorded on a project's request carries the project's name as a
+    signalled one does.
 
     On PostgreSQL a chained row is written just before the outermost
     transaction commits, so that its chain locks are taken together, in one
@@ -1340,6 +1343,7 @@ def create_chained_change_log(
     """
     if activity is None:
         activity = get_current_activity()
+    project = project or getattr(activity, "project", "")
     algorithm, key_version = current_write_hash_version()
     stored_extra = dict(extra_payload) if extra_payload else {}
 
