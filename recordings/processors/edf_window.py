@@ -31,6 +31,14 @@ class WindowError(ValueError):
     """A window the file cannot answer: an unknown or annotation channel, or records out of range."""
 
 
+class WindowTooLarge(WindowError):
+    """A window of more samples than the caller decodes at once."""
+
+
+#: Whole records read at a time: what a window costs in memory beside its own samples.
+_BLOCK_BYTES = 4 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class ChannelWindow:
     """One channel's samples over the window, with what a reader needs to place and label them."""
@@ -53,12 +61,21 @@ def read_header(path: Path) -> tuple[EdfHeader, list[EdfSignalInfo]]:
 
 
 def read_window(
-    path: Path, names: list[str], start_record: int, n_records: int, *, deidentify: bool = False
+    path: Path,
+    names: list[str],
+    start_record: int,
+    n_records: int,
+    *,
+    max_samples: int | None = None,
+    deidentify: bool = False,
 ) -> list[ChannelWindow]:
     """Decode *names* over data records ``[start_record, start_record + n_records)`` of the file at *path*.
 
     Channels come back in the order asked for. A name is matched against the stored label exactly; a label that
     appears twice answers with its first occurrence, as the stored file's naming ensures it does not.
+
+    A window of more than *max_samples* over all the channels asked for raises :class:`WindowTooLarge` before any
+    record is read.
 
     *deidentify* applies what the wire pass (``StripAnnotationTextMiddleware``, ``DeidentifyEDFHeader``) applies to
     a file served under middleware, for a file a pass before version 11 stored: a channel whose label reads as
@@ -77,29 +94,40 @@ def read_window(
     if start_record < 0 or n_records <= 0 or start_record + n_records > header.data_record_count:
         raise WindowError("The window falls outside the recording.")
 
+    if max_samples is not None and n_records * sum(infos[by_name[name]].sample_count for name in names) > max_samples:
+        raise WindowTooLarge("The window is too large; ask for fewer channels or a shorter window.")
+
     width = 3 if header.data_format.rstrip("+").lower() == "bdf" else 2
     sizes = [info.sample_count * width for info in infos]
     offsets = np.cumsum([0, *sizes[:-1]])
     record_size = sum(sizes)
+    samples = [np.empty(n_records * infos[by_name[name]].sample_count, dtype=np.float32) for name in names]
+    block_records = max(1, _BLOCK_BYTES // max(1, record_size))
     with path.open("rb") as handle:
         handle.seek(header.header_record_bytes + start_record * record_size)
-        block = handle.read(n_records * record_size)
-    if len(block) != n_records * record_size:
-        raise WindowError("The file ends before the window does.")
-    records = np.frombuffer(block, dtype=np.uint8).reshape(n_records, record_size)
+        for first in range(0, n_records, block_records):
+            count = min(block_records, n_records - first)
+            block = handle.read(count * record_size)
+            if len(block) != count * record_size:
+                raise WindowError("The file ends before the window does.")
+            records = np.frombuffer(block, dtype=np.uint8).reshape(count, record_size)
+            for name, decoded in zip(names, samples, strict=True):
+                index = by_name[name]
+                info = infos[index]
+                channel = records[:, offsets[index] : offsets[index] + sizes[index]]
+                if deidentify:
+                    channel = channel.copy()
+                    for row in channel:
+                        if looks_like_tal(row.tobytes()):
+                            row[:] = 0
+                decoded[first * info.sample_count : (first + count) * info.sample_count] = _physical(
+                    _digital(channel.reshape(-1), width), info
+                )
 
     duration = header.data_record_duration
     windows = []
-    for name in names:
-        index = by_name[name]
-        info = infos[index]
-        channel = records[:, offsets[index] : offsets[index] + sizes[index]]
-        if deidentify:
-            channel = channel.copy()
-            for row in channel:
-                if looks_like_tal(row.tobytes()):
-                    row[:] = 0
-        raw = channel.reshape(-1)
+    for name, decoded in zip(names, samples, strict=True):
+        info = infos[by_name[name]]
         unit = info.physical_unit.strip()
         windows.append(
             ChannelWindow(
@@ -107,7 +135,7 @@ def read_window(
                 fs=info.sample_count / duration if duration > 0 else 0.0,
                 start=start_record * info.sample_count,
                 units=(canonical_unit(unit) if unit else "") if deidentify else unit,
-                samples=_physical(_digital(raw, width), info),
+                samples=decoded,
             )
         )
     return windows

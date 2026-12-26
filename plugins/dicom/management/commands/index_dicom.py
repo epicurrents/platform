@@ -97,6 +97,7 @@ class Command(BaseCommand):
             sha256_file,
         )
         from plugins.dicom.models import DicomInstance
+        from plugins.dicom.reading import HeaderTooLargeError
         from recordings.preservation import REASON_ALL, REASON_FAILED, should_preserve_failed, should_preserve_original
 
         src_dir = os.path.realpath(options["directory"])
@@ -200,7 +201,8 @@ class Command(BaseCommand):
                     failed += 1
                     continue
                 except Exception as exc:
-                    self.stderr.write(f"  SKIP (not DICOM): {src_path} — {exc}")
+                    reason = "too large" if isinstance(exc, HeaderTooLargeError) else "not DICOM"
+                    self.stderr.write(f"  SKIP ({reason}): {src_path} — {exc}")
                     failed += 1
                     continue
 
