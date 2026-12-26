@@ -66,7 +66,7 @@ from django.utils.dateparse import parse_date, parse_datetime
 from ninja.errors import HttpError
 
 from annotations.models import Event, Label
-from annotations.redaction import withheld_under_deidentification
+from annotations.redaction import textless_code_value, withheld_under_deidentification
 
 #: Bumped when the emitted field set changes in a way a downstream parser could trip over.
 #: Additive changes (a new column at the end, a new metadata key) do not bump it.
@@ -109,8 +109,9 @@ _MODELS = {"events": Event, "labels": Label}
 #: file. The roster endpoint (:func:`list_annotators`) maps ids to identities inside the
 #: platform, so an exported file carries attribution without carrying annotator identity.
 #:
-#: ``text_withheld`` is last and always present: ``true`` on a row whose ``name``, ``value`` and
-#: code ``meta`` were withheld by the withholding mode, ``false`` otherwise.
+#: ``text_withheld`` is last and always present: ``true`` on a row whose ``name``, ``value``, code
+#: ``meta`` and codes that are no term of a confined vocabulary were withheld by the withholding
+#: mode, ``false`` otherwise.
 _COLUMNS = {
     "events": (
         "object_hash",
@@ -516,9 +517,9 @@ def build_export(*, caller, filters: ExportFilters) -> ExportResult:
     """Collect and serialise every row the caller may export under *filters*.
 
     With ``filters.withhold_text`` the core rows the caller did not write leave without their
-    ``name``, ``value`` and code ``meta`` and carry ``text_withheld: true`` — the annotation-text
-    rule applied by choice, own rows and machine-produced findings excepted exactly as under a
-    de-identifying grant. Timing, hashes, author ids and classification codes stay, so the file
+    ``name``, ``value``, code ``meta`` and unchecked codes and carry ``text_withheld: true`` — the
+    annotation-text rule applied by choice, own rows and machine-produced findings excepted exactly as under a
+    de-identifying grant. Timing, hashes, author ids and checked codes stay, so the file
     still supports attribution and agreement analysis. Registered row sources are omitted in that
     mode: the export cannot tell which of a source's declared columns hold text, and omission is the
     safe direction. Export extension columns pass through unchanged, since they describe the target
@@ -831,14 +832,23 @@ def _resolve_extension_values(*, caller, targets, objects) -> dict[tuple[int, st
     return extras
 
 
+def _exported_codes(row, *, withhold_text: bool) -> list[dict]:
+    """The codes of one row; with *withhold_text*, only the checked ones and without ``meta``, as the listings serve."""
+    codes = row.codes.all()
+    if not withhold_text:
+        return [{"standard": code.standard, "value": code.value, "meta": code.meta} for code in codes]
+    checked = ((code.standard, textless_code_value(code.standard, code.value, code.meta)) for code in codes)
+    return [{"standard": standard, "value": value, "meta": None} for standard, value in checked if value is not None]
+
+
 def _serialise_row(row, type_name: str, *, targets, extras, withhold_text: bool) -> dict:
     """Flatten one annotation row into the export's column set.
 
     ``created_at`` / ``modified_at`` are not emitted; see the note on :data:`_COLUMNS`.
     Extension columns for the row's target, if any, are appended after the base fields.
-    With ``withhold_text`` the row keeps its timing, ``object_hash``, author id and codes but leaves without
-    ``name``, ``value``, code ``meta`` and the ``content_hash`` that digests them, the same shape the per-target serialisers give a
-    de-identifying reader. The flag is keyword-only and undefaulted for the reason those are.
+    With ``withhold_text`` the row keeps its timing, ``object_hash``, author id and the codes a registered
+    vocabulary confines, but leaves without ``name``, ``value``, its other codes, code ``meta`` and the
+    ``content_hash`` that digests them, the same shape the per-target serialisers give a de-identifying reader. The flag is keyword-only and undefaulted for the reason those are.
     """
     target = targets[(row.target_content_type_id, row.target_object_id)]
     common = {
@@ -851,10 +861,7 @@ def _serialise_row(row, type_name: str, *, targets, extras, withhold_text: bool)
         "version_id": row.version_id,
         "name": "" if withhold_text else row.name,
         "value": None if withhold_text else row.value,
-        "codes": [
-            {"standard": code.standard, "value": code.value, "meta": None if withhold_text else code.meta}
-            for code in row.codes.all()
-        ],
+        "codes": _exported_codes(row, withhold_text=withhold_text),
     }
     if type_name == "events":
         common.update(

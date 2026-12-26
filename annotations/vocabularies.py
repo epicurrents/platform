@@ -19,7 +19,8 @@ database contains only validated terms", which would need model-level enforcemen
 Two enforcement modes, so the registry is adoptable without breaking deployments that already write codes:
 
 * Default — an unregistered ``standard`` is accepted unvalidated (existing behaviour, existing rows, and
-  project-local ``epicurrents.<project>.<concept>`` codes all keep working).
+  project-local ``epicurrents.<project>.<concept>`` codes all keep working). A reader under a de-identifying grant
+  is not served such a code, since its value may be typed text (``annotations.redaction.textless_code_value``).
 * ``ANNOTATION_CODE_STRICT_VOCABULARY = True`` — an unregistered ``standard`` is rejected. This converts
   convention into control and belongs in a project's settings, not in ``common``.
 """
@@ -129,8 +130,9 @@ def registered_vocabularies() -> list[Vocabulary]:
 def validate_code(standard: str, value: str, meta: Any) -> str:
     """Validate ``(value, meta)`` against the vocabulary registered for ``standard`` and return the value to store.
 
-    Raises ``ValueError`` when the registered validator rejects the pair, or — only under
-    ``ANNOTATION_CODE_STRICT_VOCABULARY`` — when no vocabulary is registered for ``standard``.
+    Raises ``ValueError`` when the registered validator rejects the pair, when ``standard`` is a registered one in
+    another case or with spaces around it, or — only under ``ANNOTATION_CODE_STRICT_VOCABULARY`` — when no
+    vocabulary is registered for ``standard``.
     Returns the value in the vocabulary's canonical spelling otherwise, which is ``value`` itself for a vocabulary
     that registers no ``canonicalise``; a writer stores what this returns, never what it was given.
     """
@@ -142,6 +144,10 @@ def validate_code(standard: str, value: str, meta: Any) -> str:
             raise ValueError(
                 f"unknown coding standard {standard!r}: this deployment accepts only registered vocabularies"
             )
+        # Another spelling of a registered standard would pass unchecked as an unregistered one (5c-01).
+        meant = next((name for name in _REGISTRY if name.casefold() == standard.strip().casefold()), None)
+        if meant is not None:
+            raise ValueError(f"unknown coding standard {standard!r}: the registered spelling is {meant!r}")
         return value
     value = canonical_value(vocabulary, value)
     vocabulary.validator(value, meta)

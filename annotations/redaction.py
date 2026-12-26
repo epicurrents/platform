@@ -18,11 +18,13 @@ The rule
 --------
 A caller whose read terms carry ``apply_middleware`` receives no annotation text
 they did not write: ``Event.name`` / ``value``, ``Label.name`` / ``value`` and
-``Annotation.content``. Timing, hashes, author ids, interruptions and
-classification codes are unaffected — they carry no free text from the source.
-"Text" throughout means free-form content a person typed, string or JSON, as
-opposed to a value checked against a registered vocabulary: a code's ``meta``
-is text in that sense, its ``standard`` and ``value`` are not.
+``Annotation.content``. Timing, hashes, author ids and interruptions are
+unaffected — they carry no free text from the source. "Text" throughout means
+free-form content a person typed, string or JSON, as opposed to a value checked
+against a registered vocabulary that confines its values. A code's ``meta`` is
+text in that sense. Its ``standard`` and ``value`` are text too unless
+:func:`textless_code_value` finds them to be a term of such a vocabulary: a write
+under a standard nobody registered is stored as typed.
 
 Two exemptions, both narrow:
 
@@ -96,6 +98,30 @@ def withheld_row_ids(rows: Iterable[Any], *, caller: Any, terms: Any) -> set:
     if not terms.apply_middleware:
         return set()
     return withheld_under_deidentification(rows, caller=caller)
+
+
+def textless_code_value(standard: str, value: str, meta: Any) -> str | None:
+    """The value of a classification code on a withheld row, or ``None`` where the code must be left out.
+
+    A code is served only under a registered vocabulary declared ``confined``, and only if that vocabulary accepts
+    the value now. The registration alone would not do: a row written before its standard was registered, or by a
+    server-side writer, was never checked. The value is returned in the vocabulary's stored spelling, because a
+    spelling is itself a place to write something.
+
+    The code's *meta* is not served, so where the vocabulary pins one to a release, a row stamped with an earlier
+    release is checked against the current one instead of being refused for its stamp.
+    """
+    from annotations.vocabularies import canonical_value, get_vocabulary
+
+    vocabulary = get_vocabulary(standard)
+    if vocabulary is None or not vocabulary.confined:
+        return None
+    try:
+        value = canonical_value(vocabulary, value)
+        vocabulary.validator(value, vocabulary.write_meta() if vocabulary.write_meta else meta)
+    except ValueError:
+        return None
+    return value
 
 
 def withheld_under_deidentification(rows: Iterable[Any], *, caller: Any) -> set:
