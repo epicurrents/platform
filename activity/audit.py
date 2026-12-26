@@ -39,6 +39,8 @@ rollback) in one file; the split is tracked in ROADMAP under *Activity —
 split `audit.py` into focused submodules*.
 """
 
+import contextvars
+import copy
 import hashlib
 import hmac
 import json
@@ -49,7 +51,7 @@ from uuid import UUID
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ImproperlyConfigured
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.forms.models import model_to_dict
 from django.utils import timezone
 
@@ -678,8 +680,6 @@ def acquire_chain_lock(content_type_id: int) -> None:
     compute prev_hash + sequence_no, insert row) must commit or rollback
     atomically to avoid skipped sequence slots.
     """
-    from django.db import connection
-
     if connection.vendor != "postgresql":
         return
     with connection.cursor() as cursor:
@@ -1331,9 +1331,12 @@ def create_chained_change_log(
     value explicitly; the fallback only triggers for callers that don't
     bother (or for tests that want default behaviour).
 
-    Wraps the chain-write sequence in ``transaction.atomic()`` so the
-    advisory lock is held until the row is durably written and the
-    sequence_no cannot be skipped by a concurrent rollback.
+    On PostgreSQL a chained row is written just before the outermost
+    transaction commits, so that its chain locks are taken together, in one
+    order, and held briefly (see ``_append_to_chains``). Until then the
+    returned row has no primary key and no hash, and a query does not find
+    it; ``write_waiting_changes`` is for the callers that need it sooner.
+    The row still commits or rolls back with the change it records.
     """
     if activity is None:
         activity = get_current_activity()
@@ -1372,51 +1375,86 @@ def create_chained_change_log(
             created_at=timestamp,
         )
 
-    # Chain path — acquire the per-content_type advisory lock so the
-    # read-tail-then-insert sequence is serialised against concurrent
-    # writers on the same shard.
+    # By key, because the performer may be deleted, and its instance lose its key, before the row is written.
+    row = ObjectChangeLog(
+        activity_id=activity_id,
+        project=project,
+        content_type=content_type,
+        object_id=object_id,
+        action=action,
+        performed_by_id=getattr(performed_by, "pk", None),
+        # Copies: the row may be written later than this, and records the state as it is now.
+        before_state=copy.deepcopy(before_state),
+        changes=copy.deepcopy(changes),
+        extra_payload=copy.deepcopy(stored_extra),
+        hash_algorithm=algorithm,
+        hash_key_version=key_version,
+        created_at=timestamp,
+    )
+    pending = (row, copy.deepcopy(hash_payload), contextvars.copy_context())
     with transaction.atomic():
-        acquire_chain_lock(content_type.pk)
-        tail = chain_tail(content_type)
-        if tail is None:
-            prev_hash = genesis_sentinel(content_type.pk)
-            sequence_no = 1
+        if _defers_chain_writes(connection):
+            connection.before_commit(_append_to_chains, pending)
         else:
-            prev_hash = tail.after_hash
-            sequence_no = tail.sequence_no + 1
+            _append_to_chains([pending])
+    return row
 
-        return ObjectChangeLog.objects.create(
-            activity=activity,
-            project=project,
-            content_type=content_type,
-            object_id=object_id,
-            action=action,
-            performed_by=performed_by,
-            before_state=before_state,
-            changes=changes,
-            extra_payload=stored_extra,
-            hash_algorithm=algorithm,
-            hash_key_version=key_version,
-            prev_hash=prev_hash,
-            sequence_no=sequence_no,
-            after_hash=compute_audit_hash(
-                hash_payload,
-                performed_by_id=getattr(performed_by, "pk", None),
-                content_type_id=content_type.pk,
-                object_id=object_id,
-                action=action,
-                timestamp=timestamp.isoformat(),
-                algorithm=algorithm,
-                hash_key_version=key_version,
-                prev_hash=prev_hash,
-                extra_payload=extra_payload or None,
-                before_state=before_state,
-                changes=changes,
-                activity_id=activity_id,
-                project=project,
-            ),
-            created_at=timestamp,
-        )
+
+def _defers_chain_writes(connection) -> bool:
+    """Whether a chained row waits for its transaction to commit.
+
+    It does on the platform's PostgreSQL backend. Elsewhere it is written at once: SQLite takes no chain lock, and
+    another backend offers no moment before the commit. A test's own transaction never commits.
+    """
+    return hasattr(connection, "before_commit") and not any(
+        getattr(block, "_from_testcase", False) for block in connection.atomic_blocks
+    )
+
+
+def write_waiting_changes() -> None:
+    """Write the open transaction's waiting change-log rows now, for a caller about to read or scrub the log.
+
+    Its chain locks are then held until the transaction ends, so nothing else should call this.
+    """
+    if connection.in_atomic_block and _defers_chain_writes(connection):
+        connection.run_before_commit()
+
+
+def _append_to_chains(pending: list) -> None:
+    """Link and insert *pending* rows, in the order they were recorded.
+
+    Every shard's lock is taken first and in one order, so that two transactions never each hold the lock the other
+    waits for. Insertion order is kept because a bulk rollback undoes changes newest first.
+    """
+    with transaction.atomic():
+        for content_type_id in sorted({row.content_type_id for row, _payload, _context in pending}):
+            acquire_chain_lock(content_type_id)
+        for row, hash_payload, context in pending:
+            # Receivers of the row's post_save see the context the change was made in.
+            context.run(_append_to_chain, row, hash_payload)
+
+
+def _append_to_chain(row, hash_payload: dict) -> None:
+    tail = chain_tail(row.content_type)
+    row.prev_hash = genesis_sentinel(row.content_type_id) if tail is None else tail.after_hash
+    row.sequence_no = 1 if tail is None else tail.sequence_no + 1
+    row.after_hash = compute_audit_hash(
+        hash_payload,
+        performed_by_id=row.performed_by_id,
+        content_type_id=row.content_type_id,
+        object_id=row.object_id,
+        action=row.action,
+        timestamp=row.created_at.isoformat(),
+        algorithm=row.hash_algorithm,
+        hash_key_version=row.hash_key_version,
+        prev_hash=row.prev_hash,
+        extra_payload=row.extra_payload or None,
+        before_state=row.before_state,
+        changes=row.changes,
+        activity_id=row.activity_id,
+        project=row.project,
+    )
+    row.save(force_insert=True)
 
 
 def record_create_change(

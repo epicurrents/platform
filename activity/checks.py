@@ -203,3 +203,24 @@ def check_activity_hash_keys(app_configs, **kwargs):
             )
         )
     return messages
+
+
+@register(Tags.compatibility)
+def check_chain_write_backend(app_configs, **kwargs):
+    """Warn (W003) about a PostgreSQL connection on which audit rows cannot wait for the commit.
+
+    The write path then falls back to taking each lock as it goes, and nothing else says so until two requests deadlock.
+    """
+    from django.core.checks import Warning as CheckWarning
+    from django.db import connection
+
+    if connection.vendor != "postgresql" or hasattr(connection, "before_commit"):
+        return []
+    return [
+        CheckWarning(
+            f"The database engine is {connection.settings_dict['ENGINE']!r}, on which two requests that write the same "
+            "models in opposite order can deadlock on the audit trail's locks.",
+            hint="Set DATABASES['default']['ENGINE'] to 'epicurrents.postgresql'.",
+            id="activity.W003",
+        )
+    ]
