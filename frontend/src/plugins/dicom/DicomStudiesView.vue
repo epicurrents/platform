@@ -56,40 +56,42 @@
                         </wa-badge>
                     </td>
                     <td class="instance-count">{{ study.num_instances }}</td>
-                    <td class="actions">
-                        <wa-button
-                            appearance="plain"
-                            size="s"
-                            variant="brand"
-                            @click="openInViewer(study.hash)"
-                        >
-                            {{ t('View', SCOPE) }}
-                        </wa-button>
-                        <wa-button appearance="plain" size="s" @click="openAddToDataset(study)">
-                            {{ t('Add to dataset', SCOPE) }}
-                        </wa-button>
-                        <wa-button v-if="study.can_share"
-                            appearance="plain"
-                            size="s"
-                            @click="openShareDialog(study)"
-                        >
-                            {{ t('Share', SCOPE) }}
-                        </wa-button>
-                        <wa-button v-if="canWriteStudy(study)"
-                            appearance="plain"
-                            size="s"
-                            @click="openContactsDialog(study)"
-                        >
-                            {{ t('Contacts', SCOPE) }}
-                        </wa-button>
-                        <wa-button v-if="canWriteStudy(study)"
-                            appearance="plain"
-                            size="s"
-                            variant="danger"
-                            @click="confirmDelete(study)"
-                        >
-                            {{ t('Delete', SCOPE) }}
-                        </wa-button>
+                    <td>
+                        <div class="actions">
+                            <wa-button
+                                appearance="plain"
+                                size="s"
+                                variant="brand"
+                                @click="openInViewer(study.hash)"
+                            >
+                                {{ t('View', SCOPE) }}
+                            </wa-button>
+                            <wa-button appearance="plain" size="s" @click="openAddToDataset(study)">
+                                {{ t('Add to dataset', SCOPE) }}
+                            </wa-button>
+                            <wa-button v-if="study.can_share"
+                                appearance="plain"
+                                size="s"
+                                @click="openShareDialog(study)"
+                            >
+                                {{ t('Share', SCOPE) }}
+                            </wa-button>
+                            <wa-button v-if="canWriteStudy(study)"
+                                appearance="plain"
+                                size="s"
+                                @click="openContactsDialog(study)"
+                            >
+                                {{ t('Contacts', SCOPE) }}
+                            </wa-button>
+                            <wa-button v-if="canWriteStudy(study)"
+                                appearance="plain"
+                                size="s"
+                                variant="danger"
+                                @click="confirmDelete(study)"
+                            >
+                                {{ t('Delete', SCOPE) }}
+                            </wa-button>
+                        </div>
                     </td>
                 </tr>
             </tbody>
