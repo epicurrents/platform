@@ -109,6 +109,8 @@ Registered types are additive and do not bump `format_version`; a parser meets t
 
 **JSON is the lossless format.** `Event.value`, `Label.value`, and `Code.meta` are `JSONField`s whose shape varies per annotation, so a fixed column set cannot hold them; the CSV path serialises each into one cell instead. CSV also carries one type per file — the types have different columns — so `format=csv` with several types is a 422 rather than a silently truncated file.
 
+**CSV cells never start a formula.** Whoever can read a recording can name an event on it, and the export is opened by a superuser or a research coordinator, so a name like `=HYPERLINK(...)` would run in their spreadsheet. A text starting with `=`, `+`, `-` or `@` gets an apostrophe in front, also after a semicolon, tab or line break inside the text, where some spreadsheets start a new cell. Numbers are left alone. The file's header says so, and the JSON export carries the text as written.
+
 Both formats open with a metadata header: the exporter's user id, when, which filters were applied, and the roster of annotator ids whose rows are present with a per-type count for each. In JSON it is a `metadata` object; in CSV it is a block of leading `#` comment lines, which a reader has to be told to skip (`pandas.read_csv(path, comment='#')`). `format_version` in the header is bumped when the field set changes in a way a downstream parser could trip over; version 2 replaced `author_username` with `author_id` and stripped names and usernames from the header, and version 3 added the labelling below and the `text_withheld` column.
 
 ### What the file is
