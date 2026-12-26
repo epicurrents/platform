@@ -270,6 +270,7 @@ The project layer is designed for one active project per deployment. Switching p
 
 - `get_active_project()` — returns `EPICURRENTS_PROJECT` (stripped) or `""`.
 - `apply_project_settings(globals())` — called once from `common.py`. Validates that `projects/<name>/apps.py` exists, appends `projects.<name>` to `INSTALLED_APPS`, then merges the project's `settings.py` into the active globals using the rules above.
+- `import_optional_module(dotted_path)` — imports a project's or plugin's `settings.py`, `urls.py` or `public_urls.py`, and returns `None` only when that file does not exist. A `ModuleNotFoundError` raised inside it propagates, so a missing dependency stops the process instead of dropping the project's settings or API.
 - `get_project_state()` / `set_project_state()` — read/write `projects/.state.json`. The state file is only touched by the lifecycle management commands; the running Django server never reads it. A malformed state file (truncated write, manual edit that broke JSON) is not swallowed — `JSONDecodeError` propagates so corruption is loud.
 - `archived_project_tables(name)` — the archived tables that belong to a project, with the names to restore them to. See [project switching](#project-switching).
 - `rename_db_table(cursor, old, new)` — vendor-neutral `ALTER TABLE ... RENAME TO`. Identifier quoting goes through `connection.ops.quote_name`, not raw f-strings. Used by `activate_project` / `deactivate_project` to archive and restore project tables.
@@ -456,6 +457,7 @@ pytest epicurrents/tests/
 | `test_permissions.py` | Resolution order through `get_read_access_result`, the extension protocol, and `apply_middleware` propagation. |
 | `test_archived_project_tables.py` | The lifecycle commands restore and drop their own project's archived tables only, with and without a record in the state file. |
 | `test_models.py` | `AccessRight` model + `AccessRightQuerySet` (`active`, `for_object`, `for_target`, `has_permission_for_token`). |
+| `test_optional_modules.py` | An absent `settings.py` / `urls.py` / `public_urls.py` is fine; an import that fails inside one stops the boot. |
 | `test_tasks.py` | `purge_expired_access_rights` + `clear_expired_sessions` Celery tasks. |
 | `test_middleware_path_recognition.py` | Contract — every API mount in `urlpatterns` is matched by `_API_PATH_RE`. Backstop against the 2026-05-29 audit-trail middleware regression. |
 | `test_middleware_audit_trail.py` | End-to-end — one GET per API mount creates an `Activity` row. |
