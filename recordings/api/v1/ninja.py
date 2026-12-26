@@ -1293,22 +1293,19 @@ def _serve_signal_pipeline(
         if remaining <= 0:
             return
 
-        # Signal portion: map output offsets → input record indices.
+        # Signal portion: one transformed record at a time, the first and the last cut to the range.
         out_sig_start = pos - new_hdr_size
         out_sig_end = end - new_hdr_size
-        first_rec = out_sig_start // ctx.output_record_size
-        last_rec = out_sig_end // ctx.output_record_size
+        size = ctx.output_record_size
+        first_rec = out_sig_start // size
+        last_rec = out_sig_end // size
 
-        transformed = bytearray()
         with file_path.open("rb") as fh:
+            fh.seek(original_header_size + first_rec * ctx.input_record_size)
             for rec_idx in range(first_rec, last_rec + 1):
-                fh.seek(original_header_size + rec_idx * ctx.input_record_size)
-                rec_bytes = fh.read(ctx.input_record_size)
-                transformed += ctx.transform_record(rec_bytes)
-
-        slice_start = out_sig_start - first_rec * ctx.output_record_size
-        slice_end = slice_start + (out_sig_end - out_sig_start + 1)
-        yield bytes(transformed[slice_start:slice_end])
+                record = ctx.transform_record(fh.read(ctx.input_record_size))
+                rec_start = rec_idx * size
+                yield record[max(0, out_sig_start - rec_start) : out_sig_end - rec_start + 1]
 
     response = StreamingHttpResponse(_stream_range(), status=206, content_type="application/octet-stream")
     response["Content-Range"] = f"bytes {start}-{end}/{output_size}"
@@ -3557,7 +3554,7 @@ def read_version_signal(
     Unlike the contract's draft, the response is not marked cacheable: the platform keeps every PHI-bearing response
     out of shared caches (``SecurityHeadersMiddleware``).
     """
-    from recordings.processors.edf_window import WindowError, read_header, read_window
+    from recordings.processors.edf_window import WindowError, WindowTooLarge, read_header, read_window
 
     recording, user, apply_middleware, author_view = _require_reader(request, hash, share_token)
     # Annotated before any refusal or early answer, so a 202 poll or a 409 lands on the verb and target too.
@@ -3609,11 +3606,18 @@ def read_version_signal(
     if not names:
         raise HttpError(400, "Name at least one channel.")
     try:
-        windows = read_window(path, names, int(start_record), int(n_records), deidentify=apply_middleware)
+        windows = read_window(
+            path,
+            names,
+            int(start_record),
+            int(n_records),
+            max_samples=_MAX_SIGNAL_SAMPLES,
+            deidentify=apply_middleware,
+        )
+    except WindowTooLarge as exc:
+        raise HttpError(400, str(exc)) from exc
     except WindowError as exc:
         return JsonResponse({"detail": str(exc), "duration_seconds": total * record}, status=400)
-    if sum(window.samples.size for window in windows) > _MAX_SIGNAL_SAMPLES:
-        raise HttpError(400, "The window is too large; ask for fewer channels or a shorter window.")
 
     log_activity(
         verb="recordings.download.signal",
