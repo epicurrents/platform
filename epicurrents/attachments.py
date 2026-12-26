@@ -26,6 +26,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.db.models import Model, QuerySet
 
+from epicurrents.permissions import can_write_object
+
 #: What the platform did to an attachment's content: nothing.
 PASS_NONE = "none"
 
@@ -74,6 +76,30 @@ def register_attachment_type(attachment_type: AttachmentType) -> None:
 def registered_attachment_types() -> list[AttachmentType]:
     """The registered attachment types, in key order."""
     return [_TYPES[key] for key in sorted(_TYPES)]
+
+
+def may_detach(user, attachment: Model, *, may: Callable[[Any, Model], bool] = can_write_object) -> bool:
+    """True when *user* may take *attachment* off the live recording it is attached to.
+
+    That is whoever may write either: the attachment's own writers, and the recording's, whose readers were all given
+    the attachment by whoever attached it (2c-06). A recording hidden from the caller counts for nothing, so that an
+    answer does not confirm it, and neither does one in the trash, whose attachments nobody reads through it.
+
+    *may* is the right asked of either object. A type whose detach its users cannot undo passes ``can_modify_object``,
+    which leaves it to the two authors and superusers.
+    """
+    if may(user, attachment):
+        return True
+    from recordings.lookup import recording_hidden_from
+    from recordings.models import Recording
+
+    parent = attachment.attachment
+    return (
+        isinstance(parent, Recording)
+        and parent.deleted_at is None
+        and not recording_hidden_from(parent, user)
+        and may(user, parent)
+    )
 
 
 def attachments_of(parents: Iterable[tuple[str, Model]], user, share_token: str | None = None) -> list[dict[str, Any]]:

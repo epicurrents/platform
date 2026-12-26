@@ -523,7 +523,7 @@ Mounted at `/recordings/api/v1/`. Full request/response detail in [api/v1/ninja.
 | `POST` | `/upload` | Multipart upload. Returns 202 immediately with the staging metadata and `warnings` for a `display_name` that looks like an identifier; poll `/status/{hash}` for processing progress. An optional `hypnogram` file part carries a study's scored stages, see [Modality](#modality). `public_source` records the published dataset the data was taken from, 400 when it is neither a DOI nor a URL. |
 | `GET` | `/status/{hash}` | Current processing status of a recording. |
 | `GET` | `/attachments/` | What is attached to each of up to 100 named recordings; see [Attachments](#attachments). |
-| `GET` | `/` | List visible recordings for the caller, paginated by `limit`/`offset`. Filterable by `status`, `trash`, and `uncollected` (only recordings in no collection — the library root). |
+| `GET` | `/` | List visible recordings for the caller, paginated by `limit`/`offset`. Filterable by `status`, `trash`, and `uncollected` (only recordings the caller has filed in no collection — the library root; for a superuser, those nobody has filed). |
 | `GET` | `/{hash}` | Full recording metadata including `RecordingMeta` and per-channel `SignalInfo`. `created_at` is month-truncated for every reader but the author and superusers; `file_hash` is not part of any response. |
 | `GET` | `/{hash}/slice` | Metadata scoped to a time window, with annotations clamped to the slice. |
 | `GET` | `/{hash}/annotations` | List events / interruptions / labels for a recording. |
@@ -540,7 +540,7 @@ Mounted at `/recordings/api/v1/`. Full request/response detail in [api/v1/ninja.
 | `GET` | `/upload-extensions` | The extensions an upload is accepted with, as `{extension, modality}` rows: `.edf`, `.bdf` and each extension whose [converter](#format-converters) is installed, with the modality a command spec declares or `null`. The upload page filters a selection by it and flags one declared as another modality. A caller the [direct upload route](#api) is closed to gets `.edf` and `.bdf` only. |
 | `GET` | `/upload-policy` | Whether the direct upload route is open to the caller, and the extensions their upload may have. See [The direct upload route](#api). |
 | `POST` | `/set-mains` | Batch-set (or clear, with `null`) `power_line_frequency` across a list of recording hashes. Skips invalid hashes and recordings the caller cannot write; returns `{updated, skipped}`. |
-| `DELETE` | `/{hash}` | Soft-delete (sets `deleted_at`). |
+| `DELETE` | `/{hash}` | Soft-delete (sets `deleted_at`). Author or superuser: a write grant does not include trashing, since the purge destroys the recording. |
 | `GET` | `/{hash}/access/` | List the access rights granted on a recording. See [Access management](#access-management). |
 | `PATCH` | `/{hash}/access/{right_id}/` | Record, update or clear the sharer's contextual assessment on one access right. |
 | `DELETE` | `/{hash}/access/{right_id}` | Revoke one access right. |

@@ -43,11 +43,37 @@ for unconstrained dipole fitting.
 from __future__ import annotations
 
 import logging
+import math
 
 import mne
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+
+#: How far inside the sphere's surface, and how far from any sensor, a source has to lie, in millimetres.
+MIN_DISTANCE_MM = 5.0
+
+
+def _standard_montage(montage_name: str):
+    try:
+        return mne.channels.make_standard_montage(montage_name)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unknown MNE montage '{montage_name}'. Run mne.channels.get_builtin_montages() for the full list."
+        ) from exc
+
+
+def estimate_solution_bytes(montage_name: str, *, grid_resolution_mm: float, sphere_radius_m: float) -> int:
+    """Return about how large the forward solution of these parameters is, before computing it.
+
+    MNE computes three orientations whatever the caller keeps, so the orientation is not asked for. The estimate is
+    the grid cells the sphere holds, somewhat more than the sources that remain. The computation's peak memory is about
+    six times the solution. Raises ``ValueError`` for a montage MNE does not know.
+    """
+    depth_mm = max(sphere_radius_m * 1000 - MIN_DISTANCE_MM, 0.0)
+    n_sources = 4 / 3 * math.pi * (depth_mm / grid_resolution_mm) ** 3
+    return int(n_sources * 3 * len(_standard_montage(montage_name).ch_names) * np.dtype(np.float64).itemsize)
 
 
 def compute_eeg_lead_field(
@@ -57,7 +83,7 @@ def compute_eeg_lead_field(
     n_orient: int = 1,
     sphere_radius_m: float = 0.09,
     sphere_center_m: tuple[float, float, float] = (0.0, 0.0, 0.04),
-    mindist_mm: float = 5.0,
+    mindist_mm: float = MIN_DISTANCE_MM,
 ) -> tuple[np.ndarray, np.ndarray, list[str], int]:
     """Compute the EEG lead field matrix for a standard montage.
 
@@ -118,13 +144,7 @@ def compute_eeg_lead_field(
     # ------------------------------------------------------------------
     # 1. Electrode positions
     # ------------------------------------------------------------------
-    try:
-        montage = mne.channels.make_standard_montage(montage_name)
-    except ValueError as exc:
-        raise ValueError(
-            f"Unknown MNE montage '{montage_name}'. Run mne.channels.get_builtin_montages() for the full list."
-        ) from exc
-
+    montage = _standard_montage(montage_name)
     ch_names: list[str] = list(montage.ch_names)
     info = mne.create_info(ch_names=ch_names, sfreq=1.0, ch_types="eeg")
     # set_montage applies electrode positions in head coordinates.

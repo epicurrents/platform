@@ -197,9 +197,9 @@ def run_command(spec: dict, input_path: Path, output_dir: Path) -> tuple[Path, d
 def _run_limited(spec: dict, argv: list[str], timeout: float) -> subprocess.CompletedProcess:
     """Run *argv* in its own environment, process group and limits, and return its status and the start of its output.
 
-    The whole group is killed when the program ends, and at *timeout*, which raises ``subprocess.TimeoutExpired``. The output goes to files rather
-    than pipes: a program that prints without end fills no memory of the worker's, and one that leaves a process
-    behind holding its output cannot keep the worker waiting.
+    The whole group is killed when the program ends, and at *timeout*, which raises ``subprocess.TimeoutExpired``. The
+    output goes to files rather than pipes: a program that prints without end fills no memory of the worker's, and one
+    that leaves a process behind holding its output cannot keep the worker waiting.
     """
     memory, output = spec.get("memory_mb"), spec.get("output_mb")
 
