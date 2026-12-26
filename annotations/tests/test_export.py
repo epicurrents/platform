@@ -13,6 +13,7 @@ from model_bakery import baker
 from activity.models import Activity
 from annotations.export import _csv_cell
 from annotations.models import Event, Label
+from annotations.vocabularies import register_vocabulary, unregister_vocabulary
 from epicurrents.models import AccessRight
 
 EXPORT_URL = "/annotations/api/v1/export"
@@ -1507,6 +1508,13 @@ class TestEnvelopeLabelling:
 @pytest.mark.django_db
 class TestWithholdText:
     """``withhold_text=true``: the annotation-text rule applied to an export by choice."""
+
+    @pytest.fixture(autouse=True)
+    def kind_vocabulary(self):
+        """The scene's code is a term of a confined vocabulary; one nobody checks would be left out."""
+        register_vocabulary("epicurrents.test.kind", label="Kind", validator=lambda value, meta: None, confined=True)
+        yield
+        unregister_vocabulary("epicurrents.test.kind")
 
     @staticmethod
     def _scene(make_user):
