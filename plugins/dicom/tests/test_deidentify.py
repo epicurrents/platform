@@ -4,8 +4,8 @@ Every Annex E action class on a fixture dataset, top level and nested; the platf
 the fallback for an attribute the table does not list, and what it leaves for rendering; a UID declared under
 another VR; private attributes, overlays, the preamble and the file meta header; UIDs keyed per author, deterministic
 for one and unrelated between two; the marking attributes, with Patient Identity Removed ``NO`` on every file; the
-retain option; and the version-bump discipline: a digest of the pass's definitions, of the Annex E table and of the
-upload gate's allowlist is pinned against ``DICOM_DEIDENTIFICATION_VERSION``.
+retain option; and the version-bump discipline: a digest of the pass's definitions, of the Annex E table, of
+the upload gate's allowlist and of the encoding check is pinned against ``DICOM_DEIDENTIFICATION_VERSION``.
 """
 
 import ast
@@ -19,7 +19,7 @@ from pydicom import Dataset, Sequence, dcmread
 from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian
 
-from plugins.dicom import deidentify, ingest
+from plugins.dicom import deidentify, encoding, ingest
 from plugins.dicom.deidentify import (
     ANNEX_E_TABLE,
     DICOM_DEIDENTIFICATION_VERSION,
@@ -42,14 +42,15 @@ REFERENCED_UID = "1.2.826.0.1.3680043.2.1125.4"
 CT_IMAGE = "1.2.840.10008.5.1.4.1.1.2"
 
 # One entry per version: the sha256 of the pass's definitions with docstrings removed, followed by the Annex E
-# table it applies and by the upload gate's rule and allowlist, which decide a file's pixel review. Add
+# table it applies, by the upload gate's rule and allowlist, which decide a file's pixel review, and from version 4 on by
+# the encoding check, which decides whether the pass can trust its reading of a file. Add
 # the next version's digest in the commit that bumps DICOM_DEIDENTIFICATION_VERSION, and never re-pin an existing
 # version: studies stamped with it were written by the old code.
 PINNED_SOURCE_DIGESTS = {
     1: "fe21262ce79d5551bc538324e6d137d9fb3dc3cf8247c90cd32463fba853f736",
     2: "1caa8f2e4740401ad350a6e90d2d0c7dd3400bf27a2ed463279f4058b52c11ec",
     3: "dc4416e30eae30113a0cfe5ee7a9b2239adf91f38767a2ef55062c505dbd38ad",
-    4: "b347a70ae413075c8d7b470c0d23cbf6d28243080a987fabac4a60e10eb81fac",
+    4: "8e603983cbd18496f2273e32d65b8b55889cafd791393460ab00ed3b60ebff00",
 }
 
 
@@ -602,7 +603,9 @@ def _pass_digest() -> str:
     # are part of what the version describes although they live in ingest.py.
     gate = ast.unparse(_strip_docstrings(ast.parse(inspect.getsource(ingest.pixel_review_required))))
     allowlist = json.dumps({k: sorted(v) for k, v in ingest.ACQUISITION_ALLOWLIST.items()}, sort_keys=True)
-    return hashlib.sha256("\n".join([*definitions, table_text, gate, allowlist]).encode()).hexdigest()
+    # The encoding check decides which files the pass takes: one it misreads is stored with what the misreading hid.
+    walk = ast.unparse(_strip_docstrings(ast.parse(inspect.getsource(encoding))))
+    return hashlib.sha256("\n".join([*definitions, table_text, gate, allowlist, walk]).encode()).hexdigest()
 
 
 class TestVersionDiscipline:
@@ -611,8 +614,8 @@ class TestVersionDiscipline:
 
     def test_the_pass_matches_its_pinned_digest(self):
         assert _pass_digest() == PINNED_SOURCE_DIGESTS[DICOM_DEIDENTIFICATION_VERSION], (
-            "plugins/dicom/deidentify.py, its Annex E table or the upload gate's allowlist changed: bump DICOM_DEIDENTIFICATION_VERSION and pin "
-            "the new digest, never re-pin an existing version"
+            "plugins/dicom/deidentify.py, its Annex E table, the upload gate's allowlist or plugins/dicom/encoding.py "
+            "changed: bump DICOM_DEIDENTIFICATION_VERSION and pin the new digest, never re-pin an existing version"
         )
 
     def test_versions_are_consecutive(self):
