@@ -33,6 +33,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
 
 from plugins.dicom.models import DicomInstance, DicomSeries, DicomStudy
+from plugins.dicom.reading import HeaderReader, HeaderTooLargeError, checked_transfer_syntax
 
 logger = logging.getLogger(__name__)
 
@@ -88,14 +89,18 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def parse_dicom_header(path: str):
+def parse_dicom_header(path: str, *, max_header_size: int | None = None):
     """Read the DICOM header of *path* and return the pydicom dataset.
 
     Pixel data is not read. Raises whatever pydicom raises on a non-DICOM or
-    corrupt file — callers translate that into a per-file rejection.
+    corrupt file — callers translate that into a per-file rejection — and
+    ``HeaderTooLargeError`` for one with more than *max_header_size* bytes
+    besides its pixel data.
     """
     pydicom = _require_pydicom()
-    return pydicom.dcmread(path, stop_before_pixels=True, force=False)
+    with HeaderReader(path, max_header_size) as reader:
+        checked_transfer_syntax(reader)
+        return pydicom.dcmread(reader, stop_before_pixels=True, force=False)
 
 
 class MissingUidsError(ValueError):
@@ -256,6 +261,7 @@ def prepare_file(
     another would not join the study it belongs to.
 
     Raises whatever pydicom raises for a file that is not DICOM,
+    ``reading.HeaderTooLargeError`` for one past ``DICOM_MAX_HEADER_SIZE``,
     :class:`MissingUidsError` for one lacking the required UIDs,
     :class:`PixelReviewRequired` for one :func:`pixel_review_required` holds
     when *confirm_burned_in* is not set, and :class:`DeidentificationFailed`
@@ -268,7 +274,8 @@ def prepare_file(
     allowlist passed, ``attested`` otherwise. The pass stamps Patient
     Identity Removed ``NO`` on every file either way.
     """
-    ds = parse_dicom_header(source_path)
+    max_header_size = getattr(settings, "DICOM_MAX_HEADER_SIZE", 64 * 1024**2)
+    ds = parse_dicom_header(source_path, max_header_size=max_header_size)
     required_uids(ds)
     source_hash = source_hash or sha256_file(source_path)
     if not deidentification_enabled():
@@ -294,6 +301,7 @@ def prepare_file(
             key=key,
             author_id=author_id,
             retain_patient_characteristics=retain,
+            max_header_size=max_header_size,
         )
         cleaned = parse_dicom_header(target_path)
         required_uids(cleaned)
@@ -305,6 +313,8 @@ def prepare_file(
             os.remove(target_path)
         except OSError:
             pass
+        if isinstance(exc, HeaderTooLargeError):
+            raise
         raise DeidentificationFailed("The file could not be de-identified.") from exc
     return PreparedFile(
         ds=cleaned,

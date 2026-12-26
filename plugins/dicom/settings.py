@@ -76,6 +76,9 @@ DICOM_MAX_UPLOAD_FILES = int(os.getenv("DICOM_MAX_UPLOAD_FILES", "500"))
 # Maximum size in bytes of a single uploaded DICOM file.
 DICOM_MAX_UPLOAD_FILE_SIZE = int(os.getenv("DICOM_MAX_UPLOAD_FILE_SIZE", str(2 * 1024**3)))
 
+# Maximum size in bytes of what one DICOM file holds besides its pixel data, which is the part read into memory.
+DICOM_MAX_HEADER_SIZE = int(os.getenv("DICOM_MAX_HEADER_SIZE", str(64 * 1024**2)))
+
 # Days a soft-deleted study stays recoverable before the scheduled purge
 # hard-deletes its rows and files.
 DICOM_TRASH_RETENTION_DAYS = int(os.getenv("DICOM_TRASH_RETENTION_DAYS", "30"))

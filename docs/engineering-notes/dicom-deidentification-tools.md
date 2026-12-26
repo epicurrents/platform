@@ -205,7 +205,8 @@ extract second.
 
 **File rewrite.** Ingest currently parses with `stop_before_pixels=True`
 and stores the uploaded bytes verbatim. De-identification changes that: the
-staged file must be re-read in full (pixels included), scrubbed, and
+staged file must be read again (pixel data copied from file to file, never
+held), scrubbed, and
 written back via `Dataset.save_as` before the move to final storage, with
 `file_size` and `file_hash` recomputed from the rewritten file. Pixel bytes
 pass through untouched, so the cost is one extra read+write of the file —
