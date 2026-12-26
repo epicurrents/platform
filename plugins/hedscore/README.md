@@ -42,7 +42,7 @@ Every SCORE numeric placeholder has a domain; of the HED standard's own numeric 
 
 These rules make `hed` a *confined* vocabulary, which the plugin registers it as, and not a closed one: every part of a value comes from a declared domain and none of it is typed text, but a writer still chooses a reading, and a domain bounds how much a reading can say rather than removing it. A gate taking codes from a known writer, such as a teaching project's reviewer set, may accept it; ingest, which takes codes from files, requires a closed vocabulary and takes no `hed` code ([annotations/README.md → Vocabulary registry](../../annotations/README.md#code--standardised-classification)). The registration's `write_meta` returns the pin, which a server-side writer stamps on a code it creates.
 
-Enforcement is at the API, as for every registered vocabulary ([annotations/vocabularies.py](../../annotations/vocabularies.py)).
+Enforcement is at the API, as for every registered vocabulary ([annotations/vocabularies.py](../../annotations/vocabularies.py)). A write under another spelling of the standard, `HED` or `hed `, is refused. A stored `hed` row the rules would refuse now, such as one written before the plugin was enabled or outside a narrowed `HEDSCORE_ALLOWED_BRANCHES`, is left out of what a reader under a de-identifying grant receives. Other standards remain open to typed text for readers with a raw grant unless `ANNOTATION_CODE_STRICT_VOCABULARY` is set; the plugin does not set it, because that would refuse a project's own codes.
 
 ## Settings
 

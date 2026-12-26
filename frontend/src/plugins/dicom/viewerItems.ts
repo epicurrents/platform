@@ -78,8 +78,8 @@ function studyDescription(
     }
 }
 
-/** The shape of a study's public hash. */
-const STUDY_HASH = /^[0-9a-f]{32}$/i
+/** The shape of a study's public hash, a SHA-256 in hex. */
+const STUDY_HASH = /^[0-9a-f]{64}$/i
 
 /**
  * The study hashes a viewer URL names: every `dicom` parameter, each a comma-separated list, in order. A value that

@@ -66,7 +66,7 @@ from django.utils.dateparse import parse_date, parse_datetime
 from ninja.errors import HttpError
 
 from annotations.models import Event, Label
-from annotations.redaction import withheld_under_deidentification
+from annotations.redaction import textless_code_value, withheld_under_deidentification
 
 #: Bumped when the emitted field set changes in a way a downstream parser could trip over.
 #: Additive changes (a new column at the end, a new metadata key) do not bump it.
@@ -109,8 +109,9 @@ _MODELS = {"events": Event, "labels": Label}
 #: file. The roster endpoint (:func:`list_annotators`) maps ids to identities inside the
 #: platform, so an exported file carries attribution without carrying annotator identity.
 #:
-#: ``text_withheld`` is last and always present: ``true`` on a row whose ``name``, ``value`` and
-#: code ``meta`` were withheld by the withholding mode, ``false`` otherwise.
+#: ``text_withheld`` is last and always present: ``true`` on a row whose ``name``, ``value``, code
+#: ``meta`` and codes that are no term of a confined vocabulary were withheld by the withholding
+#: mode, ``false`` otherwise.
 _COLUMNS = {
     "events": (
         "object_hash",
@@ -516,9 +517,9 @@ def build_export(*, caller, filters: ExportFilters) -> ExportResult:
     """Collect and serialise every row the caller may export under *filters*.
 
     With ``filters.withhold_text`` the core rows the caller did not write leave without their
-    ``name``, ``value`` and code ``meta`` and carry ``text_withheld: true`` — the annotation-text
-    rule applied by choice, own rows and machine-produced findings excepted exactly as under a
-    de-identifying grant. Timing, hashes, author ids and classification codes stay, so the file
+    ``name``, ``value``, code ``meta`` and unchecked codes and carry ``text_withheld: true`` — the
+    annotation-text rule applied by choice, own rows and machine-produced findings excepted exactly as under a
+    de-identifying grant. Timing, hashes, author ids and checked codes stay, so the file
     still supports attribution and agreement analysis. Registered row sources are omitted in that
     mode: the export cannot tell which of a source's declared columns hold text, and omission is the
     safe direction. Export extension columns pass through unchanged, since they describe the target
@@ -831,14 +832,23 @@ def _resolve_extension_values(*, caller, targets, objects) -> dict[tuple[int, st
     return extras
 
 
+def _exported_codes(row, *, withhold_text: bool) -> list[dict]:
+    """The codes of one row; with *withhold_text*, only the checked ones and without ``meta``, as the listings serve."""
+    codes = row.codes.all()
+    if not withhold_text:
+        return [{"standard": code.standard, "value": code.value, "meta": code.meta} for code in codes]
+    checked = ((code.standard, textless_code_value(code.standard, code.value, code.meta)) for code in codes)
+    return [{"standard": standard, "value": value, "meta": None} for standard, value in checked if value is not None]
+
+
 def _serialise_row(row, type_name: str, *, targets, extras, withhold_text: bool) -> dict:
     """Flatten one annotation row into the export's column set.
 
     ``created_at`` / ``modified_at`` are not emitted; see the note on :data:`_COLUMNS`.
     Extension columns for the row's target, if any, are appended after the base fields.
-    With ``withhold_text`` the row keeps its timing, ``object_hash``, author id and codes but leaves without
-    ``name``, ``value``, code ``meta`` and the ``content_hash`` that digests them, the same shape the per-target serialisers give a
-    de-identifying reader. The flag is keyword-only and undefaulted for the reason those are.
+    With ``withhold_text`` the row keeps its timing, ``object_hash``, author id and the codes a registered
+    vocabulary confines, but leaves without ``name``, ``value``, its other codes, code ``meta`` and the
+    ``content_hash`` that digests them, the same shape the per-target serialisers give a de-identifying reader. The flag is keyword-only and undefaulted for the reason those are.
     """
     target = targets[(row.target_content_type_id, row.target_object_id)]
     common = {
@@ -851,10 +861,7 @@ def _serialise_row(row, type_name: str, *, targets, extras, withhold_text: bool)
         "version_id": row.version_id,
         "name": "" if withhold_text else row.name,
         "value": None if withhold_text else row.value,
-        "codes": [
-            {"standard": code.standard, "value": code.value, "meta": None if withhold_text else code.meta}
-            for code in row.codes.all()
-        ],
+        "codes": _exported_codes(row, withhold_text=withhold_text),
     }
     if type_name == "events":
         common.update(
@@ -989,7 +996,7 @@ def render_csv(result: ExportResult, metadata: dict) -> str:
 
     buffer = io.StringIO()
     for line in _metadata_comment_lines(metadata, type_name):
-        buffer.write(f"# {line}\n" if line else "#\n")
+        buffer.write(f"# {_comment_text(line)}\n" if line else "#\n")
 
     writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
@@ -1019,6 +1026,9 @@ def _metadata_comment_lines(metadata: dict, type_name: str) -> list[str]:
         lines.append("scope: own annotations only (caller is not staff)")
     if metadata["text_withheld"]:
         lines.append("text: withheld on rows the exporter did not write (see the text_withheld column)")
+    lines.append(
+        "cells: text a spreadsheet would run as a formula has an apostrophe before it; the JSON export has none"
+    )
     lines.append("")
     if metadata["annotators"]:
         lines.append(f"annotators: {len(metadata['annotators'])} (ids resolve via the platform's annotator roster)")
@@ -1029,11 +1039,34 @@ def _metadata_comment_lines(metadata: dict, type_name: str) -> list[str]:
     return lines
 
 
+#: Where a spreadsheet starts reading a formula: a cell's first character, in its full-width form too. A cell can also
+#: start inside a value, after a line break, a tab or a semicolon, because a spreadsheet set to a language that writes
+#: decimals with a comma separates cells by semicolons and does not see the quotes around the value. It may then drop
+#: a quote that starts such a cell, so quotes there are looked past like spaces.
+_FORMULA_START = re.compile(r"(\A *|[;\t\r\n][ \"]*)([=+\-@＝＋－＠])")
+_PLAIN_NUMBER = re.compile(r"[+-]?([0-9]+([.,][0-9]+)?|[.,][0-9]+)([eE][+-]?[0-9]+)?")
+#: The same in a comment line, which is not quoted, so that a comma starts a cell too.
+_COMMENT_FORMULA_START = re.compile(r"([,;\t] *)([=+\-@＝＋－＠])")
+
+
+def _comment_text(line: str) -> str:
+    """Return *line* of the metadata header on one line, with nothing in it a spreadsheet would run.
+
+    It repeats filter values from the request, and a link to the export can be made by somebody else. A double quote
+    becomes a single one: behind a separator it would open a quoted cell that runs on into the rows, and invert the
+    quoting there.
+    """
+    return _COMMENT_FORMULA_START.sub(r"\1'\2", " ".join(line.splitlines()).replace('"', "'"))
+
+
 def _csv_cell(value):
     """Render one Python value as a CSV cell.
 
     JSON-valued fields (``value``, ``codes``) are serialised compactly rather than flattened into
     more columns: their shape is per-annotation and no fixed column set covers it.
+
+    Text that a spreadsheet would run as a formula gets a leading apostrophe. Any reader of a recording can name an
+    event on it, and the file is opened by whoever exports across annotators, a superuser by default.
     """
     if value is None:
         return ""
@@ -1041,7 +1074,9 @@ def _csv_cell(value):
         # JSON spelling, so ``text_withheld`` reads the same in both formats.
         return "true" if value else "false"
     if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+        value = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+    if isinstance(value, str) and not _PLAIN_NUMBER.fullmatch(value):
+        return _FORMULA_START.sub(r"\1'\2", value)
     return value
 
 
