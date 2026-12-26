@@ -521,7 +521,7 @@ Mounted at `/recordings/api/v1/`. Full request/response detail in [api/v1/ninja.
 | `POST` | `/upload` | Multipart upload. Returns 202 immediately with the staging metadata and `warnings` for a `display_name` that looks like an identifier; poll `/status/{hash}` for processing progress. An optional `hypnogram` file part carries a study's scored stages, see [Modality](#modality). `public_source` records the published dataset the data was taken from, 400 when it is neither a DOI nor a URL. |
 | `GET` | `/status/{hash}` | Current processing status of a recording. |
 | `GET` | `/attachments/` | What is attached to each of up to 100 named recordings; see [Attachments](#attachments). |
-| `GET` | `/` | List visible recordings for the caller, paginated by `limit`/`offset`. Filterable by `status`, `trash`, and `uncollected` (only recordings in no collection — the library root). |
+| `GET` | `/` | List visible recordings for the caller, paginated by `limit`/`offset`. Filterable by `status`, `trash`, and `uncollected` (only recordings the caller has filed in no collection — the library root; for a superuser, those nobody has filed). |
 | `GET` | `/{hash}` | Full recording metadata including `RecordingMeta` and per-channel `SignalInfo`. `created_at` is month-truncated for every reader but the author and superusers; `file_hash` is not part of any response. |
 | `GET` | `/{hash}/slice` | Metadata scoped to a time window, with annotations clamped to the slice. |
 | `GET` | `/{hash}/annotations` | List events / interruptions / labels for a recording. |
