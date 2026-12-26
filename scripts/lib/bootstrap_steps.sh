@@ -98,6 +98,8 @@ fi
 
 step_subs() {
     git submodule update --init --recursive
+    # The viewer submodule is a shell: its packages are repositories of their own.
+    bash scripts/fetch-viewer-packages.sh
 }
 run_step subs step_subs
 

@@ -33,6 +33,7 @@ class TestBootstrapShFirstPass:
         result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
         assert fakebin.has_call("git submodule update --init --recursive")
+        assert fakebin.has_call("git stub-fetch-viewer-packages")
 
 
 class TestBootstrapShSecondPass:

@@ -57,18 +57,7 @@ git clone https://github.com/epicurrents/platform.git ~/platform
 
 Compare `md5sum` on both sides afterwards. It takes a moment and it removes the possibility of spending an hour testing the wrong code.
 
-## Two things the run will stop on
-
-**The frontend build does not work from a fresh clone.** `frontend/viewer` is a shell: its workspace packages and its lockfile are fetched by the viewer's own `npm run setup`, which neither bootstrap nor the `frontend-build` compose service ever runs. The step therefore dies on `npm ci`, and — because `set -e` ignores a failure in a non-final member of an `&&` list — the service carries on and reports `Vite not found` instead, which points at the wrong thing. Until that is fixed, neutralise the one service and leave every other step real:
-
-```yaml
-# docker-compose.override.yml, on the instance only
-services:
-  frontend-build:
-    command: ["sh", "-ec", "echo HARNESS-STUB: frontend build skipped"]
-```
-
-The override reaches only steps invoked through bare `$COMPOSE`; `$COMPOSE_PROD` passes explicit `-f` flags, so the stack, the vendoring and the lead fields all stay real. Pre-create `frontend/dist/index.html` and `frontend/viewer-dist/` so the web container has something to serve.
+## What the run will stop on
 
 **The first pass stops for a `.env` review, and two values must be filled or the second pass aborts.** `FRONTEND_URL` is guarded against its placeholder and refuses to start the app; `ALLOWED_HOSTS` needs the instance address. Note that `PROXY_DOMAIN` ships *commented out*, so testing the TLS overlay means appending the line, not editing it — a `sed s/^PROXY_DOMAIN=.*/` matches nothing and quietly tests the wrong branch.
 

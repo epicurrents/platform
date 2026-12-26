@@ -310,7 +310,7 @@ class TestFrontendBuildSeesTheProject:
             "frontend-links": {"condition": "service_completed_successfully"}
         }
         links = _services()["frontend-links"]
-        assert links["volumes"] == ["./projects:/repo/projects"]
+        assert links["volumes"] == ["./frontend:/repo/frontend", "./projects:/repo/projects"]
         assert links["profiles"] == self._frontend_build()["profiles"]
         assert links["network_mode"] == "none"
 
@@ -342,7 +342,7 @@ class TestFrontendLinks:
 
         command = _services()["frontend-links"]["command"]
         assert command[:2] == ["sh", "-ec"]
-        script = command[2].replace("$$", "$").replace("/repo/projects", str(projects))
+        script = command[2].replace("$$", "$").replace("/repo", str(projects.parent))
         # BSD stat has no -c, and handing a file to another account takes root.
         bin_dir = projects.parent / "bin"
         bin_dir.mkdir(exist_ok=True)
@@ -374,8 +374,17 @@ class TestFrontendLinks:
         assert (frontend / "node_modules").is_symlink()
         assert (frontend / "node_modules").resolve() == modules
         # The link belongs to whoever owns the project's frontend.
-        assert (tmp_path / "chown.log").read_text().splitlines() == [f"-h 1234:1235 {frontend}/node_modules"] * 2
+        handed = (tmp_path / "chown.log").read_text().splitlines()
+        assert handed == [f"-h 1234:1235 {link}/node_modules" for link in (frontend, tmp_path / "frontend")] * 2
         assert not (projects / "backend_only" / "frontend").exists()
+
+    def test_the_volumes_mount_points_are_made_before_the_runtime_makes_them(self, tmp_path):
+        (tmp_path / "projects").mkdir()
+        (tmp_path / "frontend" / "viewer").mkdir(parents=True)
+        assert self._run(tmp_path / "projects").returncode == 0
+        for parent in (tmp_path / "frontend", tmp_path / "frontend" / "viewer"):
+            assert (parent / "node_modules").is_dir()
+            assert f"-h 1234:1235 {parent}/node_modules" in (tmp_path / "chown.log").read_text()
 
     def test_a_real_directory_is_left_and_the_rest_are_linked(self, tmp_path):
         projects = tmp_path / "projects"
@@ -407,14 +416,24 @@ class TestFrontendBuildStopsAtTheFirstFailure:
         # Compose reads `$$` as an escaped `$`.
         return command[2].replace("$$", "$")
 
+    @staticmethod
+    def _checkout(root) -> None:
+        core = root / "viewer" / "epicurrents" / "core"
+        core.mkdir(parents=True)
+        (core / "package.json").write_text("{}")
+        # What the stubbed build:assets would write.
+        (root / "viewer" / "interface" / "dist").mkdir(parents=True)
+        (root / "viewer-packages.txt").write_text("the pinned set\n")
+
     def _run(self, tmp_path, fail_on: str):
         """Run the script with ``npm`` logging ``<dir>: npm <args>`` and failing on the call logged as ``fail_on``."""
         import subprocess
 
         root = tmp_path / "frontend"
-        (root / "viewer").mkdir(parents=True)
+        if not root.exists():
+            self._checkout(root)
         bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         log = tmp_path / "calls.log"
         _executable(
             bin_dir / "npm",
@@ -456,11 +475,34 @@ class TestFrontendBuildStopsAtTheFirstFailure:
         assert "frontend: npm run build" in calls
         assert not [call for call in calls if call.endswith("as root")]
 
-    @pytest.mark.parametrize("index", range(6))
+    @pytest.mark.parametrize("index", range(7))
     def test_a_failing_step_is_the_last_one_run(self, tmp_path, index):
         _code, clean = self._run(tmp_path / "clean", fail_on="none")
         steps = [c for c in clean if not c.startswith("chown")]
-        assert len(steps) == 6, f"the build has {len(steps)} npm steps now; update the parametrisation"
+        assert len(steps) == 7, f"the build has {len(steps)} npm steps now; update the parametrisation"
         code, calls = self._run(tmp_path / "failing", fail_on=steps[index])
         assert code != 0, f"the build exited 0 after {steps[index]} failed"
         assert calls[-1] == steps[index], f"{steps[index]} failed and the build went on to {calls[-1]}"
+
+    def test_the_packages_are_built_once_for_each_pinned_set(self, tmp_path):
+        build = "viewer: npm run build:assets"
+        assert build in self._run(tmp_path, fail_on="none")[1]
+        log = tmp_path / "calls.log"
+        log.unlink()
+        assert build not in self._run(tmp_path, fail_on="none")[1]
+        log.unlink()
+        (tmp_path / "frontend" / "viewer-packages.txt").write_text("another set\n")
+        assert build in self._run(tmp_path, fail_on="none")[1]
+
+    def test_a_failed_package_build_is_repeated(self, tmp_path):
+        build = "viewer: npm run build:assets"
+        self._run(tmp_path, fail_on=build)
+        (tmp_path / "calls.log").unlink()
+        assert build in self._run(tmp_path, fail_on="none")[1]
+
+    def test_a_viewer_without_packages_stops_the_build_and_says_what_to_run(self, tmp_path):
+        (tmp_path / "frontend" / "viewer").mkdir(parents=True)
+        code, calls = self._run(tmp_path, fail_on="none")
+        assert code != 0
+        assert calls == []
+        assert "scripts/fetch-viewer-packages.sh" in self._script()

@@ -6,7 +6,7 @@ Vue 3 + TypeScript frontend scaffolded with Vite.
 
 - `npm run dev` starts the Vite development server.
 - `npm run build` runs type-checking then creates a production build.
-- `npm run build:viewer` builds the platform-side base bundle ([vite.config.base.ts](vite.config.base.ts)) and the public viewer's platform-owned setup ([vite.config.publicsetup.ts](vite.config.publicsetup.ts)) into `viewer-dist/`; it needs the submodule's packages built first (`npm run setup` inside `viewer/`, or `scripts/rebuild-frontend.sh --viewer`).
+- `npm run build:viewer` builds the platform-side base bundle ([vite.config.base.ts](vite.config.base.ts)) and the public viewer's platform-owned setup ([vite.config.publicsetup.ts](vite.config.publicsetup.ts)) into `viewer-dist/`; it needs the submodule's [packages](#the-viewers-packages) fetched and built first.
 - `npm run build:edition` builds the viewer's full edition from the `viewer/` submodule into the top level of `viewer-dist/`. Only for developing the viewer from source — a deployment installs the edition from a pinned release instead, and `build:viewer` does not run it, so a frontend rebuild leaves that release in place. See [The viewer edition is pinned, not built](#the-viewer-edition-is-pinned-not-built).
 - `npm run test` runs the vitest suite; `npm run test:watch` keeps it running.
 - `npm run preview` serves the built app locally.
@@ -25,6 +25,16 @@ Vue 3 + TypeScript frontend scaffolded with Vite.
 The edition is fetched rather than built because building it means running the builder's `npm run setup`, which clones every workspace package from its own repository and builds them in dependency order. [frontend/viewer-pin.json](viewer-pin.json) names one archive per edition by release tag and SHA-256; the fetch verifies the checksum before unpacking and records what it installed, so a later edition removes exactly its own files and leaves the other two writers alone. Nothing in this directory may be cleared wholesale — an `rm -rf` or a vite `emptyOutDir` at the top level takes another writer's output with it, and the symptom is a 404 for one viewer while the other keeps working.
 
 The pin names the full edition the builder's release publishes as `full-<x.y.z>.zip`; a new edition is pinned by its tag, the archive's name and the SHA-256 of the downloaded zip, after its release run has finished. With an empty pin nothing is fetched and the deploy host builds the edition from the checkout.
+
+## The viewer's packages
+
+The `viewer/` submodule holds build scripts and a lockfile. Its packages are repositories of their own, and [viewer-packages.txt](viewer-packages.txt) pins each to a commit. [scripts/fetch-viewer-packages.sh](../scripts/fetch-viewer-packages.sh) puts them in place; both bootstraps and `update.sh --from repo` run it. It leaves alone a package that is on a branch or has changes, so a tree somebody develops in keeps its work.
+
+The viewer's own `npm run setup` takes the head of every main branch instead, and the heads do not always build together.
+
+The `frontend-build` service builds the packages in full when the pinned set differs from the one it built last. On the host, run `npm ci && npm run build:assets` inside `viewer/` after fetching them.
+
+Bumping the submodule means pinning a set that builds with it. Check out that set (the `manifest.json` of a builder release names the commits it was made from), run the build, then `scripts/fetch-viewer-packages.sh --record`, and commit the file with the submodule. A test fails while the two disagree.
 
 ## What the SPA takes from the viewer
 
