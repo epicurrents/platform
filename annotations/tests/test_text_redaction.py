@@ -25,6 +25,8 @@ from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
 from annotations.models import Annotation, Code, Event, Interruption, Label
+from annotations.redaction import textless_code_value
+from annotations.vocabularies import register_vocabulary, unregister_vocabulary
 from conftest import media_hash, recording_hash
 from epicurrents.models import AccessRight
 from recordings.models import Recording
@@ -86,6 +88,19 @@ def _row(payload, object_hash):
     match = [row for row in payload if row["object_hash"] == object_hash]
     assert match, f"no row with object_hash {object_hash} in {payload}"
     return match[0]
+
+
+@pytest.fixture(autouse=True)
+def hed_vocabulary():
+    """A confined ``hed``, which a deployment registers through a plugin: only a checked value outlives withholding."""
+
+    def validator(value, meta):
+        if value not in {"Artifact", "Event/Seizure"}:
+            raise ValueError(f"{value!r} is not a term")
+
+    register_vocabulary("hed", label="HED", validator=validator, confined=True)
+    yield
+    unregister_vocabulary("hed")
 
 
 @pytest.fixture
@@ -209,6 +224,96 @@ class TestListsUnderASanitisingGrant:
         assert "name" not in row
         assert row["codes"][0]["value"] == "Artifact"
         assert row["codes"][0]["meta"] is None
+
+
+TYPED = "Jane Roe, MRN 12345"
+
+
+@pytest.mark.django_db
+class TestUncheckedCodes:
+    """2c-05: a code outlives withholding only as a term of a registered, confined vocabulary."""
+
+    @pytest.fixture
+    def unchecked(self, scene):
+        """Codes nobody checked on another author's event and interruption, and one on the grantee's own event."""
+        register_vocabulary("test-open", label="Open", validator=lambda value, meta: None)
+        for row, standard, value in (
+            (scene["event"], "project.note", TYPED),
+            (scene["event"], TYPED, "x"),
+            (scene["event"], "test-open", TYPED),
+            (scene["interruption"], "project.note", TYPED),
+            (scene["own_event"], "project.note", "my own code"),
+            (scene["machine_event"], "project.detector", "run output"),
+        ):
+            baker.make(Code, content_type=_ct(row), object_id=str(row.pk), standard=standard, value=value)
+        # Written before the vocabulary was registered, so stored unchecked under its name.
+        stale = Code.objects.get(content_type=_ct(scene["interruption"]), standard="hed")
+        Code.objects.filter(pk=stale.pk).update(value=TYPED)
+        yield scene
+        unregister_vocabulary("test-open")
+
+    @pytest.mark.parametrize("url", [EVENTS_URL, INTERRUPTIONS_URL])
+    def test_left_out_of_the_listings(self, client, unchecked, url):
+        _grant(unchecked["recording"], unchecked["owner"], unchecked["grantee"], apply_middleware=True)
+        client.force_login(unchecked["grantee"])
+
+        response = _list(client, url, unchecked["recording"])
+
+        assert TYPED not in response.content.decode()
+        codes = {row["object_hash"]: [code["value"] for code in row["codes"]] for row in response.json()["items"]}
+        if url == EVENTS_URL:
+            assert codes == {
+                unchecked["event"].object_hash: ["Event/Seizure"],
+                unchecked["own_event"].object_hash: ["my own code"],
+                unchecked["machine_event"].object_hash: ["run output"],
+            }
+        else:
+            assert codes == {unchecked["interruption"].object_hash: []}
+
+    @pytest.mark.parametrize("raw", [False, True])
+    def test_the_summary_answers_as_the_listings_do(self, client, unchecked, raw):
+        _grant(unchecked["recording"], unchecked["owner"], unchecked["grantee"], apply_middleware=not raw)
+        client.force_login(unchecked["grantee"])
+
+        response = client.get(f"/annotations/api/v1/recordings/{recording_hash(unchecked['recording'])}/codes/")
+
+        assert response.status_code == 200, response.content
+        assert (TYPED in response.content.decode()) is raw
+        if not raw:
+            assert {group["standard"]: [code["value"] for code in group["codes"]] for group in response.json()} == {
+                "hed": ["Event/Seizure"],
+                "project.detector": ["run output"],
+                "project.note": ["my own code"],
+            }
+
+    def test_left_out_of_a_withholding_export(self, client, unchecked, make_superuser):
+        client.force_login(make_superuser())
+        response = client.get("/annotations/api/v1/export?withhold_text=true")
+        body = b"".join(response.streaming_content) if response.streaming else response.content
+        assert b"Event/Seizure" in body
+        assert TYPED.encode() not in body
+
+    def test_a_spelling_of_the_value_is_not_served_as_typed(self):
+        register_vocabulary(
+            "test-spaced", label="Spaced", validator=lambda value, meta: None, confined=True, canonicalise=str.strip
+        )
+        try:
+            assert textless_code_value("test-spaced", "  Spike ", None) == "Spike"
+        finally:
+            unregister_vocabulary("test-spaced")
+
+    def test_an_earlier_release_stamp_does_not_withhold_the_code(self):
+        def validator(value, meta):
+            if meta != {"release": 2}:
+                raise ValueError("meta must be the pin")
+
+        register_vocabulary(
+            "test-pinned", label="Pinned", validator=validator, confined=True, write_meta=lambda: {"release": 2}
+        )
+        try:
+            assert textless_code_value("test-pinned", "Spike", {"release": 1}) == "Spike"
+        finally:
+            unregister_vocabulary("test-pinned")
 
 
 @pytest.mark.django_db

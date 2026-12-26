@@ -2,6 +2,8 @@
 
 import pytest
 
+from annotations.redaction import textless_code_value
+from annotations.vocabularies import validate_code
 from plugins.hedscore.schema import SCHEMA_PIN, load_schema
 from plugins.hedscore.validation import (
     MAX_DEPTH,
@@ -343,3 +345,16 @@ class TestAllowedBranches:
     def test_an_empty_allowlist_accepts_every_branch(self, settings):
         settings.HEDSCORE_ALLOWED_BRANCHES = []
         accepts("Spike, Speak")
+
+
+class TestTheStandardsName:
+    @pytest.mark.parametrize("standard", ["HED", "Hed", "hed "])
+    def test_another_spelling_cannot_carry_text_beside_it(self, standard):
+        with pytest.raises(ValueError, match="registered spelling is 'hed'"):
+            validate_code(standard, "typed text", None)
+
+    def test_a_stored_value_the_rules_refuse_is_not_served_to_a_de_identified_reader(self, settings):
+        assert textless_code_value("hed", "Spike", None) == "Spike"
+        assert textless_code_value("hed", "typed text", PIN) is None
+        settings.HEDSCORE_ALLOWED_BRANCHES = ["Modulator"]
+        assert textless_code_value("hed", "Spike", PIN) is None
