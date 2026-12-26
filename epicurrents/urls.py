@@ -21,7 +21,6 @@ set. Each enabled plugin's ``urls.py`` / ``public_urls.py`` are mounted at
 ``EPICURRENTS_PLUGINS``.
 """
 
-import importlib
 import os
 import re
 
@@ -31,6 +30,7 @@ from django.urls import include, path, re_path
 
 from activity.api.v1.ninja import api as activity_api
 from epicurrents.api.v1.ninja import api as epicurrents_api
+from epicurrents.project_loader import import_optional_module
 from epicurrents.views import (
     api_not_found,
     frontend_view,
@@ -114,16 +114,12 @@ _API_SHAPED_PATH = r"^(?:[\w-]+/)*api/v\d+(?:/|$)"
 # Both modules are optional — projects that need neither can omit them.
 _active_project = os.getenv("EPICURRENTS_PROJECT", "").strip()
 if _active_project:
-    try:
-        _project_urls = importlib.import_module(f"projects.{_active_project}.urls")
+    _project_urls = import_optional_module(f"projects.{_active_project}.urls")
+    if _project_urls is not None:
         urlpatterns.append(path("project/api/v1/", include(_project_urls)))
-    except ModuleNotFoundError:
-        pass
-    try:
-        _project_public_urls = importlib.import_module(f"projects.{_active_project}.public_urls")
+    _project_public_urls = import_optional_module(f"projects.{_active_project}.public_urls")
+    if _project_public_urls is not None:
         urlpatterns.append(path(f"project/{_active_project}/", include(_project_public_urls)))
-    except ModuleNotFoundError:
-        pass
 
 # Conditionally mount each enabled plugin's URL patterns.
 #
@@ -148,16 +144,12 @@ from epicurrents.plugin_loader import get_active_plugins
 for _plugin_name in get_active_plugins():
     _plugin_cfg = _django_apps.get_app_config(_plugin_name)
     _plugin_ns = getattr(_plugin_cfg, "url_namespace", _plugin_name)
-    try:
-        _plugin_urls = importlib.import_module(f"plugins.{_plugin_name}.urls")
+    _plugin_urls = import_optional_module(f"plugins.{_plugin_name}.urls")
+    if _plugin_urls is not None:
         urlpatterns.append(path(f"plugin/{_plugin_ns}/api/v1/", include(_plugin_urls)))
-    except ModuleNotFoundError:
-        pass
-    try:
-        _plugin_public_urls = importlib.import_module(f"plugins.{_plugin_name}.public_urls")
+    _plugin_public_urls = import_optional_module(f"plugins.{_plugin_name}.public_urls")
+    if _plugin_public_urls is not None:
         urlpatterns.append(path(f"plugin/{_plugin_ns}/", include(_plugin_public_urls)))
-    except ModuleNotFoundError:
-        pass
 
 # ── Fallbacks ────────────────────────────────────────────────────────────────
 # Appended last, after every app, project and plugin mount above, so a request
