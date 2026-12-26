@@ -56,8 +56,8 @@ updates:
       # @types/node + undici-types under @awesome.me/webawesome — and Dependabot's
       # lockfile updater omits those nested entries, producing a lockfile that
       # `npm ci` rejects outright ("Missing: @types/node@24.13.3 from lock file").
-      # That broke main twice. 24.x is also closer to the Node 22 the project
-      # actually runs on than 26 was. Revisit when webawesome/@lit-labs/ssr moves.
+      # That broke main twice. 24 is also the Node major the project runs on.
+      # Revisit when webawesome/@lit-labs/ssr moves.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
 

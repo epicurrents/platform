@@ -488,9 +488,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
+      # --ignore-scripts as the frontend-build service installs, so a package that needs its script fails here.
+      - run: npm ci --ignore-scripts
       - name: Unit tests (vitest)
         run: npm run test

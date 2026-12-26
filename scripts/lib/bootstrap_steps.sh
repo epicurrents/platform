@@ -277,7 +277,7 @@ if [ "$DICOM_ENABLED" = true ]; then
 fi
 
 # ── 7. Frontend bundles ──────────────────────────────────────────────────────
-# Uses the on-demand frontend-build profile service (Node 20 container) so the
+# Uses the on-demand frontend-build profile service (Node 24 container) so the
 # deploy host doesn't need Node installed. Writes ./frontend/dist and
 # ./frontend/viewer-dist back to the host via bind-mount. ~3–5 min on the
 # first run.
