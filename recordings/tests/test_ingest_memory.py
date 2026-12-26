@@ -99,6 +99,16 @@ def test_a_linked_file_that_shrinks_while_it_is_read_is_refused(tmp_path, monkey
         read_linked_edf(path, modality="eeg")
 
 
+@pytest.mark.parametrize("count", [b"-1  ", b"-2  "])
+def test_a_negative_signal_count_is_refused_by_name(tmp_path, count):
+    path = _large_file(tmp_path / "x.edf", rec_duration=1.0, n_records=4)
+    with path.open("r+b") as handle:
+        handle.seek(252)
+        handle.write(count)
+    with pytest.raises(LinkedSourceError, match="x.edf is .* do not account for"):
+        read_linked_edf(path, modality="eeg")
+
+
 def test_a_restructured_file_that_cannot_be_written_leaves_the_original(tmp_path, monkeypatch):
     path = _large_file(tmp_path / "large.edf", rec_duration=2.0, n_records=2)
     before = path.read_bytes()

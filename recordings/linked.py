@@ -105,7 +105,8 @@ def read_linked_edf(path: Path, *, modality: str, keep_reference: bool = False):
         size = os.fstat(handle.fileno()).st_size
         head = handle.read(256)
         header = parse_edf_header(head)
-        head += handle.read(256 * header.signal_count)
+        # A damaged header can state a negative count, which the size check below refuses by name.
+        head += handle.read(256 * max(0, header.signal_count))
         signal_infos = parse_signal_infos(head, header)
         # The serving paths cut the bytes by the header's record geometry and nothing will ever repair the file, so
         # one that does not match its header is refused now rather than failing for every reader later.
