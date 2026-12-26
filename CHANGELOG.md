@@ -94,7 +94,8 @@ The platform moves to 0.4.0 because a read-permission extension's answer changes
 
 ### Fixed
 
-- **A DICOM study opens from the study list again.** The viewer took a study hash in a `?dicom=` link to be 32 hex characters, where it is 64, so the View button on the DICOM studies page and every such link opened an empty viewer. The line under a row of that page also runs straight through the action buttons' cell.
+- **A DICOM study opens from the study list again.** The viewer took a study hash in a `?dicom=` link to be 32 hex characters, where it is 64, so the View button on the DICOM studies page and every such link opened an empty viewer.
+- **The DICOM studies page shows no de-identification dummies.** A de-identified study was listed with the patient ID "X" and the date 1985-01-01, which the header pass writes over the real ones. `GET /plugin/dicom/api/v1/dicom/studies/` and the study detail now answer an empty `patient_id`, `study_date`, `study_time` and series `series_date` in their place, and the page shows no ID and a dash for the date. A study stored as uploaded keeps its values, and the OHIF and DICOMweb payloads are unchanged. On the same page the row actions other than View moved into a menu, and the row line and the Instances column are aligned with the rest of the table.
 
 ## [0.3.0] — 2026-12-09
 

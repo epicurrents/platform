@@ -72,6 +72,7 @@ from epicurrents.permissions import (
 from epicurrents.text_hygiene import NameWarningOut, name_warnings
 from plugins.dicom import dicomweb
 from plugins.dicom.contacts import ContactFileRefused, contact_options, read_slicer_markups
+from plugins.dicom.deidentify import DUMMY_DATE, DUMMY_TEXT, DUMMY_TIME
 from plugins.dicom.ingest import (
     DeidentificationFailed,
     DeidentificationUnavailable,
@@ -280,6 +281,19 @@ def _visible_study_created_at(study: DicomStudy, user) -> datetime:
     return _visible_created_at(study, exact=user.is_superuser or study.author_id == user.pk)
 
 
+def _without_dummy(study: DicomStudy, value: str, dummy: str) -> str:
+    """Return *value* as the study endpoints serve it: empty where the header pass wrote *dummy* in its place.
+
+    Only a study every file of which went through the pass is blanked. One
+    stored as uploaded keeps its own values, a real date equal to the dummy
+    among them. The OHIF and DICOMweb payloads are not blanked: they describe
+    the stored files, which carry the dummies.
+    """
+    if study.deidentification_version is not None and value == dummy:
+        return ""
+    return value
+
+
 def _study_out(study: DicomStudy, user, *, can_share: bool | None = None) -> DicomStudyOut:
     """Serialize a study list item for *user*.
 
@@ -291,11 +305,11 @@ def _study_out(study: DicomStudy, user, *, can_share: bool | None = None) -> Dic
     return DicomStudyOut(
         hash=study.content_hash,
         study_instance_uid=study.study_instance_uid,
-        study_date=study.study_date,
-        study_time=study.study_time,
+        study_date=_without_dummy(study, study.study_date, DUMMY_DATE),
+        study_time=_without_dummy(study, study.study_time, DUMMY_TIME),
         study_description=study.study_description,
         patient_name=study.patient_name,
-        patient_id=study.patient_id,
+        patient_id=_without_dummy(study, study.patient_id, DUMMY_TEXT),
         patient_sex=study.patient_sex,
         patient_age=study.patient_age,
         accession_number=study.accession_number,
@@ -985,7 +999,7 @@ def get_study(request, content_hash: str):
             series_instance_uid=s.series_instance_uid,
             series_description=s.series_description,
             series_number=s.series_number,
-            series_date=s.series_date,
+            series_date=_without_dummy(study, s.series_date, DUMMY_DATE),
             modality=s.modality,
             slice_thickness=s.slice_thickness,
             instance_count=s.ready_instances,

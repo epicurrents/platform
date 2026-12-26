@@ -67,6 +67,19 @@ class TestUploadStoresTheCleanedFile:
         assert inst.series.series_instance_uid == stored_uid(SERIES_UID, user)
         assert not any(staging_dir.iterdir())
 
+    def test_the_study_endpoints_serve_no_dummy(self, auth_client, make_dicom_bytes):
+        client, _ = auth_client
+        _upload(client, _payload(make_dicom_bytes, StudyTime="101112", SeriesDate="20260315"))
+        study = DicomInstance.objects.get().series.study
+        assert (study.patient_id, study.study_date, study.study_time) == ("X", "19850101", "000000")
+        assert study.series.get().series_date == "19850101"
+
+        detail = client.get(f"/plugin/dicom/api/v1/dicom/studies/{study.content_hash}/").json()
+        (listed,) = client.get("/plugin/dicom/api/v1/dicom/studies/").json()
+        for served in (detail, listed):
+            assert (served["patient_id"], served["study_date"], served["study_time"]) == ("", "", "")
+        assert detail["series"][0]["series_date"] == ""
+
     def test_the_two_digests_describe_the_two_files(self, auth_client, make_dicom_bytes, dicom_dirs):
         client, _ = auth_client
         upload_dir, _ = dicom_dirs
@@ -389,6 +402,16 @@ class TestSettings:
         assert inst.series.study.study_instance_uid == STUDY_UID
         assert inst.series.study.deidentification_version is None
         assert not any(staging_dir.iterdir())
+
+    def test_off_serves_values_that_equal_the_dummies(self, auth_client, make_dicom_bytes, settings):
+        settings.DICOM_DEIDENTIFY_ON_INGEST = False
+        client, _ = auth_client
+        _upload(
+            client,
+            make_dicom_bytes(patient_id="X", extra={"StudyDate": "19850101", "StudyTime": "000000"}),
+        )
+        (listed,) = client.get("/plugin/dicom/api/v1/dicom/studies/").json()
+        assert (listed["patient_id"], listed["study_date"], listed["study_time"]) == ("X", "19850101", "000000")
 
     def test_an_empty_key_refuses_before_staging(self, auth_client, make_dicom_bytes, dicom_dirs, settings):
         settings.DICOM_UID_KEY = ""
