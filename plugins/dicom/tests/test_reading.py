@@ -23,7 +23,8 @@ from pydicom.uid import (
 )
 
 from plugins.dicom import reading
-from plugins.dicom.deidentify import DeidentificationError, deidentify_file
+from plugins.dicom.deidentify import deidentify_file
+from plugins.dicom.encoding import MixedEncodingError
 from plugins.dicom.ingest import parse_dicom_header, prepare_file
 from plugins.dicom.reading import FileSlice, HeaderTooLargeError
 from plugins.dicom.tests.conftest import UPLOAD_URL
@@ -110,7 +111,7 @@ class TestPixelDataIsCopied:
         source = tmp_path / "in.dcm"
         _save(ds, source)
         source.write_bytes(source.read_bytes()[:-8])
-        with pytest.raises(DeidentificationError):
+        with pytest.raises(MixedEncodingError):
             _run(str(source), tmp_path)
 
     def test_a_cut_off_file_keeps_a_length_that_matches_its_pixels(self, tmp_path):
@@ -161,30 +162,6 @@ class TestPixelDataIsCopied:
             out = _run(str(source), tmp_path)
         assert out.PixelData == b"\1" * 100
         assert b"DOE^JANE" not in (tmp_path / "out.dcm").read_bytes()
-
-    @pytest.mark.parametrize("pixels_first", [False, True])
-    def test_one_element_without_a_vr_behind_the_pixels(self, tmp_path, pixels_first):
-        """It is read as implicit by itself; the elements after it, which have a VR, are not."""
-        ds = _dataset()
-        source = tmp_path / "in.dcm"
-        _save(ds, source)
-        head = source.read_bytes()
-        pixels = b"\xe0\x7f\x10\x00OW\0\0" + struct.pack("<L", 100) + b"\1" * 100
-        rows = b"\x28\x00\x10\x00" + struct.pack("<LH", 2, 2)
-        columns = b"\x28\x00\x11\x00US" + struct.pack("<HH", 2, 4)
-        patient = b"\x10\x00\x10\x00PN\x08\0DOE^JANE" + b"\x10\x00\x20\x00LO\x08\0SECRET77"
-        if pixels_first:
-            # Behind nothing but the character set, which pydicom converts as it reads it.
-            meta_end = 144 + struct.unpack("<L", head[140:144])[0]
-            charset = b"\x08\x00\x05\x00CS\x0a\0ISO_IR 192"
-            source.write_bytes(head[:meta_end] + charset + pixels + rows + columns + patient + head[meta_end:])
-        else:
-            source.write_bytes(head + pixels + rows + columns + patient)
-        out = _run(str(source), tmp_path)
-        assert (out.Rows, out.Columns, out.PixelData) == (2, 4, b"\1" * 100)
-        written = (tmp_path / "out.dcm").read_bytes()
-        assert b"DOE^JANE" not in written
-        assert b"SECRET77" not in written
 
     def test_a_character_set_behind_the_pixels_applies_to_the_whole_file(self, tmp_path):
         ds = _dataset()

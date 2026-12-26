@@ -52,6 +52,9 @@ What the pass does, wherever an attribute appears, top level or nested:
   ruling on 5d-01). Version 1 wrote ``YES`` for a file the upload gate's acquisition allowlist passed; such a file
   keeps that stamp until it is uploaded again. PS3.3 C.7.1.1 lets the method attributes be present with ``NO``.
 
+A file whose elements are not all in one VR encoding, or whose headers do not fit the file, is refused before it is
+read (``encoding.py``): pydicom would take one attribute into the value of another, out of this pass's reach.
+
 The file meta header is rebuilt from the class, the new instance UID and the transfer syntax, which drops the source
 application entity titles and any private information it carried. Pixel data is untouched: text burned into the
 image is not a header attribute, and the upload gate asks the author to confirm it is absent for every file outside
@@ -73,12 +76,14 @@ from pydicom.multival import MultiValue
 from pydicom.tag import Tag
 from pydicom.uid import UID, DeflatedExplicitVRLittleEndian
 
+from plugins.dicom.encoding import check_encoding
 from plugins.dicom.reading import FileSlice, HeaderReader, checked_transfer_syntax
 
 #: Bumped with every change to what the pass writes. Stamped on each instance it rewrites. Version 2 stamps Patient
 #: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method.
 #: Version 3 copies the pixel data from file to file without holding it; what it writes is what 2 wrote.
-DICOM_DEIDENTIFICATION_VERSION = 3
+#: Version 4 refuses a file that mixes VR encodings (``encoding.py``) and writes what 3 wrote for every other.
+DICOM_DEIDENTIFICATION_VERSION = 4
 
 #: The pixel data attributes, and the VR each has in an implicit VR file, which states none.
 _PIXEL_DATA = {0x7FE00008: "OF", 0x7FE00009: "OD", 0x7FE00010: "OB or OW"}
@@ -413,10 +418,7 @@ def _encapsulated_length(reader: HeaderReader) -> int:
 
 
 def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: bool) -> DataElement | None:
-    """The pixel data element at *reader*'s position, its value left in the file; None where no such element is.
-
-    An element without a VR in an explicit VR file is read as implicit, as pydicom reads it.
-    """
+    """The pixel data element at *reader*'s position, its value left in the file; None where no such element is."""
     order = "<" if little_endian else ">"
     head = reader.read(8)
     if len(head) < 8:
@@ -425,7 +427,7 @@ def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: 
     tag = Tag(group, element)
     if tag not in _PIXEL_DATA:
         return None
-    if implicit or not b"AA" <= head[4:6] <= b"ZZ":
+    if implicit:
         vr = _PIXEL_DATA[tag]
         length = struct.unpack(f"{order}L", head[4:])[0]
     else:
@@ -466,6 +468,8 @@ def _dataset_encoding(reader: HeaderReader, start: int, ds: Dataset) -> tuple[bo
 def _read_without_pixels(reader: HeaderReader) -> Dataset:
     """The whole dataset of *reader*'s file, except that its pixel data stays on disk until it is written."""
     syntax, start = checked_transfer_syntax(reader)
+    # Before anything is read by it: every element below is trusted to end where pydicom says it does.
+    check_encoding(reader.name, start, syntax, reader.limit)
     if syntax == DeflatedExplicitVRLittleEndian:
         return read_partial(reader)
     ds = read_partial(reader, stop_when=_at_pixel_data)
@@ -474,8 +478,7 @@ def _read_without_pixels(reader: HeaderReader) -> Dataset:
     while (element := _read_pixel_element(reader, implicit=implicit, little_endian=little_endian)) is not None:
         ds[element.tag] = element
         # What follows the pixels, a private group among it, is walked like the rest. By the generator, not by
-        # read_dataset, which would take the encoding of everything it reads from the first element it meets: in an
-        # explicit VR file pydicom reads an element without a VR as implicit, and only that one.
+        # read_dataset, which would settle the encoding again on the first element it meets.
         rest = data_element_generator(reader, implicit, little_endian, _at_pixel_data, encoding=charset)
         for raw in rest:
             ds[raw.tag] = raw
