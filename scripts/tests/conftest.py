@@ -287,10 +287,12 @@ esac
         "nc",
         "gpg",
         "dpkg",
-        "sha256sum",
         "install",
     ):
         fb.stub(cmd)
+    # Reads the checksum piped into ``sha256sum -c -``. A stub that exits first breaks the pipe under a writer that is
+    # late, and the script's ``pipefail`` turns that into a failed verification.
+    fb.stub("sha256sum", body='case " $* " in *" - "*) cat >/dev/null ;; esac')
 
     return fb
 
