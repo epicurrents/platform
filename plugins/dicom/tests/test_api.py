@@ -774,6 +774,29 @@ class TestDetachStudy:
         assert self._detach(client, study) == 403
         assert study.attachment_object_id
 
+    def test_a_writer_of_the_study_or_the_recording_cannot(self, attached, make_user):
+        """Only a new upload attaches a study again, so a write grant does not include taking it off."""
+        client, recording, study = attached
+        for obj in (recording, study):
+            writer = make_user()
+            AccessRight.objects.create(
+                content_type=ContentType.objects.get_for_model(obj, for_concrete_model=False),
+                object_id=str(obj.pk),
+                access_giver=obj.author,
+                access_target=writer,
+                can_read=True,
+                can_write=True,
+                apply_middleware=False,
+            )
+            client.force_login(writer)
+            assert self._detach(client, study) == 403
+            assert study.attachment_object_id
+
+    def test_the_studys_author_detaches_it(self, attached):
+        client, _recording, study = attached
+        client.force_login(study.author)
+        assert self._detach(client, study) == 204
+
     def test_a_rollback_does_not_undo_it(self, attached):
         client, _recording, study = attached
         assert self._detach(client, study) == 204

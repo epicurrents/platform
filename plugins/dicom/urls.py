@@ -66,6 +66,7 @@ from epicurrents.granting import (
 from epicurrents.models import AccessRight
 from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
+    can_modify_object,
     can_read_object,
     can_write_object,
     ensure_can_modify_object,
@@ -1086,14 +1087,15 @@ def delete_study(request, content_hash: str):
 def detach_study(request, content_hash: str):
     """Detach the study from its recording, leaving the study and its own grants as they are.
 
-    For whoever may write the study or the recording: attaching gave the study to the recording's readers, and the
-    recording's owner must be able to take it off (2c-06). A study attached to nothing answers 204 and is not changed.
+    For the study's author, the recording's author and superusers: attaching gave the study to the recording's
+    readers, and the recording's owner must be able to take it off (2c-06). A write grant on either is not enough,
+    since nothing attaches a study again but a new upload. A study attached to nothing answers 204 and is not changed.
     """
     user = _require_auth(request)
     with transaction.atomic():
         study = _get_study_or_404(content_hash, user)
-        if not may_detach(user, study):
-            ensure_can_write_object(user, study)
+        if not may_detach(user, study, may=can_modify_object):
+            ensure_can_modify_object(user, study)
         if study.attachment_content_type_id is not None:
             log_activity(verb="dicom.study.detach", target=study)
             study.attachment_content_type = None

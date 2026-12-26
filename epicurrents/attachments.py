@@ -78,14 +78,17 @@ def registered_attachment_types() -> list[AttachmentType]:
     return [_TYPES[key] for key in sorted(_TYPES)]
 
 
-def may_detach(user, attachment: Model) -> bool:
+def may_detach(user, attachment: Model, *, may: Callable[[Any, Model], bool] = can_write_object) -> bool:
     """True when *user* may take *attachment* off the live recording it is attached to.
 
     That is whoever may write either: the attachment's own writers, and the recording's, whose readers were all given
     the attachment by whoever attached it (2c-06). A recording hidden from the caller counts for nothing, so that an
     answer does not confirm it, and neither does one in the trash, whose attachments nobody reads through it.
+
+    *may* is the right asked of either object. A type whose detach its users cannot undo passes ``can_modify_object``,
+    which leaves it to the two authors and superusers.
     """
-    if can_write_object(user, attachment):
+    if may(user, attachment):
         return True
     from recordings.lookup import recording_hidden_from
     from recordings.models import Recording
@@ -95,7 +98,7 @@ def may_detach(user, attachment: Model) -> bool:
         isinstance(parent, Recording)
         and parent.deleted_at is None
         and not recording_hidden_from(parent, user)
-        and can_write_object(user, parent)
+        and may(user, parent)
     )
 
 
