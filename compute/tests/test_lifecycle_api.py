@@ -1,6 +1,7 @@
 """The recording's jobs and versions over the API: who sees what, and the version-fetch contract's shapes."""
 
 import json
+import tracemalloc
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,9 +21,10 @@ from compute.tests.test_lifecycle import (  # noqa: F401
     isolated,
 )
 from epicurrents.models import AccessRight
+from recordings.api.v1.ninja import _signal_frame
 from recordings.models import Recording
 from recordings.pipeline import SOURCE_VERSION_ID, registry
-from recordings.processors.edf_window import read_window
+from recordings.processors.edf_window import ChannelWindow, read_window
 
 
 def _handle(recording):
@@ -187,7 +189,7 @@ class TestSignal:
             {"channels": ",".join(names), "start_sec": 1, "duration_sec": 1},
         )
         assert resp.status_code == 200
-        header, channels = _frame(resp.content)
+        header, channels = _frame(resp.getvalue())
         assert header["version_id"] == entry.version_id
         assert [c["name"] for c in header["channels"]] == names
         expected = read_window(Path(entry.storage_path), names, 1, 1)
@@ -195,13 +197,38 @@ class TestSignal:
             assert np.array_equal(channels[window.name], window.samples)
             assert header["channels"][names.index(window.name)]["start"] == window.start
 
+    def test_the_body_is_streamed_with_its_length(self, user, built):
+        entry = ArtifactCacheEntry.objects.get(recording=built)
+        client = _client(user)
+        base = f"/recordings/api/v1/{_handle(built)}/versions"
+        name = client.get(base).json()["versions"][0]["channels"][0]["name"]
+        resp = client.get(f"{base}/{entry.version_id}/signal", {"channels": f"{name},{name}"})
+        assert resp.streaming
+        assert int(resp["Content-Length"]) == len(resp.getvalue())
+
+    def test_sending_a_window_makes_no_copy_of_it(self):
+        size = 4 * 1024 * 1024
+        windows = [
+            ChannelWindow(name=str(i), fs=1.0, start=0, units="uV", samples=np.full(size, i, dtype=np.float32))
+            for i in range(3)
+        ]
+        tracemalloc.start()
+        try:
+            sent = sum(len(part) for part in _signal_frame(b"head", windows))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert sent == 4 + 3 * size * 4
+        assert not windows
+        assert peak < 8 * 1024 * 1024  # one channel is 16 MiB
+
     def test_the_source_and_the_version_differ_where_the_stage_changed_them(self, user, built):
         entry = ArtifactCacheEntry.objects.get(recording=built)
         client = _client(user)
         name = client.get(f"/recordings/api/v1/{_handle(built)}/versions").json()["versions"][0]["channels"][0]["name"]
         base = f"/recordings/api/v1/{_handle(built)}/versions"
-        _h, source = _frame(client.get(f"{base}/source/signal", {"channels": name}).content)
-        _h, version = _frame(client.get(f"{base}/{entry.version_id}/signal", {"channels": name}).content)
+        _h, source = _frame(client.get(f"{base}/source/signal", {"channels": name}).getvalue())
+        _h, version = _frame(client.get(f"{base}/{entry.version_id}/signal", {"channels": name}).getvalue())
         assert not np.array_equal(source[name], version[name])
 
     def test_a_window_off_the_record_grid_is_refused(self, user, built):
@@ -227,8 +254,8 @@ class TestSignal:
             .get(f"/recordings/api/v1/{_handle(built)}/versions")
             .json()["versions"][0]["channels"][0]["name"]
         )
-        _h, author = _frame(_client(user).get(url, {"channels": name}).content)
-        _h, grantee = _frame(_client(reader).get(url, {"channels": name}).content)
+        _h, author = _frame(_client(user).get(url, {"channels": name}).getvalue())
+        _h, grantee = _frame(_client(reader).get(url, {"channels": name}).getvalue())
         assert np.array_equal(author[name], grantee[name])
         assert "no-store" in _client(reader).get(url, {"channels": name})["Cache-Control"]
 

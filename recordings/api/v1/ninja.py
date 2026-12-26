@@ -3291,6 +3291,25 @@ class RecordingJobsPatchIn(Schema):
 _MAX_SIGNAL_SAMPLES = 32 * 1024 * 1024
 
 
+#: What one step of a signal response copies out of the decoded samples.
+_SIGNAL_CHUNK_BYTES = 1024 * 1024
+
+
+def _signal_frame(head: bytes, windows: list):
+    """Yield the body of a signal response: *head*, then each window's samples as little-endian float32.
+
+    Takes the decoded windows out of *windows* as it goes, so that a channel's samples are freed once they are sent
+    and the response never holds a second copy of the window.
+    """
+    yield head
+    windows.reverse()
+    while windows:
+        samples = memoryview(windows.pop().samples.astype("<f4", copy=False)).cast("B")
+        for start in range(0, len(samples), _SIGNAL_CHUNK_BYTES):
+            yield bytes(samples[start : start + _SIGNAL_CHUNK_BYTES])
+        del samples
+
+
 def _require_reader(request, hash: str, share_token: str | None):
     """Resolve the recording a version or job read names, on the caller's read terms.
 
@@ -3638,9 +3657,10 @@ def read_version_signal(
             ],
         }
     ).encode("utf-8")
-    body = len(frame_header).to_bytes(4, "little") + frame_header
-    body += b"".join(window.samples.astype("<f4").tobytes() for window in windows)
-    response = HttpResponse(body, content_type="application/octet-stream")
+    head = len(frame_header).to_bytes(4, "little") + frame_header
+    length = len(head) + sum(window.samples.nbytes for window in windows)
+    response = StreamingHttpResponse(_signal_frame(head, windows), content_type="application/octet-stream")
+    response["Content-Length"] = str(length)
     response["ETag"] = f'"{version_id}:{",".join(names)}:{int(start_record)}:{int(n_records)}"'
     return response
 

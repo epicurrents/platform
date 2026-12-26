@@ -196,8 +196,13 @@ def unlink_recording_file(recording, *, missing_ok: bool = False) -> bool:
     the recording's signal, wherever the source lives. Removing them before the recording's own file means a failure
     leaves the row and the source in place for the caller's retry, rather than a deleted source beside versions no
     row remembers.
+
+    What an interrupted ingest may have left in permanent storage under the recording's name goes too, whatever
+    ``file_path`` says: until an ingest finishes, that still names the staging file it was moved from
+    (``recordings.leftovers``).
     """
     from recordings import lifecycle
+    from recordings.leftovers import working_files
     from recordings.models import Recording
 
     for derived in lifecycle.derived_files(recording):
@@ -207,8 +212,13 @@ def unlink_recording_file(recording, *, missing_ok: bool = False) -> bool:
     if recording.storage == Recording.Storage.LINKED:
         return False
     path = Path(recording.file_path)
+    removed = False
+    for leftover in working_files(recording.stored_name, source_extension=recording.file_extension):
+        if leftover != path and leftover.is_file():
+            leftover.unlink()
+            removed = True
     if missing_ok and not path.exists():
-        return False
+        return removed
     path.unlink()
     return True
 

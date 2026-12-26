@@ -618,7 +618,6 @@ class Command(BaseCommand):
         *,
         public_source: str = "",
     ):
-        from django.conf import settings
 
         from recordings.metadata import settle_file_times, stored_hash_of
         from recordings.models import stored_original_name
@@ -637,6 +636,7 @@ class Command(BaseCommand):
         # ── Pre-conversion (non-EDF formats) ──────────────────────────────────
         import tempfile as _tempfile
 
+        from recordings.leftovers import IMPORT_CONVERT_PREFIX, upload_root
         from recordings.pipelines import get_converter
 
         suffix = abs_path.suffix.lower()
@@ -650,7 +650,7 @@ class Command(BaseCommand):
             converter = get_converter(suffix)
             if converter is None:
                 raise ValueError(f"No converter registered for {suffix!r} files and it is not a native EDF/BDF file.")
-            convert_tmp = Path(_tempfile.mkdtemp(prefix="epicurrents_import_convert_"))
+            convert_tmp = Path(_tempfile.mkdtemp(prefix=IMPORT_CONVERT_PREFIX))
             try:
                 convert_result = converter(abs_path, convert_tmp)
             except Exception:
@@ -687,9 +687,7 @@ class Command(BaseCommand):
         # Upper-case hex, as on the upload path: the API resolves a recording by matching the URL hash against
         # this name case-sensitively, so a lower-case name is unreachable on Postgres.
         stored_name = _new_stored_name(suffix)
-        storage_root = Path(settings.RECORDINGS_UPLOAD_PATH)
-        if not storage_root.is_absolute():
-            storage_root = Path(settings.BASE_DIR) / storage_root
+        storage_root = upload_root()
         storage_root.mkdir(parents=True, exist_ok=True)
         permanent_path = storage_root / stored_name
 

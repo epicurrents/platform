@@ -6,8 +6,8 @@ is the only thing between an uploaded study's identifying tags and every grantee
 an attached recording. A dropped action, a nested sequence the walk skips, a UID left as uploaded or a dummy that
 reads as a real value serves the patient's identity to all of them with every surface's own tests still green. The
 contract test is ``plugins/dicom/tests/test_deidentify.py``; ``DICOM_DEIDENTIFICATION_VERSION`` is pinned there to a
-digest of this module's definitions, of the Annex E table it applies and of the upload gate's allowlist in
-``ingest.py``, so a behaviour change without a version bump fails
+digest of this module's definitions, of the Annex E table it applies, of the upload gate's allowlist in
+``ingest.py`` and of the encoding check in ``encoding.py``, so a behaviour change without a version bump fails
 the suite. Never re-pin an existing version: studies stamped with it were written by the old code.
 
 The tag table is the one dicom-anonymizer ships for the 2026c edition of the standard (``ANNEX_E_TABLE``). Its
@@ -26,9 +26,11 @@ What the pass does, wherever an attribute appears, top level or nested:
 - **Attributes the table does not list.** A public attribute with no action is decided by its VR, the dictionary's
   where the file declares another: a UID is replaced unless its tag names a class, a transfer syntax, a coding
   scheme, a context group or a mapping resource (``KEPT_UID_TAGS``) or its value is one the standard registers;
-  a person name and free text (LT, ST, UT, UC, UR) are emptied; a date or time takes the dummy; an attribute the
-  dictionary does not know, or one of VR UN, is removed. Codes, short strings, numbers and pixel data are kept, which
-  is what leaves the image and its geometry readable.
+  a person name and free text (LT, ST, UT, UC, UR) are emptied, and so is a short or long string (SH, LO) outside the
+  reviewed ``KEPT_SHORT_TEXT``; a date or time takes the dummy; an attribute the dictionary does not know, or one of
+  VR UN, is removed, as is a sequence declared as something else. A tag named here keeps its value only under its own
+  VR. Coded strings (CS), numbers and pixel data are
+  kept, which is what leaves the image and its geometry readable.
 - **Dummies.** ``X`` for text, the recording pass's fixed date ``19850101`` and a midnight time for every date and
   time, ``0`` for numbers. Dates are dummied for Z as well as D, so no date of the source survives in any form.
 - **UIDs.** ``2.25.`` followed by the decimal of the first 128 bits of HMAC-SHA256 over the source UID (PS3.5 B.2),
@@ -43,6 +45,7 @@ What the pass does, wherever an attribute appears, top level or nested:
   needs. The primary key is never written anywhere by the pass.
 - **Kept.** Study and series descriptions (``KEPT``), against the profile's X: ingest runs them through the text
   hygiene check instead. With ``retain_patient_characteristics``, the attributes in ``PATIENT_CHARACTERISTICS``.
+  Either is emptied where the file declares it under a VR other than its own.
 - **Removed.** Every private attribute, private creators included, and the 128-byte preamble, which a dual-format
   file uses for a header of its own.
 - **Marked.** De-identification Method naming this version, the Annex E codes of what was applied to the header, and
@@ -51,6 +54,9 @@ What the pass does, wherever an attribute appears, top level or nested:
   header attributes that reads no pixel, and no surface describes a stored study as de-identified (the owner's
   ruling on 5d-01). Version 1 wrote ``YES`` for a file the upload gate's acquisition allowlist passed; such a file
   keeps that stamp until it is uploaded again. PS3.3 C.7.1.1 lets the method attributes be present with ``NO``.
+
+A file whose elements are not all in one VR encoding, or whose headers do not fit the file, is refused before it is
+read (``encoding.py``): pydicom would take one attribute into the value of another, out of this pass's reach.
 
 The file meta header is rebuilt from the class, the new instance UID and the transfer syntax, which drops the source
 application entity titles and any private information it carried. Pixel data is untouched: text burned into the
@@ -73,12 +79,17 @@ from pydicom.multival import MultiValue
 from pydicom.tag import Tag
 from pydicom.uid import UID, DeflatedExplicitVRLittleEndian
 
+from plugins.dicom.encoding import check_encoding
 from plugins.dicom.reading import FileSlice, HeaderReader, checked_transfer_syntax
 
 #: Bumped with every change to what the pass writes. Stamped on each instance it rewrites. Version 2 stamps Patient
 #: Identity Removed ``NO`` on every file and names the pass a best-effort header pass in De-identification Method.
 #: Version 3 copies the pixel data from file to file without holding it; what it writes is what 2 wrote.
-DICOM_DEIDENTIFICATION_VERSION = 3
+#: Version 4 refuses a file that mixes VR encodings (``encoding.py``) and writes what 3 wrote for every other.
+#: Version 5 keeps a short or long string the table does not list only if ``KEPT_SHORT_TEXT`` names it, removes a
+#: sequence declared as something else, empties any other attribute declared as bytes, and keeps an attribute by its tag
+#: only where the file declares it under its own VR.
+DICOM_DEIDENTIFICATION_VERSION = 5
 
 #: The pixel data attributes, and the VR each has in an implicit VR file, which states none.
 _PIXEL_DATA = {0x7FE00008: "OF", 0x7FE00009: "OD", 0x7FE00010: "OB or OW"}
@@ -118,8 +129,9 @@ _BINARY_NUMBER_VRS = frozenset({"FD", "FL", "SL", "SS", "SV", "UL", "US", "UV", 
 _BYTES_VRS = frozenset({"OB", "OD", "OF", "OL", "OV", "OW", "UN"})
 _DATE_DUMMIES = {"DA": DUMMY_DATE, "TM": DUMMY_TIME, "DT": DUMMY_DATETIME}
 _FREE_TEXT_VRS = frozenset({"LT", "ST", "UT", "UC", "UR"})
+_SHORT_TEXT_VRS = frozenset({"LO", "SH"})
 #: The VRs the fallback acts on when the table is silent; every other VR is kept.
-_FALLBACK_VRS = frozenset({"UI", "PN", "UN"}) | _FREE_TEXT_VRS | frozenset(_DATE_DUMMIES)
+_FALLBACK_VRS = frozenset({"UI", "PN", "UN"}) | _FREE_TEXT_VRS | _SHORT_TEXT_VRS | frozenset(_DATE_DUMMIES)
 
 #: UID attributes the table does not list and the fallback keeps as uploaded: each names a SOP class, a transfer
 #: syntax, a coding scheme, a context group or a mapping resource, never an instance, study, series, device or
@@ -145,6 +157,127 @@ KEPT_UID_TAGS = frozenset(
         Tag(0x0400, 0x0510),  # Encrypted Content Transfer Syntax UID
         Tag(0x3010, 0x0052),  # Pertinent SOP Classes in Study
         Tag(0x3010, 0x0053),  # Pertinent SOP Classes in Series
+    }
+)
+
+#: The short and long strings (LO, SH) the table does not list and the pass keeps as uploaded, reviewed one by one: what
+#: a reader needs to make sense of the image, and what a machine rather than a person writes. Every other one is
+#: emptied, which is where the notes, contacts, device and booking identifiers and calendar dates of these VRs are.
+#: A name somebody typed into a kept attribute, a code's meaning or a segment's label, stays: the pass reads no value.
+KEPT_SHORT_TEXT = frozenset(
+    {
+        # Coding: the code, its scheme and its meaning, which a structured report and a segment are read by.
+        Tag(0x0008, 0x0101),  # Extended Code Value
+        Tag(0x0008, 0x0100),  # Code Value
+        Tag(0x0008, 0x0102),  # Coding Scheme Designator
+        Tag(0x0008, 0x0103),  # Coding Scheme Version
+        Tag(0x0008, 0x0104),  # Code Meaning
+        Tag(0x0008, 0x0112),  # Coding Scheme Registry
+        Tag(0x0008, 0x0122),  # Mapping Resource Name
+        # The equipment and software that made the object.
+        Tag(0x0008, 0x0070),  # Manufacturer
+        Tag(0x0008, 0x1090),  # Manufacturer's Model Name
+        Tag(0x0008, 0x0222),  # Manufacturer's Related Model Group
+        Tag(0x0018, 0x1020),  # Software Versions
+        Tag(0x0018, 0x1016),  # Secondary Capture Device Manufacturer
+        Tag(0x0018, 0x1018),  # Secondary Capture Device Manufacturer's Model Name
+        Tag(0x0018, 0x1019),  # Secondary Capture Device Software Versions
+        Tag(0x0018, 0x1017),  # Hardcopy Device Manufacturer
+        Tag(0x0018, 0x101A),  # Hardcopy Device Software Version
+        Tag(0x0018, 0x101B),  # Hardcopy Device Manufacturer's Model Name
+        Tag(0x0018, 0x1023),  # Digital Image Format Acquired
+        Tag(0x0018, 0x1022),  # Video Image Format Acquired
+        Tag(0x0018, 0x702A),  # Detector Manufacturer Name
+        Tag(0x0018, 0x702B),  # Detector Manufacturer's Model Name
+        Tag(0x0018, 0x9041),  # Receive Coil Manufacturer Name
+        Tag(0x0018, 0x9050),  # Transmit Coil Manufacturer Name
+        Tag(0x0018, 0x9524),  # Application Name
+        Tag(0x0018, 0x9525),  # Application Version
+        Tag(0x0018, 0x9526),  # Application Manufacturer
+        Tag(0x0020, 0x3404),  # Modifying Device Manufacturer
+        Tag(0x3010, 0x001A),  # Manufacturer's Model Version
+        # How the image was acquired and reconstructed.
+        Tag(0x0008, 0x2120),  # Stage Name
+        Tag(0x0008, 0x2127),  # View Name
+        Tag(0x0008, 0x2132),  # Event Timer Name(s)
+        Tag(0x0018, 0x0024),  # Sequence Name
+        Tag(0x0018, 0x9005),  # Pulse Sequence Name
+        Tag(0x0018, 0x0030),  # Radionuclide
+        Tag(0x0018, 0x0031),  # Radiopharmaceutical
+        Tag(0x0018, 0x1070),  # Radiopharmaceutical Route
+        Tag(0x0018, 0x0034),  # Intervention Drug Name
+        Tag(0x0018, 0x1040),  # Contrast/Bolus Route
+        Tag(0x0018, 0x0085),  # Imaged Nucleus
+        Tag(0x0018, 0x1061),  # Trigger Source or Type
+        Tag(0x0018, 0x1064),  # Cardiac Framing Type
+        Tag(0x0018, 0x1085),  # PVC Rejection
+        Tag(0x0018, 0x1160),  # Filter Type
+        Tag(0x0018, 0x1161),  # Type of Filters
+        Tag(0x0018, 0x1180),  # Collimator/grid Name
+        Tag(0x0018, 0x11A4),  # Paddle Description
+        Tag(0x0018, 0x11B0),  # Acquisition Mode
+        Tag(0x0018, 0x11B1),  # Dose Mode Name
+        Tag(0x0018, 0x1210),  # Convolution Kernel
+        Tag(0x0018, 0x1250),  # Receive Coil Name
+        Tag(0x0018, 0x1251),  # Transmit Coil Name
+        Tag(0x0018, 0x1260),  # Plate Type
+        Tag(0x0018, 0x1261),  # Phosphor Type
+        Tag(0x0018, 0x1401),  # Acquisition Device Processing Code
+        Tag(0x0018, 0x5000),  # Output Power
+        Tag(0x0018, 0x5010),  # Transducer Data
+        Tag(0x0018, 0x5020),  # Processing Function
+        Tag(0x0018, 0x5021),  # Postprocessing Function
+        Tag(0x0018, 0x9046),  # Multi-Coil Configuration
+        Tag(0x0018, 0x9047),  # Multi-Coil Element Name
+        Tag(0x0018, 0x9175),  # Applicable Safety Standard Description
+        Tag(0x0018, 0x9252),  # ASL Technique Description
+        Tag(0x0018, 0x925B),  # ASL Crusher Description
+        Tag(0x0018, 0x925E),  # ASL Bolus Cut-off Technique
+        Tag(0x0018, 0x9320),  # Image Filter
+        Tag(0x0018, 0x9433),  # Field of View Description
+        Tag(0x0018, 0x9528),  # Algorithm Description
+        Tag(0x0018, 0x9531),  # Reconstruction Description
+        Tag(0x0054, 0x0018),  # Energy Window Name
+        Tag(0x0054, 0x1101),  # Attenuation Correction Method
+        Tag(0x0054, 0x1103),  # Reconstruction Method
+        Tag(0x0054, 0x1104),  # Detector Lines of Response Used
+        Tag(0x0054, 0x1105),  # Scatter Correction Method
+        Tag(0x0048, 0x0106),  # Optical Path Identifier
+        Tag(0x006A, 0x000E),  # Referenced Optical Path Identifier
+        Tag(0x300A, 0x0226),  # Source Isotope Name
+        Tag(0x3010, 0x0005),  # Effective Dose Calculation Method Description
+        # Position, dimensions and frames.
+        Tag(0x0020, 0x1020),  # Reference
+        Tag(0x0020, 0x103F),  # Target Position Reference Indicator
+        Tag(0x0020, 0x1040),  # Position Reference Indicator
+        Tag(0x0020, 0x9056),  # Stack ID
+        Tag(0x0020, 0x9213),  # Dimension Index Private Creator
+        Tag(0x0020, 0x9238),  # Functional Group Private Creator
+        Tag(0x0020, 0x9421),  # Dimension Description Label
+        Tag(0x0020, 0x9453),  # Frame Label
+        Tag(0x0018, 0x2002),  # Frame Label Vector
+        Tag(0x0018, 0x2006),  # Display Window Label Vector
+        Tag(0x0070, 0x0310),  # Fiducial Identifier
+        # What a stored value means and how it is shown.
+        Tag(0x0028, 0x0A04),  # Pixel Spacing Calibration Description
+        Tag(0x0028, 0x1054),  # Rescale Type
+        Tag(0x0028, 0x1055),  # Window Center & Width Explanation
+        Tag(0x0028, 0x3003),  # LUT Explanation
+        Tag(0x0028, 0x3004),  # Modality LUT Type
+        Tag(0x0040, 0x9210),  # LUT Label
+        Tag(0x0022, 0x1454),  # Pixel Value Mapping Explanation
+        Tag(0x0060, 0x3010),  # Histogram Explanation
+        Tag(0x0070, 0x0227),  # Font Name
+        Tag(0x0070, 0x0229),  # CSS Font Name
+        Tag(0x0042, 0x0012),  # MIME Type of Encapsulated Document
+        Tag(0x0042, 0x0014),  # List of MIME Types
+        # Segments and surfaces. Electrode contacts are matched to segments by the segment's label.
+        Tag(0x0062, 0x0005),  # Segment Label
+        Tag(0x0062, 0x0009),  # Segment Algorithm Name
+        Tag(0x0066, 0x000B),  # Surface Processing Description
+        Tag(0x0066, 0x0031),  # Algorithm Version
+        Tag(0x0066, 0x0036),  # Algorithm Name
+        Tag(0x0066, 0x0106),  # Track Set Label
     }
 )
 
@@ -284,6 +417,16 @@ def _empty(ds: Dataset, element) -> None:
         element.value = ""
 
 
+def _has_its_vr(element) -> bool:
+    """Whether the file declares *element* under the VR the dictionary gives it, a short and a long string being alike.
+
+    An attribute kept by its tag was reviewed as what the dictionary says it holds. Under another VR it can be text of
+    any length, or bytes nothing here can read.
+    """
+    expected = DicomDictionary[element.tag][0]
+    return element.VR == expected or (element.VR in _SHORT_TEXT_VRS and expected in _SHORT_TEXT_VRS)
+
+
 def _walk(ds: Dataset, key: bytes, retain_patient_characteristics: bool) -> None:
     """Apply the table to every attribute of *ds* and, recursively, of every sequence item it holds.
 
@@ -300,7 +443,7 @@ def _walk(ds: Dataset, key: bytes, retain_patient_characteristics: bool) -> None
         action = _action_for(tag, retain_patient_characteristics)
         if action == "X":
             del ds[tag]
-        elif action == "Z":
+        elif action == "Z" or (action == "K" and not _has_its_vr(element)):
             _empty(ds, element)
         elif action == "D":
             _dummy(ds, element, key)
@@ -311,35 +454,44 @@ def _walk(ds: Dataset, key: bytes, retain_patient_characteristics: bool) -> None
         elif action is None and (tag not in DicomDictionary or element.VR == "UN"):
             del ds[tag]
         elif element.VR == "SQ":
-            # K, U* on a sequence, or no rule: keep the sequence and clean what it holds.
+            # U* on a sequence, or no rule: keep the sequence and clean what it holds.
             for item in element.value:
                 _walk(item, key, retain_patient_characteristics)
         elif action is None:
-            _fallback(element, key)
+            _fallback(ds, element, key)
 
 
-def _fallback(element, key: bytes) -> None:
+def _fallback(ds: Dataset, element, key: bytes) -> None:
     """Decide a dictionary attribute the table has no action for by its VR, so an unlisted identifier is not kept.
 
     The dictionary's VR decides where the file declares another, so an explicit-VR file cannot keep a person name
-    by calling it a long string.
+    by calling it a long string. An attribute kept by its tag is kept only under its own VR. A sequence declared under another VR is removed, and any other attribute declared as
+    bytes is emptied, since nothing here can read what such a value holds.
     """
     declared = DicomDictionary[element.tag][0]
+    if declared == "SQ":
+        del ds[element.tag]
+        return
     vr = declared if declared in _FALLBACK_VRS else element.VR
     if vr == "UI":
-        if element.tag not in KEPT_UID_TAGS:
+        if element.tag not in KEPT_UID_TAGS or not _has_its_vr(element):
             _replace_uids(element, key, keep_registered=True)
     elif vr == "PN" or vr in _FREE_TEXT_VRS:
-        element.value = ""
+        _empty(ds, element)
     elif vr in _DATE_DUMMIES:
         element.value = _DATE_DUMMIES[vr]
+    elif vr in _SHORT_TEXT_VRS:
+        if element.tag not in KEPT_SHORT_TEXT or not _has_its_vr(element):
+            _empty(ds, element)
+    elif vr in _BYTES_VRS and _BYTES_VRS.isdisjoint(declared.split(" or ")):
+        _empty(ds, element)
 
 
 def _mark(ds: Dataset, retain_patient_characteristics: bool) -> None:
     """Write the attributes that say what was done to the dataset (PS3.15 E.1.1, PS3.3 C.7.1.1).
 
     Patient Identity Removed is ``NO`` on every file, overwriting a value the source carried: the pass is a
-    best-effort failsafe over the header attributes, which keeps unlisted short and long strings and reads no pixel,
+    best-effort failsafe over the header attributes, which keeps coded strings and reviewed labels and reads no pixel,
     so the platform does not state that a file's identity was removed (the owner's ruling on finding 5d-01). The
     method, its codes and the temporal marking describe what the header pass did.
     """
@@ -413,10 +565,7 @@ def _encapsulated_length(reader: HeaderReader) -> int:
 
 
 def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: bool) -> DataElement | None:
-    """The pixel data element at *reader*'s position, its value left in the file; None where no such element is.
-
-    An element without a VR in an explicit VR file is read as implicit, as pydicom reads it.
-    """
+    """The pixel data element at *reader*'s position, its value left in the file; None where no such element is."""
     order = "<" if little_endian else ">"
     head = reader.read(8)
     if len(head) < 8:
@@ -425,7 +574,7 @@ def _read_pixel_element(reader: HeaderReader, *, implicit: bool, little_endian: 
     tag = Tag(group, element)
     if tag not in _PIXEL_DATA:
         return None
-    if implicit or not b"AA" <= head[4:6] <= b"ZZ":
+    if implicit:
         vr = _PIXEL_DATA[tag]
         length = struct.unpack(f"{order}L", head[4:])[0]
     else:
@@ -466,6 +615,8 @@ def _dataset_encoding(reader: HeaderReader, start: int, ds: Dataset) -> tuple[bo
 def _read_without_pixels(reader: HeaderReader) -> Dataset:
     """The whole dataset of *reader*'s file, except that its pixel data stays on disk until it is written."""
     syntax, start = checked_transfer_syntax(reader)
+    # Before anything is read by it: every element below is trusted to end where pydicom says it does.
+    check_encoding(reader.name, start, syntax, reader.limit)
     if syntax == DeflatedExplicitVRLittleEndian:
         return read_partial(reader)
     ds = read_partial(reader, stop_when=_at_pixel_data)
@@ -474,8 +625,7 @@ def _read_without_pixels(reader: HeaderReader) -> Dataset:
     while (element := _read_pixel_element(reader, implicit=implicit, little_endian=little_endian)) is not None:
         ds[element.tag] = element
         # What follows the pixels, a private group among it, is walked like the rest. By the generator, not by
-        # read_dataset, which would take the encoding of everything it reads from the first element it meets: in an
-        # explicit VR file pydicom reads an element without a VR as implicit, and only that one.
+        # read_dataset, which would settle the encoding again on the first element it meets.
         rest = data_element_generator(reader, implicit, little_endian, _at_pixel_data, encoding=charset)
         for raw in rest:
             ds[raw.tag] = raw
