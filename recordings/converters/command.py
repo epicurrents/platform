@@ -19,6 +19,14 @@ it without knowing what format it reads.
 which lets file discovery leave those files alone instead of collecting them and failing
 each one. ``timeout`` bounds the run in seconds, defaulting to an hour.
 
+**What the program is given.** It runs as the worker's own user, over a file somebody uploaded, so it gets an
+environment of its own rather than the worker's, which holds the database password and ``SECRET_KEY``: the variables
+in ``_PASSED_VARIABLES``, a scratch ``HOME`` and ``TMPDIR`` removed after the run, and whichever others the spec names
+under ``environment``. ``memory_mb`` and ``output_mb`` bound its address space and the size of any file it writes;
+neither is set by default, since a long recording may need any amount of both. At the timeout every process it started
+is killed with it. This keeps secrets from a program by default and a bad file from taking the worker down. It is no
+sandbox: a program out to do harm can still read what the worker's user can, its mounted volumes and ``/proc`` included.
+
 Two more keys describe a program registered for an extension it shares with other formats.
 ``declined_status`` is the exit status the program gives a file that is not one of its
 formats, as opposed to one of them it could not convert: that run raises
@@ -49,8 +57,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import os
+import resource
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -63,7 +75,14 @@ _OUTPUT_EXCERPT = 500
 
 # Keys a command spec may carry.
 _REQUIRED_KEYS = {"command"}
-_OPTIONAL_KEYS = {"declined_status", "modality", "requires", "timeout"}
+_OPTIONAL_KEYS = {"declined_status", "environment", "memory_mb", "modality", "output_mb", "requires", "timeout"}
+
+# The worker's variables a converter gets whatever its spec says: what it takes to find programs and libraries and to
+# read text and time as the worker does. A variable that could hold a credential does not belong here.
+_PASSED_VARIABLES = ("LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LD_LIBRARY_PATH", "PATH", "PYTHONPATH", "TZ")
+
+# How much of the command's output is read back; the rest is dropped with the file it was written to.
+_OUTPUT_READ_BYTES = 64 * 1024
 
 
 class CommandConverterError(Exception):
@@ -112,6 +131,13 @@ def build(spec: dict):
     declined = spec.get("declined_status")
     if declined is not None and (isinstance(declined, bool) or not isinstance(declined, int) or declined == 0):
         raise CommandConverterError("A command converter's declined_status must be a non-zero integer.")
+    for key in ("memory_mb", "output_mb"):
+        limit = spec.get(key)
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            raise CommandConverterError(f"A command converter's {key} must be a positive whole number.")
+    names = spec.get("environment", ())
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+        raise CommandConverterError("A command converter's environment must be a list of variable names.")
     if spec.get("modality") is not None:
         from recordings.modalities import RECORDING_MODALITIES
 
@@ -135,7 +161,7 @@ def run_command(spec: dict, input_path: Path, output_dir: Path) -> tuple[Path, d
     timeout = spec.get("timeout", DEFAULT_TIMEOUT_SECONDS)
 
     try:
-        result = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=timeout)
+        result = _run_limited(spec, argv, timeout)
     except subprocess.TimeoutExpired as error:
         raise CommandConverterError(f"The converter did not finish within {timeout} seconds.") from error
     except OSError as error:
@@ -158,6 +184,54 @@ def run_command(spec: dict, input_path: Path, output_dir: Path) -> tuple[Path, d
 
     edf_path = produced[0]
     return edf_path, _read_sidecar(edf_path)
+
+
+def _run_limited(spec: dict, argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+    """Run *argv* in its own environment, process group and limits, and return its status and the start of its output.
+
+    Raises ``subprocess.TimeoutExpired`` at *timeout*, with the whole group killed. The output goes to files rather
+    than pipes: a program that prints without end fills no memory of the worker's, and one that leaves a process
+    behind holding its output cannot keep the worker waiting.
+    """
+    memory, output = spec.get("memory_mb"), spec.get("output_mb")
+
+    def limit():
+        # Between fork and exec, so nothing but system calls. A core dump would hold the patient's data.
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        if memory:
+            resource.setrlimit(resource.RLIMIT_AS, (memory * 2**20, memory * 2**20))
+        if output:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (output * 2**20, output * 2**20))
+
+    with (
+        tempfile.TemporaryDirectory(prefix="converter-", ignore_cleanup_errors=True) as home,
+        tempfile.TemporaryFile() as stdout,
+        tempfile.TemporaryFile() as stderr,
+    ):
+        passed = {
+            name: os.environ[name] for name in (*_PASSED_VARIABLES, *spec.get("environment", ())) if name in os.environ
+        }
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            env={**passed, "HOME": home, "TMPDIR": home},
+            start_new_session=True,
+            preexec_fn=limit,  # noqa: PLW1509 - the celery workers fork processes, and run no other thread here.
+        )
+        try:
+            returncode = process.wait(timeout=timeout)
+        except BaseException:
+            # The program is not reaped yet, so its group is certainly still its own.
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+        texts = []
+        for stream in (stdout, stderr):
+            stream.seek(0)
+            texts.append(stream.read(_OUTPUT_READ_BYTES).decode("utf-8", errors="replace"))
+    return subprocess.CompletedProcess(argv, returncode, *texts)
 
 
 def _substitute(part: str, input_path: Path, output_dir: Path) -> str:

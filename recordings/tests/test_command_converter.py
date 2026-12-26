@@ -7,7 +7,11 @@ real converter, which is the point — nothing here should know what format is b
 
 from __future__ import annotations
 
+import json
+import os
+import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -260,3 +264,86 @@ class TestRegistryIntegration:
         assert converter_modality("wav") == "emg"
         assert converter_modality(".zip") is None
         assert converter_modality(".csv") is None
+
+
+class TestWhatTheProgramIsGiven:
+    """It runs over an uploaded file as the worker's user, so not with the worker's secrets or without limits (5a-02)."""
+
+    _REPORT = """
+        import json, os
+        (out / "a.edf").write_bytes(b"x")
+        (out / "a.json").write_text(json.dumps(dict(os.environ)))
+    """
+
+    def test_the_workers_environment_stays_with_the_worker(self, tmp_path, source, monkeypatch):
+        monkeypatch.setenv("SECRET_KEY", "worker-secret")
+        monkeypatch.setenv("DB_PASSWORD", "worker-password")
+        _, given = build(_spec(_stub(tmp_path, self._REPORT)))(source, tmp_path / "out")
+        assert given["PATH"] == os.environ["PATH"]
+        assert not {"SECRET_KEY", "DB_PASSWORD", "DJANGO_SETTINGS_MODULE"} & set(given)
+        assert "worker-" not in json.dumps(given)
+
+    def test_a_variable_the_spec_names_is_passed(self, tmp_path, source, monkeypatch):
+        monkeypatch.setenv("READER_LICENCE", "/opt/licence")
+        spec = _spec(_stub(tmp_path, self._REPORT), environment=["READER_LICENCE", "NOT_SET_HERE"])
+        _, given = build(spec)(source, tmp_path / "out")
+        assert given["READER_LICENCE"] == "/opt/licence"
+        assert "NOT_SET_HERE" not in given
+
+    def test_home_and_temporary_files_are_scratch_and_removed(self, tmp_path, source):
+        body = """
+            import json, os, tempfile
+            pathlib.Path.home().joinpath("cache").write_text("patient")
+            with tempfile.NamedTemporaryFile(delete=False) as left:
+                left.write(b"patient")
+            (out / "a.edf").write_bytes(b"x")
+            (out / "a.json").write_text(json.dumps({"home": str(pathlib.Path.home()), "left": left.name}))
+        """
+        _, given = build(_spec(_stub(tmp_path, body)))(source, tmp_path / "out")
+        assert given["left"].startswith(given["home"])
+        assert given["home"] != os.path.expanduser("~")
+        assert not Path(given["home"]).exists()
+
+    @pytest.mark.skipif(sys.platform == "darwin", reason="macOS does not enforce an address space limit")
+    def test_memory_is_bounded(self, tmp_path, source):
+        script = _stub(tmp_path, "data = bytearray(2**30)\n(out / 'a.edf').write_bytes(b'x')")
+        with pytest.raises(CommandConverterError, match="MemoryError"):
+            build(_spec(script, memory_mb=512))(source, tmp_path / "out")
+
+    def test_the_size_of_what_it_writes_is_bounded(self, tmp_path, source):
+        script = _stub(tmp_path, "(out / 'a.edf').write_bytes(bytes(3 * 2**20))")
+        with pytest.raises(CommandConverterError, match="failed"):
+            build(_spec(script, output_mb=1))(source, tmp_path / "out")
+
+    def test_the_processes_it_started_are_killed_at_the_timeout(self, tmp_path, source):
+        beat = tmp_path / "beat"
+        body = f"""
+            import subprocess, time
+            loop = "i=0; while :; do i=$((i+1)); echo $i > {beat}; sleep 0.05; done"
+            subprocess.Popen(["sh", "-c", loop])
+            time.sleep(60)
+        """
+        with pytest.raises(CommandConverterError, match="did not finish"):
+            build(_spec(_stub(tmp_path, body), timeout=2))(source, tmp_path / "out")
+        assert beat.exists()
+        last = beat.read_text()
+        time.sleep(0.3)
+        assert beat.read_text() == last
+
+    def test_a_process_left_behind_does_not_hold_the_worker(self, tmp_path, source):
+        body = """
+            import subprocess
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+            (out / "a.edf").write_bytes(b"x")
+        """
+        started = time.monotonic()
+        build(_spec(_stub(tmp_path, body)))(source, tmp_path / "out")
+        assert time.monotonic() - started < 4
+
+    @pytest.mark.parametrize(
+        "extra",
+        [{"memory_mb": 0}, {"memory_mb": True}, {"output_mb": "1"}, {"environment": "PATH"}, {"environment": [1]}],
+    )
+    def test_a_malformed_limit_is_refused_at_registration(self, extra):
+        with pytest.raises(CommandConverterError, match="must be a"):
+            build({"command": ["x"], **extra})

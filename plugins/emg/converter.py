@@ -11,4 +11,8 @@ EMG2EDF = {
     # What the program exits with on a file that is none of its formats.
     "declined_status": 3,
     "modality": "emg",
+    # A single-channel export is small, and any signed-in uploader reaches the program with a file of their making.
+    "timeout": 300,
+    "memory_mb": 2048,
+    "output_mb": 1024,
 }
