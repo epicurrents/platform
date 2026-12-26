@@ -48,9 +48,9 @@ Commands for activating, switching, or removing project plugins. Under productio
 
 | Command | What it does | Example |
 |---|---|---|
-| `activate_project <name>` | Restore `_archived_<name>_*` tables back to live, run `migrate`. `EPICURRENTS_PROJECT` must equal `<name>`.<br/>**Args:** `--fresh` (clear migration history and start with empty tables; archived data preserved). | `scripts/manage.sh activate_project <project>` |
+| `activate_project <name>` | Restore the project's archived tables back to live, run `migrate`. `EPICURRENTS_PROJECT` must equal `<name>`.<br/>**Args:** `--fresh` (clear migration history and start with empty tables; archived data preserved). | `scripts/manage.sh activate_project <project>` |
 | `deactivate_project` | Rename live tables of the currently-active project to `_archived_<name>_*` so a different project can be activated. `EPICURRENTS_PROJECT` must match the currently-active project. | `scripts/manage.sh deactivate_project` |
-| `remove_project_data <name>` | **Irreversibly** drop the `_archived_<name>_*` tables. Prompts for confirmation unless `--yes` is given. `EPICURRENTS_PROJECT` is not required. | `scripts/manage.sh remove_project_data old_project --yes` |
+| `remove_project_data <name>` | **Irreversibly** drop the project's archived tables, never those of a project whose name begins with `<name>_`. Prompts for confirmation unless `--yes` is given. `EPICURRENTS_PROJECT` is not required. | `scripts/manage.sh remove_project_data old_project --yes` |
 
 Full detail: [epicurrents/README.md](../epicurrents/README.md#management-commands). For the recommended switch flow: [`scripts/switch_project.sh`](../scripts/switch_project.sh).
 
