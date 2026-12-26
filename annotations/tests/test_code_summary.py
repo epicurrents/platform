@@ -113,7 +113,9 @@ class TestSummary:
         assert response.status_code == 200
         assert "typed by a person" not in response.content.decode()
         assert "electrode replaced" not in response.content.decode()
-        assert [group["count"] for group in response.json()] == [3, 2]
+        # Nor a code no vocabulary has checked, its standard included.
+        assert [(group["standard"], group["count"]) for group in response.json()] == [("epicurrents.eeg", 2)]
+        assert "NOT_A_TERM" not in response.content.decode()
 
     def test_an_uncoded_recording_answers_an_empty_list(self, make_user):
         owner = make_user()

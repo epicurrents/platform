@@ -105,6 +105,11 @@ class TestRegistry:
         with pytest.raises(ValueError, match="confidence"):
             validate_code("test-vocab", "Seizure", {"confidence": 2})
 
+    @pytest.mark.parametrize("standard", ["TEST-VOCAB", "Test-Vocab", "test-vocab ", " test-vocab"])
+    def test_another_spelling_of_a_registered_standard_is_refused(self, test_vocabulary, standard):
+        with pytest.raises(ValueError, match="registered spelling is 'test-vocab'"):
+            validate_code(standard, "typed text", None)
+
     def test_unregistered_standard_passes_by_default(self):
         validate_code("nobody-registered-this", "anything", None)
 

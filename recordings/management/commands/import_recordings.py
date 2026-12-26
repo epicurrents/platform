@@ -767,11 +767,8 @@ class Command(BaseCommand):
             ensure_continuous_file(resolved)
         hypnogram = self._read_hypnogram(abs_path)
         before = resolved.stat()
-        data = resolved.read_bytes()
         # The bytes are served unaltered, so the digest of the source is also the digest of the stored file.
-        digest = hashlib.sha256(data).hexdigest()
-        result = read_linked_edf(resolved, data, modality=self._modality, keep_reference=self._modality == PSG)
-        del data
+        result, digest = read_linked_edf(resolved, modality=self._modality, keep_reference=self._modality == PSG)
         after = resolved.stat()
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise LinkedSourceError(f"{resolved} changed while it was being read.")

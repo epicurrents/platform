@@ -53,7 +53,7 @@ from activity.audit import log_activity
 from annotations import export as annotation_export
 from annotations.codes import replace_codes
 from annotations.models import Annotation, Code, Event, Interruption, Label
-from annotations.redaction import withheld_row_ids
+from annotations.redaction import textless_code_value, withheld_row_ids
 from annotations.vocabularies import registered_vocabularies, validate_code
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.cursors import InvalidCursor, cut_page, resume_newest_first
@@ -401,24 +401,26 @@ def _replace_codes(parent, codes: dict) -> None:
 # ── Serialisers ─────────────────────────────────────────────────────────────
 
 
-def _serialize_code(code: Code, *, withhold_meta: bool = False) -> dict:
-    """Serialise one classification code, without its ``meta`` when *withhold_meta*.
+def _serialize_code(code: Code) -> dict:
+    """Serialise one classification code as stored.
 
-    ``standard`` and ``value`` stay: a code's value is checked against a registered
-    vocabulary, so it names a concept rather than describing a subject. ``meta`` is
-    the one part nobody validates, so it follows the annotation text it hangs off.
     ``id`` is what the code endpoints take; the parent is the row the code is served
     under, so its primary key is not repeated here.
-
-    Unlike the annotation serialisers, the flag defaults — the two code endpoints
-    return a code the caller has just written to their own annotation.
     """
-    return {
-        "id": code.pk,
-        "standard": code.standard,
-        "value": code.value,
-        "meta": None if withhold_meta else code.meta,
-    }
+    return {"id": code.pk, "standard": code.standard, "value": code.value, "meta": code.meta}
+
+
+def _serialize_codes(row, *, withhold_text: bool) -> list[dict]:
+    """Serialise the codes of one annotation row, only their checked part when *withhold_text*.
+
+    A withheld row keeps the codes whose value is a term of a confined vocabulary, without
+    their ``meta``. Any other code is left out: its standard and value are what someone typed.
+    """
+    codes = row.codes.all()
+    if not withhold_text:
+        return [_serialize_code(code) for code in codes]
+    checked = ((code, textless_code_value(code.standard, code.value, code.meta)) for code in codes)
+    return [{**_serialize_code(code), "value": value, "meta": None} for code, value in checked if value is not None]
 
 
 #: The target types whose API addresses them by ``content_hash``.
@@ -500,23 +502,22 @@ def _serialize_event(event: Event, *, withhold_text: bool, target=None) -> dict:
         "timestamp": event.timestamp,
         "duration": event.duration,
         "value": None if withhold_text else event.value,
-        "codes": [_serialize_code(c, withhold_meta=withhold_text) for c in event.codes.all()],
+        "codes": _serialize_codes(event, withhold_text=withhold_text),
         "text_withheld": withhold_text,
     }
 
 
-def _serialize_interruption(interruption: Interruption, *, withhold_meta: bool = False, target=None) -> dict:
-    """Serialise one interruption, without its codes' ``meta`` when *withhold_meta*.
+def _serialize_interruption(interruption: Interruption, *, withhold_codes: bool = False, target=None) -> dict:
+    """Serialise one interruption, with only the checked part of its codes when *withhold_codes*.
 
     An interruption carries no text of its own — a start and a duration — so nothing
-    here follows the annotation-text rule except the free-form ``meta`` its codes may
-    carry, which is text like any other.
+    here follows the annotation-text rule except what its codes may carry.
     """
     return {
-        **_serialize_base(interruption, withhold=withhold_meta, target=target),
+        **_serialize_base(interruption, withhold=withhold_codes, target=target),
         "timestamp": interruption.timestamp,
         "duration": interruption.duration,
-        "codes": [_serialize_code(c, withhold_meta=withhold_meta) for c in interruption.codes.all()],
+        "codes": _serialize_codes(interruption, withhold_text=withhold_codes),
     }
 
 
@@ -529,7 +530,7 @@ def _serialize_label(label: Label, *, withhold_text: bool, target=None) -> dict:
         **_serialize_base(label, withhold=withhold_text, target=target),
         "name": "" if withhold_text else label.name,
         "value": None if withhold_text else label.value,
-        "codes": [_serialize_code(c, withhold_meta=withhold_text) for c in label.codes.all()],
+        "codes": _serialize_codes(label, withhold_text=withhold_text),
         "text_withheld": withhold_text,
     }
 
@@ -682,14 +683,34 @@ def list_vocabularies(request):
     ]
 
 
+def _code_pairs_without_text(codes, rows, *, caller, terms) -> list[tuple[str, str]]:
+    """The ``(standard, value)`` of each of *codes* that the listings of *rows* serve a de-identified *caller*.
+
+    *codes* hang off *rows*, all of one model. Only the rows of a code that is not a checked term are loaded, since
+    any other code is served whoever wrote its row.
+    """
+    pairs, typed = [], []
+    for code in codes.only("object_id", "standard", "value", "meta"):
+        value = textless_code_value(code.standard, code.value, code.meta)
+        if value is None:
+            typed.append(code)
+        else:
+            pairs.append((code.standard, value))
+    withheld = withheld_row_ids(rows.filter(pk__in={code.object_id for code in typed}), caller=caller, terms=terms)
+    withheld = {str(pk) for pk in withheld}
+    pairs.extend((code.standard, code.value) for code in typed if code.object_id not in withheld)
+    return pairs
+
+
 @api.get("/recordings/{recording_hash}/codes/", auth=None, response=list[CodeSummaryOut])
 def summarise_recording_codes(request, recording_hash: str):
     """The distinct ``(standard, value)`` pairs across the events, interruptions and labels on a recording, each with
     the number of rows that carry it, grouped by standard.
 
     Counts rows attached to the recording itself, by every author, as the listings serve them; rows on an object
-    derived from the recording, such as an epoch, are not counted. A code's ``meta`` is never returned, so the
-    summary holds nothing the annotation-text rule withholds, whatever the caller's grant. The recording is named by
+    derived from the recording, such as an epoch, are not counted. A code's ``meta`` is never returned. A caller
+    under a de-identifying grant gets the codes the listings serve them: one whose standard or value may be typed
+    text, on a row they did not write, is neither named nor counted. The recording is named by
     its hash only. One the caller may not see answers 404 like one that does not exist, and one they lack a grant on
     403, as on the listings. Standards are in identifier order, and values by count and then by value.
     """
@@ -702,7 +723,8 @@ def summarise_recording_codes(request, recording_hash: str):
 
     user = _require_auth(request)
     recording = resolve_recording(recording_hash, user, invalid_status=404)
-    if not get_read_access_result(user=user, obj=recording).granted:
+    terms = get_read_access_result(user=user, obj=recording)
+    if not terms.granted:
         raise HttpError(403, "You do not have permission to view this object")
 
     recording_ct = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
@@ -713,6 +735,9 @@ def summarise_recording_codes(request, recording_hash: str):
             content_type=ContentType.objects.get_for_model(model),
             object_id__in=rows.values_list(Cast("pk", CharField()), flat=True),
         )
+        if terms.apply_middleware:
+            counts.update(_code_pairs_without_text(codes, rows, caller=user, terms=terms))
+            continue
         for row in codes.values("standard", "value").annotate(n=Count("pk")):
             counts[(row["standard"], row["value"])] += row["n"]
 
@@ -1069,7 +1094,7 @@ def list_interruptions(
     # The row itself holds no text, but the codes hanging off it can.
     withheld = withheld_row_ids(rows, caller=request.user, terms=terms)
     return {
-        "items": [_serialize_interruption(row, withhold_meta=row.pk in withheld, target=target) for row in rows],
+        "items": [_serialize_interruption(row, withhold_codes=row.pk in withheld, target=target) for row in rows],
         "next_cursor": next_cursor,
     }
 

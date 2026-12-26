@@ -19,6 +19,9 @@ duplicate cannot be given a platform-owned copy to rewrite. Three rules follow, 
 
 from __future__ import annotations
 
+import hashlib
+import os
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -69,11 +72,16 @@ def resolve_linked_source(path: Path) -> Path:
     return resolved
 
 
-def read_linked_edf(path: Path, data: bytes, *, modality: str, keep_reference: bool = False):
-    """Parse the bytes *data* read from the linked EDF/BDF file at *path*, returning an ``EdfProcessingResult``.
+#: Whole records of a linked file read at a time.
+_BLOCK_BYTES = 4 * 1024 * 1024
 
-    The caller reads the file once and passes the bytes, so a large archive is read once for both its digest
-    and its rows; *path* is read only for the container marker and named in errors.
+
+def read_linked_edf(path: Path, *, modality: str, keep_reference: bool = False):
+    """Parse the linked EDF/BDF file at *path*, returning an ``EdfProcessingResult`` and the file's SHA-256.
+
+    The file is read once, in blocks of whole records, for both its digest and its rows, and only its annotation
+    signals are kept. It is read rather than mapped: the operator's file can shrink or its mount can fail while it is
+    being read, which kills a process holding a map of it and is an error for this one file here.
 
     The result has the shape the ingest pass returns, so the rows are written by the same ``_save_edf_results``.
     The channel block is cleaned in memory only, which gives the database the canonical labels every reader works
@@ -84,6 +92,7 @@ def read_linked_edf(path: Path, data: bytes, *, modality: str, keep_reference: b
     from recordings.processors.edf import (
         EdfProcessingResult,
         deidentify_signal_infos,
+        is_annotation_label,
         parse_annotations,
         parse_edf_header,
         parse_signal_infos,
@@ -92,29 +101,56 @@ def read_linked_edf(path: Path, data: bytes, *, modality: str, keep_reference: b
     if is_container(path):
         # The footer of the viewer's container is detached by truncating the file.
         raise LinkedSourceError(f"{path} is a viewer export container, which cannot be stored without rewriting it.")
-    header = parse_edf_header(data)
-    signal_infos = parse_signal_infos(data, header)
-    # The serving paths cut the bytes by the header's record geometry and nothing will ever repair the file, so one
-    # that does not match its header is refused now rather than failing for every reader later.
-    bytes_per_sample = 3 if header.data_format.rstrip("+") == "bdf" else 2
-    record_size = sum(info.sample_count for info in signal_infos) * bytes_per_sample
-    header_size = 256 * (1 + header.signal_count)
-    if header.data_record_count <= 0 or len(data) != header_size + header.data_record_count * record_size:
-        raise LinkedSourceError(
-            f"{path} is {len(data)} bytes, which its header's {header.data_record_count} records of {record_size} "
-            "bytes do not account for."
-        )
-    annotations, gaps = parse_annotations(data, header, signal_infos)
+    with path.open("rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+        head = handle.read(256)
+        header = parse_edf_header(head)
+        # A damaged header can state a negative count, which the size check below refuses by name.
+        head += handle.read(256 * max(0, header.signal_count))
+        signal_infos = parse_signal_infos(head, header)
+        # The serving paths cut the bytes by the header's record geometry and nothing will ever repair the file, so
+        # one that does not match its header is refused now rather than failing for every reader later.
+        bytes_per_sample = 3 if header.data_format.rstrip("+") == "bdf" else 2
+        record_size = sum(info.sample_count for info in signal_infos) * bytes_per_sample
+        header_size = 256 * (1 + header.signal_count)
+        if header.data_record_count <= 0 or size != header_size + header.data_record_count * record_size:
+            raise LinkedSourceError(
+                f"{path} is {size} bytes, which its header's {header.data_record_count} records of {record_size} "
+                "bytes do not account for."
+            )
+        digest = hashlib.sha256(head)
+        annotation_infos, columns, position = [], [], 0
+        for info in signal_infos:
+            width = info.sample_count * bytes_per_sample
+            if info.is_annotation_channel or is_annotation_label(info.label):
+                annotation_infos.append(info)
+                columns.append((position, position + width))
+            position += width
+        annotation_bytes = bytearray()
+        block_records = max(1, _BLOCK_BYTES // max(1, record_size))
+        for first in range(0, header.data_record_count if record_size else 0, block_records):
+            wanted = min(block_records, header.data_record_count - first) * record_size
+            block = handle.read(wanted)
+            if len(block) != wanted:
+                raise LinkedSourceError(f"{path} changed while it was being read.")
+            digest.update(block)
+            if columns:
+                for record in range(0, wanted, record_size):
+                    for start, end in columns:
+                        annotation_bytes += block[record + start : record + end]
+    # The annotation signals as a file of their own: the same records and timing, without the header and the samples.
+    annotations, gaps = parse_annotations(annotation_bytes, replace(header, header_record_bytes=0), annotation_infos)
     deidentify_signal_infos(signal_infos, modality=modality, keep_reference=keep_reference)
     for position, info in enumerate(signal_infos):
         info.source_index = position
-    return EdfProcessingResult(
+    result = EdfProcessingResult(
         header=header,
         signal_infos=signal_infos,
         annotations=annotations,
         gaps=gaps,
         annotation_text_preserved=True,
     )
+    return result, digest.hexdigest()
 
 
 def linked_file_change(recording) -> str | None:

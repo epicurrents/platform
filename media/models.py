@@ -4,7 +4,7 @@
     Core model: file identity (hash, path, size), media-type taxonomy
     (``document``, ``video``, ``audio`` and ``image``), an
     optional timeline position for time-aligned media, soft-delete timestamp.
-    Reverse GenericRelations match Recording so the same library / access /
+    Reverse GenericRelations match Recording, the annotation types included, so the same library / access /
     annotation plumbing applies.
 """
 
@@ -100,6 +100,26 @@ class MediaFile(models.Model):
     collection_memberships = GenericRelation("library.CollectionItem")
     dataset_memberships = GenericRelation("library.DatasetItem")
     tagged_items = GenericRelation("library.TaggedItem")
+    annotations = GenericRelation(
+        "annotations.Annotation",
+        object_id_field="target_object_id",
+        content_type_field="target_content_type",
+    )
+    events = GenericRelation(
+        "annotations.Event",
+        object_id_field="target_object_id",
+        content_type_field="target_content_type",
+    )
+    interruptions = GenericRelation(
+        "annotations.Interruption",
+        object_id_field="target_object_id",
+        content_type_field="target_content_type",
+    )
+    labels = GenericRelation(
+        "annotations.Label",
+        object_id_field="target_object_id",
+        content_type_field="target_content_type",
+    )
 
     created_at = models.DateTimeField(auto_now_add=True)
     modified_at = models.DateTimeField(auto_now=True)

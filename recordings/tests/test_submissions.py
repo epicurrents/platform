@@ -43,6 +43,7 @@ from recordings.submissions import (
     BLANK_START_TIME,
     DEFAULT_FORBIDDEN_SIDECAR_KEYS,
     SUBJECT_FIELDS_KEY,
+    HeldFileCopy,
     IngestProfile,
     PoolUnavailable,
     SubmissionRefused,
@@ -1127,6 +1128,34 @@ class TestAcceptSubmission:
         assert Path(row.file_path) == copy.path
         assert row.file_hash == hashlib.sha256(spooled).hexdigest() != hashlib.sha256(data).hexdigest()
         assert row.sidecar["recording_sha256"] == row.file_hash
+
+    def test_a_held_copy_is_checked_without_being_read_into_memory(self, pool, spool, tmp_path, monkeypatch):
+        dataset, contributor, _group = pool
+        copy = spool_held_file(self._held(tmp_path, _edf()), ".edf")
+
+        def refuse(self):
+            raise AssertionError("the held copy was read whole")
+
+        monkeypatch.setattr(Path, "read_bytes", refuse)
+        accepted = accept_submission(dataset, contributor, sidecar={"profile_version": "1"}, held=copy)
+        monkeypatch.undo()
+        row = SubmissionFile.objects.get(ledger=accepted.ledger)
+        assert (row.file_hash, row.file_size) == (
+            hashlib.sha256(copy.path.read_bytes()).hexdigest(),
+            copy.path.stat().st_size,
+        )
+
+    def test_an_empty_held_copy_is_refused_by_the_gate(self, pool, spool):
+        dataset, contributor, _group = pool
+        spool.mkdir(parents=True, exist_ok=True)
+        path = spool / "empty.edf"
+        path.touch()
+        with pytest.raises(SubmissionRefused) as refused:
+            accept_submission(
+                dataset, contributor, sidecar={"profile_version": "1"}, held=HeldFileCopy(path=path, extension=".edf")
+            )
+        assert "format" in _codes(refused.value.violations)
+        assert not path.exists()
 
     def test_a_held_file_declares_its_own_digest_over_a_stale_one(self, pool, spool, tmp_path):
         dataset, contributor, _group = pool

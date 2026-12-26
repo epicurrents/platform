@@ -656,8 +656,9 @@ def _recovered_samples(resp, info) -> bytes:
     """The digital bytes a signal-route frame decodes back to, for *info*'s physical range."""
     import numpy as np
 
-    length = int.from_bytes(resp.content[:4], "little")
-    values = np.frombuffer(resp.content[4 + length :], dtype="<f4").astype(np.float64)
+    body = resp.getvalue()
+    length = int.from_bytes(body[:4], "little")
+    values = np.frombuffer(body[4 + length :], dtype="<f4").astype(np.float64)
     gain = (info.physical_max - info.physical_min) / (info.digital_max - info.digital_min)
     return np.rint((values - info.physical_min) / gain + info.digital_min).astype("<i2").tobytes()
 
