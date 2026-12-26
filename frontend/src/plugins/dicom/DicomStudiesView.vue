@@ -55,41 +55,40 @@
                             {{ mod }}
                         </wa-badge>
                     </td>
-                    <td class="instance-count">{{ study.num_instances }}</td>
-                    <td class="actions">
-                        <wa-button
-                            appearance="plain"
-                            size="s"
-                            variant="brand"
-                            @click="openInViewer(study.hash)"
-                        >
-                            {{ t('View', SCOPE) }}
-                        </wa-button>
-                        <wa-button appearance="plain" size="s" @click="openAddToDataset(study)">
-                            {{ t('Add to dataset', SCOPE) }}
-                        </wa-button>
-                        <wa-button v-if="study.can_share"
-                            appearance="plain"
-                            size="s"
-                            @click="openShareDialog(study)"
-                        >
-                            {{ t('Share', SCOPE) }}
-                        </wa-button>
-                        <wa-button v-if="canWriteStudy(study)"
-                            appearance="plain"
-                            size="s"
-                            @click="openContactsDialog(study)"
-                        >
-                            {{ t('Contacts', SCOPE) }}
-                        </wa-button>
-                        <wa-button v-if="canWriteStudy(study)"
-                            appearance="plain"
-                            size="s"
-                            variant="danger"
-                            @click="confirmDelete(study)"
-                        >
-                            {{ t('Delete', SCOPE) }}
-                        </wa-button>
+                    <td>{{ study.num_instances }}</td>
+                    <td>
+                        <div class="actions">
+                            <wa-button
+                                appearance="plain"
+                                size="s"
+                                variant="brand"
+                                @click="openInViewer(study.hash)"
+                            >
+                                {{ t('View', SCOPE) }}
+                            </wa-button>
+                            <wa-dropdown placement="bottom-end" @wa-select="handleStudyAction($event, study)">
+                                <!-- The icon's label names the button: wa-button keeps an aria-label on its host. -->
+                                <wa-button appearance="plain" size="s" slot="trigger">
+                                    <wa-icon :label="t('Actions', SCOPE)" name="ellipsis"></wa-icon>
+                                </wa-button>
+                                <wa-dropdown-item value="dataset">
+                                    <wa-icon name="database" slot="icon"></wa-icon>
+                                    {{ t('Add to dataset', SCOPE) }}
+                                </wa-dropdown-item>
+                                <wa-dropdown-item v-if="study.can_share" value="share">
+                                    <wa-icon name="share" slot="icon"></wa-icon>
+                                    {{ t('Share', SCOPE) }}
+                                </wa-dropdown-item>
+                                <wa-dropdown-item v-if="canWriteStudy(study)" value="contacts">
+                                    <wa-icon name="dicom-contacts" slot="icon"></wa-icon>
+                                    {{ t('Contacts', SCOPE) }}
+                                </wa-dropdown-item>
+                                <wa-dropdown-item v-if="canWriteStudy(study)" value="delete" variant="danger">
+                                    <wa-icon name="trash" slot="icon"></wa-icon>
+                                    {{ t('Delete', SCOPE) }}
+                                </wa-dropdown-item>
+                            </wa-dropdown>
+                        </div>
                     </td>
                 </tr>
             </tbody>
@@ -456,6 +455,24 @@ function formatDate(dateStr: string): string {
 function openInViewer(studyHash: string) {
     const { href } = router.resolve({ name: 'viewer', query: { dicom: studyHash } })
     window.open(href, '_blank')
+}
+
+/**
+ * Run the row menu's chosen action on a study.
+ * @param event - The menu's `wa-select`, whose item carries the action's name.
+ * @param study - The row's study.
+ */
+function handleStudyAction(event: Event, study: DicomStudyOut) {
+    const value = (event as CustomEvent<{ item: { value: string } }>).detail.item.value
+    if (value === 'dataset') {
+        openAddToDataset(study)
+    } else if (value === 'share') {
+        openShareDialog(study)
+    } else if (value === 'contacts') {
+        openContactsDialog(study)
+    } else if (value === 'delete') {
+        confirmDelete(study)
+    }
 }
 
 function openUploadDialog() {
@@ -882,10 +899,6 @@ async function deleteStudy() {
     display: block;
     font-size: 0.8rem;
     color: var(--wa-color-text-quiet);
-}
-
-.instance-count {
-    text-align: right;
 }
 
 .actions {
