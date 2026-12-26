@@ -6,7 +6,7 @@ entry point — ``run_integrity_check`` — that the
 invocation. Designed so an operator can also call it ad-hoc from a
 shell when investigating a suspected tamper.
 
-Two layers of checks:
+Three layers of checks:
 
 1. **Per-content_type chain verification.** Walks every shard that has
    any row and calls ``verify_chain``, then verifies each row outside the
@@ -23,6 +23,10 @@ Two layers of checks:
    window (``ACTIVITY_DERIVED_CHECK_WINDOW_DAYS``, default 7) because
    the per-row cost is dominated by the digester function; chain
    verification covers older rows comprehensively at a lower cost.
+
+3. **Activity digests.** Recomputes every sealed day of ``Activity``
+   rows (``activity.digests``) and reports a day that differs from its
+   seal, or that nothing sealed.
 
 Each anomaly emits a structured security event via
 ``epicurrents.security_log.log_security_event``. Clean runs log a
@@ -53,6 +57,7 @@ from epicurrents.security_log import log_security_event
 
 from .audit import ActivityHashKeyMissing, unkeyed_floor, verify_chain, verify_unchained
 from .derived_state import verify_derived_state
+from .digests import verify_digests
 from .models import ObjectChangeLog
 
 logger = logging.getLogger(__name__)
@@ -102,6 +107,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
     chain_summary = _run_chain_phase()
     derived_summary = _run_derived_phase(derived_window_days)
     sequence_behind, sequence_errors = _user_sequence_check()
+    activity_days = verify_digests()
 
     summary = {
         "chains_checked": chain_summary["chains_checked"],
@@ -118,6 +124,9 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         "derived_mismatches": derived_summary["mismatches"],
         "derived_no_digester": derived_summary["no_digester"],
         "user_sequence_behind": sequence_behind,
+        "activity_days_checked": activity_days["checked"],
+        "activity_day_mismatches": activity_days["mismatches"],
+        "activity_days_missing": activity_days["missing"],
     }
     anomaly_count = (
         summary["chain_breaks"]
@@ -128,6 +137,8 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         + summary["verification_errors"]
         + summary["derived_mismatches"]
         + int(sequence_behind)
+        + summary["activity_day_mismatches"]
+        + summary["activity_days_missing"]
     )
     if not summary["unkeyed_floor_set"]:
         logger.warning(
@@ -146,7 +157,8 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         logger.warning(
             "verify_audit_integrity: anomalies=%d chains=%d chain_breaks=%d "
             "gaps=%d genesis_invalid=%d key_missing=%d unchained_failures=%d "
-            "verification_errors=%d derived_mismatches=%d (window_days=%d)",
+            "verification_errors=%d derived_mismatches=%d activity_day_mismatches=%d activity_days_missing=%d "
+            "(window_days=%d)",
             anomaly_count,
             summary["chains_checked"],
             summary["chain_breaks"],
@@ -156,6 +168,8 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
             summary["unchained_failures"],
             summary["verification_errors"],
             summary["derived_mismatches"],
+            summary["activity_day_mismatches"],
+            summary["activity_days_missing"],
             derived_window_days,
         )
     return summary

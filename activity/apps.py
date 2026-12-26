@@ -19,3 +19,7 @@ class ActivityConfig(AppConfig):
         # what makes them run after every app's ready(), so they cover a
         # project's registrations and not just the core ones.
         from . import checks, signals  # noqa: F401
+        from .audit import register_rollback_guard
+        from .digests import refuse_digest_rollback
+
+        register_rollback_guard("activity.activitydigest", refuse_digest_rollback)
