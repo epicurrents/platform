@@ -166,6 +166,20 @@ class TestWithoutTheRecord:
         _migrated("clinic", "clinic_demo")
         assert archived_project_tables("clinic_demo") == ({"_archived_clinic_demo_note": "clinic_demo_note"}, [])
 
+    def test_a_shorter_named_projects_many_to_many_table_is_left_alone(self, capsys):
+        # clinic's model Demo, and the table of its field tags. Only the reference tells it from clinic_demo's own.
+        _create("_archived_clinic_demo", "_archived_clinic_demo_note")
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "CREATE TABLE _archived_clinic_demo_tags"
+                " (id integer, demo_id integer REFERENCES _archived_clinic_demo (id))"
+            )
+        _migrated("clinic", "clinic_demo")
+        call_command("remove_project_data", "clinic_demo", "--yes")
+        assert "_archived_clinic_demo_note" not in _tables()
+        assert {"_archived_clinic_demo", "_archived_clinic_demo_tags"} <= _tables()
+        assert "_archived_clinic_demo_tags" in capsys.readouterr().err
+
 
 def test_tables_that_reference_each_other_are_dropped():
     """PostgreSQL refuses to drop a referenced table on its own."""

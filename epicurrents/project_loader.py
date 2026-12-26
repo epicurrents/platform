@@ -173,6 +173,8 @@ def archived_project_tables(name: str) -> tuple[dict[str, str], list[str]]:
     found by their prefix. That prefix also matches the tables of every project whose name begins ``<name>_``
     (review finding 5e-06), so a table another project's record names, or that carries the prefix of a longer app
     label in the migration history or the state file, is left out and returned in the second value instead.
+    So is a table that references ``_archived_<name>``: that table can only be the ``Demo`` model of ``clinic``
+    when *name* is ``clinic_demo``, and what references it is most likely the model's many-to-many table.
 
     A table found by its prefix must follow Django's ``<app_label>_<model>`` naming. One with a custom
     ``Meta.db_table`` is found through the record only.
@@ -195,7 +197,19 @@ def archived_project_tables(name: str) -> tuple[dict[str, str], list[str]]:
     if recorded:
         return recorded, []
 
-    claimed = {table for other, entry in state.items() if other != name for table in entry.get("tables", {})}
+    model_table = f"{ARCHIVE_PREFIX}{name}"
+    referencing = set()
+    if model_table in existing:
+        with connection.cursor() as cursor:
+            for table in existing:
+                if table.startswith(f"{model_table}_"):
+                    relations = connection.introspection.get_relations(cursor, table)
+                    if any(target[1] == model_table for target in relations.values()):
+                        referencing.add(table)
+
+    claimed = referencing | {
+        table for other, entry in state.items() if other != name for table in entry.get("tables", {})
+    }
     longer = tuple(f"{ARCHIVE_PREFIX}{label}_" for label in labels | set(state) if label.startswith(f"{name}_"))
     found, left_out = {}, []
     for table in sorted(existing):
