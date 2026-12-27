@@ -21,10 +21,20 @@ class Migration(migrations.Migration):
                         verbose_name="ID",
                     ),
                 ),
-                ("day", models.DateField(unique=True)),
+                ("day", models.DateField()),
                 ("row_count", models.PositiveIntegerField()),
                 ("digest", models.CharField(max_length=64)),
+                ("accepted", models.BooleanField(default=False)),
                 ("created_at", models.DateTimeField(auto_now_add=True)),
             ],
+            options={
+                "constraints": [
+                    models.UniqueConstraint(
+                        condition=models.Q(("accepted", False)),
+                        fields=("day",),
+                        name="activity_digest_unique_day",
+                    )
+                ],
+            },
         ),
     ]

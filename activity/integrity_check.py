@@ -26,7 +26,7 @@ Three layers of checks:
 
 3. **Activity digests.** Recomputes every sealed day of ``Activity``
    rows (``activity.digests``) and reports a day that differs from its
-   seal, or that nothing sealed.
+   seal, was sealed late or was not sealed.
 
 Each anomaly emits a structured security event via
 ``epicurrents.security_log.log_security_event``. Clean runs log a
@@ -126,6 +126,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         "user_sequence_behind": sequence_behind,
         "activity_days_checked": activity_days["checked"],
         "activity_day_mismatches": activity_days["mismatches"],
+        "activity_days_late": activity_days["late"],
         "activity_days_missing": activity_days["missing"],
     }
     anomaly_count = (
@@ -138,6 +139,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         + summary["derived_mismatches"]
         + int(sequence_behind)
         + summary["activity_day_mismatches"]
+        + summary["activity_days_late"]
         + summary["activity_days_missing"]
     )
     if not summary["unkeyed_floor_set"]:
@@ -157,7 +159,8 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
         logger.warning(
             "verify_audit_integrity: anomalies=%d chains=%d chain_breaks=%d "
             "gaps=%d genesis_invalid=%d key_missing=%d unchained_failures=%d "
-            "verification_errors=%d derived_mismatches=%d activity_day_mismatches=%d activity_days_missing=%d "
+            "verification_errors=%d derived_mismatches=%d activity_day_mismatches=%d activity_days_late=%d "
+            "activity_days_missing=%d "
             "(window_days=%d)",
             anomaly_count,
             summary["chains_checked"],
@@ -169,6 +172,7 @@ def run_integrity_check(*, derived_window_days: int | None = None) -> dict[str, 
             summary["verification_errors"],
             summary["derived_mismatches"],
             summary["activity_day_mismatches"],
+            summary["activity_days_late"],
             summary["activity_days_missing"],
             derived_window_days,
         )

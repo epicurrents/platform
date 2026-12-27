@@ -2,10 +2,10 @@
 
 The same walk the ``verify_audit_integrity`` beat task performs every day:
 every chain shard is verified, the derived-state digests of the recent window
-recomputed and every sealed day of activity compared with its digest. Anomalies are emitted as security events as they are found;
-the command prints the summary and exits non-zero when there was any, so a
-maintenance job running it reads as failed rather than as a clean pass with a
-number to inspect.
+recomputed and every sealed day of activity compared with its digest. Anomalies
+are emitted as security events as they are found; the command prints the summary
+and exits non-zero when there was any, so a maintenance job running it reads as
+failed rather than as a clean pass with a number to inspect.
 """
 
 import json
@@ -39,6 +39,7 @@ class Command(BaseCommand):
             + summary["derived_mismatches"]
             + int(summary["user_sequence_behind"])
             + summary["activity_day_mismatches"]
+            + summary["activity_days_late"]
             + summary["activity_days_missing"]
         )
         if anomalies:

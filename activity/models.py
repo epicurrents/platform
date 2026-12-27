@@ -120,16 +120,25 @@ class Activity(models.Model):
 
 
 class ActivityDigest(models.Model):
-    """The digest over one finished UTC day of :class:`Activity` rows, written once by ``activity.digests``.
+    """The digest over one finished UTC day of :class:`Activity` rows, written by ``activity.digests``.
 
     The row's own creation in the change log is the seal, and what the integrity check compares the day with; this
-    table only says which days are done.
+    table only says which days are done. A day has one plain row, and one more with ``accepted`` for each time an
+    operator accepted it as it was then (``accept_activity_days``).
     """
 
-    day = models.DateField(unique=True)
+    day = models.DateField()
     row_count = models.PositiveIntegerField()
     digest = models.CharField(max_length=64)
+    accepted = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["day"], condition=models.Q(accepted=False), name="activity_digest_unique_day"
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"ActivityDigest({self.day}: {self.row_count} rows)"

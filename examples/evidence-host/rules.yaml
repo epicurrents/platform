@@ -114,6 +114,25 @@ groups:
           summary: "Audit-trail integrity event ({{ $labels.security_event_type }})"
           description: "An audit hash-chain integrity event was logged. Investigate immediately — see docs/debugging.md and activity/README.md."
 
+      # Days of the activity record that nothing sealed, or that were sealed long
+      # after they ended. A scheduler that stood still does both. So does a
+      # database writer: stopping the seals, or cutting them from the end of the
+      # chain so that the platform seals changed days again. The integrity check
+      # reports it daily until the days are accepted.
+      - alert: EpicurrentsActivityUnsealed
+        expr: |
+          sum by (security_event_type) (count_over_time(
+            {host="epicurrents-app"} | json
+              | security_event_type=~"audit\\.activity_digest_(missing|late)"
+            [26h]
+          )) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Days of the activity record have no timely seal ({{ $labels.security_event_type }})"
+          description: "Check that celery-beat was down on those days. If it was not, or if AuditAnchorMismatch fired too, treat it as tampering. Settle days looked into with manage.py accept_activity_days; see activity/README.md, Activity digests."
+
       # Federated auth failures — probing, or a misconfigured/compromised peer.
       - alert: EpicurrentsFederationAuthFailures
         expr: |

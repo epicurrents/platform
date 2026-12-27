@@ -92,6 +92,7 @@ class TestRunIntegrityCheckCleanRun:
             "user_sequence_behind",
             "activity_days_checked",
             "activity_day_mismatches",
+            "activity_days_late",
             "activity_days_missing",
         }
 
