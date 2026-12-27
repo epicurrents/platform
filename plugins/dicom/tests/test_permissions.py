@@ -10,7 +10,7 @@ from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
 from epicurrents.models import AccessRight
-from epicurrents.permissions import can_read_object
+from epicurrents.permissions import can_annotate_object, can_read_object
 from recordings.models import Recording
 
 
@@ -112,3 +112,15 @@ class TestDeidentifyingParentGrant:
         _attach(study, recording)
         grantee = self._grantee(make_user, recording, apply_middleware=apply_middleware)
         assert can_read_object(grantee, study) is readable
+
+
+@pytest.mark.django_db
+class TestStudyInheritsTheRightToAnnotate:
+    @pytest.mark.parametrize("can_annotate", [True, False])
+    def test_follows_the_right_on_the_parent(self, make_user, make_study, recording, can_annotate):
+        study = make_study(recording.author)
+        _attach(study, recording)
+        grantee = make_user()
+        _grant_read(recording, recording.author, grantee)
+        AccessRight.objects.filter(access_target=grantee).update(can_annotate=can_annotate)
+        assert can_annotate_object(grantee, study) is can_annotate

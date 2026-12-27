@@ -209,7 +209,7 @@ Federation grants are not a separate model — they're rows in the core `AccessR
 |---|---|
 | `federated_peer` | The peer this grant applies to. |
 | `remote_user_id` | The remote user (their PK on the peer) this grant is for. **Empty string is a wildcard** — grants apply to any authenticated user from that peer. |
-| `can_read` / `can_write` / `can_share` | Read only. No federated route honours write or share, and a row holding them would go live the day one did, so the grant surfaces refuse both (400). |
+| `can_read` / `can_write` / `can_share` / `can_annotate` | Read only. No federated route honours write, share or annotate, and a row holding one would go live the day a route did, so the grant surfaces refuse all three (400). |
 | `apply_middleware` | When `True`, served EDF/BDF content passes through the configured middleware pipeline before transmission. |
 | `include_media` | The giver's acknowledgement that media files reach the peer unchanged, since no pass applies to them. A direct grant on a media file requires it, and a grant on a dataset conveys its media members only with it; where several dataset grants reach the peer, the one that wins by the usual ranking (exact user, then de-identifying) decides, and among equals the one without the flag. A proxy or subclass of a registered media model needs it too. Local rows ignore it. |
 | `expires_at` | Optional, same as regular grants. |

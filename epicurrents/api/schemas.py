@@ -51,6 +51,7 @@ class AccessRightOut(Schema):
     can_read: bool
     can_write: bool
     can_share: bool
+    can_annotate: bool
     apply_middleware: bool
     expires_at: datetime | None
     assessment_reference: str | None = None
@@ -103,6 +104,7 @@ def access_right_out(right, *, rights, assessment_visible: bool) -> AccessRightO
         can_read=right.can_read,
         can_write=right.can_write,
         can_share=right.can_share,
+        can_annotate=right.can_annotate,
         apply_middleware=right.apply_middleware,
         expires_at=right.expires_at,
         assessment_reference=(right.assessment_reference or None) if assessment_visible else None,

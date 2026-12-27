@@ -37,7 +37,7 @@ const emit = defineEmits<{
 const showGrantAccess = ref(false)
 const enabledModes = computed<GrantMode[]>(() => props.modes?.length ? props.modes : ['user', 'group', 'token'])
 const grantMode = ref<GrantMode>('user')
-const grantPerms = reactive({ canRead: true, canWrite: false, canShare: false })
+const grantPerms = reactive({ canRead: true, canAnnotate: false, canWrite: false, canShare: false })
 const grantLoading = ref(false)
 const grantError = ref<string | null>(null)
 
@@ -104,9 +104,9 @@ watch(grantMode, (mode) => {
     }
 })
 
-// Write implies read: ticking Write ticks Read, which stays ticked while Write is.
-watch(() => grantPerms.canWrite, (canWrite) => {
-    if (canWrite) {
+// Annotate and Write each imply read: ticking one ticks Read, which stays ticked while either is.
+watch(() => grantPerms.canAnnotate || grantPerms.canWrite, (needsRead) => {
+    if (needsRead) {
         grantPerms.canRead = true
     }
 })
@@ -122,6 +122,7 @@ const showOriginalDataInfo = ref(false)
 function openGrantAccess() {
     grantMode.value = enabledModes.value[0]
     grantPerms.canRead = true
+    grantPerms.canAnnotate = false
     grantPerms.canWrite = false
     grantPerms.canShare = false
     grantError.value = null
@@ -145,15 +146,16 @@ defineExpose({ openGrantAccess })
 async function submitGrant() {
     grantError.value = null
 
-    if (!grantPerms.canRead && !grantPerms.canWrite && !grantPerms.canShare) {
+    if (!grantPerms.canRead && !grantPerms.canAnnotate && !grantPerms.canWrite && !grantPerms.canShare) {
         grantError.value = t('At least one permission must be selected.', SCOPE)
         return
     }
 
     const isToken = grantMode.value === 'token'
     const payload: GrantAccessPayload = {
-        // Write implies read; the server stores it that way whatever is sent.
-        can_read: grantPerms.canRead || (!isToken && grantPerms.canWrite),
+        // Annotate and write imply read; the server stores it that way whatever is sent.
+        can_read: grantPerms.canRead || (!isToken && (grantPerms.canAnnotate || grantPerms.canWrite)),
+        can_annotate: isToken ? false : grantPerms.canAnnotate,
         can_write: isToken ? false : grantPerms.canWrite,
         can_share: isToken ? false : grantPerms.canShare,
         apply_middleware: isToken ? !tokenSettings.originalData : undefined,
@@ -338,6 +340,9 @@ function accessPermsLabel(right: AccessRight): string {
     const perms = []
     if (right.can_read) {
         perms.push(t('read', SCOPE))
+    }
+    if (right.can_annotate) {
+        perms.push(t('annotate', SCOPE))
     }
     if (right.can_write) {
         perms.push(t('write', SCOPE))
@@ -674,12 +679,18 @@ function userDisplayName(user: UserSearchResult): string {
             <div class="perm-form">
                 <p class="perm-heading">{{ t('Permissions', SCOPE) }}</p>
                 <wa-checkbox
-                    :disabled="grantLoading || grantMode === 'token' || grantPerms.canWrite"
+                    :disabled="grantLoading || grantMode === 'token' || grantPerms.canAnnotate || grantPerms.canWrite"
                     v-wa="[grantPerms, 'canRead']"
                 >
                     {{ readPermLabel ?? t('Read', SCOPE) }}
                 </wa-checkbox>
                 <template v-if="grantMode !== 'token'">
+                    <wa-checkbox
+                        :disabled="grantLoading"
+                        v-wa="[grantPerms, 'canAnnotate']"
+                    >
+                        {{ t('Annotate', SCOPE) }}
+                    </wa-checkbox>
                     <wa-checkbox
                         :disabled="grantLoading"
                         v-wa="[grantPerms, 'canWrite']"

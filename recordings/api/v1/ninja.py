@@ -785,13 +785,14 @@ def _compute_download_sizes_for_peer(recordings, peer, remote_user_id, meta_by_p
     return result
 
 
-def _parse_access_flags(raw_rights: str) -> tuple[bool, bool, bool, bool]:
-    """Parse compact access-right string into read/write/share/middleware booleans.
+def _parse_access_flags(raw_rights: str) -> tuple[bool, bool, bool, bool, bool]:
+    """Parse compact access-right string into read/write/share/annotate/middleware booleans.
 
     Recognised tokens (comma- or pipe-separated):
     - ``r`` / ``read``       → can_read
     - ``w`` / ``write``      → can_write, and can_read with it (write implies read)
     - ``s`` / ``share``      → can_share
+    - ``a`` / ``annotate``   → can_annotate, and can_read with it (annotating takes reading)
     - ``raw``                → serve the raw file (``apply_middleware=False``)
     - ``m`` / ``middleware`` → apply_middleware; accepted and the default, so it changes nothing
 
@@ -801,29 +802,31 @@ def _parse_access_flags(raw_rights: str) -> tuple[bool, bool, bool, bool]:
 
     normalized = (raw_rights or "").strip().lower().replace("|", ",")
     if not normalized:
-        return True, False, False, True
+        return True, False, False, False, True
 
     tokens = {item.strip() for item in normalized.split(",") if item.strip()}
     can_write = bool(tokens & {"w", "write"})
-    can_read = bool(tokens & {"r", "read"}) or can_write
+    can_annotate = bool(tokens & {"a", "annotate"})
+    can_read = bool(tokens & {"r", "read"}) or can_write or can_annotate
     can_share = bool(tokens & {"s", "share"})
     raw = "raw" in tokens
     if raw and tokens & {"m", "middleware"}:
         raise HttpError(400, "Invalid access rights: 'raw' and 'middleware' contradict each other.")
-    unknown = tokens - {"r", "read", "w", "write", "s", "share", "m", "middleware", "raw"}
+    unknown = tokens - {"r", "read", "w", "write", "s", "share", "a", "annotate", "m", "middleware", "raw"}
 
     if unknown or not (can_read or can_share):
         raise HttpError(
             400,
-            "Invalid access rights. Use read/write/share (or r/w/s), optionally with raw to serve the raw file.",
+            "Invalid access rights. Use read/write/share/annotate (or r/w/s/a), "
+            "optionally with raw to serve the raw file.",
         )
 
-    return can_read, can_write, can_share, not raw
+    return can_read, can_write, can_share, can_annotate, not raw
 
 
 def _parse_target_access_list(
     raw_value: str | None, target_label: str
-) -> list[tuple[int, tuple[bool, bool, bool, bool]]]:
+) -> list[tuple[int, tuple[bool, bool, bool, bool, bool]]]:
     """Parse semicolon-delimited target access list of form '<id>:<rights>'."""
 
     text = (raw_value or "").strip()
@@ -1862,12 +1865,14 @@ def upload_recording(
             can_read=True,
             can_write=True,
             can_share=True,
+            can_annotate=True,
         )
 
         for target_id, (
             can_read,
             can_write,
             can_share,
+            can_annotate,
             apply_middleware,
         ) in user_assignments:
             AccessRight.objects.create(
@@ -1878,6 +1883,7 @@ def upload_recording(
                 can_read=can_read,
                 can_write=can_write,
                 can_share=can_share,
+                can_annotate=can_annotate,
                 apply_middleware=apply_middleware,
             )
 
@@ -1885,6 +1891,7 @@ def upload_recording(
             can_read,
             can_write,
             can_share,
+            can_annotate,
             apply_middleware,
         ) in group_assignments:
             AccessRight.objects.create(
@@ -1895,6 +1902,7 @@ def upload_recording(
                 can_read=can_read,
                 can_write=can_write,
                 can_share=can_share,
+                can_annotate=can_annotate,
                 apply_middleware=apply_middleware,
             )
 

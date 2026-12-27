@@ -164,15 +164,39 @@ class TestAnnotationCRUD:
         assert resp.status_code == 200
         assert resp.json()["value"] == 42
 
-    def test_read_access_is_sufficient_to_create(self, client, user, make_user):
+    def test_the_right_to_annotate_beside_reading_is_sufficient_to_create(self, client, user, make_user):
+        from model_bakery import baker
+
+        reader = make_user(username="reader")
+        recording = baker.make("recordings.Recording", author=user)
+        right = _grant_read(reader, recording, giver=user)
+        right.can_annotate = True
+        right.save(update_fields=["can_annotate"])
+        client.force_login(reader)
+        resp = post_json(client, ANNOTATIONS_URL, _base_payload(recording, content={"x": 1}))
+        assert resp.status_code == 200
+
+    @pytest.mark.parametrize(
+        ("url", "fields"),
+        [
+            (ANNOTATIONS_URL, {"content": {"x": 1}}),
+            (EVENTS_URL, {"name": "spike", "timestamp": 1.0}),
+            (INTERRUPTIONS_URL, {"timestamp": 1.0, "duration": 1.0}),
+            (LABELS_URL, {"name": "impression", "value": "normal"}),
+        ],
+    )
+    def test_reading_alone_creates_nothing(self, client, user, make_user, url, fields):
         from model_bakery import baker
 
         reader = make_user(username="reader")
         recording = baker.make("recordings.Recording", author=user)
         _grant_read(reader, recording, giver=user)
         client.force_login(reader)
-        resp = post_json(client, ANNOTATIONS_URL, _base_payload(recording, content={"x": 1}))
-        assert resp.status_code == 200
+        payload = _base_payload(recording, **fields)
+        assert post_json(client, url, payload).status_code == 403
+        # The payload is one its endpoint takes, so the refusal above is the right's and not the payload's.
+        client.force_login(user)
+        assert post_json(client, url, payload).status_code == 200
 
     def test_no_access_returns_403_on_create(self, client, user, make_user):
         from model_bakery import baker

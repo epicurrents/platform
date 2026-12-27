@@ -8,9 +8,11 @@ from conftest import recording_hash
 from epicurrents.models import AccessRight
 from epicurrents.permissions import (
     ReadAccessTerms,
+    can_annotate_object,
     can_modify_object,
     can_read_object,
     can_write_object,
+    ensure_can_annotate_object,
     get_federated_read_access_result,
     get_read_access_result,
 )
@@ -1176,3 +1178,137 @@ class TestGetDirectReadTerms:
 
         with django_assert_num_queries(2):
             assert len(get_direct_read_terms(reader, ct, [r.pk for r in recordings], authors=authors)) == 5
+
+
+@pytest.mark.django_db
+class TestCanAnnotateObject:
+    """Annotating takes reading and the right to annotate; neither is enough alone."""
+
+    @pytest.fixture
+    def recording(self, user):
+        from model_bakery import baker
+
+        return baker.make("recordings.Recording", author=user, status="ready")
+
+    def test_author_and_superuser_need_no_row(self, user, superuser, recording):
+        assert can_annotate_object(user, recording) is True
+        assert can_annotate_object(superuser, recording) is True
+
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [
+            ({"can_read": True}, False),
+            ({"can_read": True, "can_share": True}, False),
+            ({"can_read": True, "can_annotate": True}, True),
+            ({"can_read": True, "can_write": True}, True),
+            ({"can_read": False, "can_share": True, "can_annotate": True}, False),
+        ],
+    )
+    @pytest.mark.parametrize("through_group", [False, True])
+    def test_a_row_conveys_it_with_reading(self, user, make_user, recording, flags, expected, through_group):
+        from django.contrib.auth.models import Group
+
+        other = make_user()
+        group = Group.objects.create(name="raters") if through_group else None
+        if group:
+            other.groups.add(group)
+        _make_access_right(recording, user, target=None if group else other, group=group, **flags)
+        assert can_annotate_object(other, recording) is expected
+
+    def test_reading_and_the_right_may_come_from_different_rows(self, user, make_user, recording):
+        from django.contrib.auth.models import Group
+
+        other = make_user()
+        group = Group.objects.create(name="readers")
+        other.groups.add(group)
+        _make_access_right(recording, user, group=group, can_read=True)
+        _make_access_right(recording, user, target=other, can_read=False, can_share=True, can_annotate=True)
+        assert can_annotate_object(other, recording) is True
+
+    def test_an_expired_right_conveys_nothing(self, user, make_user, recording):
+        from datetime import timedelta
+
+        from django.contrib.auth.models import Group
+        from django.utils import timezone
+
+        other = make_user()
+        group = Group.objects.create(name="readers")
+        other.groups.add(group)
+        _make_access_right(recording, user, group=group, can_read=True)
+        _make_access_right(
+            recording,
+            user,
+            target=other,
+            can_read=True,
+            can_annotate=True,
+            expires_at=timezone.now() - timedelta(minutes=1),
+        )
+        assert can_read_object(other, recording) is True
+        assert can_annotate_object(other, recording) is False
+
+    def test_a_hidden_object_takes_no_annotation_from_a_holder_of_the_right(self, user, make_user, recording):
+        other = make_user()
+        _make_access_right(recording, user, target=other, can_read=True, can_annotate=True)
+        recording.status = "failed"
+        recording.save(update_fields=["status"])
+        assert can_annotate_object(other, recording) is False
+
+    def test_no_account_never_annotates(self, recording):
+        from django.contrib.auth.models import AnonymousUser
+
+        assert can_annotate_object(None, recording) is False
+        assert can_annotate_object(AnonymousUser(), recording) is False
+
+    def test_ensure_raises_403(self, user, make_user, recording):
+        from ninja.errors import HttpError
+
+        reader = make_user()
+        _make_access_right(recording, user, target=reader, can_read=True)
+        with pytest.raises(HttpError) as refused:
+            ensure_can_annotate_object(reader, recording)
+        assert refused.value.status_code == 403
+
+    def test_a_share_token_row_cannot_hold_it(self, user, recording):
+        from django.db import IntegrityError, transaction
+
+        with pytest.raises(IntegrityError), transaction.atomic():
+            _make_access_right(recording, user, token="annotating-token", can_read=True, can_annotate=True)
+
+    def test_a_peer_row_cannot_hold_it(self, user, recording):
+        from django.db import IntegrityError, transaction
+        from model_bakery import baker
+
+        peer = baker.make("federation.FederatedPeer")
+        ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+        with pytest.raises(IntegrityError), transaction.atomic():
+            AccessRight.objects.create(
+                content_type=ct,
+                object_id=str(recording.pk),
+                access_giver=user,
+                federated_peer=peer,
+                can_read=True,
+                can_annotate=True,
+            )
+
+
+@pytest.mark.django_db
+class TestAnnotateRightMigration:
+    def test_every_reading_user_and_group_row_is_given_it_and_no_other(self, user, make_user):
+        from importlib import import_module
+
+        from django.apps import apps
+        from django.contrib.auth.models import Group
+        from model_bakery import baker
+
+        recording = baker.make("recordings.Recording", author=user)
+        reader = _make_access_right(recording, user, target=make_user(), can_read=True)
+        group = _make_access_right(recording, user, group=Group.objects.create(name="readers"), can_read=True)
+        writer = _make_access_right(recording, user, target=make_user(), can_read=False, can_write=True)
+        token = _make_access_right(recording, user, token="kept-as-it-was", can_read=True)
+
+        migration = import_module("epicurrents.migrations.0004_accessright_can_annotate")
+        migration.keep_annotating_for_readers(apps, None)
+
+        given = set(AccessRight.objects.filter(can_annotate=True).values_list("pk", flat=True))
+        assert given == {reader.pk, group.pk}
+        assert not {writer.pk, token.pk} & given

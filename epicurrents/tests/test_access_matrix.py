@@ -16,6 +16,7 @@ planted string. This table stays for the value rules it asserts on bodies and by
 """
 
 from datetime import datetime
+from uuid import uuid4
 
 import pytest
 from django.contrib.contenttypes.models import ContentType
@@ -244,6 +245,35 @@ class TestAccessMatrix:
             assert body.get("original_name") is None, f"original_name leaked to {caller}"
             assert body.get("processing_error") is None, f"processing_error leaked to {caller}"
         assert _get(matrix, "author", "detail").json().get("original_name") == "parity.edf"
+
+    def test_reading_never_annotates_and_the_right_does(self, matrix):
+        from conftest import post_json
+
+        recording = matrix["recording"]
+        ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+
+        def status(caller):
+            payload = {
+                "target_content_type_id": ct.pk,
+                "target_object_id": _hash(recording),
+                "object_hash": uuid4().hex,
+                "content": "note",
+            }
+            return post_json(_client_for(matrix, caller), "/annotations/api/v1/annotations/", payload).status_code
+
+        readers = ("grantee", "raw_grantee", "default_grantee", "dataset_grantee")
+        for caller in (*readers, "unrelated", "staff"):
+            assert status(caller) == 403, f"{caller} annotated without the right"
+        for caller in ("anonymous", "token"):
+            assert status(caller) == 401
+        for caller in ("author", "superuser"):
+            assert status(caller) == 200
+
+        AccessRight.objects.filter(access_target__isnull=False).update(can_annotate=True)
+        for caller in readers:
+            assert status(caller) == 200, f"{caller} was refused with the right"
+        for caller in ("unrelated", "staff"):
+            assert status(caller) == 403
 
     def test_file_hash_is_served_to_nobody(self, matrix):
         for caller in ("author", "grantee", "raw_grantee", "default_grantee", "dataset_grantee", "token", "superuser"):

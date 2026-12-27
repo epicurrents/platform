@@ -1,8 +1,8 @@
 # annotations
 
-A generic annotation system: any platform object can carry any number of annotations created by any user with read access to the object. Four concrete annotation types (`Annotation`, `Event`, `Interruption`, `Label`) attach via a generic FK pair, and a fifth model (`Code`) attaches standardised classification codes to the codeable subset (`Event`, `Interruption`, `Label`).
+A generic annotation system: any platform object can carry any number of annotations created by any user who can read the object and holds the right to annotate it. Four concrete annotation types (`Annotation`, `Event`, `Interruption`, `Label`) attach via a generic FK pair, and a fifth model (`Code`) attaches standardised classification codes to the codeable subset (`Event`, `Interruption`, `Label`).
 
-The annotation layer is intentionally lower-bar than write access: a user who can read a recording can annotate it. Editing or deleting an annotation requires authorship of that annotation, not write access to the recording itself.
+The annotation layer is intentionally lower-bar than write access: a user who can read a recording and holds the right to annotate it can add annotations. Editing or deleting an annotation requires authorship of that annotation, not write access to the recording itself.
 
 ## The four annotation types
 
@@ -52,7 +52,7 @@ Mounted at `/annotations/api/v1/`. The four annotation types each get the same C
 
 List endpoints accept `target_content_type_id` + `target_object_id` (required) and optional `author_id` / `limit` / `cursor`. `/<type>/mine` lists the caller's own across all targets. Both answer `{"items": [...], "next_cursor": ...}`, newest first, `limit` rows a page (default 500, at most 1000): the next request sends `next_cursor` back as `cursor`, and null is the last page. The cursor is opaque, because a row's position is its creation time and primary key and a response serves neither; it is good for the caller and the listing it was issued for, one target's rows of one type or the caller's own, and anything else answers 400 ([epicurrents/cursors.py](../epicurrents/cursors.py)).
 
-`target_object_id`, on a create or a listing, is the target's 32-character hash. A client names a recording by its hash, the `stored_name` prefix the recordings API resolves, because no recording response carries its primary key; a model with an `object_hash`, such as a dataset, is named by that and its primary key answers 404. Only a model with no hash is named by primary key, and it answers 404 to a caller who may not annotate it, because a 403 on a sequential key would count its rows. Rows store the target's primary key. A recording hidden from the caller — trashed, FAILED and not theirs, or a release-gated member they may not see — answers 404 like one that does not exist, as on the recordings API, and so does a media file that is itself such a member; the permission check's 403 would confirm to a hash holder that it exists.
+`target_object_id`, on a create or a listing, is the target's 32-character hash. A client names a recording by its hash, the `stored_name` prefix the recordings API resolves, because no recording response carries its primary key; a model with an `object_hash`, such as a dataset, is named by that and its primary key answers 404. Only a model with no hash is named by primary key, and it answers 404 to a caller who neither reads nor owns it, because a 403 on a sequential key would count its rows; a reader without the right to annotate gets 403 on a create. Rows store the target's primary key. A recording hidden from the caller — trashed, FAILED and not theirs, or a release-gated member they may not see — answers 404 like one that does not exist, as on the recordings API, and so does a media file that is itself such a member; the permission check's 403 would confirm to a hash holder that it exists.
 
 `GET /content-types` returns the available `(app_label, model, id)` triples for use as `target_content_type_id`. Filterable by `app_label` / `model`.
 
@@ -142,7 +142,7 @@ Three different checks, applied at the right point in the lifecycle:
 | Operation | Function | Required |
 |---|---|---|
 | List annotations for a target | `can_read_object(user, target)` | Read access to the **target** (e.g. the recording). |
-| Create an annotation | `can_annotate_object(user, target, share_token=..., annotator=...)` | Read access to the **target**, **or** target authorship. Lower bar than write — see below. |
+| Create an annotation | `can_annotate_object(user, target)` | Target authorship, **or** read access to the **target** together with `can_annotate` or `can_write` on it. |
 | Update an annotation | `can_modify_object(user, annotation)` | Authorship of the **annotation**. Read access to the target is not enough. |
 | Delete an annotation | `can_modify_object(user, annotation)` | Same as update. |
 | Create a `Code` | `can_modify_object(user, parent_annotation)` | Authorship of the **parent annotation**. |
@@ -155,15 +155,9 @@ Three different checks, applied at the right point in the lifecycle:
 
 **The code routes answer 403 only to a caller who may read the annotation's target.** A code and its parent are named by primary key, so everyone else gets the 404 of a key that names nothing.
 
-The lower bar for `can_annotate_object` exists because annotations are inherently personal: a user reading a shared recording should be able to attach their own observations without needing write access to the recording itself. Update / delete is then gated by authorship of the annotation, so the original annotator stays in control of their own work.
+The right to annotate is a flag of its own on the grant, `AccessRight.can_annotate`, so reading a shared recording does not by itself let anyone add to it, and adding to it does not take write access to the recording. On a dataset it reaches the member recordings, and on a recording the media and studies attached to it. A share link never carries it, since an annotation is attributed to an account. Update / delete is gated by authorship of the annotation, so the original annotator stays in control of their own work, also after the right on the target is withdrawn.
 
 See [epicurrents/README.md](../epicurrents/README.md#permission-functions) for the full permission function table.
-
-### `annotator` field on annotation `*In` schemas
-
-All four create-payload schemas (`AnnotationIn`, `EventIn`, `InterruptionIn`, `LabelIn`) carry an optional `annotator: str | None = None`. Today it is **ignored for authenticated session callers** — the annotation is attributed to `request.user`. It becomes required when the caller authenticates via a `share_token`, because the platform needs *some* identifier to attribute the annotation to (the token holder is anonymous to the platform).
-
-`can_annotate_object` enforces this: if `share_token` is supplied without a non-empty `annotator`, the function returns `False` and the API returns `400` from `ensure_can_annotate_object`. See [epicurrents/permissions.py](../epicurrents/permissions.py).
 
 ## `Code` — standardised classification
 
@@ -298,5 +292,4 @@ pytest annotations/tests/
 - **`AnnotationBase` is abstract — don't add fields there.** Every field on `AnnotationBase` participates in `content_hash` via subclass `_hash_fields()`, and adding a field requires a migration on all four concrete tables plus invalidates every stored hash. Use `Code` for project-specific labelling instead. The full rationale is in [Project-specific labelling via `Code`](#project-specific-labelling-via-code).
 - **`list_annotations` requires the recording author to have an explicit `AccessRight`.** `can_read_object` doesn't auto-grant on authorship for the read-list path — it goes through the standard `AccessRight` lookup. In tests, this means `baker.make(Recording, author=user)` is not enough on its own; create an `AccessRight` row for the author too if the test exercises a list endpoint. (Tests that target a single annotation directly aren't affected.)
 - **`Annotation` is the only type without `Code` support.** If a project needs to attach a code to a bundle-style annotation, the workaround is to use one `Event` (with `timestamp=0` if positional context doesn't matter) as the code carrier.
-- **All API endpoints declare `auth=None`** in their decorators. Authentication is handled inline by `_require_auth(request)` (or `can_annotate_object` for share-token paths). Don't change this without checking every endpoint — the inline check is what handles the dual session-cookie / share-token flow.
-- **Share-token paths require an `annotator` string.** Create-payloads accept `annotator: str | None = None`. The field is ignored for authenticated sessions but required when the caller has only a `share_token`. Returns 400 if missing in that case.
+- **All API endpoints declare `auth=None`** in their decorators. Authentication is handled inline by `_require_auth(request)`. Don't change this without checking every endpoint.

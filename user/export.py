@@ -198,6 +198,7 @@ RELATION_HANDLING: dict[str, _Handling] = {
         "can_read",
         "can_write",
         "can_share",
+        "can_annotate",
         "expires_at",
         "created_at",
         "assessment_reference",
@@ -205,7 +206,13 @@ RELATION_HANDLING: dict[str, _Handling] = {
         title="Access you granted to others",
     ),
     "epicurrents.accessright:access_target": _export(
-        "can_read", "can_write", "can_share", "expires_at", "created_at", title="Access others granted to you"
+        "can_read",
+        "can_write",
+        "can_share",
+        "can_annotate",
+        "expires_at",
+        "created_at",
+        title="Access others granted to you",
     ),
     # ── What the subject did ─────────────────────────────────────────────────
     "activity.activity:actor": _export(

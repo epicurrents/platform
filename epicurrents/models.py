@@ -151,6 +151,16 @@ class AccessRight(models.Model):
     can_read = models.BooleanField(default=True)
     can_write = models.BooleanField(default=False)
     can_share = models.BooleanField(default=False)
+    # Adding annotations of one's own, apart from reading and from writing the
+    # object. An annotation is attributed to an account and stored here, so only
+    # a user or group row can carry it (access_right_annotate_needs_account).
+    can_annotate = models.BooleanField(
+        default=False,
+        help_text=(
+            "Add annotations to the object, which the target must also be able to read. "
+            "Only a user or group grant can carry it."
+        ),
+    )
     # Default True: a row created through the ORM without a decision serves
     # de-identified bytes, and an explicit False is the deliberate act of
     # granting the raw file. Every API and command path defaults the same way,
@@ -219,6 +229,7 @@ class AccessRight(models.Model):
                 ("r", self.can_read),
                 ("w", self.can_write),
                 ("s", self.can_share),
+                ("a", self.can_annotate),
             ]
             if flag
         )
@@ -237,6 +248,12 @@ class AccessRight(models.Model):
             models.CheckConstraint(
                 condition=Q(can_read=True) | Q(can_write=True) | Q(can_share=True),
                 name="access_right_requires_some_permission",
+            ),
+            # A share token names no account to attribute an annotation to, and
+            # the federation protocol has no annotation write.
+            models.CheckConstraint(
+                condition=Q(can_annotate=False) | Q(public_share_token__isnull=True, federated_peer__isnull=True),
+                name="access_right_annotate_needs_account",
             ),
             # An assessment is a dated reference: a date without a document,
             # or a document without a date, is half a record and stays out.

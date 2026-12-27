@@ -45,6 +45,10 @@ A listing decides a page of objects at once through
 per-object resolver is the reference and the batch form has to agree with it,
 which ``epicurrents/tests/test_batch_read_parity.py`` asserts.
 
+Annotating is a right of its own, ``AccessRight.can_annotate``, asked beside
+reading and never implied by it. The routes that carry it past a direct row
+are registered via :func:`register_annotate_permission_extension`.
+
 The README (``epicurrents/README.md`` → *Permissions*) is the long-form
 description of grants, resolution order, and the ``apply_middleware``
 metadata flag; this docstring just sets the orientation for code readers.
@@ -97,6 +101,10 @@ _READ_CANDIDATE_SOURCES: dict = {}
 # returning the terms it grants, keyed by object id. An extension registered
 # without one is asked through its checker, once for each object.
 _READ_EXTENSION_BATCH_FORMS: dict = {}
+
+# Registry of extra annotate-permission checkers. Each callable receives (user, obj)
+# and returns bool. Register from app.ready() via register_annotate_permission_extension().
+_ANNOTATE_PERMISSION_EXTENSIONS: list = []
 
 # Registry of federated read extensions: pairs of callables that answer the same
 # question for one object and for a listing. Separate from the registry above
@@ -359,6 +367,18 @@ def register_read_permission_extension(checker, *, candidate_ids=None, batch=Non
         _READ_EXTENSION_BATCH_FORMS[checker] = batch
 
 
+def register_annotate_permission_extension(checker) -> None:
+    """Register an extra route by which the right to annotate reaches an object.
+
+    Signature: ``checker(user, obj) -> bool``, True when the right the user holds elsewhere (on a dataset, on the
+    object this one is attached to) reaches *obj*. The answer is about the right alone: :func:`can_annotate_object`
+    has already required that the user reads *obj*. An app whose read extension conveys reading conveys no
+    annotating until it registers one of these as well. Idempotent.
+    """
+    if checker not in _ANNOTATE_PERMISSION_EXTENSIONS:
+        _ANNOTATE_PERMISSION_EXTENSIONS.append(checker)
+
+
 def read_extensions_without_candidates() -> list:
     """The registered read extensions that have no ``candidate_ids``, in registration order.
 
@@ -545,9 +565,10 @@ def _resolve_read_permission_model():
 # does not stand conveys nothing, so revoking a delegate's right, or the right of
 # whoever delegated to them, ends what they gave, at the next request. What a
 # standing delegated row conveys is capped by its giver now: its read is served
-# de-identified where the giver reads the object de-identified, and its write
-# holds only while the giver holds a standing write. A dataset membership follows
-# the same rule (``epicurrents.granting.standing_delegations``).
+# de-identified where the giver reads the object de-identified, and its write and
+# its right to annotate each hold only while the giver holds a standing row with
+# the same flag. A dataset membership follows the same rule
+# (``epicurrents.granting.standing_delegations``).
 
 # The row fields the standing computation reads, as ``values()`` names them.
 ROW_FIELDS = (
@@ -560,6 +581,7 @@ ROW_FIELDS = (
     "can_read",
     "can_write",
     "can_share",
+    "can_annotate",
     "apply_middleware",
 )
 
@@ -589,14 +611,16 @@ CURRENT_ROWS = RowView()
 class RowEffect:
     """What one standing ``AccessRight`` row conveys now.
 
-    ``can_read`` and ``can_share`` are the row's own flags. ``can_write`` is the row's flag held at ``False`` where its
-    giver no longer holds a standing write. ``apply_middleware`` is the row's flag held at ``True`` where its giver
-    reads the object de-identified. A row given by the object's author or a superuser conveys its own flags.
+    ``can_read`` and ``can_share`` are the row's own flags. ``can_write`` and ``can_annotate`` are the row's flags, each
+    held at ``False`` unless its giver holds a standing row with the same flag. ``apply_middleware`` is the row's flag
+    held at ``True`` where its giver reads the object de-identified. A row given by the object's author or a
+    superuser conveys its own flags.
     """
 
     can_read: bool
     can_write: bool
     can_share: bool
+    can_annotate: bool
     apply_middleware: bool
 
 
@@ -606,6 +630,7 @@ def _own_effect(row: dict) -> RowEffect:
         can_read=bool(row["can_read"]),
         can_write=bool(row["can_write"]),
         can_share=bool(row["can_share"]),
+        can_annotate=bool(row["can_annotate"]),
         apply_middleware=bool(row["apply_middleware"]),
     )
 
@@ -723,9 +748,10 @@ def standing_row_effects(
     ``can_share`` row and a standing ``can_read`` row on the same object, their own or a group's. The least set closed
     under that rule is taken, so a chain of delegations stands only back to an unrestricted giver, and two delegates
     who granted each other keep nothing once the rows that reached them from outside are gone. A standing delegated
-    row's write needs a standing write reaching its giver, by the same least closure, and its terms are held
-    de-identified where its giver reads the object de-identified: their own user row's effect where they have one,
-    else de-identified where any group read row reaching them is, as the read resolver ranks rows.
+    row's write needs a standing write reaching its giver, and its right to annotate a standing one, by the
+    same least closure, and its terms are held de-identified where its giver reads the object de-identified: their
+    own user row's effect where they have one, else de-identified where any group read row reaching them is, as the
+    read resolver ranks rows.
 
     Three queries whatever the number of objects: the rows, the authors (unless *authors* is given) and the givers'
     groups. Expired rows count for nothing, and neither does a row *view* leaves out.
@@ -865,26 +891,33 @@ def _settle_object(rows: list[dict], authors: dict[str, Any], members_of: dict[i
                 withheld[row["pk"]] = True
                 changed = True
 
-    # Write is conveyed back to an unrestricted giver only, by the same least closure as standing.
-    writes = {pk: bool(row["can_write"]) for pk, row in standing.items() if _given_unrestricted(row, authors)}
-    writers: set = set()
-    for pk, writes_now in writes.items():
-        if writes_now:
-            writers |= reached(standing[pk])
-    changed = True
-    while changed:
-        changed = False
-        for row in delegated:
-            if row["can_write"] and not writes.get(row["pk"]) and row["access_giver_id"] in writers:
-                writes[row["pk"]] = True
-                writers |= reached(row)
-                changed = True
+    def carried(flag: str) -> dict[int, bool]:
+        """Whether each standing row conveys *flag*: back to an unrestricted giver only, by the same least closure as
+        standing."""
+        carries = {pk: bool(row[flag]) for pk, row in standing.items() if _given_unrestricted(row, authors)}
+        holders: set = set()
+        for pk, carries_now in carries.items():
+            if carries_now:
+                holders |= reached(standing[pk])
+        changed = True
+        while changed:
+            changed = False
+            for row in delegated:
+                if row[flag] and not carries.get(row["pk"]) and row["access_giver_id"] in holders:
+                    carries[row["pk"]] = True
+                    holders |= reached(row)
+                    changed = True
+        return carries
+
+    writes = carried("can_write")
+    annotates = carried("can_annotate")
 
     return {
         pk: RowEffect(
             can_read=bool(row["can_read"]),
             can_write=writes.get(pk, False),
             can_share=bool(row["can_share"]),
+            can_annotate=annotates.get(pk, False),
             apply_middleware=withheld[pk],
         )
         for pk, row in standing.items()
@@ -1347,34 +1380,25 @@ def can_read_object(user: Any, obj: Any, share_token: str | None = None) -> bool
     return get_read_access_result(user=user, obj=obj, share_token=share_token).granted
 
 
-def can_write_object(user: Any, obj: Any) -> bool:
-    """Return True when user may write the object.
-
-    Grants access to superusers and the object author (via can_modify_object),
-    and also to any user or group that holds an active (non-expired) can_write
-    AccessRight for the object that stands (:func:`settle_rows`): one given by
-    a delegate conveys write only while the delegate may still share the
-    object and holds a standing write on it.
-    """
-
-    if can_modify_object(user=user, obj=obj):
-        return True
+def _direct_effects(user: Any, obj: Any, flag: str) -> list[RowEffect]:
+    """What the active rows on *obj* that set *flag* and target *user* or one of their groups convey now
+    (:func:`settle_rows`)."""
 
     permission_model = _resolve_read_permission_model()
     if permission_model is None:
-        return False
+        return []
 
     manager = getattr(permission_model, "objects", None)
     if manager is None:
-        return False
+        return []
 
     object_pk = getattr(obj, "pk", None)
     if object_pk is None:
-        return False
+        return []
 
     user_id = getattr(user, "pk", None)
     if user_id is None or not getattr(user, "is_authenticated", False):
-        return False
+        return []
 
     content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
     now = timezone.now()
@@ -1388,59 +1412,61 @@ def can_write_object(user: Any, obj: Any) -> bool:
         manager.filter(
             content_type=content_type,
             object_id=str(object_pk),
-            can_write=True,
+            **{flag: True},
         )
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
         .filter(target_filter)
         .values(*ROW_FIELDS)
     )
-    # A write row given by a delegate holds only while the delegate may still share the object and write it.
-    return any(effect.can_write for effect in settle_rows(content_type, rows, authors=_authors_of(obj)).values())
+    return list(settle_rows(content_type, rows, authors=_authors_of(obj)).values())
 
 
-def can_annotate_object(
-    user: Any,
-    obj: Any,
-    share_token: str | None = None,
-    annotator: str | None = None,
-) -> bool:
-    """Return True when user may add personal annotations to obj.
+def can_write_object(user: Any, obj: Any) -> bool:
+    """Return True when user may write the object.
 
-    Lower bar than write access: object authorship or any read right suffices.
-    Superusers and object authors are always granted (via can_modify_object).
-
-    Share-token access additionally requires a non-empty *annotator* identifier
-    so that annotations can be attributed to a named person rather than the
-    anonymous token holder.  If a share_token is supplied but annotator is
-    absent or blank the function returns False.
-
-    No annotation endpoint accepts ``share_token`` today, so the token branch
-    is currently unreachable from the live API; the validation stays in place
-    as the contract for the eventual share-token annotation flow.  See
-    ROADMAP — *Annotations — wire share-token attribution end-to-end*.
+    Grants access to superusers and the object author (via can_modify_object),
+    and also to any user or group that holds an active (non-expired) can_write
+    AccessRight for the object that stands (:func:`settle_rows`): one given by
+    a delegate conveys write only while the delegate may still share the
+    object and holds a standing write on it.
     """
-    if share_token and not (annotator or "").strip():
+
+    if can_modify_object(user=user, obj=obj):
+        return True
+    return any(effect.can_write for effect in _direct_effects(user, obj, "can_write"))
+
+
+def can_annotate_object(user: Any, obj: Any) -> bool:
+    """Return True when *user* may add annotations of their own to *obj*.
+
+    Superusers and the object's author always may. Anyone else has to be able to
+    read the object and hold the right to annotate it: a standing ``can_annotate``
+    or ``can_write`` row on it, theirs or a group's, or the right reaching it by a
+    registered extension (:func:`register_annotate_permission_extension`).
+    Reading alone is not enough, and neither is the right on an object the user
+    does not read.
+
+    The caller is always an account, since an annotation is attributed to one, so
+    no share token is taken. Changing or deleting an annotation asks
+    :func:`can_modify_object` of the annotation instead.
+    """
+    if can_modify_object(user=user, obj=obj):
+        return True
+    if not user or not getattr(user, "is_authenticated", False):
         return False
-    return can_modify_object(user=user, obj=obj) or can_read_object(user=user, obj=obj, share_token=share_token)
+    if not can_read_object(user=user, obj=obj):
+        return False
+    if any(effect.can_annotate for effect in _direct_effects(user, obj, "can_annotate")):
+        return True
+    if can_write_object(user=user, obj=obj):
+        return True
+    return any(checker(user=user, obj=obj) for checker in _ANNOTATE_PERMISSION_EXTENSIONS)
 
 
-def ensure_can_annotate_object(
-    user: Any,
-    obj: Any,
-    share_token: str | None = None,
-    annotator: str | None = None,
-) -> None:
-    """Raise HttpError(400/403) if user may not annotate obj.
+def ensure_can_annotate_object(user: Any, obj: Any) -> None:
+    """Raise 403 if user may not annotate the object."""
 
-    400 when a share_token is provided without an annotator identifier.
-    403 when access is simply not granted.
-    """
-    if share_token and not (annotator or "").strip():
-        raise HttpError(
-            400,
-            "An annotator identifier is required when accessing via a share token",
-        )
-    if not can_annotate_object(user=user, obj=obj, share_token=share_token, annotator=annotator):
+    if not can_annotate_object(user=user, obj=obj):
         _log_permission_denied("annotate", user, obj)
         raise HttpError(403, "You do not have permission to annotate this object")
 

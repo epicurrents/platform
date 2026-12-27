@@ -135,6 +135,8 @@ export interface AccessRight {
     can_read: boolean
     can_write: boolean
     can_share: boolean
+    /** Whether the target may add annotations of their own; never on a `token` or `peer` row. */
+    can_annotate: boolean
     apply_middleware: boolean
     expires_at: string | null
     /** The sharer's contextual assessment; null when none is recorded or the caller may not see it. */
@@ -152,6 +154,7 @@ export interface GrantAccessPayload {
     can_read?: boolean
     can_write?: boolean
     can_share?: boolean
+    can_annotate?: boolean
     apply_middleware?: boolean
     expires_at?: string | null
     assessment_reference?: string

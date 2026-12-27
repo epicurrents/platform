@@ -98,6 +98,7 @@ class FederatedGrantIn(Schema):
     can_read: bool = True
     can_write: bool = False
     can_share: bool = False
+    can_annotate: bool = False
     # None applies the fail-safe default (True): EDF/BDF bytes served under
     # the grant are de-identified. Explicit False serves raw bytes.
     apply_middleware: bool | None = None
@@ -342,6 +343,7 @@ def create_grant(request, payload: FederatedGrantIn):
         can_read=payload.can_read,
         can_write=payload.can_write,
         can_share=payload.can_share,
+        can_annotate=payload.can_annotate,
         apply_middleware=payload.apply_middleware,
         include_media=payload.include_media,
         expires_at=payload.expires_at,

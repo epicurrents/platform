@@ -11,12 +11,14 @@ class LibraryConfig(AppConfig):
 
     def ready(self):
         from epicurrents.permissions import (
+            register_annotate_permission_extension,
             register_federated_read_extension,
             register_read_permission_extension,
             register_read_visibility_gate,
         )
         from library import checks  # noqa: F401  — registers the originals-volume check
         from library.permissions import (
+            can_annotate_via_dataset,
             can_read_via_dataset,
             can_read_via_dataset_federated,
             dataset_read_candidate_ids,
@@ -35,6 +37,9 @@ class LibraryConfig(AppConfig):
         register_read_permission_extension(
             can_read_via_dataset, candidate_ids=dataset_read_candidate_ids, batch=read_via_dataset_batch
         )
+
+        # The right to annotate, along the same route.
+        register_annotate_permission_extension(can_annotate_via_dataset)
 
         # The same rule for a federated peer, which the registry above cannot
         # express: its checkers take a local user, and a peer has none. Both

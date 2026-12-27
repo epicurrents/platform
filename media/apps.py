@@ -18,12 +18,14 @@ class MediaConfig(AppConfig):
         grantee who can read a recording can also read media attached to it.
         """
         from epicurrents.permissions import (
+            register_annotate_permission_extension,
             register_federated_media_model,
             register_read_permission_extension,
             register_read_visibility_gate,
         )
         from media.permissions import (
             attachment_read_candidate_ids,
+            can_annotate_via_attachment,
             can_read_via_attachment,
             media_hidden_from_reader,
             read_via_attachment_batch,
@@ -34,6 +36,7 @@ class MediaConfig(AppConfig):
         register_read_permission_extension(
             can_read_via_attachment, candidate_ids=attachment_read_candidate_ids, batch=read_via_attachment_batch
         )
+        register_annotate_permission_extension(can_annotate_via_attachment)
         # No pass applies to a media file, so a peer gets one only where a grant says include_media.
         register_federated_media_model("media.mediafile")
 

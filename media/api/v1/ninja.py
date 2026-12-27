@@ -304,7 +304,9 @@ def _ensure_may_attach(request, user, media: MediaFile) -> None:
     """Refuse an attachment of *media* by someone who may not share it (403), or while a share guard holds it (409).
 
     Whoever reads the parent reads the file, on the parent's terms and for as long as it is attached, so attaching is
-    a grant to all of them. The caller must therefore be able to give one that is raw and does not expire.
+    a grant to all of them. The caller must therefore be able to give one that is raw and does not expire. Whoever may
+    annotate the parent may annotate the file too (``media.permissions.can_annotate_via_attachment``), which asks
+    nothing more here: attaching already takes write on the file, and a writer may annotate it.
     """
     rights = ensure_can_manage_access(user, media, object_label="media file", action="share")
     ensure_can_confer(
@@ -315,6 +317,7 @@ def _ensure_may_attach(request, user, media: MediaFile) -> None:
         can_read=True,
         can_write=False,
         can_share=False,
+        can_annotate=False,
         apply_middleware=False,
         expires_at=None,
     )
@@ -689,6 +692,7 @@ def upload_media(
                     "access_giver": user,
                     "can_read": True,
                     "can_write": True,
+                    "can_annotate": True,
                 },
             )
     except Exception:

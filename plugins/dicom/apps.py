@@ -45,9 +45,10 @@ class DicomConfig(PluginConfig):
         import plugins.dicom.checks
         import plugins.dicom.signals  # noqa: F401
         from activity.audit import register_masked_fields
-        from epicurrents.permissions import register_read_permission_extension
+        from epicurrents.permissions import register_annotate_permission_extension, register_read_permission_extension
         from plugins.dicom.permissions import (
             attachment_read_candidate_ids,
+            can_annotate_via_attachment,
             can_read_via_attachment,
             read_via_attachment_batch,
         )
@@ -55,6 +56,7 @@ class DicomConfig(PluginConfig):
         register_read_permission_extension(
             can_read_via_attachment, candidate_ids=attachment_read_candidate_ids, batch=read_via_attachment_batch
         )
+        register_annotate_permission_extension(can_annotate_via_attachment)
 
         # A trashed study is readable by no grant of any kind, as a trashed recording or media file is.
         from epicurrents.permissions import register_read_visibility_gate

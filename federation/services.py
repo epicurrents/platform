@@ -234,6 +234,7 @@ def create_grant(
     can_read: bool = True,
     can_write: bool = False,
     can_share: bool = False,
+    can_annotate: bool = False,
     apply_middleware: bool | None = None,
     include_media: bool = False,
     expires_at=None,
@@ -249,9 +250,10 @@ def create_grant(
     the rows the grant rests on. A registered share guard refuses the grant (409). A missing object and one the
     giver may not share are answered alike (404).
 
-    A federated grant carries read and nothing else: no federated route honours write or share, and a row holding
-    them would go live the day one did, so both are refused (400). The peer must be trusted (409): a grant waiting
-    on an untrusted peer would go live the moment someone trusted it, for a reason that had nothing to do with it.
+    A federated grant carries read and nothing else: no federated route honours write, share or annotate, and a row
+    holding one would go live the day a route did, so all three are refused (400). The peer must be trusted (409): a
+    grant waiting on an untrusted peer would go live the moment someone trusted it, for a reason that had nothing to do
+    with it.
 
     ``apply_middleware`` left as ``None`` applies the fail-safe default for cross-instance sharing: ``True``, so
     EDF/BDF bytes served under the grant pass through the de-identification pipeline. ``include_media`` is the
@@ -261,8 +263,10 @@ def create_grant(
     ``assessment_date`` record the giver's contextual assessment where one exists, both or neither; see
     :mod:`epicurrents.assessment`. ``ip`` goes to the security log with a refusal.
     """
-    if can_write or can_share:
-        raise FederationServiceError(400, "A federated grant carries read only; write and share are not honoured.")
+    if can_write or can_share or can_annotate:
+        raise FederationServiceError(
+            400, "A federated grant carries read only; write, share and annotate are not honoured."
+        )
     if not can_read:
         raise FederationServiceError(400, "At least one permission flag must be set.")
     if not peer.is_trusted:
@@ -290,7 +294,12 @@ def create_grant(
     # here rather than "whatever the model says".
     apply_middleware = True if apply_middleware is None else apply_middleware
     refused = confer_refusal(
-        rights, can_read=True, can_write=False, apply_middleware=apply_middleware, expires_at=expires_at
+        rights,
+        can_read=True,
+        can_write=False,
+        can_annotate=False,
+        apply_middleware=apply_middleware,
+        expires_at=expires_at,
     )
     if refused is not None:
         log_amplification_refused(giver, obj, refused, ip=ip)
@@ -452,6 +461,7 @@ def renew_grant(*, grant: AccessRight, actor, expires_at, ip: str | None = None)
             rights,
             can_read=grant.can_read,
             can_write=grant.can_write,
+            can_annotate=grant.can_annotate,
             apply_middleware=grant.apply_middleware,
             expires_at=expires_at,
         )

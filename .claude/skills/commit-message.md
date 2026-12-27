@@ -118,7 +118,7 @@ Body conventions:
 - Blank line between subject and body.
 - Wrap at 72 chars.
 - Explain why, not what. The diff shows what.
-- Reference the trigger: `Closes #N`, `Per ROADMAP — *Annotations — wire share-token attribution*`, `See activity/README.md → "Known limitations"`.
+- Reference the trigger: `Closes #N`, `Per ROADMAP — *<entry title>*`, `See activity/README.md → "Known limitations"`.
 - For load-bearing changes, point at the contract test.
 
 ### Step 6 — Present the suggestion

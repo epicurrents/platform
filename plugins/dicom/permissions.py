@@ -68,6 +68,21 @@ def can_read_via_attachment(user, obj, share_token: str | None = None):
     return ReadAccessTerms(granted=True, apply_middleware=terms.apply_middleware)
 
 
+def can_annotate_via_attachment(user, obj) -> bool:
+    """Whether the right to annotate the object a ``DicomStudy`` is attached to reaches the attachment.
+
+    Registered with ``register_annotate_permission_extension``. That the caller reads *obj* is the resolver's own
+    check, which goes through :func:`can_read_via_attachment` and keeps its rules.
+    """
+    from epicurrents.permissions import can_annotate_object
+    from plugins.dicom.models import DicomStudy
+
+    if not isinstance(obj, DicomStudy):
+        return False
+    parent = obj.attachment
+    return parent is not None and can_annotate_object(user=user, obj=parent)
+
+
 def read_via_attachment_batch(caller, objects) -> dict[str, ReadAccessTerms]:
     """The batch form of :func:`can_read_via_attachment`: the parent's terms per id of the studies *caller* reads so.
 

@@ -326,6 +326,19 @@ class TestGrantCreate:
 
         return baker.make(Recording, author=owner, file_size=1, status=Recording.Status.READY)
 
+    def test_a_grant_carrying_the_right_to_annotate_is_refused(self, auth_client):
+        client, author = auth_client
+        rec = self._make_recording(author)
+        peer = _make_peer()
+        payload = {
+            "federated_peer_id": peer.pk,
+            "content_type_id": ContentType.objects.get_for_model(rec, for_concrete_model=False).pk,
+            "object_id": str(rec.pk),
+            "can_annotate": True,
+        }
+        assert _post(client, "/grants/", payload).status_code == 400
+        assert not AccessRight.objects.filter(federated_peer=peer).exists()
+
     def test_author_can_create_grant(self, user, auth_client):
         client, author = auth_client
         rec = self._make_recording(author)

@@ -200,6 +200,7 @@ class EpicurrentsConfig(AppConfig):
                 "can_read": closures.CLOSES_WHEN_FALSE,
                 "can_write": closures.CLOSES_WHEN_FALSE,
                 "can_share": closures.CLOSES_WHEN_FALSE,
+                "can_annotate": closures.CLOSES_WHEN_FALSE,
                 "include_media": closures.CLOSES_WHEN_FALSE,
                 "apply_middleware": closures.CLOSES_WHEN_TRUE,
                 "expires_at": closures.CLOSES_EARLIER,

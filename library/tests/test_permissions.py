@@ -11,7 +11,7 @@ from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
 from epicurrents.models import AccessRight
-from epicurrents.permissions import ReadAccessTerms, can_read_object, get_read_access_result
+from epicurrents.permissions import ReadAccessTerms, can_annotate_object, can_read_object, get_read_access_result
 from federation.models import FederatedPeer
 from library.models import Collection, CollectionItem, Dataset, DatasetItem
 from library.permissions import (
@@ -515,3 +515,83 @@ class TestFederatedDatasetListing:
     def test_lists_nothing_without_a_peer(self, user, peer):
         _, ct = self._shared(user, peer)
         assert federated_dataset_visible_terms(None, "", ct) == {}
+
+
+@pytest.mark.django_db
+class TestAnnotatingThroughDataset:
+    """The right to annotate reaches a dataset's members, where whoever added each could confer it."""
+
+    @pytest.fixture
+    def shared(self, make_user):
+        """A recording in its author's dataset, and a reader with no grant on either."""
+        author = make_user()
+        recording = baker.make("recordings.Recording", author=author, status="ready")
+        dataset = Dataset.objects.create(author=author, name="shared")
+        self._add(dataset, recording, author)
+        return author, recording, dataset, make_user()
+
+    @staticmethod
+    def _add(dataset, recording, adder):
+        ct = ContentType.objects.get_for_model(recording, for_concrete_model=False)
+        return DatasetItem.objects.create(dataset=dataset, content_type=ct, object_id=str(recording.pk), added_by=adder)
+
+    def test_the_right_reaches_a_member(self, shared):
+        author, recording, dataset, reader = shared
+        _dataset_right(dataset, author, access_target=reader, can_read=True, can_annotate=True)
+        assert can_annotate_object(reader, recording) is True
+
+    def test_the_right_reaches_a_member_through_a_group(self, shared):
+        from django.contrib.auth.models import Group
+
+        author, recording, dataset, reader = shared
+        group = Group.objects.create(name="raters")
+        reader.groups.add(group)
+        _dataset_right(dataset, author, access_target_group=group, can_read=True, can_annotate=True)
+        assert can_annotate_object(reader, recording) is True
+
+    @pytest.mark.parametrize("flags", [{}, {"can_write": True}, {"can_share": True}])
+    def test_no_other_right_on_the_dataset_reaches_a_member(self, shared, flags):
+        author, recording, dataset, reader = shared
+        _dataset_right(dataset, author, access_target=reader, can_read=True, **flags)
+        assert can_read_object(reader, recording) is True
+        assert can_annotate_object(reader, recording) is False
+
+    @pytest.mark.parametrize("ended", ["trashed", "expired", "adder erased"])
+    def test_the_right_ends_with_what_carries_it(self, shared, ended):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        author, recording, dataset, reader = shared
+        # Read by a row of their own, so what ends below is the right and not the reading.
+        _recording_right(recording, author, access_target=reader, can_read=True)
+        right = _dataset_right(dataset, author, access_target=reader, can_read=True, can_annotate=True)
+        assert can_annotate_object(reader, recording) is True
+        if ended == "trashed":
+            Dataset.objects.filter(pk=dataset.pk).update(deleted_at=timezone.now())
+        elif ended == "expired":
+            AccessRight.objects.filter(pk=right.pk).update(expires_at=timezone.now() - timedelta(minutes=1))
+        else:
+            DatasetItem.objects.filter(dataset=dataset).update(added_by=None)
+        assert can_read_object(reader, recording) is True
+        assert can_annotate_object(reader, recording) is False
+
+    @pytest.mark.parametrize("held", [{}, {"can_write": True}, {"can_annotate": True}])
+    def test_a_sharer_carries_it_only_when_their_own_row_holds_it(self, shared, make_user, held):
+        author, recording, _dataset, sharer = shared
+        _recording_right(recording, author, access_target=sharer, can_read=True, can_share=True, **held)
+        own = Dataset.objects.create(author=sharer, name="own")
+        self._add(own, recording, sharer)
+        reader = make_user()
+        _dataset_right(own, sharer, access_target=reader, can_read=True, can_annotate=True)
+        assert can_read_object(reader, recording) is True
+        assert can_annotate_object(reader, recording) is ("can_annotate" in held)
+
+    @pytest.mark.parametrize("can_share", [True, False])
+    def test_nobody_gives_it_to_themselves_with_a_dataset_of_their_own(self, shared, can_share):
+        author, recording, _dataset, reader = shared
+        _recording_right(recording, author, access_target=reader, can_read=True, can_share=can_share)
+        own = Dataset.objects.create(author=reader, name="own")
+        self._add(own, recording, reader)
+        _dataset_right(own, reader, access_target=reader, can_read=True, can_annotate=True)
+        assert can_annotate_object(reader, recording) is False

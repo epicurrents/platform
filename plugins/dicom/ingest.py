@@ -541,6 +541,7 @@ def persist_instance(
             can_read=True,
             can_write=True,
             can_share=True,
+            can_annotate=True,
         )
     else:
         # Backfill blanks — a later file in the same study may carry more

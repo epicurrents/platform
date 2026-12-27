@@ -11,7 +11,7 @@ from django.contrib.contenttypes.models import ContentType
 from model_bakery import baker
 
 from epicurrents.models import AccessRight
-from epicurrents.permissions import can_read_object
+from epicurrents.permissions import can_annotate_object, can_read_object
 from media.models import MediaFile
 from recordings.models import Recording
 
@@ -114,3 +114,22 @@ class TestMediaInheritsAttachmentAccess:
         media = _make_media(user, attach_to=rec)
         _grant_read(user, rec, giver=user)  # author self-grant, as upload creates
         assert can_read_object(user=user, obj=media) is True
+
+
+@pytest.mark.django_db
+class TestMediaInheritsTheRightToAnnotate:
+    @pytest.mark.parametrize("can_annotate", [True, False])
+    def test_follows_the_right_on_the_recording(self, user, make_user, can_annotate):
+        reader = make_user()
+        rec = _make_recording(user)
+        media = _make_media(user, attach_to=rec)
+        right = _grant_read(reader, rec, giver=user)
+        right.can_annotate = can_annotate
+        right.save(update_fields=["can_annotate"])
+        assert can_annotate_object(reader, media) is can_annotate
+
+    def test_unattached_media_takes_none(self, user, make_user):
+        reader = make_user()
+        media = _make_media(user)
+        _grant_read(reader, media, giver=user)
+        assert can_annotate_object(reader, media) is False

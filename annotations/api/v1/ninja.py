@@ -32,7 +32,8 @@ GET           /recordings/{hash}/annotation-sets/  The raters' readings imported
 GET           /content-types          List available content types (for target lookup).
 GET           /health                 Health check.
 
-All write operations require auth and write access to the annotation's target object.
+Creating requires auth and the right to annotate the target object; changing or deleting an annotation, or its codes,
+is for its author and superusers.
 List operations require auth and read access to the target object; the annotation sets of a recording are also
 served to a share token that reads it.
 """
@@ -64,6 +65,7 @@ from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
     can_annotate_object,
     can_modify_object,
+    can_read_object,
     get_read_access_result,
 )
 from epicurrents.security_log import get_client_ip, log_security_event
@@ -223,8 +225,9 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     member hidden from them — answers 404 like one that does not exist, as on the recordings API: the permission
     check would answer 403, which confirms the recording exists to whoever holds its hash. A media file that is such
     a member does too. Any other soft-deleted target, a trashed media file or study, answers 404 to everyone as well,
-    as its own API does. A target named by primary key answers 404 to a caller who may not annotate it: keys are
-    sequential, so a 403 would count the model's rows.
+    as its own API does. A target named by primary key answers 404 to a caller who neither reads nor owns it: keys
+    are sequential, so a 403 would count the model's rows. A reader without the right to annotate gets the create's
+    own 403, which tells them nothing they do not know.
     """
     content_type = ContentType.objects.filter(id=content_type_id).first()
     if content_type is None:
@@ -237,7 +240,9 @@ def _resolve_target_or_404(content_type_id: int, object_id: str, user):
     target = _find_target(model_class, object_id)
     if target is None or getattr(target, "deleted_at", None) is not None or _hidden_from(target, user):
         raise HttpError(404, "Target object not found")
-    if _named_by_key(model_class) and not can_annotate_object(user=user, obj=target):
+    if _named_by_key(model_class) and not (
+        can_modify_object(user=user, obj=target) or can_read_object(user=user, obj=target)
+    ):
         raise HttpError(404, "Target object not found")
 
     return content_type, target
@@ -553,10 +558,6 @@ class AnnotationIn(Schema):
     target_object_id: str
     object_hash: str
     content: dict | list | str | int | float
-    # Identifies the person making the annotation when accessed via a share
-    # token.  Ignored for authenticated sessions (attribution uses the session
-    # user instead).  Required — and enforced — when share_token auth is used.
-    annotator: str | None = None
 
 
 class AnnotationPatch(Schema):
@@ -579,7 +580,6 @@ class EventIn(Schema):
     timestamp: float
     duration: float | None = None
     value: dict | list | str | int | float | None = None
-    annotator: str | None = None  # see AnnotationIn.annotator
     codes: dict[str, CodeValueIn] | None = None
 
 
@@ -598,7 +598,6 @@ class InterruptionIn(Schema):
     object_hash: str
     timestamp: float
     duration: float
-    annotator: str | None = None  # see AnnotationIn.annotator
     codes: dict[str, CodeValueIn] | None = None
 
 
@@ -615,7 +614,6 @@ class LabelIn(Schema):
     object_hash: str
     name: str
     value: dict | list | str | int | float | None = None
-    annotator: str | None = None  # see AnnotationIn.annotator
     codes: dict[str, CodeValueIn] | None = None
 
 
@@ -947,7 +945,7 @@ def create_annotation(request, payload: AnnotationIn):
     user = _require_auth(request)
     content_type, target = _resolve_target_or_404(payload.target_content_type_id, payload.target_object_id, user)
 
-    if not can_annotate_object(user=user, obj=target, annotator=payload.annotator):
+    if not can_annotate_object(user=user, obj=target):
         raise HttpError(403, "You do not have permission to annotate this object")
 
     annotation = Annotation(
@@ -1075,7 +1073,7 @@ def create_event(request, payload: EventIn):
     user = _require_auth(request)
     content_type, target = _resolve_target_or_404(payload.target_content_type_id, payload.target_object_id, user)
 
-    if not can_annotate_object(user=user, obj=target, annotator=payload.annotator):
+    if not can_annotate_object(user=user, obj=target):
         raise HttpError(403, "You do not have permission to annotate this object")
     codes = _inline_codes(payload.codes)
 
@@ -1213,7 +1211,7 @@ def create_interruption(request, payload: InterruptionIn):
     user = _require_auth(request)
     content_type, target = _resolve_target_or_404(payload.target_content_type_id, payload.target_object_id, user)
 
-    if not can_annotate_object(user=user, obj=target, annotator=payload.annotator):
+    if not can_annotate_object(user=user, obj=target):
         raise HttpError(403, "You do not have permission to annotate this object")
     codes = _inline_codes(payload.codes)
 
@@ -1347,7 +1345,7 @@ def create_label(request, payload: LabelIn):
     user = _require_auth(request)
     content_type, target = _resolve_target_or_404(payload.target_content_type_id, payload.target_object_id, user)
 
-    if not can_annotate_object(user=user, obj=target, annotator=payload.annotator):
+    if not can_annotate_object(user=user, obj=target):
         raise HttpError(403, "You do not have permission to annotate this object")
     codes = _inline_codes(payload.codes)
 

@@ -969,8 +969,8 @@ class TestDownloadMiddleware:
         assert token_right is not None
         assert token_right.apply_middleware is True
 
-    def test_upload_user_access_middleware_flag(self, auth_client, make_user, tmp_path):
-        """user_access string with 'm' token stores apply_middleware=True."""
+    def test_upload_user_access_middleware_and_annotate_flags(self, auth_client, make_user, tmp_path):
+        """user_access string with 'm' and 'a' tokens stores apply_middleware=True and can_annotate=True."""
         from urllib.parse import urlencode
 
         c, user = auth_client
@@ -986,7 +986,7 @@ class TestDownloadMiddleware:
         ):
             f = io.BytesIO(b"fake edf data")
             f.name = "sample.edf"
-            qs = urlencode({"user_access": f"{reader.pk}:r,m"})
+            qs = urlencode({"user_access": f"{reader.pk}:r,m,a"})
             resp = c.post(f"{UPLOAD_URL}?{qs}", {"file": f}, format="multipart")
 
         assert resp.status_code == 202
@@ -999,6 +999,7 @@ class TestDownloadMiddleware:
         ).first()
         assert reader_right is not None
         assert reader_right.can_read is True
+        assert reader_right.can_annotate is True
         assert reader_right.apply_middleware is True
 
     def _upload_with_access(self, c, tmp_path, rights):

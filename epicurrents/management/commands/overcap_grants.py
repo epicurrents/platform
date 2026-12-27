@@ -6,8 +6,8 @@ Each active row given by someone who is neither the object's author nor a superu
 federation surface no longer writes are listed whoever gave them. A row is listed with each reason that applies:
 
 ``beyond_giver:<field>``
-    The giver's own rows no longer cover it: ``can_read``, ``can_write``, ``apply_middleware`` (raw given by a
-    de-identified giver, finding S-H6) or ``expires_at`` (it outlives the rows it rests on).
+    The giver's own rows do not cover it: ``can_read``, ``can_write``, ``can_annotate``, ``apply_middleware``
+    (raw given by a de-identified giver, finding S-H6) or ``expires_at`` (it outlives the rows it rests on).
 ``giver_may_not_share``
     The giver no longer holds a standing ``can_share`` row on the object. The row conveys nothing while that holds
     (``epicurrents.permissions.settle_rows``) and comes back if the giver is given the right again; the object's
@@ -83,6 +83,7 @@ def overcap_rows() -> list[dict]:
                     held,
                     can_read=right.can_read,
                     can_write=right.can_write,
+                    can_annotate=right.can_annotate,
                     apply_middleware=right.apply_middleware,
                     expires_at=right.expires_at,
                 )

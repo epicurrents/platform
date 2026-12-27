@@ -19,6 +19,7 @@ from django.utils import timezone
 from epicurrents.granting import conferrable_rights, standing_delegations
 from epicurrents.models import AccessRight
 from epicurrents.permissions import (
+    can_annotate_object,
     can_write_object,
     get_direct_read_terms,
     get_federated_access_terms,
@@ -537,3 +538,42 @@ class TestConveyanceCost:
         sql = str(DatasetItem.objects.filter(delegation_conditions()["author"]).query).lower()
         table = connection.ops.quote_name("recordings_recording")
         assert f"cast({table}.{connection.ops.quote_name('id')}" not in sql
+
+
+class TestTheRightToAnnotateLapsesWithItsGiver:
+    @pytest.fixture
+    def annotating(self, chain):
+        """The chain, with the right to annotate on both the delegate's row and the one they gave."""
+        AccessRight.objects.filter(pk__in=[chain["delegated"].pk, chain["given"].pk]).update(can_annotate=True)
+        assert can_annotate_object(chain["reader"], chain["recording"]) is True
+        return chain
+
+    def test_it_goes_when_the_delegate_loses_theirs_and_reading_stays(self, annotating):
+        AccessRight.objects.filter(pk=annotating["delegated"].pk).update(can_annotate=False)
+        assert get_read_access_result(annotating["reader"], annotating["recording"]).granted is True
+        assert can_annotate_object(annotating["reader"], annotating["recording"]) is False
+
+    def test_it_goes_when_the_delegate_may_no_longer_share(self, annotating):
+        AccessRight.objects.filter(pk=annotating["delegated"].pk).update(can_share=False)
+        assert can_annotate_object(annotating["reader"], annotating["recording"]) is False
+
+    def test_two_delegates_cannot_keep_it_alive_between_them(self, annotating, make_user):
+        recording, delegate = annotating["recording"], annotating["delegate"]
+        second = make_user()
+        _grant(recording, annotating["author"], target=second, can_share=True)
+        # Each gives the other's group the right; neither holds it from the author once the delegate's own is gone.
+        for giver, taker in ((delegate, second), (second, delegate)):
+            group = Group.objects.create(name=f"of-{taker.pk}")
+            taker.groups.add(group)
+            AccessRight.objects.create(
+                content_type=_ct(recording),
+                object_id=str(recording.pk),
+                access_giver=giver,
+                access_target_group=group,
+                can_read=True,
+                can_annotate=True,
+            )
+        assert can_annotate_object(second, recording) is True
+        AccessRight.objects.filter(pk=annotating["delegated"].pk).update(can_annotate=False)
+        assert can_annotate_object(second, recording) is False
+        assert can_annotate_object(delegate, recording) is False

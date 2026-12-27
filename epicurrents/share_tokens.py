@@ -71,6 +71,7 @@ def token_value_visible(rights: Any, right: Any) -> bool:
         rights,
         can_read=right.can_read,
         can_write=right.can_write,
+        can_annotate=right.can_annotate,
         apply_middleware=right.apply_middleware,
         expires_at=right.expires_at,
     )

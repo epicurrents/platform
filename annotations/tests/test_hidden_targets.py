@@ -154,7 +154,7 @@ class TestAnUnreleasedMember:
             author=user, original_name="a.pdf", stored_name="a.pdf", content_hash="C" * 32, file_size=1
         )
         for reader in (rater, user):
-            _share(media, user, reader)
+            _share(media, user, reader, can_annotate=True)
         gate(media, released=released)
         named = {"target_content_type_id": _ct(media).pk, "target_object_id": media.content_hash}
         for caller, letter, expected in ((rater, "F", 200 if released else 404), (user, "G", 200)):
@@ -180,6 +180,20 @@ class TestReach:
         assert post_json(client, EVENTS, body).status_code == 200
         client.force_login(make_user())
         assert post_json(client, EVENTS, body).status_code == 404
+
+    def test_a_reader_of_a_target_named_by_key_lists_it_and_needs_the_right_to_add(self, client, user, make_user):
+        from django.contrib.auth.models import Group
+
+        group, reader = Group.objects.create(name="annotated"), make_user()
+        named = {"target_content_type_id": _ct(group).pk, "target_object_id": str(group.pk)}
+        body = {**named, "object_hash": HASH, "name": "note", "timestamp": 1.0}
+        client.force_login(reader)
+        assert client.get(EVENTS, named).status_code == 404
+        _share(group, user, reader)
+        assert client.get(EVENTS, named).status_code == 200
+        assert post_json(client, EVENTS, body).status_code == 403
+        AccessRight.objects.update(can_annotate=True)
+        assert post_json(client, EVENTS, body).status_code == 200
 
     def test_the_recordings_author_reaches_their_failed_recording(self, client, user):
         recording = _recording(user)

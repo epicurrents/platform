@@ -570,9 +570,9 @@ The upload endpoint accepts these multipart fields beyond `file`:
 
 | Field | Notes |
 |---|---|
-| `user_access` | Semicolon-separated `user_id:perms` grants. `perms` is any subset of `r`, `w`, `s` (read, write, share), plus `raw` to serve the raw file; without `raw` the grant is de-identified, as on every other grant surface, and an empty `perms` is de-identified read. `w` carries `r` (write implies read); `raw` with `m` and an unknown right are a 400. A repeated id, or the uploader's own id, is a 400 — the uploader's full-rights row is created unconditionally, and `AccessRight` enforces one row per target. |
+| `user_access` | Semicolon-separated `user_id:perms` grants. `perms` is any subset of `r`, `w`, `s`, `a` (read, write, share, annotate), plus `raw` to serve the raw file; without `raw` the grant is de-identified, as on every other grant surface, and an empty `perms` is de-identified read. `w` and `a` carry `r` (writing and annotating imply reading); `raw` with `m` and an unknown right are a 400. A repeated id, or the uploader's own id, is a 400 — the uploader's full-rights row is created unconditionally, and `AccessRight` enforces one row per target. |
 | `group_access` | Same shape as `user_access` but against group IDs. An unknown user or group id is a 400 that does not name it. |
-| `share_link` | Default `False`. Creates a share-token read row whose token the server generates and returns in the response's `share_token`. Always `can_write=False`, `can_share=False`. A client-chosen `share_token` is a 400: a typed token was guessable, and refusing a duplicate told any caller which values existed. |
+| `share_link` | Default `False`. Creates a share-token read row whose token the server generates and returns in the response's `share_token`. Always `can_write=False`, `can_share=False`, `can_annotate=False`. A client-chosen `share_token` is a 400: a typed token was guessable, and refusing a duplicate told any caller which values existed. |
 | `share_token_expires_at` | ISO-8601 timestamp. Requires `share_link`. |
 | `share_token_apply_middleware` | Default `True`. Whether the token grant pipes the file through the serve pipeline. |
 | `preserve_annotations` | Default `False`. When `True`, the stored EDF keeps embedded annotation text. |

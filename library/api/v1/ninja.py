@@ -442,6 +442,7 @@ class GrantAccessIn(Schema):
     can_read: bool = True
     can_write: bool = False
     can_share: bool = False
+    can_annotate: bool = False
     apply_middleware: bool = True
     expires_at: datetime | None = None
     assessment_reference: str = ""
@@ -1501,6 +1502,7 @@ def export_collection_to_dataset(request, collection_id: int, payload: Collectio
             can_read=True,
             can_write=True,
             can_share=True,
+            can_annotate=True,
         )
 
         # Materialise the sub-collection hierarchy breadth-first so every
@@ -1778,6 +1780,7 @@ def create_dataset(request, payload: DatasetIn):
             can_read=True,
             can_write=True,
             can_share=True,
+            can_annotate=True,
         )
 
         for hash_ in payload.recording_hashes:
@@ -3972,6 +3975,8 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
 
     Granting ``can_read`` on a Dataset implicitly grants read access to all
     items currently and future in the dataset (via the permission extension).
+    ``can_annotate`` implies ``can_read`` and reaches the items whose adder may
+    confer it on them.
     """
     user = _require_auth(request)
     dataset = _get_active_dataset(dataset_id, user)
@@ -3991,10 +3996,11 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
             400,
             "Provide exactly one of: access_target_id, access_target_group_id, share_link",
         )
-    if not (payload.can_read or payload.can_write or payload.can_share):
+    if not (payload.can_read or payload.can_write or payload.can_share or payload.can_annotate):
         raise HttpError(400, "At least one permission flag must be true")
-    # Write implies read: a write grantee reads the object through the answers to its writes anyway.
-    can_read = payload.can_read or payload.can_write
+    # Write implies read: a write grantee reads the object through the answers to its writes anyway. Annotating takes
+    # reading, so the right without it would convey nothing.
+    can_read = payload.can_read or payload.can_write or payload.can_annotate
     expires_at = expiry_or_400(payload.expires_at)
 
     ensure_can_confer(
@@ -4005,6 +4011,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         can_read=can_read,
         can_write=payload.can_write,
         can_share=payload.can_share,
+        can_annotate=payload.can_annotate,
         apply_middleware=payload.apply_middleware,
         expires_at=expires_at,
         share_token=payload.share_link,
@@ -4019,6 +4026,7 @@ def grant_dataset_access(request, dataset_id: str, payload: GrantAccessIn):
         "can_read": can_read,
         "can_write": payload.can_write,
         "can_share": payload.can_share,
+        "can_annotate": payload.can_annotate,
         "apply_middleware": payload.apply_middleware,
         "expires_at": expires_at,
         "assessment_reference": assessment_reference,

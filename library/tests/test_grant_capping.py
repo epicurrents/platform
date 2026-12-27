@@ -493,3 +493,78 @@ class TestOwnRowRevocationIsExact:
         own = _make_right(dataset, sharer, can_share=True, apply_middleware=True)
         client.force_login(sharer)
         assert client.delete(_revoke_url(dataset, own.pk)).status_code == 403
+
+
+class TestConferringTheRightToAnnotate:
+    @pytest.mark.parametrize(
+        ("held", "expected"),
+        [
+            ({}, 403),
+            # Write access to a dataset reaches none of its members, where the right to annotate reaches them all.
+            ({"can_write": True}, 403),
+            ({"can_annotate": True}, 201),
+        ],
+    )
+    def test_a_sharer_confers_it_only_when_their_own_row_holds_it(self, client, make_user, held, expected):
+        author, sharer, third = make_user(), make_user(), make_user()
+        dataset = _make_dataset(author)
+        _make_right(dataset, sharer, can_share=True, **held)
+        client.force_login(sharer)
+        resp = _post_json(client, _grant_url(dataset), {"access_target_id": third.pk, "can_annotate": True})
+        assert resp.status_code == expected
+        assert AccessRight.objects.filter(access_target=third, can_annotate=True).exists() is (expected == 201)
+
+    def test_a_grant_that_does_not_name_it_is_without_it(self, client, make_user):
+        author, third = make_user(), make_user()
+        dataset = _make_dataset(author)
+        client.force_login(author)
+        resp = _post_json(client, _grant_url(dataset), {"access_target_id": third.pk})
+        assert resp.status_code == 201
+        assert resp.json()["can_annotate"] is False
+
+    def test_a_share_token_is_refused_it_whoever_asks(self, client, make_user):
+        author = make_user()
+        dataset = _make_dataset(author)
+        client.force_login(author)
+        resp = _post_json(client, _grant_url(dataset), {"share_link": True, "can_annotate": True})
+        assert resp.status_code == 400
+        assert not AccessRight.objects.filter(public_share_token__isnull=False).exists()
+
+    def test_the_author_of_a_new_dataset_holds_every_right_on_it(self, client, make_user):
+        author = make_user()
+        client.force_login(author)
+        resp = _post_json(client, "/api/v1/library/datasets/", {"name": "mine"})
+        assert resp.status_code in (200, 201)
+        assert AccessRight.objects.get(access_target=author).can_annotate is True
+
+    def test_it_implies_reading(self, client, make_user):
+        author, third = make_user(), make_user()
+        dataset = _make_dataset(author)
+        client.force_login(author)
+        payload = {"access_target_id": third.pk, "can_read": False, "can_annotate": True}
+        resp = _post_json(client, _grant_url(dataset), payload)
+        assert resp.status_code == 201
+        assert resp.json()["can_read"] is True
+
+    def test_it_may_not_outlive_the_row_it_rests_on(self, client, make_user):
+        from django.contrib.auth.models import Group
+
+        author, sharer, third = make_user(), make_user(), make_user()
+        dataset = _make_dataset(author)
+        _make_right(dataset, sharer, can_share=True)
+        group = Group.objects.create(name="raters")
+        sharer.groups.add(group)
+        AccessRight.objects.create(
+            content_type=ContentType.objects.get_for_model(dataset, for_concrete_model=False),
+            object_id=str(dataset.pk),
+            access_giver=author,
+            access_target_group=group,
+            can_read=True,
+            can_annotate=True,
+            expires_at=timezone.now() + timedelta(days=1),
+        )
+        client.force_login(sharer)
+        payload = {"access_target_id": third.pk, "can_annotate": True}
+        assert _post_json(client, _grant_url(dataset), payload).status_code == 403
+        payload["expires_at"] = (timezone.now() + timedelta(hours=1)).isoformat()
+        assert _post_json(client, _grant_url(dataset), payload).status_code == 201

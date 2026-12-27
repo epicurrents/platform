@@ -172,6 +172,7 @@ interface MockAccess {
     can_read: boolean
     can_write: boolean
     can_share: boolean
+    can_annotate: boolean
     expires_at: string | null
 }
 
@@ -953,7 +954,7 @@ function buildSeed(): MockState {
     ]
 
     const datasetAccess: MockAccess[] = [
-        { id: 1, _parent_id: 1, access_target_id: null, access_target_group_id: null, public_share_token: 'xyz-public-eeg-dataset', can_read: true, can_write: false, can_share: false, expires_at: null },
+        { id: 1, _parent_id: 1, access_target_id: null, access_target_group_id: null, public_share_token: 'xyz-public-eeg-dataset', can_read: true, can_write: false, can_share: false, can_annotate: false, expires_at: null },
     ]
 
     const accounts: MockAccount[] = [
@@ -3833,10 +3834,11 @@ export async function handleMock(
                     access_target_group_id: (body.access_target_group_id as number | null) ?? null,
                     // Generated, as on the server, which refuses a client-chosen token.
                     public_share_token: body.share_link ? newShareToken() : null,
-                    // Write implies read, as on the server.
-                    can_read: body.can_read !== false || Boolean(body.can_write),
+                    // Write and annotate imply read, as on the server.
+                    can_read: body.can_read !== false || Boolean(body.can_write) || Boolean(body.can_annotate),
                     can_write: Boolean(body.can_write),
                     can_share: Boolean(body.can_share),
+                    can_annotate: Boolean(body.can_annotate),
                     expires_at: (body.expires_at as string | null) ?? null,
                 }
                 _state.datasetAccess.push(access)

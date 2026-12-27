@@ -926,6 +926,7 @@ class Command(BaseCommand):
                 can_read=True,
                 can_write=True,
                 can_share=True,
+                can_annotate=True,
             )
 
             # ── Preserve original (mode "all") ────────────────────────────

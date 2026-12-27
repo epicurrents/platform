@@ -243,6 +243,7 @@ class GrantStudyAccessIn(Schema):
     can_read: bool = True
     can_write: bool = False
     can_share: bool = False
+    can_annotate: bool = False
     expires_at: datetime | None = None
 
 
@@ -1230,10 +1231,11 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
     refusal = share_refusal(study)
     if refusal:
         raise HttpError(409, refusal)
-    if not (payload.can_read or payload.can_write or payload.can_share):
+    if not (payload.can_read or payload.can_write or payload.can_share or payload.can_annotate):
         raise HttpError(400, "At least one permission flag must be true")
-    # Write implies read: a write grantee reads the study through the answers to its writes anyway.
-    can_read = payload.can_read or payload.can_write
+    # Write implies read: a write grantee reads the study through the answers to its writes anyway. Annotating takes
+    # reading, so the right without it would convey nothing.
+    can_read = payload.can_read or payload.can_write or payload.can_annotate
     expires_at = expiry_or_400(payload.expires_at)
     ensure_can_confer(
         request,
@@ -1243,6 +1245,7 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
         can_read=can_read,
         can_write=payload.can_write,
         can_share=payload.can_share,
+        can_annotate=payload.can_annotate,
         apply_middleware=False,
         expires_at=expires_at,
     )
@@ -1265,6 +1268,7 @@ def grant_study_access(request, content_hash: str, payload: GrantStudyAccessIn):
                 can_read=can_read,
                 can_write=payload.can_write,
                 can_share=payload.can_share,
+                can_annotate=payload.can_annotate,
                 apply_middleware=False,
                 expires_at=expires_at,
             )

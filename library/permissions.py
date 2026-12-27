@@ -46,6 +46,12 @@ This is enforced transparently via the ``can_read_via_dataset`` extension
 registered in ``library.apps.LibraryConfig.ready()``, so all existing API
 endpoints honour Dataset membership without modification.
 Write access is never inherited from Datasets — items need their own rights.
+
+The right to annotate reaches a dataset's items the same way, through
+``can_annotate_via_dataset``: a standing ``can_annotate`` row on the dataset, and
+a membership whose adder may confer the right on the item. Dropping the second
+half lets anyone who may share an object annotate it by way of a dataset of their
+own.
 """
 
 from __future__ import annotations
@@ -474,6 +480,55 @@ def can_read_via_dataset(user, obj, share_token: str | None = None):
     obj_ct = ContentType.objects.get_for_model(obj, for_concrete_model=False)
     terms = _dataset_terms(caller, obj_ct, [object_pk])
     return terms.get(str(object_pk), ReadAccessTerms(granted=False))
+
+
+def can_annotate_via_dataset(user, obj) -> bool:
+    """Whether the right to annotate reaches *user* on *obj* through a Dataset, registered in ``LibraryConfig.ready()``.
+
+    It does where a live dataset holds *obj* by a membership that still conveys (:func:`_conveyed_memberships`), a
+    standing ``can_annotate`` row on that dataset targets the user or one of their groups, and the account that added
+    *obj* could confer the right on it (``epicurrents.granting.conferrable_rights``): its author, a superuser, or a
+    sharer whose own row on it holds the right. Write or share on the dataset reaches no member.
+    """
+    from django.contrib.auth import get_user_model
+    from django.contrib.contenttypes.models import ContentType
+
+    from epicurrents.granting import conferrable_rights
+    from epicurrents.models import AccessRight
+    from epicurrents.permissions import ROW_FIELDS, _read_caller, settle_rows
+    from library.models import Dataset, DatasetItem
+
+    object_pk = getattr(obj, "pk", None)
+    target_filter = _caller_filter(_read_caller(user))
+    if object_pk is None or not target_filter:
+        return False
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    memberships = list(
+        DatasetItem.objects.filter(
+            content_type=content_type, object_id=str(object_pk), dataset__deleted_at__isnull=True
+        ).values_list("object_id", "dataset_id", "added_by_id")
+    )
+    if not memberships:
+        return False
+
+    dataset_ct = ContentType.objects.get_for_model(Dataset, for_concrete_model=False)
+    rows = list(
+        AccessRight.objects.active()
+        .filter(
+            content_type=dataset_ct,
+            object_id__in=[str(dataset_id) for _, dataset_id, _ in memberships],
+            can_annotate=True,
+        )
+        .filter(target_filter)
+        .values(*ROW_FIELDS)
+    )
+    effects = settle_rows(dataset_ct, rows)
+    granting = {str(row["object_id"]) for row in rows if row["pk"] in effects and effects[row["pk"]].can_annotate}
+    memberships = [membership for membership in memberships if str(membership[1]) in granting]
+    conveyed = _conveyed_memberships(content_type, memberships)
+    adder_ids = {added_by for object_id, dataset_id, added_by in memberships if (object_id, dataset_id) in conveyed}
+    adders = get_user_model()._base_manager.filter(pk__in=adder_ids)
+    return any(conferrable_rights(adder, obj).can_annotate for adder in adders)
 
 
 def read_via_dataset_batch(caller, objects) -> dict:

@@ -1383,6 +1383,7 @@ def _ingest_submission_file(item) -> str | None:
                 can_read=True,
                 can_write=True,
                 can_share=True,
+                can_annotate=True,
             )
             member = DatasetItem.objects.create(
                 dataset=pool, content_type=recording_ct, object_id=str(recording.pk), added_by=system_user

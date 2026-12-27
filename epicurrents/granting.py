@@ -75,26 +75,30 @@ class ConferrableRights:
     """The ceiling of rights one user may confer on one object.
 
     ``unrestricted`` marks the author / superuser case; every flag below it is then irrelevant. ``can_read``,
-    ``can_write`` and ``can_share`` say whether some active row targeting the grantor or one of their groups holds
-    the flag. ``raw_access`` is whether the grantor is served the object raw: the terms of the row the direct
-    resolver picks for them (their own user row, else the de-identifying group row), not whether some row somewhere
-    is raw. Only that entitles them to confer ``apply_middleware=False`` onward.
+    ``can_write``, ``can_share`` and ``can_annotate`` say whether some active row targeting the grantor or one of their
+    groups holds the flag. ``can_annotate`` does not follow from ``can_write``, though a writer may annotate: write on a
+    dataset reaches none of its members, where the right to annotate reaches them all. ``raw_access`` is whether the
+    grantor is served the object raw: the terms of the row the direct resolver picks for them (their own user row, else
+    the de-identifying group row), not whether some row somewhere is raw. Only that entitles them to confer
+    ``apply_middleware=False`` onward.
 
     The ``*_until`` fields bound the expiry of what they confer, ``None`` meaning unbounded: ``share_until`` is the
-    latest expiry among their ``can_share`` rows and bounds every grant they make; ``read_until`` and
-    ``write_until`` the latest among their read and write rows, bounding a conferred read or write; ``raw_until``
-    the expiry of the rows their raw terms rest on, bounding a conferred raw grant. A grant outliving the rows it
-    was derived from would keep a right the grantor no longer has.
+    latest expiry among their ``can_share`` rows and bounds every grant they make; ``read_until``,
+    ``write_until`` and ``annotate_until`` the latest among their rows with that flag, bounding a grant that confers
+    it; ``raw_until`` the expiry of the rows their raw terms rest on, bounding a conferred raw grant. A grant
+    outliving the rows it was derived from would keep a right the grantor no longer has.
     """
 
     unrestricted: bool = False
     can_read: bool = False
     can_write: bool = False
     can_share: bool = False
+    can_annotate: bool = False
     raw_access: bool = False
     share_until: datetime | None = None
     read_until: datetime | None = None
     write_until: datetime | None = None
+    annotate_until: datetime | None = None
     raw_until: datetime | None = None
 
 
@@ -134,9 +138,11 @@ def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
     """
 
     if can_modify_object(user=user, obj=obj):
-        return ConferrableRights(unrestricted=True, can_read=True, can_write=True, can_share=True, raw_access=True)
+        return ConferrableRights(
+            unrestricted=True, can_read=True, can_write=True, can_share=True, can_annotate=True, raw_access=True
+        )
 
-    share, read, write = _Latest(), _Latest(), _Latest()
+    share, read, write, annotate = _Latest(), _Latest(), _Latest(), _Latest()
     own_read: tuple[bool, datetime | None] | None = None
     group_raw, group_deidentified = _Latest(), False
     rows = list(AccessRight.objects.for_object(obj).for_target(user).active().values(*ROW_FIELDS, "expires_at"))
@@ -153,6 +159,8 @@ def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
             share.add(expires_at)
         if effect.can_write:
             write.add(expires_at)
+        if effect.can_annotate:
+            annotate.add(expires_at)
         if not effect.can_read:
             continue
         read.add(expires_at)
@@ -176,10 +184,12 @@ def conferrable_rights(user: Any, obj: Any) -> ConferrableRights:
         can_read=read.found,
         can_write=write.found,
         can_share=share.found,
+        can_annotate=annotate.found,
         raw_access=raw_access,
         share_until=share.until,
         read_until=read.until,
         write_until=write.until,
+        annotate_until=annotate.until,
         raw_until=raw_until if raw_access else None,
     )
 
@@ -228,6 +238,7 @@ def confer_refusal(
     *,
     can_read: bool,
     can_write: bool,
+    can_annotate: bool,
     apply_middleware: bool,
     expires_at: datetime | None,
 ) -> str | None:
@@ -235,9 +246,9 @@ def confer_refusal(
 
     The request-free core of :func:`ensure_can_confer`, for callers with no request to log against or no
     ``HttpError`` to raise: the federation service and its management command. Each caller maps a refusal to its own
-    error and logs it. The answer is the first of ``can_read``, ``can_write``, ``apply_middleware`` (raw asked of a
-    grantor served de-identified) and ``expires_at`` (a grant that would outlive a row it depends on, no expiry
-    included) that fails.
+    error and logs it. The answer is the first of ``can_read``, ``can_write``, ``can_annotate``,
+    ``apply_middleware`` (raw asked of a grantor served de-identified) and ``expires_at`` (a grant that would outlive
+    a row it depends on, no expiry included) that fails.
     """
 
     if rights.unrestricted:
@@ -253,6 +264,8 @@ def confer_refusal(
         return "can_read"
     if can_write and not rights.can_write:
         return "can_write"
+    if can_annotate and not rights.can_annotate:
+        return "can_annotate"
     raw = not apply_middleware
     if raw and not rights.raw_access:
         return "apply_middleware"
@@ -261,6 +274,8 @@ def confer_refusal(
         bounds.append(rights.read_until)
     if can_write:
         bounds.append(rights.write_until)
+    if can_annotate:
+        bounds.append(rights.annotate_until)
     if raw:
         bounds.append(rights.raw_until)
     for bound in bounds:
@@ -278,6 +293,7 @@ def ensure_can_confer(
     can_read: bool,
     can_write: bool,
     can_share: bool,
+    can_annotate: bool,
     apply_middleware: bool,
     expires_at: datetime | None,
     share_token: bool = False,
@@ -285,7 +301,7 @@ def ensure_can_confer(
     """Refuse a grant that would amplify the grantor's rights.
 
     Assumes :func:`ensure_can_manage_access` already qualified the caller.
-    Share-token rows are refused ``can_write`` / ``can_share`` outright — for
+    Share-token rows are refused ``can_write`` / ``can_share`` / ``can_annotate`` outright — for
     every grantor, authors included — per the platform invariant that token
     rows never carry them; refusal beats silent downgrade so a miswired client
     finds out. The amplification rule itself is :func:`confer_refusal`. Each
@@ -293,11 +309,16 @@ def ensure_can_confer(
     the grantor's rights is what a privilege escalation attempt looks like.
     """
 
-    if share_token and (can_write or can_share):
-        raise HttpError(400, "Share-token grants cannot carry write or share permissions")
+    if share_token and (can_write or can_share or can_annotate):
+        raise HttpError(400, "Share-token grants cannot carry write, share or annotate permissions")
 
     refused = confer_refusal(
-        rights, can_read=can_read, can_write=can_write, apply_middleware=apply_middleware, expires_at=expires_at
+        rights,
+        can_read=can_read,
+        can_write=can_write,
+        can_annotate=can_annotate,
+        apply_middleware=apply_middleware,
+        expires_at=expires_at,
     )
     if refused is None:
         return

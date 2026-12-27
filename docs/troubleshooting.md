@@ -317,11 +317,11 @@ If you want a single set, delete the previous Recording (soft-delete via `DELETE
 
 ## Annotations
 
-### `400 Bad Request` on annotation create — "annotator identifier is required"
+### `403` on annotation create for a user who can read the recording
 
-The request authenticated via `share_token` but the payload didn't include the `annotator` field. Token holders are anonymous to the platform; an explicit name is required so the annotation has an attributable author. Add `annotator: "<name>"` to the request body.
+Reading does not include annotating. The user needs a grant with `can_annotate` or `can_write` on the recording, or `can_annotate` on a dataset holding it. New grants leave `can_annotate` off. On a dataset it reaches a recording only where the account that added the recording could itself confer the right on it, so check the adder's own grant as well. A share link cannot carry it.
 
-See [annotations/README.md](../annotations/README.md#annotator-field-on-annotation-in-schemas).
+See [annotations/README.md](../annotations/README.md#permission-model).
 
 ### Annotations don't appear after recording import
 

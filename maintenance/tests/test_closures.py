@@ -198,6 +198,16 @@ class TestReapply:
         assert right.apply_middleware is True
         assert right.expires_at == expiry
 
+    def test_a_right_to_annotate_taken_away_stays_away(self, spool_dir, audited, snapshot, recording, user, make_user):
+        right = _grant(recording, user, make_user(), can_annotate=True)
+        restore = snapshot()
+        right.can_annotate = False
+        audited(right.save)
+        restore()
+        assert _reapply()["closed"] == {"epicurrents.accessright": 1}
+        right.refresh_from_db()
+        assert (right.can_read, right.can_annotate) == (True, False)
+
     def test_a_closure_undone_before_the_restore_is_not_replayed(
         self, spool_dir, audited, snapshot, user, make_user, recording
     ):
