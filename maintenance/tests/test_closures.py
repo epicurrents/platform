@@ -574,6 +574,16 @@ class TestStatus:
         recording.refresh_from_db()
         assert recording.status == "processing"
 
+    def test_a_value_outside_the_choices_is_not_written_and_closes_nothing(self, recording, audited, snapshot):
+        restore = snapshot()
+        audited(lambda: self._change(recording, "failed"))
+        audited(lambda: self._change(recording, "Jane Doe typed"))
+        text = closures.record_path().read_text()
+        assert "Jane" not in text
+        assert json.loads(text.splitlines()[-1])["state"] == {"status": None}
+        restore()
+        assert _reapply()["closed"] == {}
+
     def test_a_deletion_that_only_closes_sets_the_first_value(self):
         how = closures.closes_at("closed", "archived")
         assert closures._closed_value(how, "open", None, "status") == (True, "closed")

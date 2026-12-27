@@ -63,7 +63,8 @@ def closes_at(*values: str) -> ClosingValues:
     """How a status field closes: by holding one of *values*, a session's ``"closed"`` for one.
 
     A replay sets the value recorded, and leaves a row that already holds one of *values* alone. The value goes on
-    the record's line, so a field that holds typed text has no place here: the check asks for ``choices``.
+    the record's line when it is one of the field's ``choices``, which the check asks for, and ``null`` otherwise:
+    nothing enforces choices when a row is saved, and typed text has no place on the record.
     """
     if not values:
         raise ValueError("Name at least one value that closes the field.")
@@ -206,7 +207,7 @@ def _closure_line(label: str, change) -> dict | None:
     if after:
         if not before:
             line["recreated"] = True
-        line["state"] = {name: after.get(name) for name in closure.fields}
+        line["state"] = {name: _recorded(label, name, how, after.get(name)) for name, how in closure.fields.items()}
         if membership:
             row = apps.get_model(label)._base_manager.filter(pk=change.object_id).first()
             if row is not None:
@@ -215,6 +216,14 @@ def _closure_line(label: str, change) -> dict | None:
     elif closure.file_root is not None and before.get("stored_name"):
         line["file"] = before["stored_name"]
     return line
+
+
+def _recorded(label: str, name: str, how: str | ClosingValues, value):
+    """*value* as a line holds it: a status outside the field's choices is ``None``, which closes nothing."""
+    if not isinstance(how, ClosingValues):
+        return value
+    choices = apps.get_model(label)._meta.get_field(name).flatchoices
+    return value if any(value == known for known, _ in choices) else None
 
 
 def _credential_line(label: str, change) -> dict | None:
