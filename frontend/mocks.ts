@@ -48,6 +48,7 @@
  *   GET    /annotations/api/v1/content-types
  *   GET    /annotations/api/v1/vocabularies
  *   GET    /annotations/api/v1/recordings/{hash}/codes/
+ *   GET    /annotations/api/v1/recordings/{hash}/annotation-sets/
  *   GET    /plugin/hedscore/api/v1/policy
  *
  *   GET    /recordings/api/v1/
@@ -2916,6 +2917,30 @@ export async function handleMock(
             { standard: 'epicurrents.eeg', label: 'Epicurrents EEG events', version: '2.0', closed: true },
             { standard: 'hed', label: 'HED-SCORE', version: '2.1.0', closed: false },
         ])
+    }
+
+    // GET /annotations/api/v1/recordings/{hash}/annotation-sets/ — the same sets for every recording: two raters who
+    // agree on one seizure to the second, and one who marked nothing.
+    {
+        const m = path.match(/^\/annotations\/api\/v1\/recordings\/([0-9a-z]+)\/annotation-sets\/$/)
+        if (m && method === 'GET') {
+            if (!findRecording(m[1])) {
+                return notFound(res)
+            }
+            const codes = { hed: 'Electroencephalographic-seizure' }
+            return send(res, 200, [
+                {
+                    set: 'rater-a',
+                    name: 'Rater A',
+                    events: [
+                        { timestamp: 2, duration: 4, codes },
+                        { timestamp: 7, duration: 2, codes },
+                    ],
+                },
+                { set: 'rater-b', name: 'Rater B', events: [{ timestamp: 2, duration: 4, codes }] },
+                { set: 'rater-c', name: 'Rater C', events: [] },
+            ])
+        }
     }
 
     // GET /annotations/api/v1/recordings/{hash}/codes/ — the same summary for every recording

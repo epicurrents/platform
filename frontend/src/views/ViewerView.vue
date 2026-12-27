@@ -35,6 +35,7 @@ import {
     VIEWER_USER_SETTINGS_PATH,
     type ViewerSettingsOverrides,
 } from '#lib/viewerConfig'
+import { loadAnnotationSets } from '#viewer/annotationSets'
 import { leadFieldProvider } from '#viewer/leadFields'
 import {
     describeMedia,
@@ -137,7 +138,8 @@ function seedTrustedInterruptions(resource: DataResource, recording: Recording):
  * Give a recording what the platform holds for it as the viewer loads it, whether up front or when it is opened: its
  * trusted interruption table, from its detail, and its videos. Runs beside the read of the study, and the recording's
  * setup waits for it, which is when the setup delivers the interruption table to the reader. A detail that cannot be
- * read leaves the viewer to discover the gaps itself.
+ * read leaves the viewer to discover the gaps itself. The recording's annotation sets are read as well, but nothing
+ * waits for them: they appear on the open recording when they arrive.
  * @param resource - The listed resource being loaded.
  * @param item - The item it was listed from.
  * @param shareToken - Share token the item's dataset was opened with, if any.
@@ -147,6 +149,13 @@ async function studyLoading(resource: DataResource, item: BundleItem, shareToken
         return
     }
     const hash = item.listed.hash
+    loadAnnotationSets(resource, hash, shareToken).catch((e: unknown) => {
+        console.warn(`[Epicurrents] Could not load the annotation sets of ${hash}.`, e)
+        showToast(
+            t('The annotation sets of "{name}" could not be loaded.', SCOPE, { name: resource.name }),
+            'warning',
+        )
+    })
     const [recording] = await Promise.all([
         item.recording
             ? Promise.resolve(item.recording)

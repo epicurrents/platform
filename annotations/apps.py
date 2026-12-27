@@ -15,6 +15,7 @@ class AnnotationsConfig(AppConfig):
 
     def ready(self):
         import annotations.signals  # noqa: F401
+        from annotations.annotation_sets import register_annotation_set_vocabulary
         from annotations.core_vocabularies import register_core_vocabularies
 
         register_core_vocabularies()
@@ -23,3 +24,4 @@ class AnnotationsConfig(AppConfig):
         from annotations.vocabularies import refuse_invalid_code_rollback
 
         register_rollback_guard("annotations.code", refuse_invalid_code_rollback)
+        register_annotation_set_vocabulary()

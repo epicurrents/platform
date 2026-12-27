@@ -482,6 +482,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `annotations.annotation.list` | `list_annotations` |
 | `annotations.annotation.mine` | `list_my_annotations` |
 | `annotations.annotation.update` | `update_annotation` |
+| `annotations.annotation_set.list` | `list_recording_annotation_sets` |
 | `annotations.annotator.list` | `list_export_annotators` |
 | `annotations.code.create` | `create_code` |
 | `annotations.code.delete` | `delete_code` |
@@ -568,6 +569,7 @@ To check the table against the tree, walk the AST for `log_activity` / `with_sys
 | `library.dataset.access.list` | `list_dataset_access_rights` |
 | `library.dataset.access.revoke` | `revoke_dataset_access` |
 | `library.dataset.access_report` | `handle` † |
+| `library.dataset.annotation_sets.import` | `handle` † |
 | `library.dataset.anonymity_report` | `handle` † |
 | `library.dataset.lapsed_report` | `handle` † |
 | `library.dataset.create` | `create_dataset` |

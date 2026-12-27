@@ -28,11 +28,13 @@ GET           /export/annotators      Annotator roster (id-to-identity mapping),
 
 GET           /vocabularies           Registered coding standards with label and version.
 GET           /recordings/{hash}/codes/  The distinct codes on a recording's annotations, counted.
+GET           /recordings/{hash}/annotation-sets/  The raters' readings imported onto a recording.
 GET           /content-types          List available content types (for target lookup).
 GET           /health                 Health check.
 
 All write operations require auth and write access to the annotation's target object.
-List operations require auth and read access to the target object.
+List operations require auth and read access to the target object; the annotation sets of a recording are also
+served to a share token that reads it.
 """
 
 import json
@@ -51,6 +53,7 @@ from ninja.errors import HttpError
 
 from activity.audit import log_activity
 from annotations import export as annotation_export
+from annotations.annotation_sets import ANNOTATION_SET_STANDARD, ANNOTATION_SETS
 from annotations.codes import replace_codes
 from annotations.models import Annotation, Code, Event, Interruption, Label
 from annotations.redaction import textless_code_value, withheld_row_ids
@@ -652,6 +655,22 @@ class CodeSummaryOut(Schema):
     codes: list[CodeCountOut]
 
 
+class AnnotationSetEventOut(Schema):
+    """One event of a set: its time and codes only, which the annotation-text rule serves to every reader."""
+
+    timestamp: float
+    duration: float | None
+    codes: dict[str, str]  # value by standard, without the set's own code
+
+
+class AnnotationSetOut(Schema):
+    """One rater's reading of a recording; ``events`` is empty for a rater who marked nothing."""
+
+    set: str
+    name: str
+    events: list[AnnotationSetEventOut]
+
+
 class CodePatch(Schema):
     standard: str | None = None
     value: str | None = None
@@ -767,6 +786,73 @@ def summarise_recording_codes(request, recording_hash: str):
         metadata={"standard_count": len(summary), "code_count": len(counts)},
     )
     return summary
+
+
+@api.get("/recordings/{recording_hash}/annotation-sets/", auth=None, response=list[AnnotationSetOut])
+def list_recording_annotation_sets(request, recording_hash: str, share_token: str | None = None):
+    """The annotation sets on a recording, in the order of their codes, each with its events in time order.
+
+    A set is served only from rows the system user wrote, which is how ``library.annotation_set_import`` writes them:
+    anyone who may annotate the recording can put the same code on a row of their own, and it would otherwise read as
+    the rater's. The response carries times and codes and no row's name, value or code ``meta``, so it is the same
+    under every grant. A code is served only where a registered confined vocabulary accepts its value now, as on a
+    row withheld from a de-identified reader: the import checks the codes it writes, and a row written another way was
+    never checked. The set's display name is the vocabulary's.
+    """
+    from library.release import system_user_id
+    from recordings.lookup import resolve_recording
+
+    user = getattr(request, "user", None)
+    if not (user and getattr(user, "is_authenticated", False)):
+        user = None
+        if not (share_token or "").strip():
+            raise HttpError(401, "Authentication credentials were not provided")
+    recording = resolve_recording(recording_hash, user, share_token=share_token, invalid_status=404)
+    # The author reads their recording without a grant, as when they download it to view.
+    is_author = user is not None and recording.author_id == user.pk
+    if not is_author and not get_read_access_result(user=user, obj=recording, share_token=share_token).granted:
+        raise HttpError(403, "You do not have permission to view this object")
+
+    author_id = system_user_id()
+    target = {
+        "author_id": author_id,
+        "target_content_type": ContentType.objects.get_for_model(recording, for_concrete_model=False),
+        "target_object_id": str(recording.pk),
+        "codes__standard": ANNOTATION_SET_STANDARD,
+    }
+
+    def coded(model, *order_by):
+        """The system user's rows of *model* that carry a set's code, each with the set and its other codes."""
+        if author_id is None:
+            return
+        for row in model.objects.filter(**target).order_by(*order_by).prefetch_related("codes"):
+            codes = {
+                code.standard: value
+                for code in row.codes.all()
+                if (value := textless_code_value(code.standard, code.value, code.meta)) is not None
+            }
+            set_code = codes.pop(ANNOTATION_SET_STANDARD, None)
+            if set_code in ANNOTATION_SETS:
+                yield row, set_code, codes
+
+    events_by_set: dict[str, list[dict]] = {set_code: [] for _, set_code, _ in coded(Label, "pk")}
+    for row, set_code, codes in coded(Event, "timestamp", "pk"):
+        # The label declares the set, so an event of a set without one belongs to no reading.
+        if set_code in events_by_set:
+            events_by_set[set_code].append({"timestamp": row.timestamp, "duration": row.duration, "codes": codes})
+    log_activity(
+        verb="annotations.annotation_set.list",
+        target=recording,
+        metadata={
+            "set_count": len(events_by_set),
+            "event_count": sum(len(events) for events in events_by_set.values()),
+            "share_token_used": bool((share_token or "").strip()),
+        },
+    )
+    return [
+        {"set": set_code, "name": ANNOTATION_SETS[set_code], "events": events_by_set[set_code]}
+        for set_code in sorted(events_by_set)
+    ]
 
 
 @api.get("/content-types", response=list[ContentTypeOut])

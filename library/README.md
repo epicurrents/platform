@@ -328,6 +328,18 @@ A dataset may declare subject fields, the facts about each member's subject a re
 - **A displayed field is part of the equivalence class.** The release gate and the anonymity report count a member under the project's class key joined with its displayed values, a blank included (`subject_class_keys` and `joined_class_key`), so a reader combining the subject column with what the project classes on finds no class smaller than the one the release was sized on. A dataset that displays nothing is counted under the project's key alone. `subject_class_key(item)` gives one member's displayed values for a project's own selector. Once a dataset has a release, which fields are displayed is fixed, 409: its classes were sized on them.
 - **The audit trail** withholds `values` (`register_masked_fields(..., withhold=True)` in [apps.py](apps.py)): a change is recorded, never the value, and the activity row counts the fields set and cleared. The rollback guards refuse any rollback of a member's values, which the trail cannot restore, and any rollback that changes a schema, which would pass by the in-use check and the pool's lock.
 
+## Annotation sets
+
+`manage.py import_annotation_sets <hash> <sets.json>` writes raters' readings, such as those a published dataset ships, onto the recordings of a dataset, one set per rater. The file format is in [annotation_set_import.py](annotation_set_import.py): per original file name, per set, a list of events holding a start, an optional duration and codes. It has no field for text. An event's codes come from any registered `confined` vocabulary, so findings coded in HED-SCORE need the [hedscore plugin](../plugins/hedscore/README.md) enabled.
+
+- **A set is a code.** Rows are authored by the system user, and `epicurrents.annotation_set` ([annotations/README.md](../annotations/README.md#code--standardised-classification)) says which rater they belong to. A de-identified reader is served codes and not names, so the sets stay apart for every reader.
+- **An empty set is written.** Each set puts one label on the recording, with or without events, so a rater who found nothing differs from one who did not read the recording.
+- **The viewer shows them.** The sets of an open recording are listed under *Display → Annotations*, where each is shown and hidden ([frontend/README.md](../frontend/README.md#opening-a-dataset-in-the-viewer)).
+- **A second run** leaves a set that is already there and writes nothing at all if one differs, unless `--replace` is given. Rows a user wrote are never touched, whatever their codes. A set belongs to its recording, whichever dataset it was imported through.
+- **Pairing** is by whole `original_name`, on `READY` recordings the dataset's author wrote. A name matching several is written to none. A recording released through any dataset or held by a pool is left alone, and a pool is refused. With `RECORDINGS_DISCARD_ORIGINAL_NAME` on there is no name to match.
+
+Output and the `library.dataset.annotation_sets.import` activity row are counts only. `--dry-run` writes nothing.
+
 ## Curator review
 
 A release-gated dataset's members are reviewed by its managers (`is_dataset_manager`: the author, a superuser, a holder of a `can_write` grant), who can already read unreleased members, for content that identifies a patient whatever the class size: a rare condition, a skull defect, a device, an unusual protocol. No count-based gate catches those.
