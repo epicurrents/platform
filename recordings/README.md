@@ -102,7 +102,7 @@ The canonical file row. Fields:
 
 | Field | Notes |
 |---|---|
-| `author` | FK to user; cascades on delete. |
+| `author` | FK to user; cascades on delete. Never named in a recording response: `RecordingOut.is_author` says whether the caller is the author, and is false for a superuser who is not. |
 | `original_name` | Filename as uploaded. Visible only to the author and superusers — grantees, share-token holders, and federated peers see `null` in API responses. Can carry PHI (`MRN_12345_routine.edf` and similar) so all grantee-facing surfaces use `display_name` instead. **Not user-mutable** (PATCH does not accept it), but is rewritten by the ingest pipeline when a converter runs — for example a vendor-format upload becomes `<stem>.edf` after its converter so the filename matches the stored format. |
 | `display_name` | Nullable. Grantee-visible label. Defaults to the `stored_name` hash prefix (first 8 chars, uppercase) when unset. Editable via PATCH; set to `""` to clear. The collection bulk-rename endpoint writes this field. |
 | `stored_name` | Unique name under `RECORDINGS_UPLOAD_PATH`. Format: 32 hex chars + extension. Never derived from user input. **Immutable** across the recording's lifetime (the file is rewritten in place during de-identification, but the name is not). |

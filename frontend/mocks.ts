@@ -1764,6 +1764,7 @@ function recordingOut(r: MockRecording) {
         original_name: r.original_name,
         display_name: resolvedDisplayName(r),
         has_custom_name: !!(r.custom_name ?? '').trim(),
+        is_author: true,
         processing_error: r.processing_error || null,
         file_extension: r.file_extension,
         file_size: r.file_size,

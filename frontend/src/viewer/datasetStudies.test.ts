@@ -43,6 +43,7 @@ const recording = (overrides: Partial<Recording> = {}): Recording => ({
     has_custom_name: false,
     hash: 'a'.repeat(32),
     interruptions: [],
+    is_author: false,
     labels: [],
     meta: {
         data_record_count: 600,

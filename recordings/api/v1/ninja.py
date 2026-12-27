@@ -296,12 +296,17 @@ class RecordingOut(Schema):
     the bytes as uploaded (``Recording.file_hash``) is never serialised, to
     anyone. ``created_at`` is exact for the author and superusers and
     truncated to the first of its month for every other reader.
+
+    ``is_author`` says whether the caller uploaded the recording, so that a
+    client can leave out what only an author may do. It names nobody, and a
+    superuser who is not the author gets False.
     """
 
     hash: str
     original_name: str | None = None
     display_name: str
     has_custom_name: bool = False
+    is_author: bool = False
     processing_error: str | None = None
     file_extension: str
     file_size: int
@@ -486,6 +491,13 @@ def _has_custom_display_name(recording) -> bool:
     return bool((recording.display_name or "").strip())
 
 
+def _is_author(user, recording, fed) -> bool:
+    """Return True when the caller is the local account that authored *recording*; never for a federated peer."""
+    if fed is not None or user is None or not getattr(user, "is_authenticated", False):
+        return False
+    return getattr(recording, "author_id", None) == user.pk
+
+
 def _can_see_original_name(user, recording, fed) -> bool:
     """Return True when the caller may see ``Recording.original_name``.
 
@@ -500,7 +512,7 @@ def _can_see_original_name(user, recording, fed) -> bool:
         return False
     if getattr(user, "is_superuser", False):
         return True
-    return getattr(recording, "author_id", None) == user.pk
+    return _is_author(user, recording, fed)
 
 
 def _visible_created_at(recording, *, exact: bool, release_month: datetime | None = None) -> datetime:
@@ -1491,6 +1503,7 @@ def _build_recording_out(
         "original_name": (recording.original_name if can_see_author_fields else None),
         "display_name": _resolve_display_name(recording),
         "has_custom_name": _has_custom_display_name(recording),
+        "is_author": _is_author(user, recording, fed),
         "processing_error": ((recording.processing_error or None) if can_see_author_fields else None),
         "file_extension": recording.file_extension,
         "file_size": recording.file_size,

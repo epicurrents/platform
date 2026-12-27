@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { t } from '#i18n'
 import { formatDuration } from '#lib/format'
+import { useAuthStore } from '#stores/auth'
 import { useRecordingsStore } from '#stores/recordings'
 import { deleteRecording, recordingName, type Recording } from '#api/recordings'
 import { showToast } from '#lib/toast'
@@ -20,6 +21,7 @@ const RECENT_LIMIT = 10
 const NEEDS_ATTENTION_LIMIT = 5
 
 const router = useRouter()
+const authStore = useAuthStore()
 const store = useRecordingsStore()
 
 onMounted(() => {
@@ -120,6 +122,11 @@ function onEdited (updated: Recording) {
 
 const deletingRec = ref<Recording | null>(null)
 const deleteLoading = ref(false)
+
+/** Mirrors the backend rule: only the author or a superuser may trash a recording, whatever a grant says. */
+function canDelete (rec: Recording) {
+    return rec.is_author || authStore.isSuperuser
+}
 
 function openDelete (rec: Recording) {
     deletingRec.value = rec
@@ -291,7 +298,7 @@ async function confirmDelete () {
                                 <wa-icon name="paperclip" slot="icon"></wa-icon>
                                 {{ t('Attach media', SCOPE) }}
                             </wa-dropdown-item>
-                            <wa-dropdown-item value="delete" variant="danger">
+                            <wa-dropdown-item v-if="canDelete(rec)" value="delete" variant="danger">
                                 <wa-icon name="trash" slot="icon"></wa-icon>
                                 {{ t('Delete', SCOPE) }}
                             </wa-dropdown-item>

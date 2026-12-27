@@ -37,6 +37,8 @@ export interface Recording {
     display_name: string
     /** True when the author set an explicit display_name (vs the hash-prefix fallback). */
     has_custom_name: boolean
+    /** Whether the signed-in account uploaded the recording. False for a superuser who did not. */
+    is_author: boolean
     /** Author-only failure detail when status is 'failed'; null for grantees and successful recordings. */
     processing_error: string | null
     file_extension: string
