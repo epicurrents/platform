@@ -649,6 +649,7 @@ For development checkouts where you want manual control:
 ```bash
 git pull
 git submodule update --init --recursive
+scripts/fetch-viewer-packages.sh
 scripts/apply-changes.sh
 ```
 
@@ -746,16 +747,16 @@ A Node 24 container defined in `docker-compose.yml` under the `build` profile. P
 docker compose --profile build run --rm frontend-build
 ```
 
-Runs `npm ci --ignore-scripts` in `frontend/`, then the same in `frontend/viewer/`, then `npm run build:viewer && npm run build`. Outputs `frontend/dist` and `frontend/viewer-dist` directly to the host filesystem via bind-mount. node_modules go to named volumes (`frontend-node-modules`, `frontend-viewer-node-modules`) so the container's linux-x64 binaries don't collide with the host's npm install if a developer also runs npm locally.
+Runs `npm ci --ignore-scripts` in `frontend/`, then the same in `frontend/viewer/`, builds the viewer's packages, then runs `npm run build:viewer && npm run build`. Outputs `frontend/dist` and `frontend/viewer-dist` directly to the host filesystem via bind-mount. node_modules go to named volumes (`frontend-node-modules`, `frontend-viewer-node-modules`) so the container's linux-x64 binaries don't collide with the host's npm install if a developer also runs npm locally.
 
-npm runs as the account that owns `./frontend`, without the packages' install scripts, and sees `projects/` read-only, so a compromised npm package cannot write the Python that the next image build copies into the platform. It can still change the rest of `frontend/`, the bundle the browser loads included. The links a project's frontend needs in `projects/` are made by the `frontend-links` service, which compose runs first; do not pass `--no-deps`. The image is pinned by digest in `docker-compose.yml` and bumped by hand.
+npm runs as the account that owns `./frontend`, without the packages' install scripts, and sees `projects/` read-only, so a compromised npm package cannot write the Python that the next image build copies into the platform. It can still change the rest of `frontend/`, the bundle the browser loads included. The links a project's frontend needs in `projects/`, and the directories the `node_modules` volumes are mounted on, are made by the `frontend-links` service, which compose runs first; do not pass `--no-deps`. The image is pinned by digest in `docker-compose.yml` and bumped by hand.
 
 **Two use cases:**
 
 1. **Deploy host (production)** — invoked by `scripts/update.sh --from repo` as the canonical way to refresh the frontend bundles on each deploy. The host carries the frontend source and viewer submodule on disk; the Node toolchain is what we don't want installed there, and the `frontend-build` service provides it via Docker without polluting the host.
 2. **Dev convenience** — developers without Node installed on their machine can use it as an alternative to `scripts/rebuild-frontend.sh`. Slower than running npm directly on the host (container start overhead), but doesn't require Node installation.
 
-> **Production-deploy prerequisites.** A clean clone is self-sufficient: `git clone + git submodule update + scripts/update.sh --from repo` produces a working stack with no manual prep. The `frontend-build` container runs `npm run build:tsc-all` in the viewer submodule before the platform build, which populates the per-workspace `dist/` directories (`viewer/util/*/dist`, `viewer/epicurrents/*/dist`) that the platform's vite aliases reference. tsc-only — webpack UMD outputs are not needed for the deploy path.
+> **Production-deploy prerequisites.** The viewer submodule holds none of its packages. `bootstrap.sh` and `scripts/update.sh --from repo` fetch them at the commits [frontend/viewer-packages.txt](../frontend/viewer-packages.txt) pins; before running the service by hand on a fresh clone, or after `update.sh --no-pull` on one, run `scripts/fetch-viewer-packages.sh` on the host, since the container has no git. The service builds them in full when the pinned set is not the one it built last, which adds a few minutes, and runs only `npm run build:tsc-all` otherwise.
 
 ### Update submodules to their latest commits
 
@@ -765,7 +766,7 @@ git add .gitmodules <any-updated-submodule-paths>
 git commit -m "Update submodules"
 ```
 
-`--remote` pulls the latest commit of each submodule's tracked branch, regardless of what the platform repo had pinned. Review the diff before committing.
+`--remote` pulls the latest commit of each submodule's tracked branch, regardless of what the platform repo had pinned. Review the diff before committing. A new `frontend/viewer` commit also needs a set of packages that builds with it ([frontend/README.md](../frontend/README.md#the-viewers-packages)).
 
 ## Development-only operations
 

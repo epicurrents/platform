@@ -235,6 +235,7 @@ For developers who already have access to a running deployment (or want to run t
 git clone https://github.com/epicurrents/platform epicurrents
 cd epicurrents
 git submodule update --init --recursive
+scripts/fetch-viewer-packages.sh   # the viewer's packages, needed to build the frontend
 ```
 
 ### 2. Install Python dev dependencies

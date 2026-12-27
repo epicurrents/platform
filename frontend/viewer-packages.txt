@@ -1,0 +1,26 @@
+# The viewer packages the frontend is built from: directory under frontend/viewer, repository, commit.
+# scripts/fetch-viewer-packages.sh reads this file, and rewrites it with --record.
+#
+# "builder" is the frontend/viewer commit the rest was built with. Bumping the submodule means
+# recording a set that builds with it; a release's manifest.json names the commits it was made from.
+# Every public package is here, since the lockfile and the interface's type-check need them all.
+builder b1043ef6a0a8f21a05216a72f3b80fb21fb497b6
+util/scoped-event-log https://github.com/sam-19/scoped-event-log bc6e2bab9faf054a0aa43de9a0094f7add97e8bf
+util/scoped-event-bus https://github.com/sam-19/scoped-event-bus a260e03b7381064aee566dd5abcc1980a10dbdd8
+util/asymmetric-io-mutex https://github.com/sam-19/asymmetric-io-mutex a80f93fc3d57b14f5b00b7aa0cae6182a17903eb
+epicurrents/core https://github.com/epicurrents/core 114f2af01d99df96942058fc28a1a6c5e37cb6c6
+epicurrents/acc-module https://github.com/epicurrents/acc-module ee4a2a040fc2e0ddf84e235846ca0b5a1dadd9b9
+epicurrents/doc-module https://github.com/epicurrents/doc-module 031f5fa681c79cd7d66fe90cde2f13d1d287fea9
+epicurrents/eeg-module https://github.com/epicurrents/eeg-module 916e2b2eba2e30809ae1d807255a0fb6ab0f3b33
+epicurrents/emg-module https://github.com/epicurrents/emg-module 73ffef91a35719198ac6d9afe7dde15f5d278c91
+epicurrents/ncs-module https://github.com/epicurrents/ncs-module ec3d19bcadebb4f6acdcb46114088d75235311bf
+epicurrents/tab-module https://github.com/epicurrents/tab-module e63655ae1ade52189b6d30ea259f07c7e4c043f2
+epicurrents/csv-reader https://github.com/epicurrents/csv-reader b1e0233631ee47e98385205fa906534f47b7c2d8
+epicurrents/dicom-reader https://github.com/epicurrents/dicom-reader d96fc0f98d0e56c525b4af8c3598fcb930b1cb30
+epicurrents/edf-reader https://github.com/epicurrents/edf-reader fcd88e2f6c1fc1030fc191f7b3bb720b4ed909ba
+epicurrents/htm-reader https://github.com/epicurrents/htm-reader 230ee8e2a0d3d7e4f291327571cb067bf28fbac7
+epicurrents/pdf-reader https://github.com/epicurrents/pdf-reader 75d27edd4c6a064dec2641a96b45884fe5bc5b53
+epicurrents/wav-reader https://github.com/epicurrents/wav-reader 2c6cef13c79008dda7578552c3ee4936453a1648
+epicurrents/onnx-service https://github.com/epicurrents/onnx-service e29044552364438b2b08f78cca67d908a19f0abd
+epicurrents/pyodide-service https://github.com/epicurrents/pyodide-service 2c0153fb14da9679900769c7a52c5bd0b68b32ca
+interface https://github.com/epicurrents/interface 97003e9c264adc89b9ee3a46eae7370c90cc726c

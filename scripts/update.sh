@@ -2682,7 +2682,8 @@ else
         ok "Code up to date: $(git log -1 --format='%h %s')"
         info "Updating submodules"
         git submodule update --init --recursive
-        ok "Submodules up to date"
+        bash scripts/fetch-viewer-packages.sh
+        ok "Submodules and viewer packages up to date"
         # The active project is a separate repository cloned into projects/<name>/,
         # not a submodule, so neither the pull above nor the submodule update
         # reaches it. Without this it stays at whatever bootstrap cloned while the
