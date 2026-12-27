@@ -243,6 +243,31 @@ docker compose exec -T web python manage.py publish_agreement --label 2026-11 < 
 
 Accepting the agreement is not consent to processing personal data. The privacy notice states the basis for each purpose, and an agreement links to it rather than repeating it.
 
+## Confined accounts
+
+A project that admits people on a code signs their browser in to an ordinary account, and an ordinary account may upload recordings, make datasets, search for people and rename itself. `register_confinement(name, applies_to, routes)` in [confinement.py](confinement.py), called from the project's `AppConfig.ready()`, confines the accounts `applies_to(user)` answers true for to the routes it names, each a pattern matched against the whole path with its HTTP methods:
+
+```python
+register_confinement(
+    "example.session",
+    is_session_account,
+    [
+        (r"/recordings/api/v1/[0-9A-Z]{32}(?:/file(?:/slice)?)?", ["GET"]),
+        (r"/project/api/v1/sessions/[^/]+/answers", ["GET", "POST"]),
+    ],
+)
+```
+
+`ConfinedAccountMiddleware` answers `403 {"code": "account_confined"}` to every other API request of such an account, so a route the platform adds later is closed to it. The refusal writes no `Activity` row and logs `permission.confined_account_refused`. An account covered by two confinements reaches only what both allow.
+
+Name an object by the shape of its hash, as above: `[^/]+` would let in the fixed routes beside it, such as `/recordings/api/v1/channel-maps`.
+
+**Only API paths are confined.** A view a project mounts through `public_urls.py` is outside the API and has to turn such an account away itself.
+
+**Confinement only takes away.** A named route still applies its own permission checks. The routes exempt from the [user agreement](#user-agreement) stay open, the project's own included, since a confined account has to be able to read its auth state and sign out; most of the others are for a browser with no account at all. Its frontend must not offer it the rest: a page that calls a refused route fails for the user and fills the security log.
+
+**`applies_to` runs for every signed-in account** on each request to a route the confinement does not name, so keep it to an indexed query. It must stop answering true for an account that has become somebody's, or that person is confined with it.
+
 ## Affiliations
 
 An affiliation is a group recording the organisation its members belong to: a hospital, a university. It is a fact about an account, not a permission, and it grants nothing. [affiliations.py](affiliations.py) holds it.

@@ -92,6 +92,10 @@ MIDDLEWARE = [
     # AuthenticationMiddleware, which it reads, and before the audit middleware,
     # so a refusal writes no Activity row. See user/agreement.py.
     "user.agreement.AgreementGateMiddleware",
+    # Answers 403 to a request from an account a project has confined to named
+    # routes, on any other API route; inert until a project confines one. Placed
+    # as the gate above, for the same reasons. See user/confinement.py.
+    "user.confinement.ConfinedAccountMiddleware",
     "epicurrents.middleware.ApiActivityLoggingMiddleware",
     # Keeps a pool submission's body in memory: installs a memory-only upload
     # handler on the submission route before anything parses the body, and

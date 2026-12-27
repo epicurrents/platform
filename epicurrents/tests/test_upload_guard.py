@@ -86,6 +86,7 @@ def test_the_guard_runs_after_authentication_and_before_whatever_reads_the_body(
     assert order.index("epicurrents.middleware.ApiThrottleMiddleware") < guard
     for later in (
         "user.agreement.AgreementGateMiddleware",
+        "user.confinement.ConfinedAccountMiddleware",
         "epicurrents.middleware.ApiActivityLoggingMiddleware",
         "recordings.upload_handlers.SubmissionUploadMiddleware",
         "recordings.direct_upload.PreparedUploadMiddleware",
