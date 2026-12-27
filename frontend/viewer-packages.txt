@@ -4,7 +4,7 @@
 # "builder" is the frontend/viewer commit the rest was built with. Bumping the submodule means
 # recording a set that builds with it; a release's manifest.json names the commits it was made from.
 # Every public package is here, since the lockfile and the interface's type-check need them all.
-builder b1043ef6a0a8f21a05216a72f3b80fb21fb497b6
+builder d2bbdae32e659cccb55961a4d90fecd658bc457f
 util/scoped-event-log https://github.com/sam-19/scoped-event-log bc6e2bab9faf054a0aa43de9a0094f7add97e8bf
 util/scoped-event-bus https://github.com/sam-19/scoped-event-bus a260e03b7381064aee566dd5abcc1980a10dbdd8
 util/asymmetric-io-mutex https://github.com/sam-19/asymmetric-io-mutex a80f93fc3d57b14f5b00b7aa0cae6182a17903eb
