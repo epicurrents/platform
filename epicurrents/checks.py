@@ -359,7 +359,8 @@ def check_api_parsers(app_configs, **kwargs):
     return [
         Warning(
             f"{getattr(api, 'title', 'A Ninja API')} at /{prefix} reads a request body whatever its Content-Type.",
-            hint="Build the NinjaAPI with parser=JSONParser() from epicurrents.parsers.",
+            hint="Build the NinjaAPI with parser=JSONParser() from epicurrents.parsers. It matters most for a route "
+            "that signs a browser in: no session helper has checked a CSRF token there.",
             id="epicurrents.W061",
         )
         for prefix, api in _root_routes(get_resolver().url_patterns)

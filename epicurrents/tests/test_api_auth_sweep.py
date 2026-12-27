@@ -17,6 +17,7 @@ import pytest
 from epicurrents.tests.auth_sweep import (
     delegates_that_do_not_authenticate,
     iter_operations,
+    logins_open_to_forms,
     stale_allowlist_entries,
     unauthenticated,
     unchecked_share_token_reads,
@@ -47,6 +48,11 @@ ANONYMOUS_ALLOWLIST = {
 # Each helper's own source is asserted to authenticate in test_delegates_authenticate.
 AUTHENTICATING_DELEGATES = {
     "annotations.api.v1.ninja": ("_list_for_target",),
+}
+
+# (module, view function name) → what keeps another site from signing a visitor in through this endpoint.
+PROTECTED_LOGINS = {
+    ("user.api.v1.ninja", "oidc_callback"): "the state must match the one this browser's session started the flow with",
 }
 
 
@@ -82,6 +88,12 @@ class TestApiAuthSweep:
             violations
         )
 
+    def test_no_login_is_open_to_a_form_on_another_site(self):
+        found = logins_open_to_forms(_platform_operations(), PROTECTED_LOGINS)
+        assert not found, "Operations that sign a browser in without a JSON body or a CSRF check:\n  " + "\n  ".join(
+            found
+        )
+
     def test_delegates_authenticate(self):
         """Every helper the sweep accepts as carrying auth must itself call a _require_* helper."""
         broken = delegates_that_do_not_authenticate(AUTHENTICATING_DELEGATES)
@@ -91,3 +103,4 @@ class TestApiAuthSweep:
         """Every allowlist entry must correspond to a mounted operation, so removals surface here."""
         stale = stale_allowlist_entries(_platform_operations(), ANONYMOUS_ALLOWLIST)
         assert not stale, f"ANONYMOUS_ALLOWLIST entries with no mounted operation: {stale}"
+        assert not stale_allowlist_entries(_platform_operations(), PROTECTED_LOGINS)
