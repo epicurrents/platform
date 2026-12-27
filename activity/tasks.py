@@ -22,6 +22,19 @@ def verify_audit_integrity():
     return run_integrity_check()
 
 
+@shared_task
+def seal_activity_days():
+    """Seal the finished days of ``Activity`` rows that have no digest yet; see ``activity.digests``."""
+    from activity.digests import seal_finished_days
+    from activity.models import Activity
+    from activity.system_activity import with_system_activity
+
+    with with_system_activity("activity.digest.seal", interface=Activity.Interface.CELERY):
+        sealed = seal_finished_days()
+    logger.info("seal_activity_days: sealed=%d", sealed)
+    return {"sealed": sealed}
+
+
 # Longer than any run can take with the receiver's 15-second timeouts, shorter than the five-minute cadence.
 _ANCHOR_LOCK_SECONDS = 240
 
