@@ -63,21 +63,13 @@ export default defineConfig(({ mode }) => {
                 name: 'Epicurrents',
                 fileName: 'epicurrents-lib',
             },
-            minify: 'esbuild',
             outDir: abs(`./viewer-dist/${segment}`),
             emptyOutDir: true,
             target: 'esnext',
-        },
-        esbuild: {
-            supported: {
-                'top-level-await': true,
-            },
-            keepNames: true,
-        },
-        optimizeDeps: {
-            esbuildOptions: {
-                target: 'esnext',
-                keepNames: true,
+            // The bundler's own keepNames, not esbuild's: esbuild's minifier runs on the finished chunk and puts its
+            // name helper below the bundler's own helpers, which call it, so the UMD file threw on load.
+            rolldownOptions: {
+                output: { keepNames: true },
             },
         },
         // Classic worker format: the reader packages' worker bundles are UMD and use
