@@ -173,6 +173,30 @@ The middleware also populates `Activity.project` from `EPICURRENTS_PROJECT` when
 
 `AnonymousUploadMiddleware` in [upload_guard.py](upload_guard.py) answers 401 to a multipart body over `DATA_UPLOAD_MAX_MEMORY_SIZE` from a caller without a session, before anything reads it. Ninja resolves a view's `File(...)` parameters before the view authenticates the caller, so an upload route would otherwise write the body to disk first. It covers every path, so a project's upload route needs nothing of its own; a smaller anonymous body still reaches the route. A route that authenticates by a token rather than a session is anonymous to the middleware, so it takes uploads up to that size only.
 
+## Limiting wrong codes
+
+A project route that lets a caller in on a short code, with no account behind it, uses `FailedCodeLimit` from [code_limit.py](code_limit.py). The request throttle is no protection there: it allows an address without an account 1,000 requests a minute, because a class or a hospital can share one.
+
+```python
+_JOIN_CODES = FailedCodeLimit("myproject.join")
+
+
+def join(request, code: str):
+    _JOIN_CODES.check(request)
+    session = Session.objects.filter(code=code).first()
+    if session is None:
+        _JOIN_CODES.record_failure(request)
+        raise HttpError(404, "No such code")
+```
+
+The limit is 100 wrong codes per address in 10 minutes unless the route says otherwise, and an address over it gets 429 until the 10 minutes from its first wrong code are over. Only wrong codes count, so any number of people behind one address can join with the right one. An address over the limit is refused with the right code too, and a right code clears nothing: either would help a guesser. Reaching the limit is logged once as `auth.code_lockout`.
+
+- **Every route that says whether a code exists shares one scope.** A second route with its own limit, or none, is a second budget.
+- **The code still has to be long.** An attacker with many addresses has the limit many times over, and every code in use is another one to hit. Eight random characters out of 32 leave room for both; six digits do not.
+- **Only the routes that take a new visitor's code check it.** Someone already let in is known by their session or token. A page that keeps polling with a code that has expired counts as wrong codes and can use up the limit for its whole network.
+- **`TRUSTED_PROXIES` has to name every proxy.** Behind an unlisted one all callers share its address, and one person guessing stops everybody from joining.
+- **It needs the shared cache.** The production settings' Redis is one count for all workers; the in-memory cache of the development settings is one per process. A cache error fails the request, as at login, where the request throttle lets it through.
+
 ## Versioning and the platform pin
 
 The platform version lives in [version.py](version.py) as `__version__`, re-exported as `epicurrents.__version__`. It is [semantic](https://semver.org): a release tags that exact value as `v<version>`. Releases are plain `MAJOR.MINOR.PATCH` — pre-release and build metadata are part of semver but are rejected rather than half-supported, because their precedence rules are subtle and nothing needs them yet.
@@ -200,6 +224,7 @@ Covered — a breaking change to any of these bumps the major:
 - The URL mount points (`/project/api/v1/`, `/project/<name>/`, `/plugin/<name>/`).
 - Core model names and their identity fields, which project foreign keys point at.
 - `new_share_token()` in [share_tokens.py](share_tokens.py), the one way to make a share token. Nothing in `AccessRight` makes one, so a project that writes token rows itself calls it; a row it fills with a token of its own making is listed by `weak_share_tokens` when it is shorter than a generated one.
+- `FailedCodeLimit` in [code_limit.py](code_limit.py), its `check` and `record_failure`: a [limit on wrong codes](#limiting-wrong-codes) for a route that lets a caller in on a code alone.
 - The `Recording.status` values and what each means, which projects filter on, and the post-ingest lifecycle's extension points: `register_reconstruction_stage` and its stage contract, `register_derive_job`, and `register_lifecycle_provider` ([recordings/README.md → Post-ingest lifecycle](../recordings/README.md#post-ingest-lifecycle)).
 
 Not covered: everything else, including any name not documented as an extension point. The surface is expected to widen as more of it is written down; it is not expected to shrink.
@@ -468,6 +493,7 @@ pytest epicurrents/tests/
 | `test_upload_guard.py` | A large anonymous multipart body is refused on every path before a part of it is stored, and the guard's place in `MIDDLEWARE`. |
 | `test_middleware_failure_modes.py` | MIDDLEWARE ordering, `transaction.on_commit` runs inside request context, Activity-insert failure degrades gracefully, federated inbound carries `actor=None`. |
 | `test_route_matrix.py` | Contract — every mounted operation × 14 caller classes × 6 object states against `route_matrix/expected/`, with known-wrong cells as strict expected failures. Marked `route_matrix`, deselected by default; CI runs it in its own job. |
+| `test_code_limit.py` | `FailedCodeLimit`: what counts, per address and scope, the window, and the single log entry. |
 | `test_security_log_taxonomy.py` | Contract — every `log_security_event(...)` call site uses a documented event-type, and every documented event-type has at least one call site. |
 
 ## Gotchas

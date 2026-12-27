@@ -30,6 +30,13 @@ Event types in current use:
 - ``auth.login_lockout`` — failure threshold reached; the account is now in
   the lockout window.
 - ``auth.login_blocked`` — login attempt during an active lockout.
+- ``auth.code_lockout`` — one address sent as many wrong codes as
+  ``epicurrents.code_limit`` allows and is refused until the window ends, for
+  a route that lets a caller in on a code alone. Logged once per window, not
+  per refused request. One is what a shared network's typing errors can
+  cause; a run of them, or several addresses at once, is somebody guessing.
+  Fields: ``ip``, ``scope`` (the kind of code, never the code), ``failures``,
+  ``window_seconds``.
 - ``auth.password_reset_rate_limited`` — repeated reset requests for one email.
 - ``auth.2fa_failed`` — a second-factor code was rejected. ``actor_id``
   identifies the account; ``attempts`` counts consecutive failures at the login
