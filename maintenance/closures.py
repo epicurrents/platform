@@ -9,15 +9,15 @@ appends a line to ``closures.jsonl`` in the spool, which snapshots and restores 
     {"at": …, "change": <change-log pk>, "hash": <its after_hash>, "model": "epicurrents.accessright", "id": "12",
      "stamp": <the row's creation time>, "state": {"can_read": true, …}}
 
-``state`` is what the watched fields hold after the change, ``null`` when the row was deleted. Identifiers, times and
-flags only, per AGENTS.md → *Activity metadata carries identifiers, never names*: ``file`` is the random stored name
-of a deleted row's file, and a changed credential is recorded as having changed, never as a value.
+``state`` is what the watched fields hold after the change, ``null`` when the row was deleted. Identifiers, times, flags
+and status values only, per AGENTS.md → *Activity metadata carries identifiers, never names*: ``file`` is the random
+stored name of a deleted row's file, and a changed credential is recorded as having changed, never as a value.
 
 :func:`reapply` runs after a restore. A line whose change-log row is missing from the database is a change the restore
-undid, and the last line for its row says how the row stood. The replay only ever closes: it clears a permission, sets
-a trash date, brings an expiry forward, removes a membership or deletes a row, and never opens what the restored
-database has closed. ``stamp`` guards against a reused primary key. Changes made outside an audited scope, a raw
-shell's for one, are not recorded and so not replayed.
+undid, and the last line for its row says how the row stood. The replay only ever closes: it clears a permission, sets a
+closing status or a trash date, brings an expiry forward, removes a membership or deletes a row, and never opens what
+the restored database has closed. ``stamp`` guards against a reused primary key. Changes made outside an audited scope,
+a raw shell's for one, are not recorded and so not replayed.
 """
 
 import json
@@ -49,6 +49,26 @@ CLOSES_WHEN_TRUE = "true"
 CLOSES_WHEN_SET = "set"
 CLOSES_EARLIER = "earlier"
 CLOSES_WHEN_CLEARED = "cleared"
+CLOSES = frozenset({CLOSES_WHEN_FALSE, CLOSES_WHEN_TRUE, CLOSES_WHEN_SET, CLOSES_EARLIER, CLOSES_WHEN_CLEARED})
+
+
+@dataclass(frozen=True)
+class ClosingValues:
+    """The values of a status field that close the row; made by :func:`closes_at`."""
+
+    values: tuple[str, ...]
+
+
+def closes_at(*values: str) -> ClosingValues:
+    """How a status field closes: by holding one of *values*, a session's ``"closed"`` for one.
+
+    A replay sets the value recorded, and leaves a row that already holds one of *values* alone. The value goes on
+    the record's line, so a field that holds typed text has no place here: the check asks for ``choices``.
+    """
+    if not values:
+        raise ValueError("Name at least one value that closes the field.")
+    return ClosingValues(values)
+
 
 _replaying: ContextVar[bool] = ContextVar("maintenance_closures_replaying", default=False)
 _unwritable_reported = False
@@ -69,7 +89,7 @@ class Closure:
     """How one model's rows are closed, and how a replay closes them again; see :func:`register_closure`."""
 
     stamp: str
-    fields: dict[str, str] = field(default_factory=dict)
+    fields: dict[str, str | ClosingValues] = field(default_factory=dict)
     members: Members | None = None
     deletion_closes: bool = False
     remove: Callable | None = None
@@ -86,13 +106,14 @@ class CredentialSource:
 
 _CLOSURES: dict[str, Closure] = {}
 _CREDENTIALS: dict[str, CredentialSource] = {}
+_NOTHING_TO_CLOSE: dict[str, str] = {}
 
 
 def register_closure(
     model_label: str,
     *,
     stamp: str = "created_at",
-    fields: dict[str, str] | None = None,
+    fields: dict[str, str | ClosingValues] | None = None,
     members: Members | None = None,
     deletion_closes: bool = False,
     remove: Callable | None = None,
@@ -100,14 +121,26 @@ def register_closure(
 ) -> None:
     """Have a restore re-apply the closing changes made to *model_label* (lowercase ``app_label.model``) since.
 
-    *stamp* names the row's creation time, which tells it from another row given the same key. *fields* maps each
-    field that closes something to how it does (the ``CLOSES_*`` constants), and *members* names a membership whose
-    removal closes something. A deleted row is deleted again, by *remove* where
+    *stamp* names the row's creation time, which tells it from another row given the same key. *fields* maps each field
+    that closes something to how it does (a ``CLOSES_*`` constant, or :func:`closes_at` for a status), and *members*
+    names a membership whose removal closes something. The replay saves only the fields it closes, so one that moves
+    with another, a closing time beside a status, is named as well. A deleted row is deleted again, by *remove* where
     deleting it takes more than ``delete()``; with *deletion_closes* its fields are closed instead, for a model whose
-    deletion has a sanctioned path of its own. *file_root* returns the directory holding the row's ``stored_name``,
-    so that a file restored without its row is removed as well.
+    deletion has a sanctioned path of its own. *file_root* returns the directory holding the row's ``stored_name``, so
+    that a file restored without its row is removed as well.
     """
     _CLOSURES[model_label.lower()] = Closure(stamp, fields or {}, members, deletion_closes, remove, file_root)
+
+
+def register_nothing_to_close(model_label: str, *, reason: str) -> None:
+    """State that a restore may bring back any row of *model_label* as the backup holds it, and why.
+
+    ``manage.py check`` warns about a project's or plugin's model that has neither this nor a closure. It holds for the
+    model's many-to-many fields too: one that grants something needs a closure with ``members``.
+    """
+    if not reason.strip():
+        raise ValueError(f"{model_label}: say why nothing about it needs closing again.")
+    _NOTHING_TO_CLOSE[model_label.lower()] = reason
 
 
 def register_credential_source(model_label: str, *, fields, user_field: str) -> None:
@@ -464,8 +497,11 @@ def _plan(record: dict) -> _Plan | None:
     return _Plan(row, closure, fields=fields, members=members)
 
 
-def _closed_value(how: str, current, state: dict | None, name: str) -> tuple[bool, object]:
+def _closed_value(how: str | ClosingValues, current, state: dict | None, name: str) -> tuple[bool, object]:
     """Whether the recorded state had the field closed, or closed further than *current*, and the value it held."""
+    if isinstance(how, ClosingValues):
+        value = how.values[0] if state is None else state.get(name)
+        return value in how.values and current not in how.values, value
     if how in (CLOSES_WHEN_FALSE, CLOSES_WHEN_TRUE):
         closed = how == CLOSES_WHEN_TRUE
         return current is not closed and (state is None or state.get(name) is closed), closed
