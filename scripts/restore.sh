@@ -77,8 +77,8 @@ APP_SERVICES="web celery celery-beat"
 . "$SCRIPT_DIR/lib/compose.sh"
 compose_detect_runtime
 compose_require_runtime || die "No container runtime found."
-# A package installed before its start.sh recorded the stack's mode is refused,
-# since the files below would then be the wrong ones.
+# A package whose .env does not say which stack it runs is asked, and refused
+# when it cannot tell, since the files below would then be the wrong ones.
 if [ "$ROOT" = "$SCRIPT_DIR" ]; then
     compose_require_recorded_mode "$ROOT" || exit 1
 fi

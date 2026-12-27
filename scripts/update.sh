@@ -2597,17 +2597,17 @@ version=${PRE_VERSION:-unknown}
 $source_line"
 
     # If borgmatic is wired up and running, take a full backup too (data volumes).
-    # A package has no scripts/: the same two commands run from here instead of
-    # from the backup.sh at its root, so that the agent's root-owned copy of this
-    # script runs nothing more from the tree, and so that an update from a release
-    # that carried no backup.sh takes the backup too. In the running container,
-    # since a `run` against the entrypoint of 0.3 and earlier never returns.
+    # A package has no scripts/: the backup is made from here instead of by the
+    # backup.sh at its root, so that the agent's root-owned copy of this script
+    # runs nothing more from the tree, and so that an update from a release that
+    # carried no backup.sh takes the backup too. In the running container, since
+    # a `run` against the entrypoint of 0.3 and earlier never returns. The borg
+    # service prunes when it starts again at the end of the update.
     if service_running borg; then
         info "Borg is enabled — taking a full backup"
         if [ -x ./scripts/backup.sh ]; then
             ./scripts/backup.sh || warn "Borg backup reported an error; the local snapshot is still in place."
-        elif ! "${COMPOSE[@]}" exec -T borg borgmatic --config /run/borgmatic-active create --stats </dev/null \
-            || ! "${COMPOSE[@]}" exec -T borg borgmatic --config /run/borgmatic-active prune --stats </dev/null; then
+        elif ! "${COMPOSE[@]}" exec -T borg borgmatic --config /run/borgmatic-active create --stats </dev/null; then
             warn "Borg backup reported an error; the local snapshot is still in place."
         fi
     fi

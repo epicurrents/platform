@@ -660,9 +660,8 @@ class TestArchiveMode:
         assert result.returncode == 0, result.stderr
         calls = fakebin.calls()
         create_i = _index_of(calls, "exec -T borg borgmatic --config /run/borgmatic-active create")
-        prune_i = _index_of(calls, "exec -T borg borgmatic --config /run/borgmatic-active prune")
         overlay_i = _index_of(calls, "rsync")
-        assert -1 < create_i < prune_i < overlay_i, calls
+        assert -1 < create_i < overlay_i, calls
         assert not (tmp_path / "ran-from-the-tree").exists()
 
     def test_a_failed_full_backup_is_reported_and_does_not_stop_the_update(self, fakebin, tmp_path):

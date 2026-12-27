@@ -18,7 +18,7 @@ container through the same helper. See ``conftest.py`` for the fakebin pattern.
 import shutil
 import subprocess
 
-from scripts.tests.conftest import SCRIPTS_DIR, run_script, system_path
+from scripts.tests.conftest import SCRIPTS_DIR, run_script, system_path, web_container_stub
 
 ENABLE = "enable_plugin.sh"
 DISABLE = "disable_plugin.sh"
@@ -233,10 +233,20 @@ class TestEnablePlugin:
         root = tmp_path / "deployment"
         root.mkdir()
         _make_repo(root, env="DJANGO_MODE=production\n", dev=False, checkout=False)
+        fakebin.stub("docker", body=web_container_stub("development"))
         result = _run_packaged(ENABLE, fakebin, root, ["dicom"])
-        assert result.returncode != 0 and "start.sh" in result.stderr
+        assert result.returncode != 0 and "./start.sh once" in result.stderr
         assert (root / ".env").read_text() == "DJANGO_MODE=production\n"
-        assert not fakebin.has_call("compose")
+        assert not fakebin.has_call(" up ") and not fakebin.has_call(" run ")
+
+    def test_a_production_package_without_a_domain_is_driven_as_one(self, fakebin, tmp_path):
+        root = tmp_path / "deployment"
+        root.mkdir()
+        _make_repo(root, env="DJANGO_MODE=production\n", dev=False, checkout=False)
+        fakebin.stub("docker", body=web_container_stub("production"))
+        result = _run_packaged(ENABLE, fakebin, root, ["dicom"])
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call(f"docker compose -f {root}/docker-compose.yml -f {root}/docker-compose.prod.yml up -d")
 
     def test_a_package_with_a_domain_is_a_production_stack(self, fakebin, tmp_path):
         root = tmp_path / "deployment"

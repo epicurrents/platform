@@ -30,8 +30,8 @@ die()   { printf '\n\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 . "$SCRIPT_DIR/lib/compose.sh"
 compose_detect_runtime
 compose_require_runtime || exit 1
-# A package installed before its start.sh recorded the stack's mode is refused,
-# since the files below would then be the wrong ones.
+# A package whose .env does not say which stack it runs is asked, and refused
+# when it cannot tell, since the files below would then be the wrong ones.
 if [ "$ROOT" = "$SCRIPT_DIR" ]; then
     compose_require_recorded_mode "$ROOT" || exit 1
 fi

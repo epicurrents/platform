@@ -454,7 +454,7 @@ scripts/backup.sh
 
 A deployment installed from a package has this script and `restore.sh` at its root, so they are `./backup.sh` and `./restore.sh` there. Releases up to 0.3 carried neither.
 
-Creates a Borg backup (database dump, recordings, media uploads and DICOM files) and applies the retention policy. Backups land in the `borg-data` named volume, mounted at `/backup` in the borg container.
+Creates a Borg backup (database dump, recordings, media uploads and DICOM files) and applies the retention policy: every archive is kept for three days, and after that the newest of each day, week and month as `BACKUP_KEEP_DAILY`, `_WEEKLY` and `_MONTHLY` say. Backups land in the `borg-data` named volume, mounted at `/backup` in the borg container.
 
 ### List existing backups
 
@@ -531,11 +531,11 @@ The horizon is how long after a moment every copy of the database taken before i
 
 | Copy | Term | Default retention |
 |---|---|---|
-| Borg archives | A bound on the age at which a prune removes an archive, from `BACKUP_KEEP_DAILY`, `_WEEKLY`, `_MONTHLY` and the gap between runs (`BACKUP_INTERVAL` plus six hours for the run itself) | 187 days at 7 / 3 / 5 |
+| Borg archives | A bound on the age at which a prune removes an archive, from the three days every archive is kept, `BACKUP_KEEP_DAILY`, `_WEEKLY`, `_MONTHLY` and the gap between runs (`BACKUP_INTERVAL` plus six hours for the run itself) | 191 days at 7 / 3 / 5 |
 | The append-only remote | The archive bound plus `BACKUP_REMOTE_COMPACTION_DAYS` | Unbounded without the setting |
 | Snapshots under `backups/` | `BACKUP_SNAPSHOT_MAX_AGE_DAYS` plus a day | Unbounded without the setting: snapshots are kept by count |
 
-The archive bound is not the retention's nominal length. Borg does not count an archive an earlier rule already keeps towards a later rule, so the monthly archives begin where the weekly ones end: at 7 / 4 / 6 an archive can survive 219 days, where "six monthly" would suggest about 180. The bound is checked against a port of borg's own prune.
+The archive bound is not the retention's nominal length. Borg does not count an archive an earlier rule already keeps towards a later rule, so the monthly archives begin where the weekly ones end: at 7 / 4 / 6 an archive can survive 222 days, where "six monthly" would suggest about 180. The bound is checked against a port of borg's own prune.
 
 `BACKUP_SNAPSHOT_MAX_AGE_DAYS` applies to every snapshot whatever its label, the pre-update and backup ones and those taken by hand alike. The snapshot an unfinished update waits to be rolled back to is the exception. [update.sh](../scripts/update.sh) applies the limit when it updates, and the host agent runs `update.sh --prune-snapshots` once a day. On a deployment without the agent, schedule that command yourself, or the limit holds only from one update to the next. Setting it below the archive bound keeps the snapshots from lengthening the horizon.
 

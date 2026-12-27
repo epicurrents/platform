@@ -13,7 +13,7 @@ import subprocess
 
 import pytest
 
-from scripts.tests.conftest import SCRIPTS_DIR, stage_script
+from scripts.tests.conftest import SCRIPTS_DIR, stage_script, web_container_stub
 
 RESTORE = "restore.sh"
 
@@ -269,9 +269,9 @@ class TestFromAPackage:
         ("backup.sh", ["--list"], "run --rm borg borg list /backup"),
     )
 
-    def _run(self, fakebin, root, name, args):
+    def _run(self, fakebin, root, name, args, stub='case "$*" in *"ps --services"*) echo borg ;; esac'):
         script = _at_a_package_root(name, root)
-        fakebin.stub("docker", body='case "$*" in *"ps --services"*) echo borg ;; esac')
+        fakebin.stub("docker", body=stub)
         return subprocess.run(
             ["bash", str(script), *args],
             check=False,
@@ -297,12 +297,38 @@ class TestFromAPackage:
         if name == "restore.sh":
             assert (root / "update").is_dir() and not (tmp_path / "update").exists()
 
+    @pytest.mark.parametrize("running", [True, False])
     @pytest.mark.parametrize(("name", "args", "call"), CALLS)
-    def test_it_refuses_a_stack_whose_mode_was_never_recorded(self, fakebin, tmp_path, name, args, call):
+    def test_a_production_stack_without_a_domain_is_driven_as_one(self, fakebin, tmp_path, name, args, call, running):
+        """TLS terminated elsewhere: .env reads like an unrecorded local stack, and the web container says otherwise."""
+        root = tmp_path / "package"
+        root.mkdir()
+        (root / ".env").write_text("DJANGO_MODE=production\n")
+        result = self._run(fakebin, root, name, args, stub=web_container_stub("production", running=running))
+        assert result.returncode == 0, result.stderr
+        files = f"-f {root}/docker-compose.yml -f {root}/docker-compose.prod.yml"
+        assert fakebin.has_call(f"docker compose {files} {call}")
+        assert "hidden" not in result.stdout + result.stderr
+
+    @pytest.mark.parametrize(("name", "args", "call"), CALLS)
+    def test_a_local_stack_with_no_recorded_mode_is_refused(self, fakebin, tmp_path, name, args, call):
         """The production overlays would recreate the local stack's database container with other settings."""
         root = tmp_path / "package"
         root.mkdir()
         (root / ".env").write_text("DJANGO_MODE=production\n")
-        result = self._run(fakebin, root, name, args)
+        result = self._run(fakebin, root, name, args, stub=web_container_stub("development"))
         assert result.returncode != 0 and "./start.sh once" in result.stderr
+        assert not fakebin.has_call("borg")
+
+    @pytest.mark.parametrize(("name", "args", "call"), CALLS)
+    def test_a_stack_that_cannot_be_told_is_refused_without_sending_production_to_start_sh(
+        self, fakebin, tmp_path, name, args, call
+    ):
+        root = tmp_path / "package"
+        root.mkdir()
+        (root / ".env").write_text("DJANGO_MODE=production\n")
+        result = self._run(fakebin, root, name, args)
+        assert result.returncode != 0
+        assert "-f docker-compose.prod.yml up -d" in result.stderr
+        assert "Do not run it on a production deployment" in result.stderr
         assert not fakebin.has_call("borg")
