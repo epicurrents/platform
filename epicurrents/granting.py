@@ -25,6 +25,10 @@ membership is held to the same rule at read time rather than at the add:
 which of them the adder may still share and on what terms, and the dataset
 resolvers in ``library/permissions.py`` convey a member only while it holds.
 
+Code that writes a grant itself, a project's workflow, calls :func:`give_access`:
+it applies the same cap and raises :class:`GrantRefused` where a row written
+directly would convey nothing or less than it says.
+
 A grant outlives nothing it rests on: a row given by a delegate stands only
 while the delegate may still share the object, decided at read time
 (``epicurrents.permissions.settle_rows``), so :func:`conferrable_rights` and
@@ -37,7 +41,8 @@ rows the workflow issued and revokes itself, kept off the platform's grant
 surfaces. See ``register_share_guard`` and ``register_held_grants``.
 
 Contract tests: ``library/tests/test_grant_capping.py``, for peers
-``federation/tests/test_grant_capping.py``, for the standing delegations
+``federation/tests/test_grant_capping.py``, for grants written by code
+``epicurrents/tests/test_give_access.py``, for the standing delegations
 ``library/tests/test_membership_sharing.py``, and for delegated rows lapsing
 with their giver ``epicurrents/tests/test_delegated_grant_lapse.py``.
 """
@@ -50,6 +55,7 @@ from typing import Any
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from ninja.errors import HttpError
 
@@ -338,6 +344,164 @@ def log_amplification_refused(user: Any, obj: Any, reason: str, *, ip: str | Non
         object_id=str(obj.pk),
         reason=reason,
     )
+
+
+class GrantRefused(Exception):
+    """A grant :func:`give_access` did not write. ``reason`` is one word for the caller to map to its own answer."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def give_access(
+    giver: Any,
+    obj: Any,
+    *,
+    target: Any = None,
+    group: Any = None,
+    apply_middleware: bool,
+    expires_at: datetime | None,
+    can_write: bool = False,
+    can_share: bool = False,
+    can_annotate: bool = False,
+    replacing: AccessRight | None = None,
+    held_by_caller: bool = False,
+) -> AccessRight:
+    """Give *target* or *group* read access to *obj* on *giver*'s behalf, or raise :class:`GrantRefused`.
+
+    For code that writes a grant with no grant endpoint in front of it, such as a project's workflow. A row written
+    with ``AccessRight.objects.create`` is accepted whoever its giver is, and conveys nothing when that giver may not
+    share the object, or less than it says when they hold less. This writes only a row its giver may give, on these
+    terms, at the time of the call. It lapses like any other when the giver later loses the right to share, and what
+    keeps the object itself from its readers, a failed ingest or a release gate for instance, is not looked at.
+
+    The grant always reads. *apply_middleware* and *expires_at* have no default because each is a decision: raw or
+    de-identified, and until when, ``None`` being no end.
+
+    *replacing* is a row given earlier to the same target, which takes these terms in full: a flag left out is taken
+    away. A contextual assessment recorded on it stays while its giver and *apply_middleware* do, since it is that
+    giver's finding about those terms. The author's own row takes no end, as they may read the object through it alone.
+    A delegate is held to what they could do by revoking it: they replace only a row they gave, and neither cut short
+    nor turn raw one that keeps somebody's access de-identified where revoking it would leave them reading raw.
+    Without *replacing* a target that holds a row, expired or lapsed ones included, is refused, since that row may be
+    somebody else's decision. *held_by_caller* passes the share guards (:func:`register_share_guard`) and lets
+    *replacing* be a held grant (:func:`register_held_grants`), for the workflow that registered them and is letting in
+    the people it holds the object for.
+
+    ``GrantRefused.reason`` is one of:
+
+    - ``trashed``: the object is in the trash.
+    - ``held``: a share guard holds it, or *replacing* is a grant some workflow holds.
+    - ``giver_may_not_share``: the giver is not its author or a superuser and holds no standing right to share it.
+    - ``can_read``, ``can_write``, ``can_annotate``, ``apply_middleware``, ``expires_at``: the giver may share it, but
+      not on these terms (:func:`confer_refusal`).
+    - ``expired``: *expires_at* has passed.
+    - ``dedicated_group``: the group belongs to a feature and grants nothing.
+    - ``already_granted``: the target holds a row on the object.
+    - ``not_found``: *replacing* is gone, or is a row on another object or for another target.
+    - ``given_by_another``: *replacing* was given by somebody else, and the giver is a delegate.
+    - ``would_widen``: the giver is a delegate, and ending *replacing* sooner, taking ``can_share`` from it or turning
+      it raw could give somebody raw access that revoking it is refused for.
+    - ``authors_row``: *replacing* is the author's own row, and *expires_at* would end it.
+
+    The messages name nobody. The row is recorded in the change log of the activity in scope; the verb is the caller's
+    to log, and so is a refusal that answers a person's request (:func:`log_amplification_refused`). On a model with no
+    ``author_id`` only a superuser, or someone a row lets share the object, can be the giver.
+    """
+    if (target is None) == (group is None):
+        raise ValueError("Give access to either a target or a group.")
+    if obj.pk is None:
+        raise ValueError("Save the object before giving access to it.")
+    expires_at = aware_expiry(expires_at)
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    where = {"content_type": content_type, "object_id": str(obj.pk)}
+    where |= {"access_target": target} if group is None else {"access_target_group": group}
+    terms = {
+        "access_giver": giver,
+        "can_read": True,
+        "can_write": can_write,
+        "can_share": can_share,
+        "can_annotate": can_annotate,
+        "apply_middleware": apply_middleware,
+        "expires_at": expires_at,
+    }
+
+    if getattr(obj, "deleted_at", None) is not None:
+        raise GrantRefused("trashed", "The object is in the trash.")
+    held = None if held_by_caller else share_refusal(obj)
+    if held:
+        raise GrantRefused("held", held)
+    if group is not None:
+        from user.dedicated_groups import dedicated_group
+
+        if dedicated_group(group.pk) is not None:
+            raise GrantRefused("dedicated_group", "This group exists for one purpose and grants nothing.")
+
+    with transaction.atomic():
+        if replacing is not None:
+            # As a revocation does: what the giver may do is decided on rows nobody else is changing.
+            lock_object_rows(content_type.pk, obj.pk)
+        rights = conferrable_rights(giver, obj)
+        _ensure_giver_may_give(rights, can_write, can_annotate, apply_middleware, expires_at)
+        if replacing is not None:
+            # Read again: saving the caller's copy of a row revoked meanwhile would insert it anew.
+            right = AccessRight.objects.filter(pk=replacing.pk, **where).first()
+            if right is None:
+                raise GrantRefused("not_found", "There is no such grant to replace.")
+            if not held_by_caller and held_grant_ids([right]):
+                raise GrantRefused("held", "A workflow holds this grant and changes it itself.")
+            author_id = getattr(obj, "author_id", None)
+            if expires_at is not None and author_id is not None and right.access_target_id == author_id:
+                raise GrantRefused("authors_row", "The author's own access right does not end.")
+            if not rights.unrestricted:
+                if right.access_giver_id != giver.pk:
+                    raise GrantRefused("given_by_another", "Only the author or a superuser may replace this grant.")
+                sooner = expires_at is not None and (right.expires_at is None or expires_at < right.expires_at)
+                less_sharing = right.can_share and not can_share
+                turned_raw = right.apply_middleware and not apply_middleware
+                if (sooner or less_sharing or turned_raw) and _widens_without(right, giver, obj, content_type):
+                    raise GrantRefused(
+                        "would_widen", "Only the author or a superuser may end a right that keeps access de-identified."
+                    )
+            if right.access_giver_id != giver.pk or right.apply_middleware != apply_middleware:
+                terms |= {"assessment_reference": "", "assessment_date": None}
+            for field, value in terms.items():
+                setattr(right, field, value)
+            right.save()
+            return right
+
+        already = GrantRefused("already_granted", "The target already holds an access right on the object.")
+        if AccessRight.objects.filter(**where).exists():
+            raise already
+        try:
+            with transaction.atomic():
+                return AccessRight.objects.create(**where, **terms)
+        except IntegrityError as error:
+            # Two grants at once both pass the check above, and the uniqueness constraint rejects the second.
+            if AccessRight.objects.filter(**where).exists():
+                raise already from error
+            raise
+
+
+def _ensure_giver_may_give(
+    rights: ConferrableRights, can_write: bool, can_annotate: bool, apply_middleware: bool, expires_at: datetime | None
+) -> None:
+    """Raise :class:`GrantRefused` unless a read grant on these terms by the holder of *rights* would stand."""
+    if not (rights.unrestricted or rights.can_share):
+        raise GrantRefused("giver_may_not_share", "The giver may not share the object, so the grant would not stand.")
+    refused = confer_refusal(
+        rights,
+        can_read=True,
+        can_write=can_write,
+        can_annotate=can_annotate,
+        apply_middleware=apply_middleware,
+        expires_at=expires_at,
+    )
+    if refused is not None:
+        raise GrantRefused(refused, f"The giver may share the object, but not on these terms ({refused}).")
+    if expires_at is not None and expires_at <= timezone.now():
+        raise GrantRefused("expired", "The grant would already have expired.")
 
 
 def ensure_can_revoke(
