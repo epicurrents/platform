@@ -8,6 +8,8 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-27
+
 The platform moves to 0.4.0 because a read-permission extension's answer changes meaning, and because an `AccessRight` row a project writes stands only while its giver may share the object. Every project and plugin moves its pin to `>=0.4,<0.5` after checking each `register_read_permission_extension` it makes against the first entry below, and each `AccessRight` row it writes against the entry on delegated grants. Several entries below ask the operator to run a command after upgrading; some of those trust the database as it stands or change rows another reads, so run them in the order [docs/operations.md → Upgrade from 0.3 to 0.4](docs/operations.md#upgrade-from-03-to-04) gives, not the order of the entries.
 
 ### Changed
@@ -637,7 +639,8 @@ Started at 0.x rather than 1.0.0 deliberately. The code is not early — it is f
 - `recordings.processors.edf._build_header` is now `build_header`. It was private with sixteen call sites across the federation middleware, the FUSE filesystem and a project. Its de-identifying counterpart `_build_clean_header` stays private on purpose: its blanking values are a PHI contract, not parameters.
 - `pandas` and `PyWavelets` left the platform's dependency closure for the one project that used them. A deployment needing them gets them from that project.
 
-[Unreleased]: https://github.com/epicurrents/platform/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/epicurrents/platform/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/epicurrents/platform/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/epicurrents/platform/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/epicurrents/platform/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/epicurrents/platform/compare/v0.2.0...v0.2.1
