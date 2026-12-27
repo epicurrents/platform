@@ -6,7 +6,7 @@ The platform's own routes are held to the login sweep in test_api_auth_sweep.py.
 from __future__ import annotations
 
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 import pytest
 from django.contrib import auth
@@ -15,7 +15,7 @@ from django.test import Client
 from django.urls import path
 from ninja import File, Header, NinjaAPI, Schema
 from ninja.files import UploadedFile
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, Field
 
 from annotations.models import Event
 from epicurrents.auth import enforce_session_csrf
@@ -48,6 +48,18 @@ class Outer(BaseModel):
     """A body that is no Ninja schema."""
 
     inner: list[Inner] = []
+
+
+class Renamed(Schema):
+    """A credential whose field has another name in Python."""
+
+    given: str = Field("", alias="accessToken")
+
+
+class RenamedOnInput(Schema):
+    """The same through one of several names it is read by."""
+
+    given: str = Field("", validation_alias=AliasChoices("entry", "join_code"))
 
 
 def _sign_in(request):
@@ -165,9 +177,33 @@ def header_token(request: HttpRequest, given: str = Header("", alias="X-Join-Tok
     """Takes a credential in a header."""
 
 
+@strict.get("/header-annotated")
+def header_annotated(request, given: Annotated[str, Header(alias="X-Join-Token")] = ""):
+    """Takes a credential in a header declared in the annotation."""
+
+
+@strict.post("/renamed")
+def renamed_field(request, payload: Renamed):
+    """Takes a credential under a field's alias."""
+
+
+@strict.post("/renamed-input")
+def renamed_on_input(request, payload: RenamedOnInput):
+    """Takes a credential under a field's validation alias."""
+
+
+@strict.get("/events-of-absent-app")
+def events_past_an_absent_app(request):
+    """Imports a model of an app that is not installed, then reaches an annotation model."""
+    from projects.example.models import RecordingNote
+
+    return RecordingNote, _events_of("one")
+
+
 urlpatterns = [path("strict/", strict.urls), path("lax/", lax.urls)]
 
 TAKE_A_CODE = {
+    "header_annotated",
     "header_token",
     "join_async",
     "join_checked",
@@ -177,6 +213,8 @@ TAKE_A_CODE = {
     "join_maybe",
     "join_path",
     "nested_code",
+    "renamed_field",
+    "renamed_on_input",
 }
 
 
@@ -187,7 +225,7 @@ def mounted(settings):
 
 def _operations():
     operations = list(iter_operations())
-    assert len(operations) == 15
+    assert len(operations) == 19
     return operations
 
 
@@ -224,13 +262,21 @@ class TestLogins:
 class TestAnnotationText:
     def test_a_view_that_never_asks_for_the_terms_is_a_question(self):
         lines = auth_sweep.annotation_text_questions(_operations(), {})
-        assert _views(lines) == {"events_after_a_read_check", "events_through_wrappers", "labels_by_local_import"}
+        assert _views(lines) == {
+            "events_after_a_read_check",
+            "events_past_an_absent_app",
+            "events_through_wrappers",
+            "labels_by_local_import",
+        }
         assert any(line.endswith("reads Event") for line in lines)
         assert any(line.endswith("reads Annotation, Label") for line in lines)
 
     def test_an_answered_question_is_left_out(self):
         answered = _entries({"events_after_a_read_check", "labels_by_local_import"}, "writes only")
-        assert _views(auth_sweep.annotation_text_questions(_operations(), answered)) == {"events_through_wrappers"}
+        assert _views(auth_sweep.annotation_text_questions(_operations(), answered)) == {
+            "events_past_an_absent_app",
+            "events_through_wrappers",
+        }
 
 
 class TestCredentials:

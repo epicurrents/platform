@@ -172,12 +172,22 @@ def stale_allowlist_entries(operations, allowlist: dict) -> list[tuple[str, str]
     return [key for key in allowlist if key not in live]
 
 
+def _alias_names(declared) -> Iterator[str]:
+    """The other names a field or a parameter goes by, as a header's own name or an alias of a schema's field."""
+    for alias in (getattr(declared, "alias", None), getattr(declared, "validation_alias", None)):
+        for name in getattr(alias, "choices", [alias]):
+            if isinstance(name, str):
+                yield name
+
+
 def _field_names(annotation, seen: set) -> Iterator[str]:
     """The fields of the schemas *annotation* names, nested ones and those inside ``X | None`` or ``list[X]`` too."""
+    yield from _alias_names(annotation)
     if inspect.isclass(annotation) and issubclass(annotation, BaseModel) and annotation not in seen:
         seen.add(annotation)
         for name, field in annotation.model_fields.items():
             yield name
+            yield from _alias_names(field)
             yield from _field_names(field.annotation, seen)
     for part in get_args(annotation):
         yield from _field_names(part, seen)
@@ -196,7 +206,7 @@ def _parameter_names(view_func) -> set[str]:
                 # Imported for type checking only, so not the type of anything Ninja fills in, such as the request.
                 annotation = None
         names.add(name)
-        names.add(getattr(parameter.default, "alias", None) or name)
+        names.update(_alias_names(parameter.default))
         names.update(_field_names(annotation, set()))
     return names
 
@@ -207,7 +217,8 @@ def credentials_unstated(operations, allowlist: dict, *, not_credentials: tuple[
     A route taking a parameter named like a credential (:data:`CREDENTIAL_NAME`) needs a :class:`Credential` with
     every question answered. *not_credentials* names parameters that only look like one, such as a diagnosis code.
     A route whose credential is checked by a helper named ``_require_*`` needs no allowlist entry and is not asked, so
-    a project gives such a helper another name.
+    a project gives such a helper another name. A credential that the view reads from ``request`` itself, out of a
+    header or the query string, is not seen either.
     """
     unstated = []
     for path, methods, view_func in operations:
@@ -261,8 +272,9 @@ def _named_objects(function) -> Iterator[object]:
                 for alias in node.names:
                     module, top = importlib.import_module(alias.name), alias.name.partition(".")[0]
                     known[alias.asname or top] = module if alias.asname else importlib.import_module(top)
-        except ImportError:
-            # An optional dependency that is not installed; the function handles its absence.
+        except (ImportError, RuntimeError):
+            # An optional dependency that is not installed, or a model of an app that is not (Django's RuntimeError);
+            # the function handles its absence.
             continue
 
     def resolve(node):
