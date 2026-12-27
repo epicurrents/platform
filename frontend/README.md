@@ -237,7 +237,7 @@ A target reports its outcome as a message rather than throwing, and the gate's 4
 
 | Path | View | Description |
 |---|---|---|
-| `/` | `HomeView` | Recording list with upload, rename, delete |
+| `/` | `HomeView` | Recording list with upload, rename, delete (delete on one's own recordings, or for a superuser) |
 | `/library` | `LibraryView` | Top-level collections list |
 | `/library/collections/:id` | `CollectionView` | Collection detail — items, access rights |
 | `/datasets` | `DatasetsView` | Dataset list |

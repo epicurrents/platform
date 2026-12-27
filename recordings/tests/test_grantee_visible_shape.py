@@ -37,6 +37,7 @@ RECORDING_KEYS = {
     "original_name",
     "display_name",
     "has_custom_name",
+    "is_author",
     "processing_error",
     "file_extension",
     "file_size",
@@ -259,6 +260,17 @@ class TestGranteeVisibleShape:
         for signal in body["meta"]["signals"]:
             assert signal["source_label"] is None
             assert signal["source_index"] is None
+
+    @pytest.mark.parametrize("reader", ["author", *READERS])
+    def test_is_author_is_true_for_the_author_alone(self, shape, reader):
+        assert _get(shape, reader, "detail").json()["is_author"] is (reader == "author")
+
+    @pytest.mark.parametrize("reader", ["author", "grantee", "peer", "superuser"])
+    def test_the_listing_says_the_same(self, shape, make_superuser, reader):
+        """The home page offers Delete by this flag; a superuser is told apart by the account, not by the flag."""
+        shape["superuser"] = make_superuser()
+        (item,) = [i for i in _get(shape, reader, "list").json() if i["hash"] == _hash(shape["recording"])]
+        assert item["is_author"] is (reader == "author")
 
     @pytest.mark.parametrize("reader", ["author", *READERS])
     def test_stored_hash_is_the_digest_of_the_stored_bytes(self, shape, reader):
