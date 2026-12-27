@@ -548,7 +548,7 @@ class TestStudyListingAndDetail:
         assert body["studies"][0]["StudyInstanceUID"] == study.study_instance_uid
         url = body["studies"][0]["series"][0]["instances"][0]["url"]
         # Root-relative: a scheme and host taken from the request would be wrong behind a TLS proxy.
-        assert url.startswith("dicomweb:/plugin/dicom/api/v1/dicom/wado/?")
+        assert url.startswith(f"dicomweb:/plugin/dicom/api/v1/dicom/copies/{study.content_hash}/wado/?")
         assert f"studyUID={study.study_instance_uid}" in url
 
     def test_ohif_json_leaves_out_instances_that_are_not_ready(self, auth_client, make_study):
@@ -617,9 +617,9 @@ class TestStudyListingAndDetail:
 
 @pytest.mark.django_db
 class TestStudyViewer:
-    """The study's viewer address redirects to OHIF's DICOMweb source by UID, framed like the OHIF mount."""
+    """The study's viewer address redirects to OHIF's DICOMweb source by UID and hash, framed like the OHIF mount."""
 
-    def test_redirects_to_the_platform_source_by_uid(self, auth_client, make_study):
+    def test_redirects_to_the_platform_source_by_uid_and_hash(self, auth_client, make_study):
         from urllib.parse import parse_qs, urlsplit
 
         client, user = auth_client
@@ -628,7 +628,10 @@ class TestStudyViewer:
         assert response.status_code == 302
         location = urlsplit(response["Location"])
         assert location.path == "/plugin/dicom/ohif/viewer"
-        assert parse_qs(location.query) == {"StudyInstanceUIDs": [study.study_instance_uid]}
+        assert parse_qs(location.query) == {
+            "StudyInstanceUIDs": [study.study_instance_uid],
+            "copy": [study.content_hash],
+        }
 
     def test_may_be_framed_by_the_platform_only(self, auth_client, make_study):
         client, user = auth_client
@@ -696,6 +699,22 @@ class TestDeleteStudy:
         )
         assert client.delete(f"{STUDIES_URL}{study.content_hash}/").status_code == 403
 
+    def test_write_grantee_cannot_delete(self, auth_client, make_user, make_study):
+        client, user = auth_client
+        author = make_user()
+        study = make_study(author)
+        AccessRight.objects.create(
+            content_type=ContentType.objects.get_for_model(study, for_concrete_model=False),
+            object_id=str(study.pk),
+            access_giver=author,
+            access_target=user,
+            can_read=True,
+            can_write=True,
+        )
+        assert client.delete(f"{STUDIES_URL}{study.content_hash}/").status_code == 403
+        study.refresh_from_db()
+        assert study.deleted_at is None
+
     def test_files_stay_on_disk_until_purge(self, auth_client, make_study, dicom_dirs):
         client, user = auth_client
         upload_dir, _ = dicom_dirs
@@ -703,6 +722,95 @@ class TestDeleteStudy:
         stored = DicomInstance.objects.get(series__study=study).stored_name
         client.delete(f"{STUDIES_URL}{study.content_hash}/")
         assert (upload_dir / stored).exists()
+
+
+@pytest.mark.django_db
+class TestDetachStudy:
+    """A recording's owner takes off a study somebody else attached to it."""
+
+    @pytest.fixture
+    def attached(self, auth_client, make_user, make_study):
+        """The signed-in owner of a recording, and another user's study attached to it."""
+        from model_bakery import baker
+
+        from recordings.models import Recording
+
+        client, user = auth_client
+        recording = baker.make(Recording, author=user, status=Recording.Status.READY)
+        study = make_study(make_user())
+        study.attachment_content_type = ContentType.objects.get_for_model(Recording, for_concrete_model=False)
+        study.attachment_object_id = str(recording.pk)
+        study.save()
+        AccessRight.objects.create(
+            content_type=study.attachment_content_type,
+            object_id=str(recording.pk),
+            access_giver=user,
+            access_target=user,
+            can_read=True,
+            apply_middleware=False,
+        )
+        return client, recording, study
+
+    def _detach(self, client, study):
+        response = client.delete(f"{STUDIES_URL}{study.content_hash}/attachment/")
+        study.refresh_from_db()
+        return response.status_code
+
+    def test_the_recordings_owner_detaches_it_and_then_reaches_it_no_more(self, attached):
+        client, _recording, study = attached
+        assert self._detach(client, study) == 204
+        assert (study.attachment_content_type, study.attachment_object_id) == (None, "")
+        assert client.get(f"{STUDIES_URL}{study.content_hash}/").status_code == 404
+
+    def test_a_reader_of_the_recording_cannot(self, attached, make_user):
+        client, recording, study = attached
+        reader = make_user()
+        AccessRight.objects.create(
+            content_type=study.attachment_content_type,
+            object_id=str(recording.pk),
+            access_giver=recording.author,
+            access_target=reader,
+            can_read=True,
+            apply_middleware=False,
+        )
+        client.force_login(reader)
+        assert self._detach(client, study) == 403
+        assert study.attachment_object_id
+
+    def test_a_writer_of_the_study_or_the_recording_cannot(self, attached, make_user):
+        """Only a new upload attaches a study again, so a write grant does not include taking it off."""
+        client, recording, study = attached
+        for obj in (recording, study):
+            writer = make_user()
+            AccessRight.objects.create(
+                content_type=ContentType.objects.get_for_model(obj, for_concrete_model=False),
+                object_id=str(obj.pk),
+                access_giver=obj.author,
+                access_target=writer,
+                can_read=True,
+                can_write=True,
+                apply_middleware=False,
+            )
+            client.force_login(writer)
+            assert self._detach(client, study) == 403
+            assert study.attachment_object_id
+
+    def test_the_studys_author_detaches_it(self, attached):
+        client, _recording, study = attached
+        client.force_login(study.author)
+        assert self._detach(client, study) == 204
+
+    def test_a_rollback_does_not_undo_it(self, attached):
+        client, _recording, study = attached
+        assert self._detach(client, study) == 204
+        from activity.models import ObjectChangeLog
+
+        change = ObjectChangeLog.objects.filter(object_id=str(study.pk), changes__has_key="attachment_object_id").last()
+        client.force_login(study.author)
+        response = client.post(f"/api/v1/activity/rollback/{change.pk}", "{}", content_type="application/json")
+        assert response.status_code != 200
+        study.refresh_from_db()
+        assert study.attachment_object_id == ""
 
 
 @pytest.mark.django_db

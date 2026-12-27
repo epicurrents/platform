@@ -28,7 +28,7 @@ INTEGER PK                opaque hash                INTEGER PK
 
 Pick by intent:
 
-- **Collection** when the goal is *arrangement*. Folders, project trees, "my sleep studies / my epilepsy cases". A recording lives in at most one collection.
+- **Collection** when the goal is *arrangement*. Folders, project trees, "my sleep studies / my epilepsy cases". A recording lives in at most one collection of each user.
 - **Dataset** when the goal is *bulk sharing*. "Share these 200 recordings with this research group" without touching each recording's individual access rights. A recording can be in many datasets.
 - **Tag** when the goal is *cross-cutting categorisation*. "Artifact / movement", "review-pending". Tags don't grant access; they're labels for filtering and search.
 
@@ -49,9 +49,9 @@ Membership record. Generic FK to the contained object via `content_type` + `obje
 | Constraint | Effect |
 |---|---|
 | `library_item_unique_per_collection` | Same object cannot appear twice in one *active* membership of a collection. |
-| `library_item_unique_per_object` | Same object cannot be *actively* filed in two different collections. |
+| `library_item_unique_per_owner` | Same object cannot be *actively* filed in two different collections of one author. |
 
-The second constraint is what makes the "one collection per item" rule above true. Adding a recording to a collection while it is already actively in another returns **409**. Because the constraints are partial, a membership whose collection is trashed no longer occupies the slot, so the recording can be re-filed elsewhere while its collection sits in the trash.
+The second constraint is what makes the "one collection per item" rule above true. Adding a recording to a collection while it is already actively in another of the same author returns **409**. The rule is per author because collections are private: a grantee who files a recording shared with them neither takes it out of its owner's tree nor learns whether the owner filed it. A constraint cannot reach the collection's author through the foreign key, so the row repeats it as `owner`, set by `save()` — a `QuerySet.update()` of `collection` or a `bulk_create()` has to set it itself. Because the constraints are partial, a membership whose collection is trashed no longer occupies the slot, so the recording can be re-filed elsewhere while its collection sits in the trash.
 
 ### `Dataset`
 
@@ -120,9 +120,9 @@ Mounted at `/api/v1/library/`. Full request/response detail in [api/v1/ninja.py]
 | `DELETE` | `/collections/{id}/` | Recursively soft-delete the collection, its sub-collections, and all memberships — see [Recursive trash and restore](#recursive-trash-and-restore). |
 | `POST` | `/collections/{id}/restore` | Lift a trashed collection and its subtree back out of the trash. |
 | `GET` | `/collections/{id}/items/` | List items the caller can read, decided item by item in chunks (see [gotchas](#gotchas)). |
-| `POST` | `/collections/{id}/items/` | Add an item. Returns 409 if the item is already in another collection. |
+| `POST` | `/collections/{id}/items/` | Add an item. Returns 409 if the item is already in another collection of the same author. |
 | `DELETE` | `/collections/{id}/items/{item_id}/` | Remove. |
-| `POST` | `/collections/{id}/items/{item_id}/move` | Move an item to another collection in one request. Requires write access on both source and target; an item the caller's listing leaves out is 404; a move to the same collection is a no-op. |
+| `POST` | `/collections/{id}/items/{item_id}/move` | Move an item to another collection in one request. Requires write access on both source and target; an item the caller's listing leaves out is 404; a move to the same collection is a no-op; a superuser's move into the tree of an author who has already filed the object is 409. |
 | `POST` | `/collections/{id}/recordings/bulk-rename` | Assign sequential `display_name` values (`"{prefix} 1"`, `"{prefix} 2"`, …) to the recordings in this collection. See the Bulk-rename section under [API](#api). |
 | `POST` | `/collections/{id}/export/` | Copy the collection subtree into a new dataset owned by the caller — see the Collection → Dataset export section under [API](#api). |
 

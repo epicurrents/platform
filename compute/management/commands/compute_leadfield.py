@@ -95,9 +95,13 @@ class Command(BaseCommand):
 
             already_cached = (
                 LeadFieldCache.objects.filter(
-                    montage_name=montage_name,
-                    n_orient=n_orient,
-                    grid_resolution_mm=grid_res,
+                    **LeadFieldCache.key(
+                        montage_name=montage_name,
+                        n_orient=n_orient,
+                        grid_resolution_mm=grid_res,
+                        sphere_radius_m=sphere_radius,
+                        sphere_center_m=sphere_center,
+                    )
                 )
                 .only("n_channels", "n_sources")
                 .first()

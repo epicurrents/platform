@@ -80,6 +80,10 @@ class DicomConfig(PluginConfig):
                 "A study's de-identification state follows its files and is never set by rollback.",
             ),
         )
+        # Attaching a study gives it to the recording's readers, so no rollback undoes a detach.
+        from media.rollback_guards import refuse_reattachment
+
+        register_rollback_guard("dicom.dicomstudy", refuse_reattachment)
         register_rollback_guard(
             "dicom.dicominstance",
             field_change_guard(

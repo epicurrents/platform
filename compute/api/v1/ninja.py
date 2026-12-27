@@ -12,7 +12,8 @@ POST /eeg/leadfield/
 
 GET  /eeg/leadfield/{montage_name}/
     Return metadata for the cached lead field matching the requested montage,
-    orientation, and grid resolution.  Authenticated users only.
+    orientation, grid resolution and head model, the standard head unless the
+    query names another.  Authenticated users only.
 
 GET  /eeg/leadfield/{montage_name}/data/
     Download the lead field matrix and source positions as a single binary
@@ -52,6 +53,7 @@ from ninja import NinjaAPI, Query, Schema
 from ninja.errors import HttpError
 from pydantic import BeforeValidator, Field
 
+from compute.models import STANDARD_SPHERE_CENTER_M, STANDARD_SPHERE_RADIUS_M, LeadFieldCache
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.parsers import JSONParser
 
@@ -73,6 +75,13 @@ api = NinjaAPI(
 # The BeforeValidator coerces query-string values ("1" / "3") to int before the
 # strict Literal check runs.
 NOrient = Annotated[Literal[1, 3], BeforeValidator(int)]
+
+# A head centre lies within the largest radius of the origin; the bound also refuses NaN and infinity.
+CentreCoordinate = Annotated[float, Field(ge=-0.2, le=0.2)]
+
+# The largest forward solution one request may compute. It fits every standard montage at the default 7.5 mm grid and
+# the standard head; a larger one is made with ``manage.py compute_leadfield``, outside the web worker.
+MAX_SOLUTION_BYTES = 64 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -110,18 +119,16 @@ def _require_superuser(request):
 class LeadFieldTriggerIn(Schema):
     """Parameters for triggering lead field computation.
 
-    The bounds keep a single request from wedging the worker: the source
-    grid grows cubically as ``grid_resolution_mm`` shrinks, and the
-    computation currently runs synchronously in the request thread, so an
-    unbounded value is a one-request denial of service even from a staff
-    account.
+    The bounds here are on single values. What keeps one request from
+    wedging the worker, which computes in the request thread, is the bound on
+    their product, ``MAX_SOLUTION_BYTES``.
     """
 
     montage_name: str
     grid_resolution_mm: float = Field(7.5, ge=2.0, le=50.0)
     n_orient: NOrient = 1
-    sphere_radius_m: float = Field(0.09, gt=0.0, le=0.2)
-    sphere_center_m: tuple[float, float, float] = (0.0, 0.0, 0.04)
+    sphere_radius_m: float = Field(STANDARD_SPHERE_RADIUS_M, gt=0.0, le=0.2)
+    sphere_center_m: tuple[CentreCoordinate, CentreCoordinate, CentreCoordinate] = STANDARD_SPHERE_CENTER_M
     force: bool = False
 
 
@@ -139,6 +146,11 @@ class LeadFieldMetaOut(Schema):
     channel_names: list[str]
     created_at: datetime
     updated_at: datetime
+
+
+def _describe(key: dict) -> str:
+    """Name a lead field by its key, for a message."""
+    return ", ".join(f"{name}={value!r}" for name, value in key.items())
 
 
 def _row_to_meta(row) -> LeadFieldMetaOut:
@@ -170,9 +182,11 @@ def list_lead_fields(request):
     data so the response stays small.
     """
     _require_staff(request)
-    from compute.models import LeadFieldCache
 
-    return [_row_to_meta(row) for row in LeadFieldCache.objects.order_by("montage_name")]
+    return [
+        _row_to_meta(row)
+        for row in LeadFieldCache.objects.defer("lead_field", "src_pos").order_by("montage_name", "pk")
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -184,9 +198,8 @@ def list_lead_fields(request):
 def create_lead_field(request, payload: LeadFieldTriggerIn):
     """Compute and cache an EEG lead field matrix.
 
-    Computation is performed synchronously in the request; for large grids
-    (fine resolution, free orientation) this may take a minute or more.
-    Consider wrapping in a Celery task if that becomes a problem.
+    Computation is performed synchronously in the request, which bounds how
+    large a field may be computed here (``MAX_SOLUTION_BYTES``).
 
     Status codes:
 
@@ -195,7 +208,8 @@ def create_lead_field(request, payload: LeadFieldTriggerIn):
       reflects the new computation time, ``created_at`` is preserved.
     * ``409`` — a matching row exists and ``force`` is ``false``.
     * ``422`` — schema validation failed (e.g. ``n_orient`` not in ``{1, 3}``,
-      or ``sphere_center_m`` is not a 3-element array of numbers).
+      or ``sphere_center_m`` is not a 3-element array of numbers), or the
+      field would be too large to compute in a request.
     * ``400`` — MNE does not recognise the montage name.
     * ``403`` — caller is not staff (any path), or not superuser and
       ``force`` is ``true``.
@@ -207,28 +221,32 @@ def create_lead_field(request, payload: LeadFieldTriggerIn):
     _require_staff(request)
     if payload.force:
         _require_superuser(request)
-    from compute.eeg.forward import compute_eeg_lead_field
-    from compute.models import LeadFieldCache
+    from compute.eeg.forward import compute_eeg_lead_field, estimate_solution_bytes
 
     # Pre-flight check so we don't waste a minute of MNE compute when the
     # answer is obvious. A small TOCTOU window remains between this check
     # and the upsert below; if another request creates the row in that
     # gap we silently replace it with our (identical-by-construction)
     # result rather than 500ing on a UniqueConstraint violation.
-    if (
-        not payload.force
-        and LeadFieldCache.objects.filter(
-            montage_name=payload.montage_name,
-            n_orient=payload.n_orient,
-            grid_resolution_mm=payload.grid_resolution_mm,
-        ).exists()
-    ):
+    key = LeadFieldCache.key(**payload.dict(exclude={"force"}))
+    if not payload.force and LeadFieldCache.objects.filter(**key).exists():
         raise HttpError(
-            409,
-            f"Lead field for montage='{payload.montage_name}', "
-            f"n_orient={payload.n_orient}, "
-            f"grid_resolution_mm={payload.grid_resolution_mm} already exists. "
-            "Pass force=true to recompute and replace it.",
+            409, f"Lead field for {_describe(key)} already exists. Pass force=true to recompute and replace it."
+        )
+
+    try:
+        estimated = estimate_solution_bytes(
+            payload.montage_name,
+            grid_resolution_mm=payload.grid_resolution_mm,
+            sphere_radius_m=payload.sphere_radius_m,
+        )
+    except ValueError as exc:
+        raise HttpError(400, str(exc)) from exc
+    if estimated > MAX_SOLUTION_BYTES:
+        raise HttpError(
+            422,
+            f"The lead field would take about {estimated // 2**20} MiB, more than the {MAX_SOLUTION_BYTES // 2**20} MiB "
+            "a request may compute. Use a coarser grid, or run `manage.py compute_leadfield` on the server.",
         )
 
     try:
@@ -279,6 +297,8 @@ def get_lead_field_meta(
     montage_name: str,
     n_orient: NOrient = Query(default=1),
     grid_resolution_mm: float = Query(default=7.5),
+    sphere_radius_m: float = Query(default=STANDARD_SPHERE_RADIUS_M),
+    sphere_center_m: list[CentreCoordinate] = Query(default=[*STANDARD_SPHERE_CENTER_M], min_length=3, max_length=3),
 ):
     """Return metadata for a cached lead field.
 
@@ -287,18 +307,19 @@ def get_lead_field_meta(
     knows which channels the matrix was built for.
     """
     _require_auth(request)
-    from compute.models import LeadFieldCache
 
-    row = LeadFieldCache.objects.filter(
+    key = LeadFieldCache.key(
         montage_name=montage_name,
         n_orient=n_orient,
         grid_resolution_mm=grid_resolution_mm,
-    ).first()
+        sphere_radius_m=sphere_radius_m,
+        sphere_center_m=sphere_center_m,
+    )
+    row = LeadFieldCache.objects.defer("lead_field", "src_pos").filter(**key).first()
     if not row:
         raise HttpError(
             404,
-            f"No cached lead field for montage='{montage_name}', "
-            f"n_orient={n_orient}, grid_resolution_mm={grid_resolution_mm}. "
+            f"No cached lead field for {_describe(key)}. "
             "Ask a staff user to POST /compute/api/v1/eeg/leadfield/ to compute it.",
         )
     return _row_to_meta(row)
@@ -315,6 +336,8 @@ def download_lead_field_data(
     montage_name: str,
     n_orient: NOrient = Query(default=1),
     grid_resolution_mm: float = Query(default=7.5),
+    sphere_radius_m: float = Query(default=STANDARD_SPHERE_RADIUS_M),
+    sphere_center_m: list[CentreCoordinate] = Query(default=[*STANDARD_SPHERE_CENTER_M], min_length=3, max_length=3),
 ):
     """Download the lead field matrix and source positions as a binary blob.
 
@@ -329,19 +352,17 @@ def download_lead_field_data(
     See the module docstring for a complete JS parsing example.
     """
     _require_auth(request)
-    from compute.models import LeadFieldCache
 
-    row = LeadFieldCache.objects.filter(
+    key = LeadFieldCache.key(
         montage_name=montage_name,
         n_orient=n_orient,
         grid_resolution_mm=grid_resolution_mm,
-    ).first()
+        sphere_radius_m=sphere_radius_m,
+        sphere_center_m=sphere_center_m,
+    )
+    row = LeadFieldCache.objects.filter(**key).first()
     if not row:
-        raise HttpError(
-            404,
-            f"No cached lead field for montage='{montage_name}', "
-            f"n_orient={n_orient}, grid_resolution_mm={grid_resolution_mm}.",
-        )
+        raise HttpError(404, f"No cached lead field for {_describe(key)}.")
 
     lf_bytes: bytes = bytes(row.lead_field)
     sp_bytes: bytes = bytes(row.src_pos)

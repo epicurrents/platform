@@ -101,6 +101,47 @@ const HIGHLIGHT = 'epicurrents:radiology:highlight'
 const CLEAR = 'epicurrents:radiology:clear'
 const SHOW = 'epicurrents:radiology:show-contacts'
 
+describe('the study the page was opened on', () => {
+    const COPY = 'ab'.repeat(32)
+    type Source = { configuration: Record<string, unknown>, sourceName: string }
+
+    /** The roots the `platform` source asks for studies, metadata and pixels under. */
+    const roots = (search: string) => {
+        const config = load({ search }).frameWindow.config as { dataSources: Source[] }
+        const { qidoRoot, wadoRoot, wadoUriRoot } = config.dataSources
+            .find(source => source.sourceName === 'platform')!.configuration
+        return [qidoRoot, wadoRoot, wadoUriRoot]
+    }
+
+    it('is named by hash in every address where the page\'s address names it', () => {
+        expect(roots(`?StudyInstanceUIDs=1.2.3&copy=${COPY}`)).toEqual([
+            `/plugin/dicom/api/v1/dicomweb/copies/${COPY}`,
+            `/plugin/dicom/api/v1/dicomweb/copies/${COPY}`,
+            `/plugin/dicom/api/v1/dicom/copies/${COPY}/wado/`,
+        ])
+    })
+
+    it.each(['', '?StudyInstanceUIDs=1.2.3', `?copy=../${COPY}`, '?copy=abc'])('is left to its UID for %j', search => {
+        expect(roots(search)).toEqual([
+            '/plugin/dicom/api/v1/dicomweb',
+            '/plugin/dicom/api/v1/dicomweb',
+            '/plugin/dicom/api/v1/dicom/wado/',
+        ])
+    })
+
+    it('is the one whose contacts are asked for', async () => {
+        const fetched = vi.fn(async () => new Response(JSON.stringify({ contacts: [] })))
+        vi.stubGlobal('fetch', fetched)
+        const { post } = load({ search: `?StudyInstanceUIDs=1.2.3&copy=${COPY}` })
+        post({ contacts: ['LA1'], type: HIGHLIGHT })
+        await vi.waitFor(() => expect(fetched).toHaveBeenCalled())
+        expect((fetched.mock.calls as unknown[][])[0][0]).toBe(
+            `/plugin/dicom/api/v1/dicom/contacts/?studyUID=1.2.3&copy_hash=${COPY}`
+        )
+        vi.unstubAllGlobals()
+    })
+})
+
 describe('marking the segments of named contacts', () => {
     it('fills the named segments and dims the others in a 2D viewport', () => {
         const { post, style } = load()
