@@ -13,9 +13,9 @@
 # already, since a root-owned caller's host may not have sudo at all.
 #
 # Who sources this and who cannot. The operator scripts do: manage.sh, logs.sh,
-# backup.sh, restore.sh, switch_project.sh and rebuild-frontend.sh, which live
-# only in a checkout, and enable_plugin.sh and disable_plugin.sh, which a
-# package also carries at its root with this file as lib/compose.sh beside them.
+# switch_project.sh and rebuild-frontend.sh, which live only in a checkout, and
+# backup.sh, restore.sh, enable_plugin.sh and disable_plugin.sh, which a package
+# also carries at its root with this file as lib/compose.sh beside them.
 # update.sh, the updater agent and the start.sh a package carries each keep
 # their own copy of the detection, because each runs as a single file with no
 # lib/ beside it — update.sh at a package's root and as the agent's root-owned

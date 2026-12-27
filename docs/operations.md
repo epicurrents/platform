@@ -452,6 +452,8 @@ docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' $(docker comp
 scripts/backup.sh
 ```
 
+A deployment installed from a package has this script and `restore.sh` at its root, so they are `./backup.sh` and `./restore.sh` there. Releases up to 0.3 carried neither.
+
 Creates a Borg backup (database dump, recordings, media uploads and DICOM files) and applies the retention policy. Backups land in the `borg-data` named volume, mounted at `/backup` in the borg container.
 
 ### List existing backups

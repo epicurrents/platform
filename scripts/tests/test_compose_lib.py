@@ -1,7 +1,7 @@
 """Tests for scripts/lib/compose.sh, and the pin that holds the copies of its logic to it.
 
 The helper is the one statement of how a host script detects Docker Engine or Podman and spells its compose command.
-The operator scripts that live only in a checkout source it. update.sh, the updater agent and the start.sh a package
+The operator scripts source it, in a checkout and at the root of a package that carries them. update.sh, the updater agent and the start.sh a package
 carries cannot: each runs as a single file with no ``lib/`` beside it, and a release is applied by the previous
 release's update.sh. Those three keep a copy of the detection, and ``TestPinnedCopies`` lifts each copy out of its
 script and runs it beside the helper for every runtime case, so a change to one that is not made to the others fails
@@ -16,7 +16,7 @@ from scripts.tests.conftest import SCRIPTS_DIR, run_script, system_path
 
 HELPER = SCRIPTS_DIR / "lib" / "compose.sh"
 
-#: The scripts that source the helper. Each lives only in a checkout, beside scripts/lib/.
+#: The scripts that source the helper. Four of them ship at a package's root as well, with the helper in lib/.
 SOURCING_SCRIPTS = (
     "manage.sh",
     "logs.sh",
