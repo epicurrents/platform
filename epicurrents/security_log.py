@@ -194,6 +194,24 @@ Event types in current use:
   time. Operational signal, not a tamper alarm: usually means a
   module deregistered a digester or a row predates a digester
   rename. Fields: ``change_id``, ``content_type``, ``digest_key``.
+- ``audit.activity_digest_mismatch`` — periodic check recomputed the digest
+  over one UTC day of ``Activity`` rows, the record of who read and signed in,
+  and it is not the one sealed: rows of that day were changed, removed or added
+  since. Fields: ``day``, ``sealed_rows``, ``found_rows``; equal counts mean a
+  row was changed. All three are empty for a seal that cannot be read.
+- ``audit.activity_digest_missing`` — days since the first sealed one that
+  should have a digest have none, so nothing vouches for their rows. Usually a
+  scheduler that has not run, which is also how sealing would be stopped on
+  purpose. Fields: ``first_day``, ``days``.
+- ``audit.activity_digest_late`` — days were sealed long after they ended.
+  Either the scheduler stood still, or their seals were cut from the end of the
+  chain and the platform sealed the days again as it found them; where the
+  anchors are on, they tell which. Repeats every run until
+  ``accept_activity_days`` settles the days. Fields: ``first_day``, ``days``.
+- ``audit.activity_digest_accepted`` — an operator ran ``accept_activity_days``
+  on a day that differed from its seal or was sealed late, and the day counts as
+  it now is. Once per day accepted. Fields: ``day``, ``sealed_rows``,
+  ``found_rows``.
 - ``audit.anchor_mismatch`` — an audit-chain head published to the anchor
   receiver no longer agrees with the chain: rows at or before it were
   rewritten, possibly under a stolen HMAC key, or deleted. Emitted by
