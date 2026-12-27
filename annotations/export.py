@@ -189,6 +189,7 @@ class ExportRowSource:
     created_field: str = "created_at"
     version_field: str | None = None
     include_withheld: tuple[str, ...] = ()
+    recording_field: str | None = None
 
 
 #: Registered row sources, keyed by type name. See :func:`register_export_row_source`.
@@ -209,6 +210,7 @@ def register_export_row_source(
     created_field: str = "created_at",
     version_field: str | None = None,
     include_withheld: tuple[str, ...] = (),
+    recording_field: str | None = None,
 ) -> None:
     """Register a project model as an additional exportable annotation type.
 
@@ -235,11 +237,20 @@ def register_export_row_source(
     export it anyway. The opt-in sits at the call site, where a reviewer sees it; a deployment that
     exports timestamps records why in the phi-exposure exemptions.
 
-    A source's rows have no annotation target, so the ``recording`` and ``dataset_id`` filters can
-    never apply to them, and ``version_id`` applies only through a named ``version_field``. A source
-    is **omitted** from an export narrowed by a filter it cannot answer. Omission is the safe
-    direction: rows a filter could not be applied to would otherwise arrive looking as though they
-    had passed it.
+    A source whose rows refer to a recording names the foreign key in *recording_field*. The export
+    then holds those rows to the rules it applies to a core row's target: a row on a trashed
+    recording, on one the FAILED-hidden rule or the release gate keeps from the caller, or, for a
+    caller outside the cross-annotator tier, on one they can no longer read is left out. The
+    ``recording`` and ``dataset_id`` filters select the source's rows by that key, and the header's
+    ``deidentification_versions`` counts their recordings. A row whose key is null refers to no
+    recording, so no rule drops it and no target filter selects it. A source cannot apply the
+    caller-dependent rules in ``get_queryset``, which receives no caller, so a model with such a key
+    always names it; the ``annotations.W001`` system check warns about one that does not.
+
+    Without *recording_field* the ``recording`` and ``dataset_id`` filters cannot apply to a source,
+    and ``version_id`` applies only through a named ``version_field``. A source is **omitted** from
+    an export narrowed by a filter it cannot answer. Omission is the safe direction: rows a filter
+    could not be applied to would otherwise arrive looking as though they had passed it.
 
     Call from ``AppConfig.ready()``. A malformed, reserved or already-taken name, a column set without
     ``author_id``, a column an export extension already uses, or an ``include_withheld`` entry that
@@ -272,6 +283,7 @@ def register_export_row_source(
         created_field=created_field,
         version_field=version_field,
         include_withheld=tuple(include_withheld),
+        recording_field=recording_field,
     )
 
 
@@ -560,20 +572,22 @@ def build_export(*, caller, filters: ExportFilters) -> ExportResult:
             for row in visible
         ]
 
+    exported_objects = list(target_objects.values())
     for type_name in filters.types:
         source = _ROW_SOURCES.get(type_name)
         if source is not None:
-            result.rows[type_name] = _source_rows(
+            result.rows[type_name], recordings = _source_rows(
                 source, caller=caller, filters=filters, restricted=restricted, target_scope=target_scope
             )
+            exported_objects.extend(recordings)
 
     result.annotators, result.annotator_ids = _build_roster(result.rows)
-    result.deidentification_versions = _deidentification_versions(target_objects)
+    result.deidentification_versions = _deidentification_versions(exported_objects)
     return result
 
 
 def _deidentification_versions(objects) -> list[int]:
-    """Return the sorted distinct de-identification pass versions of the recording targets in *objects*.
+    """Return the sorted distinct de-identification pass versions of the recordings among *objects*.
 
     Read off ``RecordingMeta`` in one query. A recording with no meta row contributes nothing; one
     processed before the record existed contributes ``0``, which the header passes on as it is so a
@@ -581,7 +595,7 @@ def _deidentification_versions(objects) -> list[int]:
     """
     from recordings.models import Recording, RecordingMeta
 
-    object_ids = [str(obj.pk) for obj in objects.values() if isinstance(obj, Recording)]
+    object_ids = sorted({str(obj.pk) for obj in objects if isinstance(obj, Recording)})
     if not object_ids:
         return []
     recording_ct = ContentType.objects.get_for_model(Recording)
@@ -593,22 +607,23 @@ def _deidentification_versions(objects) -> list[int]:
 
 def _source_rows(
     source: ExportRowSource, *, caller, filters: ExportFilters, restricted: bool, target_scope
-) -> list[dict]:
-    """Return the serialised rows one registered row source contributes under *filters*.
+) -> tuple[list[dict], list]:
+    """Return the serialised rows one registered row source contributes under *filters*, and their recordings.
 
     Empty when the export is narrowed by a filter the source cannot answer — see
     :func:`register_export_row_source` on why omission is the safe direction — and in the
     withholding mode, for the same reason: the registration declares columns, not which of them hold
     text. Every filter is applied here rather than by the source, and each row is projected onto the
     declared columns with the author id read off the row itself, so what leaves the platform is what
-    the registration declares.
+    the registration declares. The second value holds the recordings the exported rows refer to,
+    empty for a source that names no ``recording_field``.
     """
-    if target_scope is not None:
-        return []
+    if target_scope is not None and source.recording_field is None:
+        return [], []
     if filters.withhold_text:
-        return []
+        return [], []
     if filters.version_id is not None and source.version_field is None:
-        return []
+        return [], []
 
     author_id_field = f"{source.author_field}_id"
     queryset = source.get_queryset().filter(**{f"{author_id_field}__isnull": False})
@@ -622,14 +637,59 @@ def _source_rows(
         queryset = queryset.filter(**{f"{source.created_field}__lte": filters.until})
     if filters.version_id is not None:
         queryset = queryset.filter(**{source.version_field: filters.version_id})
+    if target_scope is not None:
+        from recordings.models import Recording
+
+        recording_ct_id = ContentType.objects.get_for_model(Recording).pk
+        selected = sorted(object_id for ct_id, object_id in target_scope if ct_id == recording_ct_id)
+        queryset = queryset.filter(**{f"{source.recording_field}_id__in": selected})
+
+    objects = list(queryset.order_by(source.created_field, "pk"))
+    recordings: list = []
+    if source.recording_field is not None:
+        objects, recordings = _drop_rows_on_hidden_recordings(
+            objects, recording_id_field=f"{source.recording_field}_id", caller=caller, restricted=restricted
+        )
 
     rows = []
-    for obj in queryset.order_by(source.created_field, "pk"):
+    for obj in objects:
         serialised = source.serialise(obj)
         row = {column: serialised.get(column) for column in source.columns}
         row["author_id"] = getattr(obj, author_id_field)
         rows.append(row)
-    return rows
+    return rows, recordings
+
+
+def _drop_rows_on_hidden_recordings(objects, *, recording_id_field: str, caller, restricted: bool):
+    """Return the row-source *objects* whose recording the caller may see, and those recordings.
+
+    The rules are the ones :func:`_resolve_targets` and :func:`_drop_unreadable` apply to a core
+    row's target, decided once per distinct recording: trashed, hidden from the caller, or, for a
+    caller *restricted* to their own rows, no longer readable. A row whose key is null refers to no
+    recording and stays.
+    """
+    from epicurrents.permissions import can_read_object
+    from recordings.lookup import recording_hidden_from
+    from recordings.models import Recording
+
+    wanted = {getattr(obj, recording_id_field) for obj in objects} - {None}
+    visible = {}
+    for recording in Recording.objects.filter(pk__in=wanted) if wanted else ():
+        if recording.deleted_at is not None:
+            continue
+        if recording_hidden_from(recording, caller, None):
+            continue
+        if restricted and not can_read_object(user=caller, obj=recording):
+            continue
+        visible[recording.pk] = recording
+
+    kept = [
+        obj
+        for obj in objects
+        if getattr(obj, recording_id_field) in visible or getattr(obj, recording_id_field) is None
+    ]
+    used = {getattr(obj, recording_id_field) for obj in kept}
+    return kept, [recording for pk, recording in visible.items() if pk in used]
 
 
 def _resolve_target_scope(filters: ExportFilters, *, caller, restricted: bool) -> set[tuple[int, str]] | None:

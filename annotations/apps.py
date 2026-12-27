@@ -14,6 +14,7 @@ class AnnotationsConfig(AppConfig):
     name = "annotations"
 
     def ready(self):
+        import annotations.checks
         import annotations.signals  # noqa: F401
         from annotations.annotation_sets import register_annotation_set_vocabulary
         from annotations.core_vocabularies import register_core_vocabularies
