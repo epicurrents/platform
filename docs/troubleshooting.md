@@ -294,7 +294,7 @@ recording fork and how to correlate to the log line are covered in
 
 ### Upload returns `409` — "already in another collection"
 
-Each recording can belong to **at most one collection globally**. The recording you're trying to add is already in a different collection. Either remove it from the existing collection first, or move it. See [library/README.md](../library/README.md#collectionitem) for the design rationale (two `UniqueConstraint`s on `CollectionItem`).
+A recording can be in **at most one collection of each user**. The recording you're trying to add is already in a different collection of yours. Either remove it from the existing collection first, or move it. See [library/README.md](../library/README.md#collectionitem) for the design rationale (two `UniqueConstraint`s on `CollectionItem`).
 
 ### Upload returns `413` — "File exceeds maximum upload size"
 

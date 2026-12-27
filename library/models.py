@@ -125,8 +125,14 @@ class CollectionItem(models.Model):
 
     The referenced object can be any model (Recording, Dataset, …) identified
     by ``content_type`` + ``object_id``. Among **active** memberships an object
-    appears in at most one collection (and once within it) — both uniqueness
-    constraints are partial on ``deleted_at IS NULL``.
+    appears in at most one of an author's collections (and once within it) — both
+    uniqueness constraints are partial on ``deleted_at IS NULL``.
+
+    The rule is per author because collections are private: one user filing an
+    object they were granted must neither take it out of its owner's tree nor
+    tell the owner, by a refusal, that somebody else filed it. ``owner`` repeats
+    the collection's author on the row, since a constraint cannot reach through
+    the foreign key, and :meth:`save` keeps it so.
 
     Trashing a collection soft-deletes its memberships too (``deleted_at``), as
     part of the recursive trash: the membership is retained so the collection
@@ -146,9 +152,24 @@ class CollectionItem(models.Model):
     )
     object_id = models.CharField(max_length=255)
     content_object = GenericForeignKey("content_type", "object_id")
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="collection_items",
+        editable=False,
+    )
 
     added_at = models.DateTimeField(auto_now_add=True)
     deleted_at = models.DateTimeField(null=True, blank=True, default=None, db_index=True)
+
+    def save(self, *args, **kwargs):
+        """Save the membership with ``owner`` set to its collection's author."""
+        self.owner_id = self.collection.author_id
+        update_fields = kwargs.get("update_fields")
+        # Django takes either name of the key, and a rollback saves with the column's.
+        if update_fields is not None and not {"collection", "collection_id"}.isdisjoint(update_fields):
+            kwargs["update_fields"] = {*update_fields, "owner"}
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         return f"CollectionItem({self.content_type_id}/{self.object_id} in collection={self.collection_id})"
@@ -161,9 +182,9 @@ class CollectionItem(models.Model):
                 name="library_item_unique_per_collection",
             ),
             models.UniqueConstraint(
-                fields=["content_type", "object_id"],
+                fields=["owner", "content_type", "object_id"],
                 condition=models.Q(deleted_at__isnull=True),
-                name="library_item_unique_per_object",
+                name="library_item_unique_per_owner",
             ),
         ]
         indexes = [

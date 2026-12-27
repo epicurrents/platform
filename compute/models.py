@@ -23,6 +23,8 @@ limits.  If storage becomes a concern, migrate lead_field / src_pos to
 ``FileField`` backed by a configurable storage backend.
 """
 
+from collections.abc import Sequence
+
 import numpy as np
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
@@ -30,13 +32,17 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import models
 from django.utils import timezone
 
+# The head the browser's source localisation assumes when it names none.
+STANDARD_SPHERE_RADIUS_M = 0.09
+STANDARD_SPHERE_CENTER_M = (0.0, 0.0, 0.04)
+
 
 class LeadFieldCache(models.Model):
     """Cached EEG lead field matrix for a standard montage + sphere model.
 
-    Uniqueness is enforced on ``(montage_name, n_orient, grid_resolution_mm)``
-    so that different resolution or orientation choices for the same montage
-    are stored as separate rows while preventing duplicates.
+    A row is found by everything that decides its values: montage, orientation,
+    grid spacing and head model (see ``key``), so that a field computed for
+    one head is never served as another's.
     """
 
     # --- Identity -----------------------------------------------------------
@@ -105,8 +111,8 @@ class LeadFieldCache(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["montage_name", "n_orient", "grid_resolution_mm"],
-                name="compute_leadfieldcache_unique_montage_orient_res",
+                fields=["montage_name", "n_orient", "grid_resolution_mm", "sphere_radius_m", "sphere_center_m"],
+                name="compute_leadfieldcache_unique_key",
             ),
         ]
         indexes = [
@@ -119,6 +125,28 @@ class LeadFieldCache(models.Model):
             f"LeadFieldCache({self.montage_name}, {self.n_channels}ch, "
             f"{self.n_sources}src, {orient}, {self.grid_resolution_mm}mm)"
         )
+
+    @staticmethod
+    def key(
+        *,
+        montage_name: str,
+        n_orient: int,
+        grid_resolution_mm: float,
+        sphere_radius_m: float = STANDARD_SPHERE_RADIUS_M,
+        sphere_center_m: Sequence[float] = STANDARD_SPHERE_CENTER_M,
+    ) -> dict:
+        """Return the lookup of one lead field, the head being the standard one unless given.
+
+        The centre is stored as JSON, where ``0`` and ``0.0`` are two values on SQLite, so its numbers are made floats.
+        """
+        return {
+            "montage_name": montage_name,
+            "n_orient": n_orient,
+            "grid_resolution_mm": float(grid_resolution_mm),
+            "sphere_radius_m": float(sphere_radius_m),
+            # Adding zero turns -0.0, which JSON keeps apart, into 0.0.
+            "sphere_center_m": [float(value) + 0.0 for value in sphere_center_m],
+        }
 
     @classmethod
     def upsert_from_compute(
@@ -135,8 +163,7 @@ class LeadFieldCache(models.Model):
     ) -> tuple["LeadFieldCache", bool]:
         """Atomically upsert a freshly-computed lead field into the cache.
 
-        Looks up by the unique key ``(montage_name, n_orient,
-        grid_resolution_mm)`` and either creates a new row or replaces the
+        Looks up by the unique key (``key``) and either creates a new row or replaces the
         existing one in a single ``update_or_create()`` call. Closes the
         TOCTOU window that an explicit ``filter().first() + if/else`` pair
         would leave open. Used by both the API trigger endpoint and the
@@ -150,14 +177,16 @@ class LeadFieldCache(models.Model):
         n_ch, _ = lead_field.shape
         n_src = src_pos.shape[0]
         return cls.objects.update_or_create(
-            montage_name=montage_name,
-            n_orient=n_orient,
-            grid_resolution_mm=grid_resolution_mm,
+            **cls.key(
+                montage_name=montage_name,
+                n_orient=n_orient,
+                grid_resolution_mm=grid_resolution_mm,
+                sphere_radius_m=sphere_radius_m,
+                sphere_center_m=sphere_center_m,
+            ),
             defaults={
                 "n_channels": n_ch,
                 "n_sources": n_src,
-                "sphere_radius_m": sphere_radius_m,
-                "sphere_center_m": list(sphere_center_m),
                 "channel_names": channel_names,
                 "lead_field": lead_field.tobytes(),
                 "src_pos": src_pos.tobytes(),

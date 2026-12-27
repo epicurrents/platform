@@ -298,6 +298,9 @@ RECORDINGS_STAGING_PATH = config("RECORDINGS_STAGING_PATH", default=str(BASE_DIR
 COMPUTE_ARTIFACT_CACHE_PATH = config("COMPUTE_ARTIFACT_CACHE_PATH", default=str(BASE_DIR / "artifact_cache"))
 # Age past which an artifact-cache file no cache entry names is removed (compute.lifecycle.sweep_artifact_cache).
 COMPUTE_ARTIFACT_CACHE_SWEEP_GRACE_HOURS = config("COMPUTE_ARTIFACT_CACHE_SWEEP_GRACE_HOURS", default=24, cast=int)
+# How many reconstructed versions of one recording the artifact cache keeps (compute.lifecycle.evict_versions). Each is
+# as large as the recording, and whoever may write to a recording can have a new one built by changing its stages.
+COMPUTE_VERSIONS_PER_RECORDING = config("COMPUTE_VERSIONS_PER_RECORDING", default=4, cast=int)
 # A reconstruction stage left running longer than this is taken as abandoned by a killed worker and failed, so its
 # recording can settle and be rerun (compute.lifecycle.release_stale_stages).
 COMPUTE_STAGE_STALE_HOURS = config("COMPUTE_STAGE_STALE_HOURS", default=6, cast=int)

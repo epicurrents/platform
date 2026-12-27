@@ -295,3 +295,101 @@ def test_trigger_create_returns_201(superuser_client, monkeypatch):
     )
     assert resp.status_code == 201
     assert LeadFieldCache.objects.count() == 1
+
+
+# ---------------------------------------------------------------------------
+# Head model and size
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+def test_a_field_for_another_head_is_not_served_as_the_standard_one(superuser_client, auth_client):
+    """A row computed for another head is found by that head only (2e-04)."""
+    _make_dummy_lead_field()
+    LeadFieldCache.objects.update(sphere_radius_m=0.06, sphere_center_m=[0.0, 0.0, 0.05])
+    client, _ = auth_client
+    url = "/compute/api/v1/eeg/leadfield/standard_1020/"
+    head = "&sphere_radius_m=0.06&sphere_center_m=0&sphere_center_m=0&sphere_center_m=0.05"
+    for path in (url, f"{url}data/"):
+        assert client.get(f"{path}?n_orient=1&grid_resolution_mm=7.5").status_code == 404
+        assert client.get(f"{path}?n_orient=1&grid_resolution_mm=7.5{head}").status_code == 200
+
+
+@pytest.mark.django_db
+def test_heads_are_stored_side_by_side_and_one_head_once():
+    """Whole numbers and floats name the same centre."""
+    from compute.models import LeadFieldCache
+
+    def upsert(radius, center):
+        _, created = LeadFieldCache.upsert_from_compute(
+            montage_name="standard_1020",
+            n_orient=1,
+            grid_resolution_mm=7.5,
+            sphere_radius_m=radius,
+            sphere_center_m=center,
+            lead_field=np.zeros((2, 3)),
+            src_pos=np.zeros((3, 3)),
+            channel_names=["A", "B"],
+        )
+        return created
+
+    assert upsert(0.09, (0.0, 0.0, 0.04))
+    assert upsert(0.06, (0.0, 0.0, 0.04))
+    assert not upsert(0.09, (0, -0.0, 0.04))
+    assert LeadFieldCache.objects.count() == 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"montage_name": "standard_1005", "grid_resolution_mm": 2.0, "sphere_radius_m": 0.2, "n_orient": 3},
+        {"montage_name": "standard_1005", "grid_resolution_mm": 5.0},
+        {"montage_name": "standard_1020", "grid_resolution_mm": 3.0},
+    ],
+)
+def test_a_field_too_large_for_a_request_is_refused_before_it_is_computed(superuser_client, monkeypatch, extra):
+    """The bound is on the size of the solution, which the single values do not bound (2e-05)."""
+    from compute.eeg import forward
+
+    monkeypatch.setattr(forward, "compute_eeg_lead_field", lambda **_: pytest.fail("computed"))
+    client, _ = superuser_client
+    response = client.post("/compute/api/v1/eeg/leadfield/", json.dumps(extra), content_type="application/json")
+    assert response.status_code == 422
+    assert "MiB" in response.json()["detail"]
+
+
+def test_every_standard_montage_fits_a_request_at_the_default_grid():
+    import mne
+
+    from compute.api.v1.ninja import MAX_SOLUTION_BYTES
+    from compute.eeg.forward import estimate_solution_bytes
+
+    for name in mne.channels.get_builtin_montages():
+        assert estimate_solution_bytes(name, grid_resolution_mm=7.5, sphere_radius_m=0.09) <= MAX_SOLUTION_BYTES
+
+
+@pytest.mark.parametrize("grid", [10.0, 15.0])
+def test_the_size_estimate_is_not_below_what_is_computed(grid):
+    from compute.eeg.forward import compute_eeg_lead_field, estimate_solution_bytes
+
+    lead_field, *_ = compute_eeg_lead_field("standard_1020", grid_resolution_mm=grid, n_orient=3)
+    estimate = estimate_solution_bytes("standard_1020", grid_resolution_mm=grid, sphere_radius_m=0.09)
+    assert lead_field.nbytes <= estimate <= 2 * lead_field.nbytes
+
+
+@pytest.mark.django_db
+def test_an_unknown_montage_is_a_400(superuser_client):
+    client, _ = superuser_client
+    body = json.dumps({"montage_name": "no_such_cap"})
+    response = client.post("/compute/api/v1/eeg/leadfield/", body, content_type="application/json")
+    assert response.status_code == 400
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("center", ["[NaN, 0, 0]", "[0, 0, 5]"])
+def test_a_centre_outside_the_head_is_refused(superuser_client, center):
+    client, _ = superuser_client
+    body = f'{{"montage_name": "standard_1020", "sphere_center_m": {center}}}'
+    response = client.post("/compute/api/v1/eeg/leadfield/", body, content_type="application/json")
+    assert response.status_code in (400, 422)

@@ -60,6 +60,7 @@ from ninja import File, NinjaAPI, Query, Schema, UploadedFile
 from ninja.errors import HttpError
 
 from activity.audit import log_activity
+from epicurrents.attachments import may_detach
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.granting import ensure_can_confer, ensure_can_manage_access, share_refusal
 from epicurrents.listings import narrow_to_candidates, read_page, readable_keys
@@ -67,6 +68,7 @@ from epicurrents.models import AccessRight
 from epicurrents.parsers import JSONParser
 from epicurrents.permissions import (
     can_read_object,
+    ensure_can_modify_object,
     ensure_can_write_object,
     get_federated_read_access_result,
 )
@@ -921,9 +923,18 @@ def download_media(request, content_hash: str, share_token: str | None = None):
     return response
 
 
+def _only_detaches(payload: MediaFilePatch) -> bool:
+    """True when *payload* asks to take the file off its parent and for nothing else."""
+    target = payload.attached_to
+    return payload.model_fields_set == {"attached_to"} and target is not None and not (target.type or target.id).strip()
+
+
 @api.patch("/{content_hash}", response=MediaFilePatchOut)
 def patch_media(request, content_hash: str, payload: MediaFilePatch):
     """Update editable metadata: the author, a superuser or a grantee holding ``can_write``.
+
+    Whoever may write the recording the file is attached to may also detach it, with a request that does nothing
+    else: attaching gave the file to that recording's readers, and its owner must be able to take it off (2c-06).
 
     ``warnings`` flags a new display name that looks like an identifier; the
     rename happens either way.
@@ -932,7 +943,8 @@ def patch_media(request, content_hash: str, payload: MediaFilePatch):
     with transaction.atomic():
         # Locked, so that a save here cannot write back an attachment another request has just taken off.
         media = _get_media_or_404(content_hash, lock=True)
-        ensure_can_write_object(user=user, obj=media)
+        if not (_only_detaches(payload) and may_detach(user, media)):
+            ensure_can_write_object(user=user, obj=media)
 
         changes: dict = {}
         if payload.display_name is not None:
@@ -998,7 +1010,7 @@ def delete_media(request, content_hash: str):
     """Soft-delete a media file (sets ``deleted_at``). Author / superuser only."""
     user = _require_auth(request)
     media = _get_media_or_404(content_hash)
-    ensure_can_write_object(user=user, obj=media)
+    ensure_can_modify_object(user=user, obj=media)
 
     media.deleted_at = timezone.now()
     media.save(update_fields=["deleted_at"])

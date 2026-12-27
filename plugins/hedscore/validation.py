@@ -14,7 +14,10 @@ text through that exemption. So the rules below are narrower than HED's own.
   refused with any value, and so is a numeric placeholder without a domain, ``Age/#`` among them.
 - **The one exception is ``Sensor-list``,** whose value lists channels by their canonical labels, separated by
   ``;``. A canonical label comes from a closed set, and a raw acquisition label would put the site's naming
-  convention back into a surface no de-identification pass reads.
+  convention back into a surface no de-identification pass reads. A list may name every electrode, since a
+  generalised finding is seen at all of them, but its entries are stored in one order, a string holds at most
+  ``MAX_SENSOR_LISTS`` lists, and at most ``MAX_DERIVATIONS`` of their entries name a pair of electrodes: any two of
+  the electrodes make a pair, so an ordered list of pairs spelt out some 440 bytes of the writer's choosing (5c-02).
 - **``ID`` takes a finding group's number,** a whole number from 100 to 999, which marks the events of one finding
   across its occurrences within a recording. A number names no concept, but it describes no subject either. 0 to 99
   are held back for a use not yet defined, and are refused so that no row takes on that meaning before it is.
@@ -26,8 +29,9 @@ text through that exemption. So the rules below are narrower than HED's own.
 - **``meta`` is the schema pin**, exactly, so every stored row names the release it was validated against.
 - **A string is stored in one spelling.** :func:`canonicalise_hed`, registered as the vocabulary's ``canonicalise``
   and applied before the validator, writes the tags of each group separated by ``, `` with no other whitespace,
-  drops a tag or group repeated within its group, and unwraps a group that holds one member, so neither spacing,
-  repetition nor redundant grouping can carry anything. The order of the tags within a group is kept as written:
+  drops a tag or group repeated within its group, unwraps a group that holds one member and sorts the entries of a
+  sensor list from front to back, so neither spacing, repetition, redundant grouping nor the order of the channels
+  can carry anything. The order of the tags within a group is kept as written:
   the viewer's picker writes one order, and the readable form follows it.
 
 Together the rules make ``hed`` a confined vocabulary in the registry's sense: every part of a value comes from a
@@ -49,7 +53,7 @@ from typing import Any
 from django.conf import settings
 
 from plugins.hedscore.schema import SCHEMA_PIN, SchemaIndex, Term, load_schema
-from recordings.processors.channel_labels import canonicalise_label
+from recordings.processors.channel_labels import canonicalise_label, eeg_order_rank
 
 #: The longest string accepted. A grouped seizure description runs to a few hundred characters.
 MAX_LENGTH = 2000
@@ -57,6 +61,12 @@ MAX_LENGTH = 2000
 #: The most tags, and the most numeric values, one string may hold. A long seizure description has a few dozen tags.
 MAX_TAGS = 64
 MAX_NUMBERS = 16
+
+#: The most sensor lists one string may hold, and the most pairs of electrodes in all of them together. An asymmetry
+#: takes three lists and a full longitudinal bipolar montage twenty pairs or so. At these caps the lists of a string
+#: say at most 77 bits each and the pairs about 220, which is the order of what the numeric values can say.
+MAX_SENSOR_LISTS = 8
+MAX_DERIVATIONS = 24
 
 #: The deepest group nesting accepted. SCORE annotations nest a few levels; the cap keeps a crafted string from
 #: reaching the recursion limit, which would answer a 500 instead of a 422.
@@ -70,7 +80,8 @@ SENSOR_SEPARATOR = ";"
 NUMERIC_CLASS = "numericClass"
 
 #: A non-negative number in its one spelling: no sign, exponent, leading zero or trailing fractional zero.
-_NUMBER = re.compile(r"^(0|[1-9]\d*)(\.\d*[1-9])?$")
+#: ASCII digits only: ``\d`` matches every script's, which the viewer would read as another number (5c-03).
+_NUMBER = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]*[1-9])?")
 
 
 @dataclass(frozen=True)
@@ -170,6 +181,18 @@ def _tags(text: str) -> list[str]:
     return tags
 
 
+def _sensor_rank(label: str) -> tuple:
+    return (*eeg_order_rank(label), label)
+
+
+def _canonical_tag(tag: str) -> str:
+    """*tag* with the entries of a sensor list in the platform's channel order, front to back."""
+    name, slash, value = tag.partition("/")
+    if name != SENSOR_LIST or not slash:
+        return tag
+    return f"{name}/{SENSOR_SEPARATOR.join(sorted(value.split(SENSOR_SEPARATOR), key=_sensor_rank))}"
+
+
 def _canonical(nodes: list[_Node]) -> list[_Node]:
     """*nodes* with every group reduced to its one form: no repeated member, and no group holding a single member."""
     reduced: list[_Node] = []
@@ -178,6 +201,8 @@ def _canonical(nodes: list[_Node]) -> list[_Node]:
             node = _canonical(node)
             while isinstance(node, list) and len(node) == 1:
                 node = node[0]
+        else:
+            node = _canonical_tag(node)
         if node not in reduced:
             reduced.append(node)
     return reduced
@@ -192,7 +217,8 @@ def canonicalise_hed(value: Any) -> str:
 
     Raises ``ValueError`` where the string cannot be read, as the validator would. Whitespace within a tag collapses
     to single spaces and the tags of a group are joined with ``, ``; a tag or group repeated within its group is
-    dropped, keeping the first; a group holding one member is replaced by that member. Tags keep their written order.
+    dropped, keeping the first; a group holding one member is replaced by that member; the entries of a sensor list are
+    sorted. Tags keep their written order.
     """
     if not isinstance(value, str) or not value.strip():
         raise ValueError("a HED code's value is a non-empty string")
@@ -206,7 +232,7 @@ def _check_numeric(term: Term, value: str) -> None:
     if domain is None:
         raise ValueError(f"{term.name} takes a number, which is not accepted")
     number, _, unit = value.partition(" ")
-    if not _NUMBER.match(number):
+    if not _NUMBER.fullmatch(number):
         raise ValueError(f"{term.name} takes a number written plainly, without padding, not {value!r}")
     if (unit or None) != domain.unit:
         expected = f"in {domain.unit}" if domain.unit else "without a unit"
@@ -282,3 +308,8 @@ def validate_hed(value: Any, meta: Any) -> None:
     numbers = sum(_check_tag(tag, index, allowed_branches) for tag in tags)
     if numbers > MAX_NUMBERS:
         raise ValueError(f"a HED string holds at most {MAX_NUMBERS} numeric values")
+    lists = [tag.partition("/")[2].split(SENSOR_SEPARATOR) for tag in tags if tag.startswith(f"{SENSOR_LIST}/")]
+    if len(lists) > MAX_SENSOR_LISTS:
+        raise ValueError(f"a HED string holds at most {MAX_SENSOR_LISTS} sensor lists")
+    if sum("-" in label for labels in lists for label in labels) > MAX_DERIVATIONS:
+        raise ValueError(f"the sensor lists of a HED string name at most {MAX_DERIVATIONS} pairs of electrodes")

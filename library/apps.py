@@ -155,6 +155,12 @@ class LibraryConfig(AppConfig):
         # whose hash may be another subject's data. The link nulls with the account, and the membership then conveys
         # nothing (library.permissions._conveyed_memberships).
         register_export_relation("library.datasetitem", "added_by", fields=("added_at",))
+        # A filing's owner repeats the collection's author, whose collections are exported on their own.
+        register_export_relation(
+            "library.collectionitem",
+            "owner",
+            omit_reason="Which objects a collection holds; the collections themselves are exported.",
+        )
         from activity.erasure import register_subject_pii
 
         register_subject_pii(
