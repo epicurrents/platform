@@ -17,7 +17,7 @@ import { plugin as activePlugin } from '#project'
  * that graph ships every project's component styles, class names and all. Only
  * one module is ever imported here, so nothing else is in the graph to emit.
  *
- * DICOM is not a project — it is a plugin. Enable it via `VITE_PLUGINS=dicom`
- * (see `#plugins/active`) instead.
+ * DICOM is not a project — it is a plugin, enabled in the backend's
+ * `EPICURRENTS_PLUGINS` and loaded at startup (see `#plugins/active`).
  */
 export const plugin: ViewerPlugin = activePlugin

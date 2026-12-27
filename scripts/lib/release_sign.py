@@ -181,6 +181,11 @@ def cmd_manifest(args: argparse.Namespace) -> None:
     packaged from, as ``name=revision`` pairs: a commit, a commit followed by
     ``+modified`` for a checkout with uncommitted changes, or ``unversioned``.
     Nothing compares them; they say which converter build a deployment runs.
+
+    ``--carried-plugins`` names every plugin tree the package carries, sorted. Its presence is what tells a
+    deployment that the package serves any subset of them, enabled by the deployment's own ``EPICURRENTS_PLUGINS``;
+    ``plugins`` is then the set a fresh install enables, and what an updater older than 9 requires the deployment
+    to run exactly. Without it the field is left out, as a package that predates it left it out.
     """
     plugins = [p for p in (args.plugins or "").split(",") if p]
     converters = [c for c in (args.converters or "").split(",") if c]
@@ -209,6 +214,12 @@ def cmd_manifest(args: argparse.Namespace) -> None:
         "successor_key_id": successor_id,
         "version": args.version,
     }
+    if args.carried_plugins is not None:
+        fields["carried_plugins"] = sorted({p for p in args.carried_plugins.split(",") if p})
+        # A fresh install enables `plugins`, and the platform refuses to boot with an enabled plugin it cannot find.
+        lacking = sorted(set(plugins) - set(fields["carried_plugins"]))
+        if lacking:
+            sys.exit(f"--plugins names {', '.join(lacking)}, which --carried-plugins does not carry")
     if len(fields["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in fields["sha256"]):
         sys.exit(f"sha256 does not look like a hex digest: {fields['sha256']!r}")
     body = "{\n" + ",\n".join(f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in sorted(fields.items())) + "\n}\n"
@@ -470,7 +481,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--version", required=True)
     p.add_argument("--platform-compatible", required=True)
     p.add_argument("--project", default="")
-    p.add_argument("--plugins", default="", help="comma-separated")
+    p.add_argument("--plugins", default="", help="comma-separated: the plugins a fresh install enables")
+    p.add_argument(
+        "--carried-plugins",
+        default=None,
+        help="comma-separated: every plugin the package carries; omitted if not given",
+    )
     p.add_argument("--converters", default="", help="comma-separated: the bundled converter checkouts")
     p.add_argument("--converter-sources", default="", help="comma-separated name=revision pairs for them")
     p.add_argument("--min-updater-version", required=True, type=int)

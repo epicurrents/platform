@@ -346,6 +346,11 @@ class TestWithProject:
         assert result.returncode != 0
 
 
+def _repo_plugins():
+    """The plugin trees of this repository, by name."""
+    return sorted(p.name for p in (REPO_ROOT / "plugins").iterdir() if p.is_dir() and p.name != "__pycache__")
+
+
 class TestWithPlugin:
     """--with-plugin copies a plugin tree and the runner activates all of them.
 
@@ -583,8 +588,16 @@ class TestDistPackage:
         assert _run(dest, "--dist").returncode == 0
         assert (dest / "frontend" / "viewer-dist" / "epicurrents-lib.umd.js").is_file()
         assert _copied_projects(dest) == []
-        assert not (dest / "plugins").exists()
         assert 'ACTIVE_PROJECT=""' in (dest / "start.sh").read_text()
+
+    def test_carries_every_plugin_and_enables_none_unless_named(self, tmp_path):
+        # One package serves every plugin set: the deployment's EPICURRENTS_PLUGINS decides which run.
+        dest = tmp_path / "dist"
+        result = _run(dest, "--dist")
+        assert result.returncode == 0, result.stderr
+        carried = sorted(p.name for p in (dest / "plugins").iterdir() if p.is_dir())
+        assert carried == _repo_plugins()
+        assert _activated_plugins((dest / "start.sh").read_text()) == []
 
     def test_bundles_and_activates_a_plugin(self, tmp_path):
         # Unlike --demo, a distribution may carry plugins: it is the shape an
@@ -595,6 +608,8 @@ class TestDistPackage:
         assert (dest / "plugins" / "dicom").is_dir()
         assert not (dest / "plugins" / "dicom" / "ohif-viewer").exists()
         assert _activated_plugins((dest / "start.sh").read_text()) == ["dicom"]
+        # The others ride along, inactive, for the deployment to enable later.
+        assert sorted(p.name for p in (dest / "plugins").iterdir() if p.is_dir()) == _repo_plugins()
 
     def test_start_sh_vendors_the_browser_assets_through_the_writer(self, tmp_path):
         # A distribution deployment never runs bootstrap.sh — start.sh is its only
@@ -689,6 +704,19 @@ class TestDistTailnet:
             script = dest / name
             assert script.is_file()
             assert os.access(script, os.X_OK)
+
+    def test_bundles_the_plugin_scripts_with_their_helper(self, tmp_path):
+        # The package carries every plugin and .env decides which run, so enabling one is done on the
+        # deployment, with the scripts beside its compose files and the helper they source in lib/.
+        dest = tmp_path / "dist"
+        assert _run(dest, "--dist").returncode == 0
+        for name in ("enable_plugin.sh", "disable_plugin.sh"):
+            script = dest / name
+            assert script.is_file() and os.access(script, os.X_OK)
+            body = script.read_text()
+            assert 'if [[ -f "$SCRIPT_DIR/docker-compose.yml" ]]' in body
+            assert '. "$SCRIPT_DIR/lib/compose.sh"' in body
+        assert (dest / "lib" / "compose.sh").read_text() == (REPO_ROOT / "scripts" / "lib" / "compose.sh").read_text()
 
     def test_bundles_the_host_agent_verbatim_and_executable(self, tmp_path):
         # The root-owned half of a remote update ships with every distribution,
@@ -1635,7 +1663,7 @@ class TestBundleProvenance:
     """
 
     @staticmethod
-    def _fake_repo(tmp_path, project="", plugins=()):
+    def _fake_repo(tmp_path, project="", plugins=None):
         root = tmp_path / "repo"
         (root / "scripts").mkdir(parents=True)
         shutil.copy2(FIXTURE, root / "scripts" / FIXTURE.name)
@@ -1643,9 +1671,8 @@ class TestBundleProvenance:
         dist.mkdir(parents=True)
         (dist / "index.html").write_text("<!doctype html>")
         if project is not None:
-            (dist / "build-info.json").write_text(
-                json.dumps({"project": project, "plugins": list(plugins)}, indent=4) + "\n"
-            )
+            stamp = {"project": project} if plugins is None else {"project": project, "plugins": list(plugins)}
+            (dist / "build-info.json").write_text(json.dumps(stamp, indent=4) + "\n")
         return root
 
     @staticmethod
@@ -1691,11 +1718,14 @@ class TestBundleProvenance:
         result = self._build(root, tmp_path / "pkg", "--dist", "--with-project", "example")
         assert "was built for the project" not in result.stderr
 
-    def test_a_compiled_in_plugin_the_package_lacks_is_refused(self, tmp_path):
-        root = self._fake_repo(tmp_path, project="", plugins=("someplugin",))
+    @pytest.mark.parametrize("plugins", [(), ("someplugin",)], ids=["none-compiled-in", "one-compiled-in"])
+    def test_a_bundle_that_compiled_its_plugins_in_is_refused(self, tmp_path, plugins):
+        # Only a build from before the SPA loaded plugins at runtime stamps a list, and that build serves exactly
+        # its list: a deployment enabling another carried plugin would get its backend without its frontend.
+        root = self._fake_repo(tmp_path, project="", plugins=plugins)
         result = self._build(root, tmp_path / "pkg", "--demo")
         assert result.returncode != 0
-        assert "someplugin" in result.stderr
+        assert "compiled" in result.stderr and "npm run build" in result.stderr
 
     def test_an_unstamped_bundle_is_refused(self, tmp_path):
         # Provenance that cannot be established is not provenance. The remedy is

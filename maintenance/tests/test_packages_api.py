@@ -378,6 +378,43 @@ class TestUpload:
 
 
 @pytest.mark.django_db
+class TestCarriedPlugins:
+    """A package that names what it carries is checked against what the deployment enables, not for equality."""
+
+    def test_a_package_carrying_plugins_the_deployment_does_not_enable_is_accepted(self, ready, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PLUGINS", "dicom")
+        response = upload(ready, plugins=["acc"], carried_plugins=["acc", "dicom", "hedscore"])
+        assert response.status_code == 201, response.content
+
+    def test_a_package_lacking_an_enabled_plugin_is_refused_by_name(self, ready, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PLUGINS", "dicom,other")
+        response = upload(ready, carried_plugins=["acc", "dicom"])
+        assert response.status_code == 400 and response.json()["reason"] == "incompatible"
+        assert "other" in response.json()["detail"] and "EPICURRENTS_PLUGINS" in response.json()["detail"]
+
+    def test_the_row_names_what_the_package_carries(self, ready):
+        assert upload(ready, plugins=[], carried_plugins=["hedscore", "acc"]).status_code == 201
+        assert MaintenancePackage.objects.get().plugins == ["acc", "hedscore"]
+
+    def test_the_pin_of_an_enabled_plugin_the_package_carries_is_not_consulted(self, ready, monkeypatch):
+        monkeypatch.setenv("EPICURRENTS_PLUGINS", "something")
+        pinned = SimpleNamespace(name="plugins.something", label="something", requires_platform=UNSATISFIED_PIN)
+        monkeypatch.setattr(packaging, "_pinned_apps", lambda: [pinned])
+        assert upload(ready, plugins=[], carried_plugins=["something"]).status_code == 201
+
+    def test_a_package_enabling_a_plugin_it_does_not_carry_is_refused(self, ready):
+        # A fresh install from it would enable a plugin whose tree is absent, which the platform refuses to boot with.
+        response = upload(ready, plugins=["acc"], carried_plugins=["dicom"])
+        assert response.status_code == 400 and response.json()["reason"] == "manifest"
+
+    def test_a_carried_list_longer_than_any_deployment_runs_is_refused(self, ready):
+        data = tarball()
+        manifest = manifest_for(data, carried_plugins=[f"plugin{i}" for i in range(70)])
+        response = upload(ready, data, manifest=manifest)
+        assert response.status_code == 400 and response.json()["reason"] == "manifest"
+
+
+@pytest.mark.django_db
 class TestGates:
     def test_the_feature_off_is_404(self, spool_dir, superuser_client):
         client, _ = superuser_client

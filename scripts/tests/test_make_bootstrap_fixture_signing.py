@@ -155,6 +155,70 @@ class TestReleaseSignHelper:
         assert '  "project": "",' in lines
         assert json.loads(text)["manifest_version"] == 1
 
+    def test_manifest_refuses_to_enable_a_plugin_it_does_not_carry(self, tmp_path):
+        # A fresh install enables `plugins`, and the platform does not boot with an enabled plugin it cannot find.
+        out = tmp_path / "m.json"
+        result = _helper(
+            "manifest",
+            "--plugins",
+            "acc,dicom",
+            "--carried-plugins",
+            "dicom,hedscore",
+            "--package",
+            "p.tar.gz",
+            "--sha256",
+            "0" * 64,
+            "--size",
+            "5",
+            "--version",
+            "0.1.1",
+            "--platform-compatible",
+            ">=0.1,<0.2",
+            "--min-updater-version",
+            "2",
+            "--out",
+            str(out),
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "acc" in result.stderr and "dicom," not in result.stderr
+        assert not out.exists()
+
+    @pytest.mark.parametrize(
+        ("args", "line"),
+        [
+            pytest.param(("--carried-plugins", "hedscore,acc"), '  "carried_plugins": ["acc", "hedscore"],', id="some"),
+            pytest.param(("--carried-plugins", ""), '  "carried_plugins": [],', id="none-carried"),
+            pytest.param((), None, id="not-given"),
+        ],
+    )
+    def test_manifest_names_the_carried_plugins_only_when_told(self, tmp_path, args, line):
+        # An absent field is what tells a deployment the package predates carrying plugins it does not enable.
+        out = tmp_path / "m.json"
+        _helper(
+            "manifest",
+            *args,
+            "--package",
+            "p.tar.gz",
+            "--sha256",
+            "0" * 64,
+            "--size",
+            "5",
+            "--version",
+            "0.1.1",
+            "--platform-compatible",
+            ">=0.1,<0.2",
+            "--min-updater-version",
+            "2",
+            "--out",
+            str(out),
+        )
+        lines = out.read_text().splitlines()
+        if line is None:
+            assert "carried_plugins" not in json.loads(out.read_text())
+        else:
+            assert line in lines
+
     def test_manifest_refuses_a_hash_that_is_not_a_digest(self, tmp_path):
         result = _helper(
             "manifest",
@@ -312,6 +376,8 @@ class TestSignedPackage:
         assert manifest["version"] == _helper("version").stdout.strip()
         assert manifest["platform_compatible"] == _helper("compatible").stdout.strip()
         assert manifest["project"] == "" and manifest["plugins"] == [] and manifest["converters"] == []
+        # Present though empty: the field is what says a deployment may enable any subset of what is carried.
+        assert manifest["carried_plugins"] == []
         assert manifest["min_updater_version"] == 2
         agent = (SCRIPTS_DIR / "updater" / "epicurrents-updater.sh").read_text()
         assert manifest["agent_version"] == int(agent.split("AGENT_VERSION=", 1)[1].split()[0])

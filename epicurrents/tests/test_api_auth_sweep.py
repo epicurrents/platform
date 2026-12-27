@@ -26,6 +26,7 @@ from epicurrents.tests.auth_sweep import (
 ANONYMOUS_ALLOWLIST = {
     ("annotations.api.v1.ninja", "healthcheck"): "unauthenticated liveness probe",
     ("epicurrents.api.v1.ninja", "healthcheck"): "unauthenticated liveness probe",
+    ("epicurrents.api.v1.ninja", "enabled_plugins"): "the SPA loads the enabled plugins before its signed-out routes",
     ("epicurrents.api.v1.ninja", "readiness"): "unauthenticated readiness probe for orchestration",
     ("library.api.v1.ninja", "list_public_datasets"): "the public dataset listing, 404 unless the deployment serves it",
     ("maintenance.api.v1.ninja", "get_lock"): "maintenance flag probe the signed-out SPA polls for the release",

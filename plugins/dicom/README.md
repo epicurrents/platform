@@ -7,8 +7,8 @@ This plugin is the successor to the PHP `OhifController` that ran inside Nextclo
 ## Quick start
 
 ```bash
-# 1. Enable the plugin (fetches the OHIF submodule, migrates, updates
-#    EPICURRENTS_PLUGINS + VITE_PLUGINS, and rebuilds the frontend)
+# 1. Enable the plugin (fetches the OHIF submodule, migrates and updates
+#    EPICURRENTS_PLUGINS; the frontend loads it at startup)
 scripts/enable_plugin.sh dicom
 
 # 2. Build the OHIF viewer dist (requires Node ≥ 24; pnpm comes from corepack)
@@ -24,7 +24,6 @@ Manual equivalent of step 1, if you prefer to wire it by hand:
 git submodule update --init --checkout plugins/dicom/ohif-viewer
 docker compose run --rm --no-deps -e EPICURRENTS_PLUGINS=dicom web python manage.py migrate
 echo "EPICURRENTS_PLUGINS=dicom" >> .env          # comma-append if others are enabled
-echo "VITE_PLUGINS=dicom" >> frontend/.env         # keep the two lists in sync
 ```
 
 The study list is at `/dicom/studies` in the main Vue SPA. Opening a study launches OHIF at `/plugin/dicom/ohif/` — see [Viewer URL pattern](#viewer-url-pattern).

@@ -59,7 +59,7 @@ export function mergeSetup<T extends object> (target: T, ...sources: object[]): 
  *   order, each awaited before the next.
  * - `viewerItems` — concatenated in plugin order.
  *
- * @param plugins - Enabled plugins, in `VITE_PLUGINS` order.
+ * @param plugins - Enabled plugins, in `EPICURRENTS_PLUGINS` order.
  * @returns One `ViewerPlugin` combining all contributions.
  */
 export function mergePlugins(plugins: ViewerPlugin[]): ViewerPlugin {

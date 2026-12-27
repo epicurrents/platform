@@ -1,53 +1,74 @@
+/**
+ * The merged viewer plugin of every enabled frontend plugin, loaded when the app starts.
+ *
+ * The bundle carries every plugin's frontend half as its own chunk, and `main.ts` loads the ones the server's
+ * `EPICURRENTS_PLUGINS` names before it mounts the app. One build therefore serves every plugin set, and enabling a
+ * plugin needs no frontend rebuild.
+ *
+ * `plugin` is empty while the modules of the app are evaluated, which happens before the load, and is filled in
+ * place by it. Read it inside a component's setup, a route guard or a function called after the mount, never at the
+ * top level of a module, where the read would see no plugin and nothing would say so. The same holds for
+ * `isPluginEnabled`.
+ *
+ * Unlike a project — of which exactly one is active — zero or more plugins may be enabled, so their contributions
+ * are merged (see `mergePlugins`) in the server's order.
+ *
+ * Registering a new plugin: add its loader to `LOADERS` and its name to `KNOWN_PLUGINS`. A plugin with no frontend
+ * half (`acc`, `emg`, `seeg`) is listed in `KNOWN_PLUGINS` alone.
+ * @package    epicurrents/platform
+ * @copyright  2026 Sampsa Lohi
+ * @license    Apache-2.0
+ */
 import type { ViewerPlugin } from '#projects/types'
 import { mergePlugins } from './base'
-import { enabledPlugins } from './enabled'
-import { plugin as dicomPlugin } from './dicom/index'
-import { plugin as hedscorePlugin } from './hedscore/index'
+import { setEnabledPlugins } from './enabled'
+
+/** Loads one plugin's frontend half. */
+export type PluginLoader = () => Promise<ViewerPlugin>
+
+/** The plugins with a frontend half, each a lazily imported chunk. */
+const LOADERS: Record<string, PluginLoader> = {
+    dicom: async () => (await import('./dicom/index')).plugin,
+    hedscore: async () => (await import('./hedscore/index')).plugin,
+}
+
+/** Every plugin the backend may enable, with or without a frontend half. */
+export const KNOWN_PLUGINS = ['acc', 'dicom', 'emg', 'hedscore', 'seeg']
+
+/** The merged contributions of the loaded plugins; empty until `loadPlugins` has run. */
+export const plugin: ViewerPlugin = {}
 
 /**
- * The merged viewer plugin for every enabled frontend plugin, selected at build
- * time from the comma-separated `VITE_PLUGINS` environment variable (mirror of
- * the backend's `EPICURRENTS_PLUGINS`; set it in `frontend/.env` or the Docker
- * build args, leave unset for no plugins).
+ * Load the frontend halves of the enabled plugins and merge them into `plugin`.
  *
- * Each plugin is guarded by a per-plugin build-time flag (`__PLUGIN_DICOM__`,
- * defined in vite.config.ts from `VITE_PLUGINS`). The flag replaces to a
- * boolean literal, so Rollup constant-folds the guard and tree-shakes disabled
- * plugins out of the bundle entirely — the same dead-branch elimination the
- * projects layer gets from its `VITE_PROJECT` ternary. A plain runtime lookup
- * keyed on the env string would bundle every registered plugin regardless.
- *
- * Unlike a project — of which exactly one is active — zero or more plugins may
- * be enabled, so their contributions are merged (see `mergePlugins`) rather
- * than one being picked. Order follows the guard order below, which must match
- * the documented `VITE_PLUGINS` merge order.
- *
- * Registering a new plugin: add its `import` above, a `__PLUGIN_<NAME>__`
- * define in vite.config.ts (+ declaration in `src/vite-plugins.d.ts`), a
- * guarded `push` below, and its name in `KNOWN_PLUGINS`. A plugin with no
- * frontend half (`acc`, `seeg`) is listed in `KNOWN_PLUGINS` alone.
+ * A plugin whose chunk fails to load is left out and reported, and the app starts without it: its backend half is
+ * still enabled, so the rest of the platform works, and a reload tries again.
+ * @param names - Enabled plugin names, in the server's order.
+ * @param loaders - Loader by plugin name (optional, defaults to the bundled plugins).
+ * @returns - The names of the plugins whose frontend failed to load, for the caller to tell the user.
  */
-const KNOWN_PLUGINS = ['acc', 'dicom', 'hedscore', 'seeg']
-
-const active: ViewerPlugin[] = []
-if (__PLUGIN_DICOM__) {
-    active.push(dicomPlugin)
-}
-if (__PLUGIN_HEDSCORE__) {
-    active.push(hedscorePlugin)
-}
-
-// Surface typos early: a VITE_PLUGINS entry that matches no registered plugin
-// would otherwise silently produce a pluginless build (the backend validates
-// its list at boot; this is the frontend analogue, dev-only).
-if (import.meta.env.DEV) {
-    for (const name of enabledPlugins()) {
-        if (!KNOWN_PLUGINS.includes(name)) {
-            console.warn(
-                `VITE_PLUGINS names unknown plugin '${name}' — known plugins: ${KNOWN_PLUGINS.join(', ')}`
-            )
+export async function loadPlugins (names: string[], loaders: Record<string, PluginLoader> = LOADERS) {
+    setEnabledPlugins(names)
+    for (const name of names) {
+        if (!KNOWN_PLUGINS.includes(name) && !(name in loaders)) {
+            console.warn(`The server enables the plugin '${name}', which this frontend does not know.`)
         }
     }
+    const withFrontend = names.filter(name => name in loaders)
+    const results = await Promise.allSettled(withFrontend.map(name => loaders[name]()))
+    const loaded: ViewerPlugin[] = []
+    const failed: string[] = []
+    results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+            loaded.push(result.value)
+        } else {
+            failed.push(withFrontend[index])
+            console.error(`The frontend of the plugin '${withFrontend[index]}' failed to load.`, result.reason)
+        }
+    })
+    for (const key of Object.keys(plugin)) {
+        delete (plugin as Record<string, unknown>)[key]
+    }
+    Object.assign(plugin, mergePlugins(loaded))
+    return failed
 }
-
-export const plugin: ViewerPlugin = mergePlugins(active)

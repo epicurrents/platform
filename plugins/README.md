@@ -37,12 +37,11 @@ slot is *not* audited (same as the project slot — see AGENTS.md).
 
 The frontend half lives under `frontend/src/plugins/<name>/` and contributes
 nav links, routes, icons, and viewer hooks through the same `ViewerPlugin`
-contract that projects use ([frontend/src/projects/types.ts](../frontend/src/projects/types.ts)). It is compiled in
-by listing the plugin in the `VITE_PLUGINS` build variable; registration in
-[frontend/src/plugins/active.ts](../frontend/src/plugins/active.ts) pairs each
-plugin with a `__PLUGIN_<NAME>__` build-time flag (defined in
-[frontend/vite.config.ts](../frontend/vite.config.ts)) so disabled plugins
-tree-shake out of the bundle.
+contract that projects use ([frontend/src/projects/types.ts](../frontend/src/projects/types.ts)). Every build carries
+it as its own chunk, registered in `LOADERS` in
+[frontend/src/plugins/active.ts](../frontend/src/plugins/active.ts), and the SPA
+imports it at startup when `/api/v1/plugins` names the plugin, so
+`EPICURRENTS_PLUGINS` decides for the frontend as for the backend.
 
 ## The `PluginConfig` contract
 
@@ -83,7 +82,7 @@ scripts/enable_plugin.sh dicom     # adds to EPICURRENTS_PLUGINS, runs any submo
 scripts/disable_plugin.sh dicom    # removes from EPICURRENTS_PLUGINS
 ```
 
-See [docs/plugins.md](../docs/plugins.md) for the operator-facing walkthrough.
+A distribution carries both scripts at its root. They drive the compose files `DJANGO_MODE` in `.env` stands for, so they serve a development stack and a production deployment alike. See [docs/plugins.md](../docs/plugins.md) for the operator-facing walkthrough.
 
 ## Current plugins
 

@@ -159,6 +159,7 @@ def _build_package(
     manifest=True,
     project="",
     plugins="",
+    carried_plugins=None,
     sign_key=DEFAULT_KEY,
     min_updater_version=2,
     tar_args=(),
@@ -199,17 +200,30 @@ def _build_package(
             version=version,
             project=project,
             plugins=plugins,
+            carried_plugins=carried_plugins,
             min_updater_version=min_updater_version,
             sign_key=sign_key,
         )
     return archive
 
 
-def _write_manifest(archive, *, version, project="", plugins="", min_updater_version=2, sign_key=None, sha256=None):
+def _write_manifest(
+    archive,
+    *,
+    version,
+    project="",
+    plugins="",
+    carried_plugins=None,
+    min_updater_version=2,
+    sign_key=None,
+    sha256=None,
+):
     digest = sha256 or hashlib.sha256(archive.read_bytes()).hexdigest()
     manifest = archive.with_name(archive.name + ".manifest.json")
+    carried = () if carried_plugins is None else ("--carried-plugins", carried_plugins)
     _helper(
         "manifest",
+        *carried,
         "--package",
         archive.name,
         "--sha256",
@@ -2251,6 +2265,57 @@ class TestAdoptPlugins:
         _deploy(fakebin, tmp_path)
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--adopt-plugins"])
         assert result.returncode != 0 and "enable_plugin.sh" in result.stderr
+
+
+class TestCarriedPlugins:
+    """A package naming the plugins it carries applies over any deployment enabling some of them.
+
+    The deployment's EPICURRENTS_PLUGINS decides which run and is never written; an enabled plugin the package
+    lacks is refused, whether the manifest or the archive is what lacks it.
+    """
+
+    def _apply(self, fakebin, tmp_path, *, deployed, carried, files=None, args=()):
+        _deploy(fakebin, tmp_path, EPICURRENTS_PLUGINS=deployed)
+        _build_package(
+            tmp_path,
+            carried_plugins=carried,
+            files=_plugin_files(*[name for name in carried.split(",") if name]) if files is None else files,
+        )
+        fakebin.stub("rsync")
+        return run_script("update.sh", fakebin, cwd=tmp_path, args=list(args))
+
+    def test_a_package_carrying_more_than_the_deployment_enables_applies_and_leaves_env_alone(self, fakebin, tmp_path):
+        result = self._apply(fakebin, tmp_path, deployed="dicom", carried="acc,dicom,hedscore")
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS=dicom"]
+        assert not any(line.startswith("plugins_set=") for line in _progress(result))
+
+    def test_a_deployment_enabling_none_takes_a_package_that_carries_some(self, fakebin, tmp_path):
+        result = self._apply(fakebin, tmp_path, deployed="", carried="acc,dicom")
+        assert result.returncode == 0, result.stderr
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS="]
+
+    def test_an_enabled_plugin_the_manifest_does_not_name_is_refused_by_name(self, fakebin, tmp_path):
+        result = self._apply(fakebin, tmp_path, deployed="dicom,hedscore", carried="acc,dicom")
+        assert result.returncode != 0
+        assert "refused=incompatible" in _progress(result)
+        assert "hedscore" in result.stderr and "EPICURRENTS_PLUGINS" in result.stderr
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_an_enabled_plugin_the_archive_lacks_is_refused_though_the_manifest_names_it(self, fakebin, tmp_path):
+        result = self._apply(
+            fakebin, tmp_path, deployed="dicom,hedscore", carried="dicom,hedscore", files=_plugin_files("dicom")
+        )
+        assert result.returncode != 0
+        assert "refused=incompatible" in _progress(result) and "hedscore" in result.stderr
+        _nothing_touched(fakebin, tmp_path)
+
+    def test_adopt_plugins_is_refused_since_env_decides(self, fakebin, tmp_path):
+        result = self._apply(fakebin, tmp_path, deployed="dicom", carried="dicom,hedscore", args=["--adopt-plugins"])
+        assert result.returncode != 0
+        assert "refused=manifest" in _progress(result) and "EPICURRENTS_PLUGINS" in result.stderr
+        assert _env_plugins(tmp_path / ".env") == ["EPICURRENTS_PLUGINS=dicom"]
+        _nothing_touched(fakebin, tmp_path)
 
 
 class TestRollbackLeavesNoMissingPlugin:

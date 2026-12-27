@@ -41,9 +41,10 @@
 #                        default fixture) a single project is activated
 #                        (EPICURRENTS_PROJECT) so its migrations run and API mounts.
 #   --with-projects      Copy every projects/* tree (none auto-activated).
-#   --with-plugin NAME   Also copy plugins/NAME. Repeatable. Every copied plugin
-#                        is activated (EPICURRENTS_PLUGINS) so its migrations run
-#                        and its API mounts.
+#   --with-plugin NAME   Also copy plugins/NAME and activate it
+#                        (EPICURRENTS_PLUGINS) so its migrations run and its API
+#                        mounts. Repeatable. With --dist every other plugin is
+#                        carried as well, inactive (see --dist).
 #   --with-plugins       Copy and activate every plugins/* tree.
 #   --with-converter NAME  Ship the converter checkout recordings/converters/NAME
 #                        in bundled-converters/NAME, which the image installs.
@@ -59,8 +60,11 @@
 #   --dist               Runnable distribution: prebuilt frontend/dist + viewer-dist
 #                        (run `npm run build` and `npm run build:viewer` first),
 #                        plus --with-project NAME and/or --with-plugin NAME to
-#                        activate them. Generates a human start.sh + README.md.
-#                        Excludes --with-frontend.
+#                        activate them. Carries every plugins/* tree, the ones not
+#                        named inactive: the manifest lists them as carried_plugins,
+#                        and a deployment enables any of them in its own .env.
+#                        Generates a human start.sh + README.md. Excludes
+#                        --with-frontend.
 #   --proxy-domain DOMAIN  Preconfigure the package for a domain: PROXY_DOMAIN,
 #                        FRONTEND_URL, and the host-header allowlist, which is
 #                        appended to rather than replaced. A bare hostname, no
@@ -137,6 +141,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 bold() { printf '\033[1m%s\033[0m\n'          "$*"; }
 info() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 ok()   { printf '    \033[32m✓\033[0m  %s\n'  "$*"; }
+warn() { printf '    \033[33m!\033[0m  %s\n'  "$*" >&2; }
 die()  { printf '\n\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # Flags that stamp an archive as owned by the deployment account rather than by
@@ -179,7 +184,7 @@ tar_metadata_flags() {
 }
 
 # ── Provenance of the prebuilt bundle ────────────────────────────────────────
-# Vite bakes VITE_PROJECT and VITE_PLUGINS into the SPA at build time, so a
+# Vite bakes VITE_PROJECT into the SPA at build time, so a
 # package assembled from a prebuilt frontend/dist inherits whatever the builder's
 # checkout happened to have active when it last ran `npm run build`. Building a
 # base distribution on a checkout with a project active is the ordinary way to
@@ -207,13 +212,6 @@ bundle_field() {
     printf '%s' "${line%%\"*}"
 }
 
-# The stamped plugin list, one per line.
-bundle_plugins() {
-    tr -d ' \n' < "$REPO_ROOT/frontend/dist/build-info.json" \
-        | sed -n 's/.*"plugins":\[\([^]]*\)\].*/\1/p' \
-        | tr ',' '\n' | tr -d '"' | grep -v '^$' || true
-}
-
 # Whether $1 appears in the remaining arguments. A loop rather than a pattern
 # match on a joined string, which would let "demo" match "demonstration".
 contains() {
@@ -228,7 +226,7 @@ contains() {
 
 check_bundle_provenance() {
     local info_file="$REPO_ROOT/frontend/dist/build-info.json"
-    local bundle_project plugin
+    local bundle_project
     # An unreadable stamp is refused the same way a missing one is. Reading the
     # value alone would not do it: a truncated or hand-edited file yields an empty
     # project, which is the spelling of "the base UI" and goes into any package —
@@ -249,12 +247,16 @@ check_bundle_provenance() {
             "or bundle the project the UI expects:" \
             "  --with-project ${bundle_project}")"
     fi
-    for plugin in $(bundle_plugins); do
-        contains "$plugin" ${PLUGINS[@]+"${PLUGINS[@]}"} || die "$(printf '%s\n' \
-            "frontend/dist was built with the plugin '${plugin}' compiled in, which this" \
-            "package does not carry. Either drop it from VITE_PLUGINS in frontend/.env and" \
-            "rebuild the SPA, or bundle it with --with-plugin ${plugin}.")"
-    done
+    # A build that compiled its plugins in stamped their list; one that loads
+    # the plugins the server enables stamps none. The former serves exactly its
+    # list, and a deployment enabling another carried plugin would get that
+    # plugin's backend without its frontend.
+    if grep -q '"plugins"' "$info_file"; then
+        die "$(printf '%s\n' \
+            "frontend/dist was built with its plugins compiled in, by a frontend from before" \
+            "the SPA loaded the plugins the server enables. Rebuild it:" \
+            "  cd frontend && npm run build")"
+    fi
     ok "Bundle built for: ${bundle_project:-<base>}"
 }
 
@@ -483,6 +485,33 @@ if [ ${#PLUGINS[@]} -gt 0 ]; then
     PLUGINS=("${_dedup[@]}")
 fi
 
+# The plugin trees the package carries: the ones activated, and under --dist
+# every other one as well, inactive. A deployment's EPICURRENTS_PLUGINS then
+# picks among them without a package built for its set.
+CARRIED_PLUGINS=(${PLUGINS[@]+"${PLUGINS[@]}"})
+if [ "$DIST" = true ]; then
+    for p in ${PLUGINS[@]+"${PLUGINS[@]}"}; do
+        [ -d "$REPO_ROOT/plugins/$p" ] || die "Plugin not found: plugins/$p"
+    done
+    # In a git checkout a directory under plugins/ with no tracked file is
+    # somebody's work in progress or a private clone, and a sweep would put it
+    # into a signed release unnoticed. It is carried only when named with
+    # --with-plugin, which is the builder saying so. Outside a checkout there
+    # is nothing to ask, and every directory is carried.
+    CARRIED_PLUGINS=()
+    _in_git=false
+    git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 && _in_git=true
+    while IFS= read -r d; do
+        p="$(basename "$d")"
+        if [ "$_in_git" = true ] && [ -z "$(git -C "$REPO_ROOT" ls-files -- "plugins/$p")" ] \
+            && ! contains "$p" ${PLUGINS[@]+"${PLUGINS[@]}"}; then
+            warn "plugins/$p is not tracked by git and is left out; name it with --with-plugin $p to carry it."
+            continue
+        fi
+        CARRIED_PLUGINS+=("$p")
+    done < <(find "$REPO_ROOT/plugins" -mindepth 1 -maxdepth 1 -type d ! -name '__pycache__' 2>/dev/null | LC_ALL=C sort)
+fi
+
 # Converters: a name is a directory under recordings/converters/, where a
 # developer clones one, and nothing else. Checked before anything is copied,
 # since a name with a slash or a leading dot would reach outside that directory.
@@ -534,7 +563,9 @@ if [ "$TARBALL" = true ]; then
     for p in ${PROJECTS[@]+"${PROJECTS[@]}"}; do
         [ ! -f "$REPO_ROOT/projects/$p/apps.py" ] || _pin_apps+=("$REPO_ROOT/projects/$p/apps.py")
     done
-    for p in ${PLUGINS[@]+"${PLUGINS[@]}"}; do
+    # Every carried plugin, enabled or not: one enabled later boots against its
+    # pin with no package upload to check it.
+    for p in ${CARRIED_PLUGINS[@]+"${CARRIED_PLUGINS[@]}"}; do
         [ ! -f "$REPO_ROOT/plugins/$p/apps.py" ] || _pin_apps+=("$REPO_ROOT/plugins/$p/apps.py")
     done
     if [ ${#_pin_apps[@]} -gt 0 ]; then
@@ -795,7 +826,7 @@ ENV_ADDITION_SOURCES=()
 for p in ${PROJECTS[@]+"${PROJECTS[@]}"}; do
     [ ! -f "$REPO_ROOT/projects/$p/env-additions" ] || ENV_ADDITION_SOURCES+=("$REPO_ROOT/projects/$p/env-additions")
 done
-for p in ${PLUGINS[@]+"${PLUGINS[@]}"}; do
+for p in ${CARRIED_PLUGINS[@]+"${CARRIED_PLUGINS[@]}"}; do
     [ ! -f "$REPO_ROOT/plugins/$p/env-additions" ] || ENV_ADDITION_SOURCES+=("$REPO_ROOT/plugins/$p/env-additions")
 done
 if [ ${#ENV_ADDITION_SOURCES[@]} -gt 0 ]; then
@@ -925,13 +956,20 @@ cp -p "$REPO_ROOT/projects/__init__.py" "$DEST/projects/__init__.py"
 ok "projects/__init__.py"
 
 # ACTIVE_PLUGINS is the comma-separated EPICURRENTS_PLUGINS value the generated
-# runner writes into .env. Every copied plugin is listed: unlike the single active
-# project, plugins compose, so there is no choice left for the operator to make.
+# runner writes into .env: the plugins named with --with-plugin. The others a
+# --dist package carries stay inactive until a deployment enables them.
 ACTIVE_PLUGINS=""
 if [ ${#PLUGINS[@]} -gt 0 ]; then
+    ACTIVE_PLUGINS="$(printf '%s,' "${PLUGINS[@]}")"
+    ACTIVE_PLUGINS="${ACTIVE_PLUGINS%,}"
+fi
+CARRIED_PLUGIN_LIST=""
+if [ ${#CARRIED_PLUGINS[@]} -gt 0 ]; then
+    CARRIED_PLUGIN_LIST="$(printf '%s,' "${CARRIED_PLUGINS[@]}")"
+    CARRIED_PLUGIN_LIST="${CARRIED_PLUGIN_LIST%,}"
     info "Copying plugins"
     mkdir -p "$DEST/plugins"
-    for p in "${PLUGINS[@]}"; do
+    for p in "${CARRIED_PLUGINS[@]}"; do
         [ -d "$REPO_ROOT/plugins/$p" ] || die "Plugin not found: plugins/$p"
         rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" \
             "$REPO_ROOT/plugins/$p/" "$DEST/plugins/$p/"
@@ -939,9 +977,7 @@ if [ ${#PLUGINS[@]} -gt 0 ]; then
     done
     # Mirror of the projects marker above: each plugin imports as plugins.<name>.
     [ -f "$REPO_ROOT/plugins/__init__.py" ] && cp -p "$REPO_ROOT/plugins/__init__.py" "$DEST/plugins/__init__.py"
-    ACTIVE_PLUGINS="$(printf '%s,' "${PLUGINS[@]}")"
-    ACTIVE_PLUGINS="${ACTIVE_PLUGINS%,}"
-    ok "Active plugins: $ACTIVE_PLUGINS"
+    ok "Active plugins: ${ACTIVE_PLUGINS:-<none>}"
 fi
 
 # The converters the image installs. The marker ships in every package, as the
@@ -1880,6 +1916,21 @@ PREPARE
         done
         ok "tailscale-join.sh + tailscale-serve.sh"
 
+        # The package carries every plugin and .env decides which run, so the
+        # two scripts that change that list ship with it: enabling is more than
+        # an edit, since the plugin's migrations have to apply first and dicom
+        # needs its UID key generated. They find the root by the compose file
+        # beside them and source the compose helper from lib/, which
+        # prepare-host.sh above already made.
+        info "Bundling the plugin scripts"
+        for s in enable_plugin.sh disable_plugin.sh; do
+            cp -p "$REPO_ROOT/scripts/$s" "$DEST/$s"
+            chmod +x "$DEST/$s"
+        done
+        mkdir -p "$DEST/lib"
+        cp -p "$REPO_ROOT/scripts/lib/compose.sh" "$DEST/lib/compose.sh"
+        ok "enable_plugin.sh + disable_plugin.sh + their compose helper"
+
         # The application half of the evidence-host arrangement. The sink half —
         # Loki, Alertmanager, the rules — is not here on purpose: it belongs on a
         # different machine, built from a checkout, and a copy riding along in
@@ -1940,7 +1991,7 @@ PREPARE
         [ -n "$PYTHON" ] || die "python3 is required to write updater/configurable-keys."
         SETTINGS_SOURCES=("$REPO_ROOT/maintenance/configurable-settings.json")
         [ -f "${SETTINGS_SOURCES[0]}" ] || die "Expected file missing from repo: maintenance/configurable-settings.json"
-        for p in ${PLUGINS[@]+"${PLUGINS[@]}"}; do
+        for p in ${CARRIED_PLUGINS[@]+"${CARRIED_PLUGINS[@]}"}; do
             [ ! -f "$REPO_ROOT/plugins/$p/configurable-settings.json" ] \
                 || SETTINGS_SOURCES+=("$REPO_ROOT/plugins/$p/configurable-settings.json")
         done
@@ -2467,6 +2518,7 @@ if [ "$DIST" = true ]; then
     ok "Frontend: compiled dist + viewer-dist bundled"
     [ -n "$ACTIVE_PROJECT" ] && ok "Project:  $ACTIVE_PROJECT (activated on start)"
     [ -n "$ACTIVE_PLUGINS" ] && ok "Plugins:  $ACTIVE_PLUGINS (activated on start)"
+    [ -n "$CARRIED_PLUGIN_LIST" ] && ok "Carried:  $CARRIED_PLUGIN_LIST (enable any in .env EPICURRENTS_PLUGINS)"
     [ -n "$ACTIVE_CONVERTERS" ] && ok "Converters: $ACTIVE_CONVERTERS (installed in the image)"
 elif [ "$DEMO" = true ]; then
     ok "Frontend: compiled dist bundled (viewer-dist omitted)"
@@ -2550,6 +2602,7 @@ if [ "$TARBALL" = true ]; then
         --platform-compatible "$("$PYTHON" "$RELEASE_SIGN" compatible)" \
         --project "$ACTIVE_PROJECT" \
         --plugins "$ACTIVE_PLUGINS" \
+        --carried-plugins "$CARRIED_PLUGIN_LIST" \
         --converters "$ACTIVE_CONVERTERS" \
         --converter-sources "$CONVERTER_SOURCES" \
         --min-updater-version "$MIN_UPDATER_VERSION" \

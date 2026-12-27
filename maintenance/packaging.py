@@ -105,12 +105,18 @@ class Manifest:
     size: int
     project: str
     plugins: tuple[str, ...]
+    carried_plugins: tuple[str, ...] | None
     converters: tuple[str, ...]
     platform_compatible: str
     built_at: str
     key_id: str
     agent_version: int
     raw: dict
+
+    @property
+    def carries(self) -> tuple[str, ...]:
+        """The plugins the package carries: ``carried_plugins``, or ``plugins`` for a package that predates it."""
+        return self.plugins if self.carried_plugins is None else self.carried_plugins
 
     @property
     def version_info(self) -> tuple[int, int, int]:
@@ -294,6 +300,14 @@ def read_manifest(raw: bytes) -> Manifest:
         raise PackageRejected("manifest", "The manifest's key_id is not a key id of up to 16 hex digits.")
     if len(plugins) > PLUGINS_MAX or any(len(name) > PLUGIN_NAME_MAX_LENGTH for name in plugins):
         raise PackageRejected("manifest", "The manifest's plugin list is longer than any deployment runs.")
+    carried_plugins = None if data.get("carried_plugins") is None else normalise_plugins(data["carried_plugins"])
+    if carried_plugins is not None and (
+        len(carried_plugins) > PLUGINS_MAX or any(len(name) > PLUGIN_NAME_MAX_LENGTH for name in carried_plugins)
+    ):
+        raise PackageRejected("manifest", "The manifest's carried plugin list is longer than any deployment runs.")
+    # A fresh install enables ``plugins``, so a package that does not carry one of them cannot start.
+    if carried_plugins is not None and not set(plugins) <= set(carried_plugins):
+        raise PackageRejected("manifest", "The manifest enables a plugin its carried plugin list does not name.")
     converters = normalise_plugins(data.get("converters"))
     if len(converters) > PLUGINS_MAX or not all(_CONVERTER_NAME_RE.match(name) for name in converters):
         raise PackageRejected("manifest", "The manifest's converter list is not a list of checkout names.")
@@ -304,6 +318,7 @@ def read_manifest(raw: bytes) -> Manifest:
         size=size,
         project=project,
         plugins=plugins,
+        carried_plugins=carried_plugins,
         converters=converters,
         platform_compatible=platform_compatible,
         built_at=built_at,
@@ -341,7 +356,19 @@ def check_manifest(manifest: Manifest) -> None:
             f"The package is built for project '{manifest.project or '<none>'}' and this deployment runs "
             f"'{project or '<none>'}'.",
         )
-    if manifest.plugins != plugins:
+    # A package that names what it carries serves any deployment enabling some of it, since its frontend loads the
+    # plugins the server enables. One that predates the field compiled its plugins into the frontend, so it serves
+    # only a deployment enabling exactly those.
+    if manifest.carried_plugins is not None:
+        lacking = sorted(set(plugins) - set(manifest.carried_plugins))
+        if lacking:
+            raise PackageRejected(
+                "incompatible",
+                f"This deployment enables the plugin(s) {', '.join(lacking)} in EPICURRENTS_PLUGINS, and the "
+                f"package carries only '{','.join(manifest.carried_plugins) or '<none>'}'. Build a package that "
+                "carries them, or disable them first; see docs/plugins.md.",
+            )
+    elif manifest.plugins != plugins:
         raise PackageRejected(
             "incompatible",
             f"The package carries plugins '{','.join(manifest.plugins) or '<none>'}' and this deployment runs "
@@ -360,7 +387,7 @@ def check_manifest(manifest: Manifest) -> None:
     # The package carries its own copy of the active project and of every plugin, and that copy's pin is the one
     # the new release boots against; the packager refuses a package whose bundled pins exclude its version. The
     # installed copy's pin speaks for the release being replaced, so testing it would refuse every breaking bump.
-    carried = {f"projects.{manifest.project}"} | {f"plugins.{name}" for name in manifest.plugins}
+    carried = {f"projects.{manifest.project}"} | {f"plugins.{name}" for name in manifest.carries}
     for config in _pinned_apps():
         if config.name in carried:
             continue
@@ -503,7 +530,7 @@ def _row_fields(manifest: Manifest, *, uploaded_by_id, uploaded_at, key_id: str,
     return {
         "version": manifest.version,
         "project": manifest.project,
-        "plugins": list(manifest.plugins),
+        "plugins": list(manifest.carries),
         "platform_compatible": manifest.platform_compatible,
         "built_at": built_at,
         "size": manifest.size,

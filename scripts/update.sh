@@ -65,11 +65,12 @@
 #                                        key, see docs/operations.md
 #   ./update.sh --allow-downgrade        apply a package older than the installed
 #                                        release (refused otherwise)
-#   ./update.sh --adopt-plugins          apply a package built with another plugin
-#                                        set and make its list this deployment's
-#                                        EPICURRENTS_PLUGINS (refused otherwise); the
-#                                        way to enable or drop a plugin on a
-#                                        distribution
+#   ./update.sh --adopt-plugins          apply a package from before packages carried
+#                                        every plugin, built with another plugin set,
+#                                        and make its list this deployment's
+#                                        EPICURRENTS_PLUGINS (refused otherwise); a
+#                                        package naming carried_plugins needs none,
+#                                        since .env decides which of them run
 #   ./update.sh --from repo              repo mode, git pull + frontend build
 #   ./update.sh --from repo --no-pull    repo mode, rebuild the current checkout
 #   ./update.sh --no-backup              skip the pre-update snapshot (not advised —
@@ -108,8 +109,9 @@ set -euo pipefail
 # settings a package declares in env-additions; 7 added --config-only; 8
 # removes a module under a migrations directory the package ships into that the
 # package does not carry, added --adopt-plugins and refuses a rollback that
-# would enable a plugin its code lacks.
-UPDATER_SCRIPT_VERSION=8
+# would enable a plugin its code lacks; 9 applies a package naming the plugins
+# it carries over a deployment enabling any of them, leaving .env to decide.
+UPDATER_SCRIPT_VERSION=9
 
 info() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 ok()   { printf '    \033[32m✓\033[0m  %s\n'  "$*"; }
@@ -717,6 +719,8 @@ INSTALLED_VERSION=""
 # Set by check_archive when --adopt-plugins changes the plugin set: the list to
 # write, in the manifest's order, and the plugins it no longer enables.
 PLUGINS_CHANGE=false
+# Set by check_archive when the manifest names the plugins the package carries.
+CARRIES_PLUGINS=false
 ADOPTED_PLUGINS=""
 DROPPED_PLUGINS=""
 SIGNATURE_STATE=unsigned
@@ -918,6 +922,18 @@ check_adopted_plugins() {
     emit "plugins_set=$ADOPTED_PLUGINS"
 }
 
+check_carried_plugins() {
+    # Every plugin .env enables must be a tree in the archive, whatever the
+    # manifest says it carries: the platform refuses to boot with an enabled
+    # plugin it cannot find.
+    local name missing=""
+    [ "$CARRIES_PLUGINS" = true ] || return 0
+    for name in $(env_value EPICURRENTS_PLUGINS | tr ',' ' '); do
+        grep -qxF -- "$name" <<< "$ARCHIVE_PLUGINS" || missing="$missing${missing:+, }$name"
+    done
+    [ -z "$missing" ] || refuse incompatible "This deployment enables the plugin(s) $missing in EPICURRENTS_PLUGINS, and the archive does not carry them, though its manifest says it does."
+}
+
 set_env_plugins() {
     # Writes ADOPTED_PLUGINS as EPICURRENTS_PLUGINS: the first line that sets
     # the key is replaced, any later one dropped, and the key appended when no
@@ -962,7 +978,8 @@ archive_member() {
 
 check_archive() {
     local manifest="$ARCHIVE.manifest.json" sig="$ARCHIVE.manifest.sig"
-    local rc msg want have size want_size field pkg_project pkg_plugins my_project my_plugins keys present key no_key_hint
+    local rc msg want have size want_size field pkg_project pkg_carried lacking pkg_plugins my_project my_plugins keys
+    local present key no_key_hint
     info "Checking archive: $ARCHIVE"
     # The keys to try, in order. Without --release-key: the key at the
     # deployment root and, when a release announced a successor, the successor
@@ -1054,7 +1071,17 @@ check_archive() {
         if [ "$pkg_project" != "$my_project" ]; then
             refuse incompatible "The package is built for project '${pkg_project:-<none>}' and this deployment runs '${my_project:-<none>}'. Build a package for this deployment's project."
         fi
-        if [ "$pkg_plugins" = "$my_plugins" ]; then
+        if grep -q '^  "carried_plugins":' "$manifest"; then
+            # A package that names what it carries loads in its frontend the
+            # plugins the server enables, so it serves any deployment enabling
+            # some of them, and .env stays the one place that says which.
+            pkg_carried="$(normalise_list "$(manifest_value "$manifest" carried_plugins)")"
+            [ "$ADOPT_PLUGINS" = false ] || refuse manifest "The package carries the plugins '${pkg_carried:-<none>}', and EPICURRENTS_PLUGINS in .env decides which of them run; --adopt-plugins is for a package built for one plugin set. Edit EPICURRENTS_PLUGINS to enable or disable a plugin (docs/plugins.md)."
+            lacking="$(LC_ALL=C comm -23 <(tr ',' '\n' <<< "$my_plugins" | sed '/^$/d') <(tr ',' '\n' <<< "$pkg_carried" | sed '/^$/d') | paste -sd, - || true)"
+            [ -z "$lacking" ] || refuse incompatible "This deployment enables the plugin(s) $lacking in EPICURRENTS_PLUGINS, and the package carries only '${pkg_carried:-<none>}'. Build a package that carries them, or remove them from EPICURRENTS_PLUGINS first."
+            CARRIES_PLUGINS=true
+            ok "Package is for project '${pkg_project:-<none>}' and carries plugins '${pkg_carried:-<none>}'; this deployment enables '${my_plugins:-<none>}'"
+        elif [ "$pkg_plugins" = "$my_plugins" ]; then
             ok "Package is for project '${pkg_project:-<none>}', plugins '${pkg_plugins:-<none>}' — matches this deployment"
         elif [ "$ADOPT_PLUGINS" = true ]; then
             # In the manifest's order, which is the builder's: it sets the
@@ -1078,6 +1105,7 @@ check_archive() {
     ok "Archive contents are safe to overlay (one directory: $ARCHIVE_TOP)"
     check_bundled_converters
     check_adopted_plugins
+    check_carried_plugins
 
     if [ -z "$PKG_VERSION" ]; then
         PKG_VERSION="$(archive_member epicurrents/version.py | sed -n '/^__version__ = "/{s/^__version__ = "\([^"]*\)".*/\1/p;q;}')"

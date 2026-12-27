@@ -4,7 +4,6 @@ import { authGuard, staleDocumentGuard } from './guard'
 import { publicPageRoutes } from './publicPage'
 import { syncRouteTheme } from './theme'
 import { plugin } from '#projects/active'
-import { plugin as pluginsPlugin } from '#plugins/active'
 import AdminAccountsView from '#views/AdminAccountsView.vue'
 import AdminAccountView from '#views/AdminAccountView.vue'
 import AdminGroupsView from '#views/AdminGroupsView.vue'
@@ -293,7 +292,7 @@ export const router = createRouter({
         },
         ...publicPageRoutes(plugin),
         ...(plugin.routes ?? []),
-        ...(pluginsPlugin.routes ?? []),
+        // The enabled plugins' routes are added by main.ts once the server has named them.
     ],
 })
 

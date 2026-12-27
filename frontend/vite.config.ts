@@ -184,9 +184,8 @@ export default defineConfig(({ mode }) => {
             }
         })
     )
-    // Stamp the bundle with the project and plugins it was compiled against.
-    // Vite bakes both in at build time and nothing in the output says which they
-    // were afterwards, so a package assembled from a prebuilt dist cannot tell a
+    // Stamp the bundle with the project it was compiled against. Vite bakes it in
+    // at build time and nothing in the output says which it was afterwards, so a package assembled from a prebuilt dist cannot tell a
     // base bundle from a project one. A base distribution built on a checkout with
     // a project active then ships that project's UI — its routes, its nav links,
     // its name — against a backend configured to run none, and says nothing.
@@ -201,9 +200,10 @@ export default defineConfig(({ mode }) => {
         name: 'epicurrents-build-info',
         apply: 'build',
         writeBundle (options) {
+            // No plugin list: the bundle carries every plugin and loads the ones the server enables, and the
+            // packager refuses a stamp that names plugins, which only a build from before then wrote.
             const stamp = {
                 project: env.VITE_PROJECT || '',
-                plugins: (env.VITE_PLUGINS ?? '').split(',').map(p => p.trim()).filter(Boolean),
             }
             writeFileSync(
                 resolve(options.dir ?? 'dist', 'build-info.json'),
@@ -321,17 +321,6 @@ export default defineConfig(({ mode }) => {
         define: {
             __INTLIFY_JIT_COMPILATION__: true,
             'process.env.NODE_ENV': JSON.stringify(env.NODE_ENV),
-            // Per-plugin build-time flags. Each replaces to a boolean literal so
-            // Rollup constant-folds the `if (__PLUGIN_X__)` guard in
-            // src/plugins/active.ts and tree-shakes disabled plugins out of the
-            // bundle entirely (a runtime list check would not fold). Add one
-            // flag per registered frontend plugin.
-            __PLUGIN_DICOM__: JSON.stringify(
-                (env.VITE_PLUGINS ?? '').split(',').map(s => s.trim()).includes('dicom')
-            ),
-            __PLUGIN_HEDSCORE__: JSON.stringify(
-                (env.VITE_PLUGINS ?? '').split(',').map(s => s.trim()).includes('hedscore')
-            ),
         },
         build: {
             rollupOptions: {

@@ -17,10 +17,7 @@ the one-project-per-deployment model did not.
 scripts/enable_plugin.sh dicom
 ```
 
-This adds `dicom` to `EPICURRENTS_PLUGINS` in `.env` and `VITE_PLUGINS` in
-`frontend/.env`, fetches any plugin-specific submodule (DICOM ships its OHIF
-viewer as a `update = none` submodule), applies the plugin's migrations against
-PostgreSQL, and rebuilds the frontend. Restart the stack afterward with the command the script prints, which is spelled for the runtime the host has. On Docker Engine that is:
+This adds `dicom` to `EPICURRENTS_PLUGINS` in `.env`, fetches any plugin-specific submodule in a git checkout (DICOM ships its OHIF viewer source as an `update = none` submodule), and applies the plugin's migrations against PostgreSQL. Restart the stack afterward with the command the script prints, which is spelled for the runtime the host has. On Docker Engine that is:
 
 ```bash
 docker compose up -d
@@ -28,21 +25,15 @@ docker compose up -d
 
 On Podman it is `sudo -E podman compose up -d`. A host with neither runtime is refused before anything is fetched or edited.
 
-To enable several plugins, run the script once per plugin, or set the
-comma-separated lists directly:
+The script drives the compose files `DJANGO_MODE` in `.env` stands for, and says which it chose: the base file when it is `development`, and otherwise the production overlay with the proxy and anchoring overlays the deployment uses. A package's start.sh writes the mode it started the stack in, so a package running locally without a domain is driven as the development stack it is. The same holds for [disable_plugin.sh](../scripts/disable_plugin.sh).
+
+The frontend carries every plugin and loads the ones `EPICURRENTS_PLUGINS` names when it starts, asking the server at `/api/v1/plugins`, so nothing is rebuilt. To enable several plugins, run the script once per plugin, or set the comma-separated list directly and apply the migrations:
 
 ```dotenv
-# .env
 EPICURRENTS_PLUGINS=dicom,otherplugin
 ```
 
-```dotenv
-# frontend/.env
-VITE_PLUGINS=dicom,otherplugin
-```
-
-The two lists must match, and both changes require a frontend rebuild
-([scripts/rebuild-frontend.sh](../scripts/rebuild-frontend.sh)) to take effect.
+The order sets the plugins' settings precedence and their mount order.
 
 ## Disabling a plugin
 
@@ -50,33 +41,24 @@ The two lists must match, and both changes require a frontend rebuild
 scripts/disable_plugin.sh dicom
 ```
 
-This removes the plugin from both lists and rebuilds the frontend. It does **not**
-drop the plugin's database tables — disabling is reversible and a later
-re-enable expects its data intact.
+This removes the plugin from the list; the restart stops serving it. It does **not** drop the plugin's database tables — disabling is reversible and a later re-enable expects its data intact.
 
 ## On a deployment installed from a package
 
-The two scripts above work in a git checkout. A deployment installed from a distribution package has no frontend toolchain to rebuild with, and [update.sh](../scripts/update.sh) refuses a package whose plugins differ from `EPICURRENTS_PLUGINS` in its `.env`. The plugin set changes there with a package built for the new set, applied once with `--adopt-plugins`.
+A distribution package carries every plugin, inactive unless the packager was told to enable it, and the deployment's `EPICURRENTS_PLUGINS` decides which run. The package carries the two scripts above at its root, so they are `./enable_plugin.sh dicom` and `./disable_plugin.sh dicom` there, and they work as in a checkout: the submodule step is skipped, since a package carries the OHIF viewer built. A deployment installed from a package whose start.sh did not yet record the stack's mode, running locally with no `PROXY_DOMAIN`, is refused until `./start.sh` has run once and written `DJANGO_MODE=development` to `.env`; without that record the scripts would drive the local stack through the production overlays. Enable `dicom` with the script rather than by editing `.env`, since the script also generates the `DICOM_UID_KEY` the plugin refuses uploads without. [update.sh](../scripts/update.sh) 9 and later and the Maintenance tab accept a package that carries every plugin the deployment enables, whatever else it carries, and neither writes `EPICURRENTS_PLUGINS`. A package lacking an enabled plugin is refused with the plugin named; disable it first, or build a package that carries it.
 
-On the build checkout, build the frontend with the complete list the deployment will run, then package with a `--with-plugin` for each, in the same order, along with the project and the converters the deployment already has:
+On the build checkout, build the frontend and package with `--dist`, which carries every plugin under `plugins/` that git tracks; a directory there with no tracked file is left out, and said to be, unless `--with-plugin` names it. Each `--with-plugin` names a plugin a fresh install enables, and its manifest's `plugins` list:
 
 ```bash
-cd frontend && VITE_PLUGINS=dicom,emg npm run build && npm run build:viewer && cd ..
+cd frontend && npm run build && npm run build:viewer && cd ..
 scripts/make-bootstrap-fixture.sh ~/epicurrents-site --dist --with-plugin dicom --with-plugin emg --with-converter converter-emg2edf --tarball --sign-key ~/keys/release.key
 ```
 
 A deployment that runs a project adds `VITE_PROJECT=NAME` to the build and `--with-project NAME` to the packager, and one with no bundled converter leaves `--with-converter` out.
 
-The order is the one the deployment runs them in, which sets their settings precedence. The version may be the one the deployment already runs. On the host, put the three files the packager wrote in `update/`, check the package, then apply it:
+**A deployment whose update.sh predates 9** holds every package to its exact plugin set, compared with the manifest's `plugins`. The Maintenance tab of a release before the one that carries every plugin does the same. The first such package for that deployment names exactly its enabled plugins with `--with-plugin`, in the deployment's order, and once it is applied the deployment has update.sh 9 and the tab that accepts any subset.
 
-```bash
-./update.sh --check-archive update/epicurrents-site.tar.gz --adopt-plugins
-./update.sh --adopt-plugins
-```
-
-The flag needs update.sh 8 or later. A deployment whose copy is older runs the one at the package's root instead, extracted from the archive and pointed at the deployment with `--root DIR`. The update takes its snapshot first, then writes the package's list to `EPICURRENTS_PLUGINS` in `.env`, so the migrations that follow create the new plugin's tables and `./update.sh --rollback` restores the old list with the old code. A package that leaves a plugin out disables it the same way, and its tables stay. The settings a plugin reads are not added to `.env`, and its README names them. The one exception is `DICOM_UID_KEY`, which the `dicom` plugin refuses every upload without: the update generates one when `.env` has none and never replaces one it has.
-
-Do not edit `EPICURRENTS_PLUGINS` before applying the package. The snapshot would then hold a `.env` enabling a plugin its code lacks, and a rollback to it would leave a stack that does not start, so [update.sh](../scripts/update.sh) refuses that rollback. The Maintenance tab refuses a package with another plugin set: `EPICURRENTS_PLUGINS` is a key the tab never writes.
+**A package from before plugins were carried** has no `carried_plugins` in its manifest and compiled its plugins into its frontend, so it serves only a deployment enabling exactly its `plugins`. `--adopt-plugins` applies such a package built with another plugin set and writes its list to `EPICURRENTS_PLUGINS` after the snapshot, so `./update.sh --rollback` restores the old list with the old code. For a package that names what it carries, the flag is refused, since `.env` already decides. Do not edit `EPICURRENTS_PLUGINS` before applying a package that changes the list: the snapshot would hold a `.env` enabling a plugin its code lacks, and [update.sh](../scripts/update.sh) refuses a rollback to it.
 
 ## What happens at startup
 
@@ -127,9 +109,10 @@ endpoints carry the same platform obligations as core apps: session writes go
 through a `_require_auth` helper that calls `enforce_session_csrf`, and every
 endpoint annotates its `Activity` row via `log_activity`. The frontend half
 lives under `frontend/src/plugins/<name>/` and exports a `ViewerPlugin` (same
-contract as a project) registered in
-[frontend/src/plugins/active.ts](../frontend/src/plugins/active.ts) behind a
-`__PLUGIN_<NAME>__` build-time flag defined in `frontend/vite.config.ts`.
+contract as a project), registered in `LOADERS` in
+[frontend/src/plugins/active.ts](../frontend/src/plugins/active.ts), which
+imports it as its own chunk when the server enables the plugin. A plugin with
+no frontend half is listed in `KNOWN_PLUGINS` there alone.
 
 See [plugins/README.md](../plugins/README.md) for the in-repo developer contract
 and [plugins/dicom/](../plugins/dicom/README.md) as the reference implementation.

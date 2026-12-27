@@ -8,7 +8,8 @@ import { registerIconLibrary } from '@awesome.me/webawesome/dist/components/icon
 import '@awesome.me/webawesome/dist/styles/webawesome.css'
 import icons from './icons'
 import { plugin } from '#projects/active'
-import { plugin as pluginsPlugin } from '#plugins/active'
+import { loadPlugins, plugin as pluginsPlugin } from '#plugins/active'
+import { fetchEnabledPlugins, watchForEnabledPlugins } from '#plugins/enabled'
 import { registerCodeMetaProviders } from '#lib/annotationCodes'
 // WebAwesome components — imported centrally so Vite pre-bundles them all
 // at startup rather than discovering them lazily per-view (which triggers
@@ -61,83 +62,135 @@ import './style.css'
 import App from './App.vue'
 import { router } from '#router'
 import { pinia } from '#stores'
-import { i18n } from '#i18n'
+import { i18n, t } from '#i18n'
 
 // setKitCode is only required for the CDN-hosted delivery of WebAwesome and
 // must not be called here — it triggers an outbound fetch to the WebAwesome CDN
 // which times out (~2 min) in offline / air-gapped environments.
 setBasePath('/node_modules/@awesome.me/webawesome/dist')
 
-// Register all FA Pro icons as data URIs so wa-icon never makes a network
-// fetch for icon SVGs — every icon is bundled at build time via icons.ts.
-const mergedIcons: Record<string, string> = { ...icons }
+const SCOPE = 'main'
 
-// A standard has one owning vocabulary; the project's provider wins over a plugin's for the same standard.
-registerCodeMetaProviders(plugin.codeMeta, pluginsPlugin.codeMeta)
-
-// Base icons win over the active project's, which win over plugins'. First to
-// register a given name keeps it, so iterate base → project → plugins.
-for (const iconSet of [plugin.icons, pluginsPlugin.icons]) {
-    for (const [name, svg] of Object.entries(iconSet ?? {})) {
-        if (mergedIcons[name]) {
-            continue
-        }
-        mergedIcons[name] = svg
+/**
+ * Load the plugins the server enables, then register what they contribute and mount the app.
+ *
+ * The plugins come first because their routes, icons and code standards have to be in place before the router's
+ * first navigation and the first render. The router module creates its routes without them, so theirs are added
+ * here.
+ */
+async function start () {
+    const failedPlugins = await loadPlugins(await fetchEnabledPlugins())
+    for (const route of pluginsPlugin.routes ?? []) {
+        router.addRoute(route)
     }
-}
 
-// Material Symbols SVGs ship with literal ``fill="#1f1f1f"`` (or similar);
-// the mutator rewrites this to ``currentColor`` so the icon inherits the
-// surrounding text colour the same way the previous FA Pro SVGs did.
-const setFillCurrentColor = (svg: SVGElement) => svg.setAttribute('fill', 'currentColor')
+    // Register all FA Pro icons as data URIs so wa-icon never makes a network
+    // fetch for icon SVGs — every icon is bundled at build time via icons.ts.
+    const mergedIcons: Record<string, string> = { ...icons }
 
-registerIconLibrary('default', {
-    resolver: (name: string) => {
-        const svg = mergedIcons[name]
-        if (!svg) return ''
-        return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
-    },
-    mutator: setFillCurrentColor,
-})
+    // A standard has one owning vocabulary; the project's provider wins over a plugin's for the same standard.
+    registerCodeMetaProviders(plugin.codeMeta, pluginsPlugin.codeMeta)
 
-// Named icon libraries follow the same precedence as icons: project entries
-// win over plugin entries within a shared library name. Merge before
-// registering — registerIconLibrary replaces wholesale, so registering the
-// project's and a plugin's same-named library in sequence would let the
-// later (plugin) registration silently drop the project's icons.
-const mergedIconLibraries: Record<string, Record<string, string>> = {}
-for (const iconLibs of [plugin.iconLibraries, pluginsPlugin.iconLibraries]) {
-    for (const [libraryName, libraryIcons] of Object.entries(iconLibs ?? {})) {
-        const target = (mergedIconLibraries[libraryName] ??= {})
-        for (const [name, svg] of Object.entries(libraryIcons)) {
-            if (!(name in target)) {
-                target[name] = svg
+    // Base icons win over the active project's, which win over plugins'. First to
+    // register a given name keeps it, so iterate base → project → plugins.
+    for (const iconSet of [plugin.icons, pluginsPlugin.icons]) {
+        for (const [name, svg] of Object.entries(iconSet ?? {})) {
+            if (mergedIcons[name]) {
+                continue
             }
+            mergedIcons[name] = svg
         }
     }
-}
-for (const [libraryName, libraryIcons] of Object.entries(mergedIconLibraries)) {
-    registerIconLibrary(libraryName, {
+
+    // Material Symbols SVGs ship with literal ``fill="#1f1f1f"`` (or similar);
+    // the mutator rewrites this to ``currentColor`` so the icon inherits the
+    // surrounding text colour the same way the previous FA Pro SVGs did.
+    const setFillCurrentColor = (svg: SVGElement) => svg.setAttribute('fill', 'currentColor')
+
+    registerIconLibrary('default', {
         resolver: (name: string) => {
-            const svg = libraryIcons[name]
+            const svg = mergedIcons[name]
             if (!svg) return ''
             return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
         },
         mutator: setFillCurrentColor,
     })
-}
-// Expose registerIconLibrary on the global EPICURRENTS object so that the
-// embedded viewer UMD bundle can register its own icon libraries into this
-// same WebAwesome instance (the one that owns the wa-icon custom element).
-window.__EPICURRENTS__ = window.__EPICURRENTS__ ?? {} as typeof window.__EPICURRENTS__
-window.__EPICURRENTS__.registerIconLibrary = registerIconLibrary
 
-createApp(App)
-    .use(pinia)
-    .use(router)
-    .use(i18n)
-    .directive('wa', waDirective)
-    .mount('#app')
+    // Named icon libraries follow the same precedence as icons: project entries
+    // win over plugin entries within a shared library name. Merge before
+    // registering — registerIconLibrary replaces wholesale, so registering the
+    // project's and a plugin's same-named library in sequence would let the
+    // later (plugin) registration silently drop the project's icons.
+    const mergedIconLibraries: Record<string, Record<string, string>> = {}
+    for (const iconLibs of [plugin.iconLibraries, pluginsPlugin.iconLibraries]) {
+        for (const [libraryName, libraryIcons] of Object.entries(iconLibs ?? {})) {
+            const target = (mergedIconLibraries[libraryName] ??= {})
+            for (const [name, svg] of Object.entries(libraryIcons)) {
+                if (!(name in target)) {
+                    target[name] = svg
+                }
+            }
+        }
+    }
+    for (const [libraryName, libraryIcons] of Object.entries(mergedIconLibraries)) {
+        registerIconLibrary(libraryName, {
+            resolver: (name: string) => {
+                const svg = libraryIcons[name]
+                if (!svg) return ''
+                return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+            },
+            mutator: setFillCurrentColor,
+        })
+    }
+    // Expose registerIconLibrary on the global EPICURRENTS object so that the
+    // embedded viewer UMD bundle can register its own icon libraries into this
+    // same WebAwesome instance (the one that owns the wa-icon custom element).
+    window.__EPICURRENTS__ = window.__EPICURRENTS__ ?? {} as typeof window.__EPICURRENTS__
+    window.__EPICURRENTS__.registerIconLibrary = registerIconLibrary
+
+    createApp(App)
+        .use(pinia)
+        .use(router)
+        .use(i18n)
+        .directive('wa', waDirective)
+        .mount('#app')
+
+    // A plugin missing from this session is otherwise only a missing link: say so, and offer the reload that
+    // fetches it again. Persistent, as the session stays without the plugin until then.
+    const reload = { label: t('Reload', SCOPE), run: () => window.location.reload() }
+    if (failedPlugins.length) {
+        showToast(
+            [
+                t('Part of the app failed to load.', SCOPE),
+                t('Not available until the app is reloaded: {plugins}.', SCOPE, { plugins: failedPlugins.join(', ') }),
+            ],
+            'warning',
+            0,
+            reload,
+        )
+    }
+    // A start the server did not answer ran on the plugins remembered from last time, or on none.
+    watchForEnabledPlugins(() => {
+        showToast(
+            [
+                t('The enabled features of this server have changed.', SCOPE),
+                t('Save unfinished work before reloading the app.', SCOPE),
+            ],
+            'brand',
+            0,
+            reload,
+        )
+    })
+}
+
+start().catch((error: unknown) => {
+    // Nothing is mounted, so there is no toast to show it in; a blank page with no word would be the alternative.
+    console.error('The app failed to start.', error)
+    const root = document.getElementById('app')
+    if (root && !root.hasChildNodes()) {
+        root.textContent = t('The app failed to start. Reload the page to try again.', SCOPE)
+    }
+})
 
 // Service worker: register the single precache+push worker. The SW uses the
 // 'prompt' strategy (vite.config): a new build installs and WAITS rather than

@@ -1479,7 +1479,7 @@ def upload_package(request):
     them ran. The signature is checked against
     ``REMOTE_UPDATE_RELEASE_KEY_PATH``, or the successor key a release announced
     beside it, and the manifest against what this deployment is — newer than
-    the installed version, the same project and plugins, within every
+    the installed version, the same project, carrying every enabled plugin, within every
     installed pin — before the tarball is copied into the spool and hashed
     against the manifest. A refusal names its reason, leaves nothing in the
     packages directory and is written to the security log. The host agent

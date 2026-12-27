@@ -463,8 +463,9 @@ class TestWhoSourcesTheHelper:
     def test_a_single_file_script_does_not_depend_on_it(self, name):
         # update.sh ships at a package's root and as the agent's root-owned copy, with no lib/ beside
         # either, and the release that would add the file is applied by an update.sh that predates it.
+        # The packager copying the file into a package, for the plugin scripts there, is not running on it.
         for line in (SCRIPTS_DIR / name).read_text().splitlines():
-            if not line.lstrip().startswith("#"):
+            if not line.lstrip().startswith(("#", "cp ")):
                 assert "lib/compose.sh" not in line, line
 
 

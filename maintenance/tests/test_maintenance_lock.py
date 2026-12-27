@@ -134,7 +134,7 @@ class TestLockMiddlewarePolicy:
         write_flag("verifying")
         assert superuser_client[0].get("/api/v1/library/datasets/").status_code == 200
 
-    @pytest.mark.parametrize("path", ["/api/v1/user/auth-config", "/api/v1/user/oidc/unknown/start"])
+    @pytest.mark.parametrize("path", ["/api/v1/user/auth-config", "/api/v1/user/oidc/unknown/start", "/api/v1/plugins"])
     def test_while_verifying_the_sign_in_page_works(self, write_flag, client, path):
         """A superuser signs in to confirm, through an external provider too."""
         write_flag("verifying")

@@ -12,9 +12,10 @@
 # uid to the deployment's owner — through sudo unless the caller is root
 # already, since a root-owned caller's host may not have sudo at all.
 #
-# Who sources this and who cannot. The checkout-only operator scripts do:
-# manage.sh, logs.sh, backup.sh, restore.sh, switch_project.sh,
-# enable_plugin.sh, disable_plugin.sh, rebuild-frontend.sh.
+# Who sources this and who cannot. The operator scripts do: manage.sh, logs.sh,
+# backup.sh, restore.sh, switch_project.sh and rebuild-frontend.sh, which live
+# only in a checkout, and enable_plugin.sh and disable_plugin.sh, which a
+# package also carries at its root with this file as lib/compose.sh beside them.
 # update.sh, the updater agent and the start.sh a package carries each keep
 # their own copy of the detection, because each runs as a single file with no
 # lib/ beside it — update.sh at a package's root and as the agent's root-owned
@@ -174,6 +175,32 @@ compose_add_stack_files() {
     fi
     echo "Using the $COMPOSE_STACK compose stack (DJANGO_MODE=${mode:-<unset>} in $env_file)." >&2
     return 0
+}
+
+# Refuse when the package deployed at $1 has no record of the mode its stack
+# runs in. A package's start.sh starts the local stack, the base file alone,
+# when .env carries no PROXY_DOMAIN value, and writes DJANGO_MODE=development
+# for compose_add_stack_files to read. A deployment installed by a start.sh
+# from before it wrote that, and updated since, runs the local stack with no
+# such record, and compose_add_stack_files would drive it through the
+# production overlays, recreating db and redis with the production definitions.
+# Returns 1 rather than exiting. Call it only for a script at a package's root,
+# before compose_add_stack_files: a checkout deployed with bootstrap.sh is a
+# production stack with or without a domain.
+compose_require_recorded_mode() {
+    local env_file="$1/.env" mode=""
+    if [ -f "$env_file" ]; then
+        if grep -qE '^PROXY_DOMAIN=[^[:space:]]' "$env_file"; then
+            return 0
+        fi
+        mode="$(grep -E '^DJANGO_MODE=' "$env_file" | tail -n 1 | cut -d= -f2- | tr -d '[:space:]"'"'"'' || true)"
+    fi
+    if [ "$mode" = development ]; then
+        return 0
+    fi
+    echo "Error: $env_file names no PROXY_DOMAIN, so this package runs the local stack, but DJANGO_MODE there is '${mode:-<unset>}' and not 'development'." >&2
+    echo "       Run ./start.sh once, which records the mode it starts the stack in, and run this again." >&2
+    return 1
 }
 
 # Print COMPOSE as one line an operator can paste: each word shell-quoted, so a

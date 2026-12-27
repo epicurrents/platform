@@ -2,7 +2,7 @@
 
 The deployment's decision to hold EMG recordings. It registers the `emg2edf` program for the extensions single-channel EMG exports arrive under, and the upload form offers the EMG modality where it is enabled. The converter contract, the `declined_status` and `modality` keys and the CSV fallback are core ([recordings/README.md → External converters](../../recordings/README.md#format-converters)); the plugin is the registration.
 
-The plugin has no models, endpoints or frontend half, so it adds nothing to the erasure or subject-export registries. Enable it with `scripts/enable_plugin.sh emg`, which lists it in `VITE_PLUGINS` as well. The upload form offers the modality only in a frontend built with `emg` in `VITE_PLUGINS`. The upload endpoint and `import_recordings --modality emg` take the modality on any deployment, since an EMG recording in EDF needs nothing the plugin registers.
+The plugin has no models, endpoints or frontend half, so it adds nothing to the erasure or subject-export registries. Enable it with `scripts/enable_plugin.sh emg`. The upload form offers the modality only where the server enables `emg`. The upload endpoint and `import_recordings --modality emg` take the modality on any deployment, since an EMG recording in EDF needs nothing the plugin registers.
 
 ## The converter
 

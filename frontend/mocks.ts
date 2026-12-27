@@ -2085,6 +2085,13 @@ export async function handleMock(
 
     // ── User API ──────────────────────────────────────────────────────────────
 
+    if (path === '/api/v1/plugins' && method === 'GET') {
+        // None by default, since the mock serves no plugin's endpoints. MOCK_PLUGINS in the environment the dev
+        // server starts in names some, e.g. hedscore, whose vocabulary the mock does serve.
+        const plugins = (process.env.MOCK_PLUGINS ?? '').split(',').map(name => name.trim()).filter(Boolean)
+        return send(res, 200, { plugins })
+    }
+
     if (path === '/api/v1/user/auth-config' && method === 'GET') {
         return send(res, 200, { oidc_providers: [] })
     }

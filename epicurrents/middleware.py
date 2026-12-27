@@ -341,9 +341,10 @@ _LOCK_EXEMPT_PATHS = frozenset(
 # superuser can sign in to confirm and anyone can sign out.
 _LOCK_LOGIN_PREFIXES = ("/api/v1/user/login", "/api/v1/user/logout")
 # What the sign-in page reads, for everyone during the verification window: who
-# the session belongs to, the sign-in methods, and an external provider's round
+# the session belongs to, the sign-in methods, the enabled plugins, whose routes
+# the SPA loads before it shows anything, and an external provider's round
 # trip. The maintenance pages too, which staff may read and which hold no recording.
-_LOCK_VERIFYING_READS = frozenset({"/api/v1/user/me", "/api/v1/user/auth-config"})
+_LOCK_VERIFYING_READS = frozenset({"/api/v1/user/me", "/api/v1/user/auth-config", "/api/v1/plugins"})
 _LOCK_VERIFYING_READ_PREFIXES = ("/api/v1/user/oidc/", "/api/v1/maintenance/")
 
 

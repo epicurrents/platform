@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Disable an Epicurrents plugin.
 #
-# Usage: scripts/disable_plugin.sh <plugin-name>
+# Usage: disable_plugin.sh <plugin-name>
 #
-# Removes <plugin-name> from EPICURRENTS_PLUGINS in .env and VITE_PLUGINS in
-# frontend/.env, then rebuilds the frontend so the plugin's frontend tree is
-# dropped from the bundle.
+# Removes <plugin-name> from EPICURRENTS_PLUGINS in .env. The frontend loads the
+# plugins the server enables, so nothing is rebuilt; restarting the stack stops
+# serving the plugin.
+#
+# Runs the same in a developer's checkout, in a checkout deployed with
+# bootstrap.sh and at the root of a deployment installed from a package; see
+# enable_plugin.sh for how the root and the stack's compose files are found.
 #
 # This does NOT drop the plugin's database tables — disabling is reversible and
 # a re-enable expects its data intact. To remove a plugin's data permanently,
@@ -19,10 +23,30 @@ if [[ -z "$PLUGIN" ]]; then
     exit 1
 fi
 
+# In a checkout this script lives in scripts/; in a package it sits at the
+# deployment root, beside the compose file.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(dirname "$SCRIPT_DIR")"
+if [[ -f "$SCRIPT_DIR/docker-compose.yml" ]]; then
+    ROOT="$SCRIPT_DIR"
+else
+    ROOT="$(dirname "$SCRIPT_DIR")"
+fi
 ENV_FILE="$ROOT/.env"
-FRONTEND_ENV="$ROOT/frontend/.env"
+
+# The restart command is printed for the runtime this host has and the compose
+# files this stack runs with, from the helper every operator script shares: a
+# restart that left the production overlay out would bring a deployment up as a
+# development stack. This script drives no container itself, so a host with no
+# runtime is not refused; the hint then names Docker, the helper's fallback.
+# shellcheck source=scripts/lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
+compose_detect_runtime
+# A package installed before its start.sh recorded the stack's mode is refused,
+# since the files below would then be the wrong ones.
+if [[ "$ROOT" == "$SCRIPT_DIR" ]]; then
+    compose_require_recorded_mode "$ROOT" || exit 1
+fi
+compose_add_stack_files "$ROOT"
 
 # Return the comma-separated value of KEY from FILE (empty if absent/blank).
 read_list() {
@@ -64,27 +88,11 @@ echo "==> Disabling plugin: $PLUGIN"
 echo ""
 
 NEW_BACKEND=$(list_remove "$(read_list EPICURRENTS_PLUGINS "$ENV_FILE")")
-NEW_FRONTEND=$(list_remove "$(read_list VITE_PLUGINS "$FRONTEND_ENV")")
 
-echo "--- Step 1/2: Updating environment files..."
+echo "--- Updating .env..."
 set_kv EPICURRENTS_PLUGINS "$NEW_BACKEND" "$ENV_FILE"
-set_kv VITE_PLUGINS "$NEW_FRONTEND" "$FRONTEND_ENV"
-echo "    .env:          EPICURRENTS_PLUGINS=$NEW_BACKEND"
-echo "    frontend/.env: VITE_PLUGINS=$NEW_FRONTEND"
+echo "    .env: EPICURRENTS_PLUGINS=$NEW_BACKEND"
 echo ""
-
-echo "--- Step 2/2: Rebuilding frontend..."
-"$SCRIPT_DIR/rebuild-frontend.sh"
-echo ""
-
-# The restart command is printed for the runtime this host has, from the helper
-# every operator script shares. This script drives no container itself, so a host
-# with no runtime is not refused; the hint then names Docker, the helper's
-# fallback.
-# shellcheck source=scripts/lib/compose.sh
-. "$SCRIPT_DIR/lib/compose.sh"
-compose_detect_runtime
-compose_add_stack_files "$ROOT"
 
 echo "==> Plugin '$PLUGIN' disabled (its data was left intact). Restart the stack:"
 echo "    $(compose_command_line) up -d"

@@ -1,4 +1,4 @@
-"""Epicurrents core v1 REST endpoints — liveness / readiness probes and editable viewer-config overrides."""
+"""Epicurrents core v1 REST endpoints — liveness / readiness probes, the enabled plugins and viewer-config overrides."""
 
 import json
 import logging
@@ -14,6 +14,7 @@ from activity.audit import log_activity
 from epicurrents.auth import enforce_session_csrf
 from epicurrents.models import ViewerConfigOverride
 from epicurrents.parsers import JSONParser
+from epicurrents.plugin_loader import get_active_plugins
 from epicurrents.project_loader import get_active_project
 from epicurrents.viewer_config import (
     get_effective_viewer_config,
@@ -64,6 +65,18 @@ def healthcheck(request):
         "mode": mode,
         "debug": bool(getattr(settings, "DEBUG", False)),
     }
+
+
+@api.get("/plugins")
+def enabled_plugins(request):
+    """The plugins this deployment enables, in ``EPICURRENTS_PLUGINS`` order.
+
+    The SPA carries every plugin's frontend and loads the ones named here before it creates its routes, so a plugin
+    enabled or disabled in ``.env`` takes effect in the frontend with the restart that applies it to the backend.
+    Unauthenticated, because the routes include the signed-out ones; the names are no more than the plugins' own
+    routes and public URLs already show.
+    """
+    return {"plugins": get_active_plugins()}
 
 
 @api.get("/ready", response={200: dict, 503: dict})

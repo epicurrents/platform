@@ -60,9 +60,9 @@ def _frontend_dist_blocker() -> str | None:
     broken packager. The refusals themselves are covered against a synthetic repository root in
     test_make_bootstrap_fixture, where the stamp is written by the test.
 
-    The packages these tests build carry no project and no plugin, and a blank stamp — the base UI —
-    goes into any package, so that is what is required here. A test that wants a project-stamped
-    bundle needs a condition of its own.
+    The packages these tests build carry no project, and a blank stamp — the base UI — goes into any
+    package, so that is what is required here, from a build that loads its plugins at runtime and so
+    stamps no plugin list. A test that wants a project-stamped bundle needs a condition of its own.
     """
     if not (REPO_ROOT / "frontend" / "viewer-dist" / "epicurrents-lib.umd.js").exists():
         return "frontend/viewer-dist has no builder edition — run 'manage.py vendor_viewer'"
@@ -78,14 +78,15 @@ def _frontend_dist_blocker() -> str | None:
     # it must not be assumed to hold.
     try:
         stamp = json.loads(stamp_file.read_text())
-        carried = [str(stamp["project"] or ""), *(str(plugin) for plugin in stamp.get("plugins") or [])]
+        project = str(stamp["project"] or "")
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         return "frontend/dist/build-info.json is unreadable — rebuild with 'npm run build'"
-    named = [item for item in carried if item]
-    if named:
+    if "plugins" in stamp:
+        return "frontend/dist was built with its plugins compiled in — rebuild it with 'npm run build'"
+    if project:
         return (
-            f"frontend/dist was built for {', '.join(named)}, which the packages these tests build "
-            "do not carry — blank VITE_PROJECT / VITE_PLUGINS in frontend/.env and rebuild the SPA"
+            f"frontend/dist was built for {project}, which the packages these tests build do not carry "
+            "— blank VITE_PROJECT in frontend/.env and rebuild the SPA"
         )
     return None
 

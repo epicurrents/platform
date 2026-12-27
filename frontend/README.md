@@ -58,7 +58,7 @@ See [.env.example](.env.example) for defaults.
 
 ### What a build says about itself
 
-`VITE_PROJECT` and `VITE_PLUGINS` are baked in at build time, and afterwards nothing in the output names them — a bundle built for a project looks like any other. Every production build therefore writes `dist/build-info.json` naming the project and plugins it was compiled with, and [scripts/make-bootstrap-fixture.sh](../scripts/make-bootstrap-fixture.sh) reads it before assembling a package, refusing one whose UI belongs to a project the package does not carry.
+`VITE_PROJECT` is baked in at build time, and afterwards nothing in the output names it — a bundle built for a project looks like any other. Every production build therefore writes `dist/build-info.json` naming the project it was compiled with, and [scripts/make-bootstrap-fixture.sh](../scripts/make-bootstrap-fixture.sh) reads it before assembling a package, refusing one whose UI belongs to a project the package does not carry. The stamp names no plugins, since every build carries them all; a stamp that does comes from a build that compiled its plugins in, and the packager refuses it as well.
 
 That refusal is the whole reason the file exists, so treat it as part of the build rather than a convenience: a package assembled from an unstamped `dist/` is rejected too, because provenance that cannot be established is not provenance. The stamp ships inside the package, where it also answers "which project is this deployment's UI?" for anyone holding one.
 
@@ -84,7 +84,7 @@ Then run `npm run dev` as normal. Log in with any credentials — the mock accep
 - The pending recording flips to `ready` on its second status poll, exercising the upload-progress UI.
 - Renaming a recording propagates immediately to any collection/dataset items that reference it.
 - A dataset's items start unsorted, in name order, and the order actions of the dataset page arrange them (`POST /datasets/{id}/items/{itemId}/order`); the mock keeps no folders, so the dataset root is the one order, and the browser's default `order` sort follows it.
-- `GET /annotations/api/v1/vocabularies` lists `hed`, and the HED-SCORE policy names the release of the viewer's own term index, read from the viewer checkout, so the finding picker opens rather than reporting a mismatch. Build with `VITE_PLUGINS=hedscore` to see it.
+- `GET /annotations/api/v1/vocabularies` lists `hed`, and the HED-SCORE policy names the release of the viewer's own term index, read from the viewer checkout, so the finding picker opens rather than reporting a mismatch. Start the dev server with `MOCK_PLUGINS=hedscore` in its environment to see it, since the mock's `/api/v1/plugins` enables only what that names.
 - Every dataset declares the same three subject fields (`MOCK_SUBJECT_FIELDS`), one a number field with an age seeded per member, a recording carries a subset of `MOCK_TAGS` picked by its hash until a tag write changes its set, tags created in the picker join the list, and every recording answers the same code summary and annotation sets, so the browser's columns and drawer sections all have something to show. Subject values and tags set in the drawer or by a batch are kept until the next reload. The browser filters and counts its facets in the mock; a dataset made release-gated answers as to a reader who does not manage it, with the displayed field only, and appears in the catalogue.
 - `mockuser` is a superuser, which is what makes the staff- and superuser-gated surfaces (administration, viewer settings, annotation export) reachable at all in mock mode.
 - All CRUD is fully in-memory — nothing is persisted between page reloads.
@@ -115,15 +115,19 @@ Project-specific frontend modules live at `projects/<name>/frontend/` and are
 selected at build time via `VITE_PROJECT` (see [src/projects/active.ts](src/projects/active.ts)).
 Exactly one project is active per build.
 
-Plugin frontend modules live under `src/plugins/<name>/` and are selected at
-build time via the comma-separated `VITE_PLUGINS` (see [src/plugins/active.ts](src/plugins/active.ts)).
-Zero or more plugins may be enabled alongside the active project; their
-contributions are merged by `mergePlugins` in [src/plugins/base.ts](src/plugins/base.ts). Plugins use
-the same contract as projects, re-exported from [src/plugins/types.ts](src/plugins/types.ts). DICOM is
-a plugin (`VITE_PLUGINS=dicom`), and so is HED-SCORE (`VITE_PLUGINS=hedscore`), which contributes no
-routes, only the policy provider the viewer's finding picker calls ([plugins/hedscore/README.md](../plugins/hedscore/README.md#frontend)).
-A plugin with no frontend half (`acc`, `emg`, `seeg`) is listed in `VITE_PLUGINS` too: base UI that depends on it asks
-`isPluginEnabled` in [src/plugins/enabled.ts](src/plugins/enabled.ts), which is how the upload form decides whether to offer `acc`, `emg` and `seeg`.
+Plugin frontend modules live under `src/plugins/<name>/`. Every build carries each as its own chunk, and
+[src/main.ts](src/main.ts) asks `/api/v1/plugins` which ones the backend's `EPICURRENTS_PLUGINS` enables, imports
+those ([src/plugins/active.ts](src/plugins/active.ts)), adds their routes and only then mounts the app, so one build
+serves every plugin set and enabling a plugin needs no rebuild. The last list the server gave is kept in the browser
+for a start while it cannot be reached; after such a start the app keeps asking and offers a reload when the
+server's list differs, and a plugin whose chunk failed to load is named in a toast. `plugin` and `isPluginEnabled`
+are empty until that load, so read them in a component's setup or later, never at the top level of a module. Zero or more plugins may be enabled alongside the active project; their
+contributions are merged by `mergePlugins` in [src/plugins/base.ts](src/plugins/base.ts), in the server's order.
+Plugins use the same contract as projects, re-exported from [src/plugins/types.ts](src/plugins/types.ts). DICOM is
+a plugin, and so is HED-SCORE, which contributes no routes, only the policy provider the viewer's finding picker calls
+([plugins/hedscore/README.md](../plugins/hedscore/README.md#frontend)). A plugin with no frontend half (`acc`, `emg`,
+`seeg`) has no chunk, and base UI that depends on it asks `isPluginEnabled` in [src/plugins/enabled.ts](src/plugins/enabled.ts),
+which is how the upload form decides whether to offer `acc`, `emg` and `seeg`.
 
 The `extraSetup` of every plugin and of the project are merged by `mergeSetup` in the same file, which
 recurses into plain objects, so a plugin and the project can each configure `modules.eeg` without one
