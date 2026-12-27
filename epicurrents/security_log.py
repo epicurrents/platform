@@ -125,6 +125,11 @@ Event types in current use:
 - ``permission.denied`` — a centralised ``ensure_*`` permission check refused
   the request. The specific permission (read / write / modify / annotate)
   is carried in the ``permission`` field.
+- ``permission.confined_account_refused`` — an account a project confined to
+  named routes called another one. ``actor_id``, ``confinement`` (its name),
+  ``method``, ``route`` (the URL pattern, not the path, which may carry a
+  code) and ``ip``. A frontend that offers such an account a page it cannot
+  use causes these as well as somebody trying routes by hand.
 - ``permission.grant_amplification_refused`` — a grant-creation request tried
   to confer rights beyond those the grantor holds on the object (write without
   write, raw bytes to a grantor served de-identified, or an expiry outliving

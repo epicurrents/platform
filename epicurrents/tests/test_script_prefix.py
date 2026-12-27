@@ -2,7 +2,7 @@
 
 With ``SCRIPT_NAME`` or ``FORCE_SCRIPT_NAME`` set, ``request.path`` carries the prefix and the URL resolver ignores it.
 A middleware that decides by ``request.path`` then lets the endpoint answer outside the audit trail, the throttle, the
-agreement gate or the maintenance lock.
+agreement gate, a confinement or the maintenance lock.
 """
 
 import pytest
@@ -11,7 +11,7 @@ from django.test import override_settings
 
 from activity.models import Activity
 from maintenance.lock import invalidate_cache, lock_path
-from user import agreement
+from user import agreement, confinement
 
 PATH = "/api/v1/library/tags"
 PREFIXES = ["/a", "/a/b"]
@@ -44,6 +44,17 @@ def test_the_agreement_gate_holds_the_request(auth_client, prefix):
     response = client.get(PATH, SCRIPT_NAME=prefix)
     assert response.status_code == 403
     assert response.json()["code"] == agreement.AGREEMENT_REQUIRED
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("prefix", PREFIXES)
+def test_a_confinement_holds_the_request(auth_client, prefix, monkeypatch):
+    client, _user = auth_client
+    monkeypatch.setattr(confinement, "_CONFINEMENTS", {})
+    confinement.register_confinement("test.session", lambda account: True, [])
+    response = client.get(PATH, SCRIPT_NAME=prefix)
+    assert response.status_code == 403
+    assert response.json()["code"] == confinement.ACCOUNT_CONFINED
 
 
 @pytest.mark.django_db

@@ -62,7 +62,7 @@ def register_exempt_route(pattern: str, methods=None) -> None:
     ``pattern`` is a regular expression matched against the whole path; ``methods`` is an iterable of HTTP methods, or
     ``None`` for every method. A project calls this from ``AppConfig.ready`` for an endpoint an account must reach
     before it accepts, such as one that signs the browser in as another account. Keep it to such endpoints: every
-    route exempted is one the agreement does not guard.
+    route exempted is one the agreement does not guard, and one a confined account reaches (``user.confinement``).
     """
     entry = (re.compile(rf"(?:{pattern})\Z"), frozenset(m.upper() for m in methods) if methods is not None else None)
     if entry not in _EXEMPT_ROUTES:
@@ -215,13 +215,19 @@ def refusal() -> JsonResponse:
     return response
 
 
-def _gated(path: str, method: str) -> bool:
-    """Whether a request for ``path`` with ``method`` waits for the agreement."""
-    if not _API_PATH_RE.match(path) or path in getattr(settings, "ACTIVITY_PATH_SKIP_LIST", ()):
-        return False
-    return not any(
+def is_open_route(path: str, method: str) -> bool:
+    """Whether every account may call the API ``path`` with ``method``: an exempt route or an operational path.
+
+    ``user.confinement`` asks as well, so a route registered as exempt is also open to a confined account.
+    """
+    return path in getattr(settings, "ACTIVITY_PATH_SKIP_LIST", ()) or any(
         pattern.match(path) and (methods is None or method in methods) for pattern, methods in _EXEMPT_ROUTES
     )
+
+
+def _gated(path: str, method: str) -> bool:
+    """Whether a request for ``path`` with ``method`` waits for the agreement."""
+    return bool(_API_PATH_RE.match(path)) and not is_open_route(path, method)
 
 
 class AgreementGateMiddleware:
