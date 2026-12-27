@@ -155,10 +155,25 @@ class LibraryConfig(AppConfig):
         # whose hash may be another subject's data. The link nulls with the account, and the membership then conveys
         # nothing (library.permissions._conveyed_memberships).
         register_export_relation("library.datasetitem", "added_by", fields=("added_at",))
+        # A filing's owner repeats the collection's author, whose collections are exported on their own.
+        register_export_relation(
+            "library.collectionitem",
+            "owner",
+            omit_reason="Which objects a collection holds; the collections themselves are exported.",
+        )
         from activity.erasure import register_subject_pii
 
         register_subject_pii(
             "library.datasetrelease",
             owner_field="author_id",
             pii_fields={"assessment_reference"},
+        )
+        # What a user called their collections, datasets, snapshots and tags is free text of theirs and goes from the
+        # trail with their account. A folder has no author of its own and goes with its dataset's.
+        named = {"name", "description"}
+        for label in ("library.collection", "library.dataset", "library.tag"):
+            register_subject_pii(label, owner_field="author_id", pii_fields=named)
+        register_subject_pii("library.datasetsnapshot", owner_field="author_id", pii_fields={"label"})
+        register_subject_pii(
+            "library.datasetfolder", owner_field="dataset_id", owner_through="library.dataset", pii_fields={"name"}
         )

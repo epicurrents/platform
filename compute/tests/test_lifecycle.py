@@ -6,16 +6,19 @@ dispatch the ingest actually performs. Stages and jobs are invented here; the pl
 
 import hashlib
 import itertools
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.test import override_settings
+from django.utils import timezone
 
 from activity.models import ObjectChangeLog
 from compute import derive
-from compute.lifecycle import PROVIDER, version_path
+from compute.lifecycle import PROVIDER, default_manifest, version_path
 from compute.models import ArtifactCacheEntry, DeriveJob, RecordingJob
 from recordings import lifecycle
 from recordings.models import Recording
@@ -276,6 +279,96 @@ class TestRerun:
         RecordingJob.objects.filter(recording=recording).update(enabled=False)
         PROVIDER.plan(recording)
         assert RecordingJob.objects.get(recording=recording).state == RecordingJob.State.SKIPPED
+
+
+@pytest.mark.django_db
+class TestVersionsKept:
+    """The cache keeps a bounded number of one recording's versions (2e-06)."""
+
+    NAMES = ("xq_a", "xq_b", "xq_c")
+
+    @pytest.fixture
+    def run(self, user, tmp_path, settings, django_capture_on_commit_callbacks):
+        """An ingested recording of three stages, and a change of which are enabled, run as the endpoint runs it."""
+        settings.COMPUTE_VERSIONS_PER_RECORDING = 2
+        for hint, name in enumerate(self.NAMES):
+            registry.register_reconstruction_stage(_XorStage(name, order_hint=hint, enabled_by_default=name == "xq_a"))
+        recording, _push = _ingest(user, tmp_path, django_capture_on_commit_callbacks)
+
+        def change(*enabled):
+            with django_capture_on_commit_callbacks(execute=True):
+                PROVIDER.update_jobs(recording, enabled={name: name in enabled for name in self.NAMES}, order=None)
+                lifecycle.settle(recording.pk)
+                lifecycle.start(recording.pk)
+            return default_manifest(recording).version_id
+
+        return recording, change
+
+    @staticmethod
+    def _kept(recording) -> set[str]:
+        entries = ArtifactCacheEntry.objects.filter(
+            recording=recording, disposition=ArtifactCacheEntry.Disposition.MATERIALISED
+        )
+        assert all(Path(entry.storage_path).is_file() for entry in entries)
+        assert len(list(Path(entries[0].storage_path).parent.iterdir())) == len(entries)
+        return {entry.version_id for entry in entries}
+
+    def test_the_least_recently_read_version_goes(self, run):
+        recording, change = run
+        first = default_manifest(recording).version_id
+        second = change("xq_b")
+        assert self._kept(recording) == {first, second}
+        ArtifactCacheEntry.objects.filter(version_id=first).update(last_accessed_at=timezone.now() - timedelta(hours=1))
+        ArtifactCacheEntry.objects.filter(version_id=second).update(
+            last_accessed_at=timezone.now() - timedelta(minutes=30)
+        )
+        assert PROVIDER.version_file(recording, first) is not None
+        third = change("xq_c")
+        assert self._kept(recording) == {first, third}
+        assert PROVIDER.version_file(recording, second) is None
+        assert ArtifactCacheEntry.objects.get(version_id=second).disposition == "evicted"
+
+    def test_an_evicted_version_is_built_again_under_its_id(self, run):
+        recording, change = run
+        first = default_manifest(recording).version_id
+        change("xq_b")
+        change("xq_c")
+        assert first not in self._kept(recording)
+        assert first not in {v["version_id"] for v in PROVIDER.versions(recording)["versions"]}
+        assert change("xq_a") == first
+        listing = PROVIDER.versions(recording)
+        assert listing["default_version"] == first
+        assert first in self._kept(recording)
+        assert ArtifactCacheEntry.objects.filter(recording=recording, version_id=first).count() == 1
+
+    def test_the_version_just_built_stays_whatever_the_limit(self, run, settings):
+        recording, change = run
+        settings.COMPUTE_VERSIONS_PER_RECORDING = 0
+        assert self._kept(recording) and self._kept(recording) == {default_manifest(recording).version_id}
+        latest = change("xq_b", "xq_c")
+        assert self._kept(recording) == {latest}
+
+    def test_a_pinned_version_stays(self, run):
+        recording, change = run
+        first = default_manifest(recording).version_id
+        ArtifactCacheEntry.objects.filter(version_id=first).update(pinned=True)
+        change("xq_b")
+        third = change("xq_c")
+        assert self._kept(recording) == {first, third}
+
+    def test_a_new_version_is_refused_where_none_may_go(self, run):
+        recording, change = run
+        first = default_manifest(recording).version_id
+        second = change("xq_b")
+        ArtifactCacheEntry.objects.filter(recording=recording).update(reproducible=False)
+        with pytest.raises(RuntimeError, match="cannot be rebuilt"), transaction.atomic():
+            change("xq_c")
+        assert self._kept(recording) == {first, second}
+        assert default_manifest(recording).version_id == second
+        # One it already holds, and the source, need no new version.
+        assert change("xq_a") == first
+        change()
+        assert PROVIDER.versions(recording)["default_version"] == "source"
 
 
 @pytest.mark.django_db
