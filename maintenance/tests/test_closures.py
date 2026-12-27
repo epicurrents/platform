@@ -527,6 +527,76 @@ def test_every_registration_names_fields_the_model_has():
         assert {source.user_field, *source.fields} <= names, label
 
 
+class TestStatus:
+    """A status whose value closes the row, a teaching or collection session's for one."""
+
+    @pytest.fixture(autouse=True)
+    def _registered(self, spool_dir, monkeypatch):
+        closure = closures.Closure("created_at", {"status": closures.closes_at("failed", "processing")})
+        monkeypatch.setitem(closures._CLOSURES, "recordings.recording", closure)
+
+    def _change(self, recording, status):
+        recording.status = status
+        recording.save()
+
+    def test_a_status_closed_since_the_backup_is_closed_again(self, recording, audited, snapshot):
+        restore = snapshot()
+        audited(lambda: self._change(recording, "failed"))
+        restore()
+        assert _reapply()["closed"] == {"recordings.recording": 1}
+        recording.refresh_from_db()
+        assert recording.status == "failed"
+        assert _reapply()["closed"] == {}
+
+    def test_a_status_opened_since_the_backup_stays_as_restored(self, recording, audited, snapshot):
+        Recording.objects.filter(pk=recording.pk).update(status="failed")
+        restore = snapshot()
+        audited(lambda: self._change(recording, "ready"))
+        assert json.loads(closures.record_path().read_text().splitlines()[-1])["state"] == {"status": "ready"}
+        restore()
+        assert _reapply()["closed"] == {}
+
+    def test_a_status_closed_and_opened_again_is_not_replayed(self, recording, audited, snapshot):
+        restore = snapshot()
+        audited(lambda: self._change(recording, "failed"))
+        audited(lambda: self._change(recording, "ready"))
+        assert json.loads(closures.record_path().read_text().splitlines()[-1])["state"] == {"status": "ready"}
+        restore()
+        assert _reapply()["closed"] == {}
+
+    def test_a_row_closed_at_another_value_is_left_alone(self, recording, audited, snapshot):
+        Recording.objects.filter(pk=recording.pk).update(status="processing")
+        restore = snapshot()
+        audited(lambda: self._change(recording, "failed"))
+        assert closures.record_path().exists()
+        restore()
+        assert _reapply()["closed"] == {}
+        recording.refresh_from_db()
+        assert recording.status == "processing"
+
+    def test_a_value_outside_the_choices_is_not_written_and_closes_nothing(self, recording, audited, snapshot):
+        restore = snapshot()
+        audited(lambda: self._change(recording, "failed"))
+        audited(lambda: self._change(recording, "Jane Doe typed"))
+        text = closures.record_path().read_text()
+        assert "Jane" not in text
+        assert json.loads(text.splitlines()[-1])["state"] == {"status": None}
+        restore()
+        assert _reapply()["closed"] == {}
+
+    def test_a_deletion_that_only_closes_sets_the_first_value(self):
+        how = closures.closes_at("closed", "archived")
+        assert closures._closed_value(how, "open", None, "status") == (True, "closed")
+        assert closures._closed_value(how, "archived", None, "status")[0] is False
+
+    def test_a_line_from_before_the_field_was_registered_closes_nothing(self):
+        assert closures._closed_value(closures.closes_at("closed"), "open", {}, "status")[0] is False
+
+    def test_no_value_is_refused(self):
+        with pytest.raises(ValueError):
+            closures.closes_at()
+
+
 class TestAliasesAndMarkers:
     def test_a_grant_recreated_and_revoked_again_stays_revoked(
         self, spool_dir, audited, snapshot, recording, superuser, make_user, django_capture_on_commit_callbacks

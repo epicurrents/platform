@@ -176,3 +176,9 @@ class TestDicomInstance:
             file_size=1,
         )
         assert copy.pk != dicom_instance.pk
+
+
+def test_every_model_says_what_a_restore_must_close_again():
+    from maintenance.checks import check_closure_coverage
+
+    assert check_closure_coverage(None) == []

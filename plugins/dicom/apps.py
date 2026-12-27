@@ -182,6 +182,9 @@ class DicomConfig(PluginConfig):
 
         closures.register_closure("dicom.dicomstudy", fields={"deleted_at": closures.CLOSES_WHEN_SET})
         closures.register_closure("dicom.dicominstance", file_root=lambda: settings.DICOM_UPLOAD_PATH)
+        closures.register_nothing_to_close(
+            "dicom.dicomseries", reason="Deleted only with its study, whose own closure deletes it again."
+        )
 
         # Account erasure lists a DICOM author's preserved originals for the
         # operator. A file the pass refused, or whose instance was purged, has

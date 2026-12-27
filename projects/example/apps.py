@@ -95,3 +95,18 @@ class ExampleConfig(AppConfig):
             "reviewed_by",
             fields=("reviewed_at", "created_at", "modified_at"),
         )
+
+        # ── Closures ───────────────────────────────────────────────────────────
+        # A database restore brings back what was deleted, revoked or closed since
+        # the backup. Every model of yours takes one of these, or `manage.py check`
+        # warns (maintenance.W002; see AGENTS.md → "What was closed stays closed
+        # across a restore"):
+        #
+        # - register_closure: rows whose deletion must stand, or whose fields
+        #   close something, e.g. fields={"status": closures.closes_at("closed")}.
+        # - register_nothing_to_close: rows a restore may bring back as they were.
+        #
+        # A deleted note is clinical text somebody removed, so it is deleted again.
+        from maintenance import closures
+
+        closures.register_closure("example.recordingnote")

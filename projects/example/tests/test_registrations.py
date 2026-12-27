@@ -60,3 +60,11 @@ class TestExportRegistration:
         from user.export import unclassified_relations
 
         assert [key for key in unclassified_relations() if key.startswith("example.")] == []
+
+
+class TestClosureRegistration:
+    def test_every_model_says_what_a_restore_must_close_again(self):
+        from maintenance.checks import check_closure_coverage, check_closure_registrations
+
+        assert check_closure_coverage(None) == []
+        assert check_closure_registrations(None) == []
