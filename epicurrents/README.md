@@ -172,9 +172,9 @@ except GrantRefused as refusal:
 
 The grant always reads; `can_write`, `can_share` and `can_annotate` are off unless given. `apply_middleware` and `expires_at` have no default, so whether the reader gets the raw file and until when is written where the grant is made. The giver is held to the cap the grant endpoints apply. `GrantRefused.reason` says which condition failed; the reasons are listed in the function's docstring.
 
-- **One row per target.** A target that already holds a row is refused with `already_granted`. To renew or change a grant the workflow gave earlier, pass that row as `replacing=`: it takes the new terms in full. A delegate can replace only a row they gave, and cannot cut short one that keeps somebody's access de-identified.
+- **One row per target.** A target that already holds a row is refused with `already_granted`. To renew or change a grant the workflow gave earlier, pass that row as `replacing=`: it takes the new terms in full, and loses its contextual assessment if the giver or `apply_middleware` changes. The author's own row cannot be given an end. A delegate can replace only a row they gave, and cannot end or turn raw one that they could not revoke because it keeps somebody's access de-identified.
 - **A target's own row decides their terms.** Giving a de-identified row to somebody who reads the object raw through a group makes them read it de-identified.
-- **A share guard refuses it.** The workflow that holds the object passes `held_by_caller=True` for the people it lets in.
+- **A share guard refuses it.** The workflow that holds the object passes `held_by_caller=True` for the people it lets in, and to replace a grant it registered as held.
 - **It checks the giver, once.** Whether the object can be read at all, after a failed ingest or behind a release gate, is not looked at. A grant from a delegate lapses when they lose the right to share, like any other; `overcap_grants` lists those.
 - **The verb is the caller's.** The row is in the change log of the activity in scope. A command or task opens one with `with_system_activity`.
 

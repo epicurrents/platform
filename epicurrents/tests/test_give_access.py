@@ -201,14 +201,45 @@ def test_replacing_rewrites_every_term_of_the_row(people, superuser):
     assert (right.can_write, right.can_share, right.can_annotate) == (False, False, False)
 
 
-def test_replacing_keeps_the_assessment(people):
+@pytest.mark.parametrize(
+    ("same_giver", "apply_middleware", "stays"), [(True, True, True), (False, True, False), (True, False, False)]
+)
+def test_an_assessment_stays_with_its_giver_and_terms(people, superuser, same_giver, apply_middleware, stays):
     author, _, reader = people
     recording = _recording(author)
     day = timezone.now().date()
     earlier = _grant(recording, author, target=reader, assessment_reference="A-1", assessment_date=day)
-    give_access(author, recording, target=reader, apply_middleware=True, expires_at=None, replacing=earlier)
+    give_access(
+        author if same_giver else superuser,
+        recording,
+        target=reader,
+        apply_middleware=apply_middleware,
+        expires_at=None,
+        replacing=earlier,
+    )
     earlier.refresh_from_db()
-    assert (earlier.assessment_reference, earlier.assessment_date) == ("A-1", day)
+    assert (earlier.assessment_reference, earlier.assessment_date) == (("A-1", day) if stays else ("", None))
+
+
+def test_the_authors_own_row_takes_no_end(people, superuser):
+    author, _, _ = people
+    recording = _recording(author)
+    own = _grant(recording, author, target=author)
+    soon = timezone.now() + timedelta(days=1)
+    for giver in (author, superuser):
+        assert _refused(giver, recording, target=author, expires_at=soon, replacing=own) == "authors_row"
+    give_access(author, recording, target=author, apply_middleware=True, expires_at=None, replacing=own)
+
+
+def test_a_grant_a_workflow_holds_is_replaced_by_it_alone(people, monkeypatch):
+    author, _, reader = people
+    recording = _recording(author)
+    row = _grant(recording, author, target=reader)
+    monkeypatch.setattr(granting, "_HELD_GRANT_SOURCES", [lambda rights: {right.pk for right in rights}])
+    assert _refused(author, recording, target=reader, replacing=row) == "held"
+    give_access(
+        author, recording, target=reader, apply_middleware=True, expires_at=None, replacing=row, held_by_caller=True
+    )
 
 
 @pytest.mark.parametrize(
@@ -248,6 +279,18 @@ def test_delegate_cannot_cut_short_a_row_that_keeps_a_reader_deidentified(people
     assert _refused(giver, recording, target=reader, expires_at=soon, replacing=kept) == "would_widen"
     # The author may.
     give_access(author, recording, target=reader, apply_middleware=True, expires_at=soon, replacing=kept)
+
+
+def test_delegate_cannot_turn_raw_a_row_they_could_not_revoke(people):
+    author, giver, reader = people
+    recording = _recording(author)
+    group = Group.objects.create(name="class")
+    reader.groups.add(group)
+    _grant(recording, author, group=group, apply_middleware=False)
+    _grant(recording, author, target=giver, can_share=True, apply_middleware=False)
+    kept = give_access(giver, recording, target=reader, apply_middleware=True, expires_at=None)
+    assert _refused(giver, recording, target=reader, apply_middleware=False, replacing=kept) == "would_widen"
+    assert get_read_access_result(user=reader, obj=recording).apply_middleware
 
 
 def test_delegate_cannot_take_the_right_to_share_where_that_widens(people, make_user):
