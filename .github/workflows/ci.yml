@@ -129,7 +129,7 @@ jobs:
         run: |
           mkdir -p frontend/dist frontend/viewer-dist
           echo '<!doctype html><title>stub</title>' > frontend/dist/index.html
-          printf '{"project": "", "plugins": []}\n' > frontend/dist/build-info.json
+          printf '{"project": ""}\n' > frontend/dist/build-info.json
           echo '/* stub */' > frontend/viewer-dist/epicurrents-lib.umd.js
       # A bare pytest: conftest.py decides what the platform suite collects
       # (foreign project and plugin trees are pruned, FUSE tests skip themselves),
@@ -410,7 +410,7 @@ jobs:
         run: |
           mkdir -p frontend/dist
           echo '<!doctype html><title>stub</title>' > frontend/dist/index.html
-          printf '{"project": "", "plugins": []}\n' > frontend/dist/build-info.json
+          printf '{"project": ""}\n' > frontend/dist/build-info.json
           scripts/make-bootstrap-fixture.sh "$RUNNER_TEMP/demo" --demo
       - name: The preflight refuses a tree the container user cannot write
         # start.sh deploys as the account .env records, and a first run records the
