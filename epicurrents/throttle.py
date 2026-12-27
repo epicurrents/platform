@@ -90,7 +90,7 @@ def _identities(request) -> list[tuple[str, str]]:
     user = getattr(request, "user", None)
     if user is not None and getattr(user, "is_authenticated", False):
         return [("user", str(user.pk))]
-    ip = _client_network(get_client_ip(request))
+    ip = client_network(get_client_ip(request))
     buckets = [("ip", ip)]
     token = (request.GET.get("share_token") or "").strip()
     if token:
@@ -101,7 +101,7 @@ def _identities(request) -> list[tuple[str, str]]:
     return buckets
 
 
-def _client_network(ip: str | None) -> str:
+def client_network(ip: str | None) -> str:
     """What the address *ip* is counted as: itself, or for IPv6 its /64, the block one client picks its addresses from."""
     try:
         address = ipaddress.ip_address(ip or "")
