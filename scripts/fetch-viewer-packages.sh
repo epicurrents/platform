@@ -23,6 +23,9 @@ PINS="frontend/viewer-packages.txt"
 VIEWER="frontend/viewer"
 # Ignored by the viewer's git, and outside every directory npm reads as a package.
 PARTIAL="$VIEWER/build/fetch"
+# Set in a package's own git config: the commit this script left it at. A head
+# anywhere else is somebody's, and may carry commits no branch points at.
+PLACED="epicurrents.fetchedCommit"
 
 info() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 warn() { printf '    \033[33m!\033[0m  %s\n' "$*" >&2; }
@@ -70,9 +73,14 @@ while read -r dir url commit; do
             warn "$dir is not a git checkout, leaving it as it is"
             continue
         fi
-        [ "$(git -C "$target" rev-parse HEAD)" != "$commit" ] || continue
+        head="$(git -C "$target" rev-parse HEAD)"
+        [ "$head" != "$commit" ] || continue
         if branch="$(git -C "$target" symbolic-ref --quiet --short HEAD)"; then
             warn "$dir is on branch $branch, leaving it as it is (pinned: $commit)"
+            continue
+        fi
+        if [ "$head" != "$(git -C "$target" config --local --get "$PLACED" || true)" ]; then
+            warn "$dir is at ${head:0:9}, where this script did not put it, leaving it as it is (pinned: $commit)"
             continue
         fi
         if [ -n "$(git -C "$target" status --porcelain --untracked-files=no)" ]; then
@@ -81,6 +89,7 @@ while read -r dir url commit; do
         fi
         git -C "$target" fetch --quiet --depth 1 "$url" "$commit"
         git -C "$target" checkout --quiet --detach "$commit"
+        git -C "$target" config --local "$PLACED" "$commit"
         echo "    $dir moved to ${commit:0:9}"
         continue
     fi
@@ -92,6 +101,7 @@ while read -r dir url commit; do
     git -C "$PARTIAL" remote add origin "$url"
     git -C "$PARTIAL" fetch --quiet --depth 1 origin "$commit"
     git -C "$PARTIAL" checkout --quiet --detach "$commit"
+    git -C "$PARTIAL" config --local "$PLACED" "$commit"
     mv "$PARTIAL" "$target"
     echo "    $dir at ${commit:0:9}"
 done < "$PINS"

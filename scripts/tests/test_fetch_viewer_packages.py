@@ -81,6 +81,9 @@ def test_a_package_this_script_put_there_follows_the_pin(checkout):
     checkout.pin(checkout.second)
     assert checkout.run().returncode == 0
     assert checkout.head() == checkout.second
+    checkout.pin(checkout.first)
+    assert checkout.run().returncode == 0
+    assert checkout.head() == checkout.first
 
 
 def test_a_package_on_a_branch_is_left_alone(checkout):
@@ -91,6 +94,25 @@ def test_a_package_on_a_branch_is_left_alone(checkout):
     assert result.returncode == 0
     assert checkout.head() == checkout.first
     assert "on branch work" in result.stderr
+
+
+def test_a_commit_made_on_the_detached_head_is_not_left_behind(checkout):
+    checkout.run()
+    mine = _commit(checkout.package, "mine")
+    checkout.pin(checkout.second)
+    result = checkout.run()
+    assert result.returncode == 0
+    assert checkout.head() == mine
+    assert "did not put it" in result.stderr
+
+
+def test_a_clone_somebody_made_is_neither_moved_nor_made_shallow(checkout):
+    checkout.package.parent.mkdir(parents=True)
+    _git(checkout.viewer, "clone", "-q", str(checkout.upstream), str(checkout.package))
+    _git(checkout.package, "checkout", "-q", "--detach", checkout.second)
+    assert checkout.run().returncode == 0
+    assert checkout.head() == checkout.second
+    assert not (checkout.package / ".git" / "shallow").exists()
 
 
 def test_a_package_with_changes_is_left_alone(checkout):

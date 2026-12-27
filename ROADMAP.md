@@ -1306,7 +1306,7 @@ The viewer's own `npm run setup`, which this entry used to propose, takes the he
 
 ### Still open
 
-- The whole bootstrap on a clean instance, as in [examples/hetzner/testing-bootstrap.md](examples/hetzner/testing-bootstrap.md). The build ran end to end outside Docker, from an empty checkout with the service's own scripts and read-only mounts. No CI job builds the real frontend.
+- The whole bootstrap on a clean instance, as in [examples/hetzner/testing-bootstrap.md](examples/hetzner/testing-bootstrap.md). The build itself ran under Docker on 2026-12-27, from a fresh clone on Ubuntu 24.04; `bootstrap.sh` and `update.sh --from repo` around it did not. No CI job builds the real frontend.
 - Publishing the packages to npm would replace the fetch.
 
 ---

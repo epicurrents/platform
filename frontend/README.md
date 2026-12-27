@@ -28,7 +28,7 @@ The pin names the full edition the builder's release publishes as `full-<x.y.z>.
 
 ## The viewer's packages
 
-The `viewer/` submodule holds build scripts and a lockfile. Its packages are repositories of their own, and [viewer-packages.txt](viewer-packages.txt) pins each to a commit. [scripts/fetch-viewer-packages.sh](../scripts/fetch-viewer-packages.sh) puts them in place; both bootstraps and `update.sh --from repo` run it. It leaves alone a package that is on a branch or has changes, so a tree somebody develops in keeps its work.
+The `viewer/` submodule holds build scripts and a lockfile. Its packages are repositories of their own, and [viewer-packages.txt](viewer-packages.txt) pins each to a commit. [scripts/fetch-viewer-packages.sh](../scripts/fetch-viewer-packages.sh) puts them in place; both bootstraps and `update.sh --from repo` run it. It moves only a package that is still where it put it, so a tree somebody develops in keeps its work.
 
 The viewer's own `npm run setup` takes the head of every main branch instead, and the heads do not always build together.
 
