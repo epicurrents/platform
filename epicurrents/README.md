@@ -406,7 +406,7 @@ All commands run inside the Docker stack so they target PostgreSQL, not the host
 
 | Command | Purpose |
 |---|---|
-| `init_env` | Fill empty values in `.env` with generated secrets — `SECRET_KEY`, `BORG_PASSPHRASE`, `ADMIN_PASSWORD`, VAPID keypair, federation Ed25519 keypair. Never overwrites a value you have already set. Creates `.env` from `.env.example` if missing. |
+| `init_env` | Fill empty values in `.env` with generated secrets — `SECRET_KEY`, `BORG_PASSPHRASE`, `ADMIN_PASSWORD`, VAPID keypair, federation Ed25519 keypair. Never overwrites a value you have already set. Prints the names of the keys it filled, never the values. Creates `.env` from `.env.example` if missing. |
 | `createadmin` | Create a superuser from `ADMIN_USERNAME` / `ADMIN_PASSWORD` / `ADMIN_EMAIL`. No-op when any superuser already exists. Run automatically by [entrypoint.sh](../entrypoint.sh) on first start. |
 | `generate_vapid_keys` | Print a freshly-generated VAPID keypair to stdout for manual paste into `.env`. Use `init_env` instead for the normal bootstrap path. |
 | `activate_project <name> [--fresh] [--allow-production]` | Restore the project's [archived tables](#project-switching) (default) and run `migrate`; or clear migration history and start fresh. `EPICURRENTS_PROJECT` must equal `<name>`. Under production settings a [project switch](#project-switching) is refused: `--fresh`, archived project tables, or migration history of an app that is neither installed nor a plugin's. A first activation passes, on an empty database too. |
