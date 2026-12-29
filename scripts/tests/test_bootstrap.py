@@ -28,6 +28,16 @@ class TestBootstrapShFirstPass:
         assert not fakebin.has_call("borg init")
         assert not fakebin.has_call("compose -f docker-compose.yml")
 
+    def test_the_pause_says_what_to_do_with_the_secrets(self, fakebin, tmp_path):
+        """On a terminal init_env's own advice goes to the log, so the pause carries it."""
+        make_env_example(tmp_path)
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        pause = result.stdout.split("First-run pause", 1)[1]
+        assert "ADMIN_PASSWORD in .env" in pause
+        assert "outside this host" in pause
+        assert "BORG_PASSPHRASE" in pause
+
     def test_pulls_submodules(self, fakebin, tmp_path):
         make_env_example(tmp_path)
         result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
