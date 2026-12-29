@@ -6,6 +6,8 @@
 
 All commands below assume you are in the platform repository root and the Docker stack is running (`docker compose up -d`) unless noted.
 
+> **On a production deployment, set `COMPOSE_FILE` first**, once per shell, as [Dev vs production compose](#dev-vs-production-compose) shows. A plain `docker compose up -d` reads the base file alone and recreates the stack in development mode, with `DEBUG` on, and nothing in its output says so.
+
 ## After making code changes
 
 ### I changed a Python file
@@ -384,7 +386,8 @@ Logs written before 0.4 hold the tokens in clear. Delete them, or withdraw the s
 Every digest the platform keeps or serves of annotation text, audited field values, search text or a reset address is an HMAC under `DIGEST_KEY`; the security log's hashes of usernames and addresses stay unkeyed so a SIEM can correlate them ([epicurrents/README.md → Keyed digests](../epicurrents/README.md#keyed-digests)). `init_env` generates it on a new deployment. On one upgraded from an earlier release, add the key once and recompute what the earlier release stored:
 
 ```bash
-# On the host, in the deployment root. A key .env already sets is left alone.
+# On the host, in the deployment root, with COMPOSE_FILE set as "Dev vs production compose" shows.
+# A key .env already sets is left alone.
 grep -q '^DIGEST_KEY=.' .env || {
     { grep -v '^DIGEST_KEY=' .env || true; } > .env.new
     printf 'DIGEST_KEY=%s\n' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')" >> .env.new
@@ -657,6 +660,14 @@ scripts/apply-changes.sh
 
 The security fixes in 0.4 add operator steps. Several of them trust the database as it stands or change rows another step reads, so the order matters. Run them in one sitting, straight after the update and before anyone could have written to the database unobserved. Each step names what it needs from the ones before.
 
+**Before step 2, set `COMPOSE_FILE` in the shell you work in**, and again in any new shell. Without it the `docker compose` commands below read the base file alone: they succeed, and `up -d` leaves the site in development mode with `DEBUG` on. Add any other overlay the deployment runs with to the list.
+
+```bash
+# In the deployment root.
+export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+if grep -q '^PROXY_DOMAIN=.' .env; then export COMPOSE_FILE="$COMPOSE_FILE:docker-compose.proxy.yml"; fi
+```
+
 1. **Back up, then update.** [Take a backup](#take-a-backup) and keep a copy of `.env` with it. Apply the release with [update.sh](../scripts/update.sh) (it migrates); a deployment that has never received a signed package [installs a release key first](#a-deployment-without-a-release-key). A deployment with no `ACTIVITY_HASH_KEY_V{N}` in `.env` adds one now: step 5 seals under it.
 2. **Keep the floor out of `.env`.** `ACTIVITY_HASH_UNKEYED_THROUGH` must be unset until step 6. If a rehearsal or an earlier attempt set it, remove the line and run `docker compose up -d`.
 3. **Set `DIGEST_KEY`** and restart, as [Keyed digests](#keyed-digests) shows.
@@ -677,6 +688,7 @@ docker compose run --rm web python manage.py seal_audit_history
 docker compose run --rm web python manage.py audit_unkeyed_floor
 # prints e.g. ACTIVITY_HASH_UNKEYED_THROUGH=0; add that line to .env, then
 docker compose up -d
+docker compose exec web printenv DJANGO_MODE    # must print production
 docker compose run --rm web python manage.py verify_audit_integrity
 docker compose run --rm web python manage.py lapsed_dataset_members
 docker compose run --rm web python manage.py overcap_grants
@@ -734,10 +746,12 @@ The platform uses a base [docker-compose.yml](../docker-compose.yml) plus a [doc
 `scripts/update.sh` wires the overlay and the `frontend-build` invocation in, so the typical operator never types either flag manually. For ad-hoc operations against a running production stack, set the env var once per shell:
 
 ```bash
+# In the deployment root.
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+if grep -q '^PROXY_DOMAIN=.' .env; then export COMPOSE_FILE="$COMPOSE_FILE:docker-compose.proxy.yml"; fi
 ```
 
-…and plain `docker compose logs`, `docker compose ps`, etc. now operate on the production view of the stack.
+…and plain `docker compose logs`, `docker compose ps`, `docker compose up -d` etc. now operate on the production view of the stack. The second line adds the TLS proxy on a deployment that uses it; add any other overlay the deployment runs with the same way. `docker compose exec web printenv DJANGO_MODE` says which mode a running stack is in. If it prints `development` on a production site, set the variable and run `docker compose up -d` again.
 
 ### The `frontend-build` service
 

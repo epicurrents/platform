@@ -10,6 +10,15 @@ tells you what to capture and hand over.
 Run every command from the deployment directory (where `docker-compose.yml`
 lives). Nothing here edits code or the database directly.
 
+**First, in every new shell**, tell compose that this is a production deployment. Without it, `docker compose up -d` brings the platform back in development mode, with `DEBUG` on, and reports success:
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+if grep -q '^PROXY_DOMAIN=.' .env; then export COMPOSE_FILE="$COMPOSE_FILE:docker-compose.proxy.yml"; fi
+```
+
+`docker compose exec web printenv DJANGO_MODE` must print `production`. [Dev vs production compose](operations.md#dev-vs-production-compose) has the details.
+
 ## First response
 
 Two commands tell you most of what you need:
