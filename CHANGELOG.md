@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Security
+
+- **`init_env` no longer prints the secrets it generates.** The first run of `bootstrap.sh`, or of a distribution's `start.sh`, printed every generated secret, the database password, the Borg passphrase and the signing keys included, and `bootstrap.sh` also left them in `bootstrap.log`, readable by every account on the host, until its next run. The names of the filled keys are printed now, and the values are only in `.env`. **On a host set up with an earlier release, delete `bootstrap.log` and any captured output of the first run**, and replace the secrets if others could have read them. A distribution's first local run still shows the admin password in its closing summary.
+
 ### Fixed
 
 - **A distribution package can restore the backups it makes.** A package's `start.sh` sets up the Borg repository and runs the backup service, but the package carried neither [backup.sh](scripts/backup.sh) nor [restore.sh](scripts/restore.sh), so a deployment installed from one held backups and nothing to restore them with, and a restore put together by hand skipped the replay that keeps erased accounts and revoked grants closed. Both ship at the package's root now, with [scripts/lib/borg_repo.sh](scripts/lib/borg_repo.sh) in `lib/`, and the package's README says how to use them. `update.sh` also skipped the full Borg backup before an update on such a deployment, without a word, because it looked for `scripts/backup.sh`; it now takes the backup in the running `borg` container. An update there takes longer by the time of that backup. On a deployment without `PROXY_DOMAIN`, whose TLS is terminated elsewhere, the scripts ask the web container which stack runs instead of refusing, and the plugin scripts do the same. An existing deployment gets the scripts with its next update.
