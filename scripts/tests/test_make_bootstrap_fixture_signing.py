@@ -61,12 +61,13 @@ def release_tags(tmp_path):
     Signing consults `git tag -l` and refuses a version that is not newer than the newest release,
     so a test that signs otherwise asserts against whatever the checkout happens to be tagged with:
     green until the release it was written after, red for everyone afterwards. Every signing test
-    therefore declares its own tag list, and the two that are about the guard declare the list that
+    therefore declares its own tag list, and the ones that are about the guard declare the list that
     drives it.
 
     The returned callable installs a `git` ahead of PATH that answers a tag listing from the given
     names and execs the real binary for everything else, so the rest of the build still has a working
-    one. Each call gets a directory of its own: two overlays handed out in one test would otherwise
+    one. It answers for the commit a tag is on as well: another one than HEAD, or HEAD with `at_head`,
+    where `changed` is what `git status` lists for the checkout. Each call gets a directory of its own: two overlays handed out in one test would otherwise
     both point at the same shim, and the second list would answer for both.
 
     Signing also refuses a version the changelog gives no heading, which the tree's own changelog
@@ -77,7 +78,7 @@ def release_tags(tmp_path):
     assert real_git, "the packager reads release tags through git"
     counter = itertools.count()
 
-    def tags(*names, released=True):
+    def tags(*names, released=True, at_head=False, changed=""):
         bindir = tmp_path / f"tagbin{next(counter)}"
         bindir.mkdir()
         changelog = bindir / "CHANGELOG.md"
@@ -86,7 +87,14 @@ def release_tags(tmp_path):
         git = bindir / "git"
         listing = "; ".join(f"echo {shlex.quote(name)}" for name in names)
         git.write_text(
-            f'#!/bin/sh\ncase "$*" in *"tag -l"*) {listing} ;; *) exec {shlex.quote(real_git)} "$@" ;; esac\n'
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            f'*"tag -l"*) {listing} ;;\n'
+            f'*"^{{commit}}"*) echo {"c" * 40 if at_head else "d" * 40} ;;\n'
+            f'*"rev-parse -q --verify HEAD"*) echo {"c" * 40} ;;\n'
+            f'*"status --porcelain --untracked-files=no"*) printf %s {shlex.quote(changed)} ;;\n'
+            f'*) exec {shlex.quote(real_git)} "$@" ;;\n'
+            "esac\n"
         )
         git.chmod(0o755)
         return {"PATH": f"{bindir}:{os.environ['PATH']}", "EPICURRENTS_CHANGELOG": str(changelog)}
@@ -486,6 +494,46 @@ class TestSignedPackage:
         bad.write_text("not a key\n")
         result = _run(tmp_path / "demo", "--demo", "--tarball", "--sign-key", str(bad))
         assert result.returncode != 0 and "not a usable Ed25519" in result.stderr
+
+    def test_the_tagged_commit_itself_is_signed(self, tmp_path, release_tags):
+        version = _helper("version").stdout.strip()
+        result = _run(
+            tmp_path / "demo",
+            "--demo",
+            "--tarball",
+            "--sign-key",
+            str(_key(tmp_path)),
+            env=release_tags("v0.0.1", f"v{version}", at_head=True),
+        )
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "demo.tar.gz.manifest.sig").exists()
+
+    def test_the_tagged_commit_with_a_changed_file_is_refused(self, tmp_path, release_tags):
+        version = _helper("version").stdout.strip()
+        result = _run(
+            tmp_path / "demo",
+            "--demo",
+            "--tarball",
+            "--sign-key",
+            str(_key(tmp_path)),
+            env=release_tags(f"v{version}", at_head=True, changed=" M epicurrents/version.py\n"),
+        )
+        assert result.returncode != 0
+        assert "tracked files differ" in result.stderr and "epicurrents/version.py" in result.stderr
+        assert not (tmp_path / "demo" / "docker-compose.yml").exists(), "refused before copying"
+
+    def test_a_version_below_the_newest_tag_is_refused_on_its_own_tag_too(self, tmp_path, release_tags):
+        version = _helper("version").stdout.strip()
+        result = _run(
+            tmp_path / "demo",
+            "--demo",
+            "--tarball",
+            "--sign-key",
+            str(_key(tmp_path)),
+            env=release_tags(f"v{version}", "v999.0.0", at_head=True),
+        )
+        assert result.returncode != 0
+        assert "newest release tag is v999.0.0" in result.stderr
 
     def test_signing_refuses_a_version_that_is_not_newer_than_the_newest_tag(self, tmp_path, release_tags):
         version = _helper("version").stdout.strip()

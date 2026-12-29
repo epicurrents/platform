@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Fixed
+
+- **A release can be packaged after it is tagged.** `scripts/make-bootstrap-fixture.sh --sign-key` refused any version that had its release tag in the clone, the tagged commit included, so tagging before packaging meant removing the tag locally. It now signs from the commit the tag is on, as long as no tracked file differs from it, and still refuses the version from any other commit.
+
 ## [0.4.0] — 2026-12-27
 
 The platform moves to 0.4.0 because a read-permission extension's answer changes meaning, and because an `AccessRight` row a project writes stands only while its giver may share the object. Every project and plugin moves its pin to `>=0.4,<0.5` after checking each `register_read_permission_extension` it makes against the first entry below, and each `AccessRight` row it writes against the entry on delegated grants. Several entries below ask the operator to run a command after upgrading; some of those trust the database as it stands or change rows another reads, so run them in the order [docs/operations.md → Upgrade from 0.3 to 0.4](docs/operations.md#upgrade-from-03-to-04) gives, not the order of the entries.
