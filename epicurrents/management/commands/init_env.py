@@ -51,12 +51,11 @@ def _random_passphrase(words: int = 5) -> str:
 # and the copy it hands a container through ``env_file`` goes through the same
 # pass, so a ``$`` in a generated secret is read as a variable reference and
 # replaced — with nothing, since the name it accidentally forms is unset. The
-# container receives a value the file does not contain, and this command prints
-# the one that never reaches anything.
+# container receives a value the file does not contain.
 #
 # Being mangled *consistently* is not the same as being harmless. db and web
 # agree, because both arrive through compose; what breaks is every reader that
-# does not. The ADMIN_PASSWORD printed below does not log in. ``psql`` with the
+# does not. The ADMIN_PASSWORD in the file does not log in. ``psql`` with the
 # value from .env is refused. A SECRET_KEY restored from that file invalidates
 # every session and password-reset token it previously signed.
 #
@@ -269,7 +268,7 @@ class Command(BaseCommand):
         fed_pub, fed_priv = _generate_federation_keypair() if gen_fed else ("", "")
 
         # ── Second pass: build output lines ──────────────────────────────────
-        generated: list[tuple[str, str]] = []
+        generated: list[str] = []
         out_lines: list[str] = []
 
         for line in lines:
@@ -289,20 +288,20 @@ class Command(BaseCommand):
                 continue
 
             if key == _VAPID_PUBLIC_KEY and gen_vapid:
-                generated.append((key, vapid_pub))
+                generated.append(key)
                 out_lines.append(f"{indent}{key}={vapid_pub}\n")
             elif key == _VAPID_PRIVATE_KEY and gen_vapid:
-                generated.append((key, vapid_priv))
+                generated.append(key)
                 out_lines.append(f"{indent}{key}={vapid_priv}\n")
             elif key == _FED_PUBLIC_KEY and gen_fed:
-                generated.append((key, fed_pub))
+                generated.append(key)
                 out_lines.append(f"{indent}{key}={fed_pub}\n")
             elif key == _FED_PRIVATE_KEY and gen_fed:
-                generated.append((key, fed_priv))
+                generated.append(key)
                 out_lines.append(f"{indent}{key}={fed_priv}\n")
             elif key in _KEY_REPLACEMENTS:
                 new_value = _KEY_REPLACEMENTS[key]()
-                generated.append((key, new_value))
+                generated.append(key)
                 out_lines.append(f"{indent}{key}={new_value}\n")
             else:
                 out_lines.append(line)
@@ -313,15 +312,16 @@ class Command(BaseCommand):
         if not narrowed:
             self.stdout.write(self.style.WARNING(f"Could not make {output_path} private; run: chmod 600 {output_path}"))
         if generated:
-            self.stdout.write("\nGenerated secrets:")
-            for key, value in generated:
-                self.stdout.write(f"  {key}={value}")
+            # Names only. A first run is often captured (tee, nohup, CI, the bootstrap script's own log), and the file
+            # just written is the one place that is readable by its owner alone.
+            self.stdout.write("\nGenerated secrets (the values are in the file above and are not shown):")
+            for key in generated:
+                self.stdout.write(f"  {key}")
             self.stdout.write(
                 "\n"
                 + self.style.WARNING(
-                    "Shown once, and kept only in the file above. If you piped or "
-                    "tee'd this run into a log, that log now holds every secret in "
-                    "plaintext and nothing will clean it up — delete it."
+                    "Keep a copy of the file somewhere safe outside this host: without its BORG_PASSPHRASE no backup "
+                    "can be restored. The first sign-in uses the ADMIN_PASSWORD in it."
                 )
             )
         else:

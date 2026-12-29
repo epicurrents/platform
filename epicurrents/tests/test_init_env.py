@@ -10,6 +10,7 @@ modes:
 """
 
 import os
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,22 @@ class TestInitEnvUpdateInPlace:
         call_command("init_env", force=True)
         parsed = _parse(existing.read_text())
         assert parsed["SECRET_KEY"] != "do-not-touch"
+
+    @pytest.mark.parametrize("options", [{}, {"force": True}])
+    def test_the_values_are_named_and_never_printed(self, env_dir, options):
+        """A captured first run (bootstrap.log, tee, CI) must not hold the deployment's secrets."""
+        _write_example(env_dir)
+        before = _parse((env_dir / ".env.example").read_text())
+        out, err = StringIO(), StringIO()
+        call_command("init_env", stdout=out, stderr=err, **options)
+        written = _parse((env_dir / ".env").read_text())
+        printed = out.getvalue() + err.getvalue()
+        # The audit floor is a plain "0", which any text can hold; everything else filled in is a secret or a key.
+        filled = {k: v for k, v in written.items() if v != before[k] and k != "ACTIVITY_HASH_UNKEYED_THROUGH"}
+        assert {"SECRET_KEY", "DB_PASSWORD", "ADMIN_PASSWORD", "BORG_PASSPHRASE"} <= set(filled)
+        for key, value in filled.items():
+            assert f"  {key}\n" in printed, f"{key} is not named"
+            assert value not in printed, f"the value of {key} is printed"
 
     def test_consecutive_runs_produce_different_secrets(self, env_dir):
         _write_example(env_dir)
