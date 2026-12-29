@@ -12,6 +12,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 - **`init_env` no longer prints the secrets it generates.** The first run of `bootstrap.sh`, or of a distribution's `start.sh`, printed every generated secret, the database password, the Borg passphrase and the signing keys included, and `bootstrap.sh` also left them in `bootstrap.log`, readable by every account on the host, until its next run. The names of the filled keys are printed now, and the values are only in `.env`. **On a host set up with an earlier release, delete `bootstrap.log` and any captured output of the first run**, and replace the secrets if others could have read them. A distribution's first local run still shows the admin password in its closing summary.
 
+### Fixed
+
+- **A new install no longer fails on its own Redis password.** `init_env` could generate a `REDIS_PASSWORD` with a `%` followed by two hex digits, which the Redis clients decode when they read it from the URL compose builds, so the login was refused: `web` never became ready and Celery could not connect. About one new install in thirty was affected. Generated passwords carry no `%` now. A running deployment is not affected; an install that hit this sets `REDIS_PASSWORD` in `.env` to letters and digits only and recreates the stack.
+
 ## [0.4.0] — 2026-12-27
 
 The platform moves to 0.4.0 because a read-permission extension's answer changes meaning, and because an `AccessRight` row a project writes stands only while its giver may share the object. Every project and plugin moves its pin to `>=0.4,<0.5` after checking each `register_read_permission_extension` it makes against the first entry below, and each `AccessRight` row it writes against the entry on delegated grants. Several entries below ask the operator to run a command after upgrading; some of those trust the database as it stands or change rows another reads, so run them in the order [docs/operations.md → Upgrade from 0.3 to 0.4](docs/operations.md#upgrade-from-03-to-04) gives, not the order of the entries.
