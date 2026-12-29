@@ -253,6 +253,11 @@ if [ "$FIRST_RUN" = true ]; then
     echo "  FEDERATION_INSTANCE_URL  (only if enabling federation)"
     echo "  BORG_REMOTE_REPO         (only if using remote backup)"
     echo
+    # Said here as well as by init_env, whose output goes to the log on a terminal.
+    echo "The first sign-in uses the ADMIN_PASSWORD in .env. Keep a copy of the file"
+    echo "somewhere safe outside this host: without its BORG_PASSPHRASE no backup"
+    echo "can be restored."
+    echo
     bold "Then re-run this script to complete the bootstrap:"
     echo "  ./scripts/bootstrap.sh"
     echo

@@ -61,7 +61,7 @@ Compare `md5sum` on both sides afterwards. It takes a moment and it removes the 
 
 **The first pass stops for a `.env` review, and two values must be filled or the second pass aborts.** `FRONTEND_URL` is guarded against its placeholder and refuses to start the app; `ALLOWED_HOSTS` needs the instance address. Note that `PROXY_DOMAIN` ships *commented out*, so testing the TLS overlay means appending the line, not editing it — a `sed s/^PROXY_DOMAIN=.*/` matches nothing and quietly tests the wrong branch.
 
-**Never pipe a first pass into a log.** `init_env` prints every generated secret once, and the script says so. Filter the stream (`grep -avE 'PASSWORD|SECRET|KEY=|PASSPHRASE'`) or accept that the log has to be shredded afterwards.
+**A first pass can be captured.** `init_env` names the secrets it generates and does not print them. Earlier releases printed them, so delete a log of a first pass made with one of those.
 
 ## What to verify
 

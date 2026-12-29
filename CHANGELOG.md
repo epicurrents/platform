@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Security
+
+- **`init_env` no longer prints the secrets it generates.** The first run of `bootstrap.sh`, or of a distribution's `start.sh`, printed every generated secret, the database password, the Borg passphrase and the signing keys included, and `bootstrap.sh` also left them in `bootstrap.log`, readable by every account on the host, until its next run. The names of the filled keys are printed now, and the values are only in `.env`. **On a host set up with an earlier release, delete `bootstrap.log` and any captured output of the first run**, and replace the secrets if others could have read them. A distribution's first local run still shows the admin password in its closing summary.
+
 ### Fixed
 
 - **A release can be packaged after it is tagged.** `scripts/make-bootstrap-fixture.sh --sign-key` refused any version that had its release tag in the clone, the tagged commit included, so tagging before packaging meant removing the tag locally. It now signs from the commit the tag is on, as long as no tracked file differs from it, and still refuses the version from any other commit.
