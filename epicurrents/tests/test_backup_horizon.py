@@ -13,6 +13,7 @@ from epicurrents.backup_horizon import (
     DEFAULT_KEEP_DAILY,
     DEFAULT_KEEP_MONTHLY,
     DEFAULT_KEEP_WEEKLY,
+    KEEP_WITHIN,
     RUN_ALLOWANCE,
     SNAPSHOT_PRUNE_CADENCE,
     BackupHorizonUnknown,
@@ -27,13 +28,13 @@ ROOT = Path(__file__).resolve().parents[2]
 _PERIODS = {"daily": "%Y-%m-%d", "weekly": "%G-%V", "monthly": "%Y-%m"}
 
 
-def _borg_prune(archives, rules):
-    """A port of borg's prune_split, applied rule after rule as borg prune does.
+def _borg_prune(archives, rules, now):
+    """A port of borg's prune_within and prune_split, applied rule after rule as borg prune does.
 
     Newest first; an archive opens a period when its period differs from the last one seen, and is
     kept unless an earlier rule already kept it, in which case it does not count towards this rule.
     """
-    kept = set()
+    kept = {archive for archive in archives if archive > now - KEEP_WITHIN}
     newest_first = sorted(archives, reverse=True)
     for rule, count in rules:
         if count == 0:
@@ -71,7 +72,7 @@ def _worst_lifetime(daily, weekly, monthly, interval, run_time, *, seed=0):
         archives = []
         while now < end:
             archives.append(now)
-            kept = _borg_prune(archives, rules)
+            kept = _borg_prune(archives, rules, now)
             for removed in set(archives) - set(kept):
                 if removed > settled:
                     worst = max(worst, now - removed)
@@ -180,9 +181,24 @@ class TestBackupHorizon:
         assert len(unknown.value.reasons) == 2
 
 
+class TestAnArchiveMadeByHand:
+    def test_it_outlives_the_next_runs_of_its_day(self):
+        """update.sh makes one before an update, and the borg service another when it starts again after it."""
+        rules = [("daily", 7), ("weekly", 3), ("monthly", 5)]
+        before_update = datetime(2026, 6, 10, 9, tzinfo=UTC)
+        archives = [before_update + timedelta(days=day, minutes=10) for day in range(-20, 3)] + [before_update]
+        assert before_update in _borg_prune(archives, rules, before_update + timedelta(minutes=10))
+        assert before_update in _borg_prune(archives, rules, before_update + timedelta(days=2, hours=23))
+        assert before_update not in _borg_prune(archives, rules, before_update + timedelta(days=3, minutes=1))
+
+
 class TestDefaultsAgreeWithBorg:
     """The horizon is computed from the numbers borg prunes by; a default changed on one side only
     gives a horizon that is wrong with nothing failing."""
+
+    def test_the_days_every_archive_is_kept(self):
+        emitter = (ROOT / "borgmatic" / "emit_runtime_config.py").read_text()
+        assert f"\nKEEP_WITHIN_DAYS = {KEEP_WITHIN.days}\n" in emitter
 
     @pytest.mark.parametrize(
         "name,default",
