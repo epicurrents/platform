@@ -1128,6 +1128,18 @@ class TestRecordedMode:
         assert f"DJANGO_MODE={mode}\n" in written and written.count("DJANGO_MODE") == 1 and written.endswith("LAST=1\n")
         assert env.stat().st_ino == before
 
+    def test_a_full_disk_leaves_env_as_it_was(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path, DJANGO_MODE="development", LAST="1")
+        env = tmp_path / ".env"
+        content = env.read_text()
+        (TestRollback()._seed_snapshot(tmp_path) / ".env").write_text(content)
+        real = shutil.which("sed")
+        fakebin.stub("sed", body=f'case "$1" in *DJANGO_MODE=production*) exit 4 ;; esac\nexec {real} "$@"')
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        assert env.read_text() == content
+        assert "Could not record DJANGO_MODE=production" in result.stdout + result.stderr
+
 
 class TestBorgPause:
     """borg dumps the database on its own clock, inside the container, and a dump

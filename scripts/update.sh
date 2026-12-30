@@ -1677,13 +1677,18 @@ record_production_mode() {
     # here on: manage.sh or restore.sh would recreate the database container from
     # the development files. A git checkout is left alone, since a developer's
     # .env says what they work with.
-    local content
     if [ -e .git ] || ! grep -qE "^DJANGO_MODE=[[:space:]\"']*development" .env 2>/dev/null; then
         return 0
     fi
-    content="$(sed 's/^DJANGO_MODE=.*/DJANGO_MODE=production/' .env)"
-    # Written in place, which keeps the file's owner, mode and SELinux label.
-    printf '%s\n' "$content" > .env
+    # The new text is on the disk before .env is emptied, so a full disk is met
+    # while the file still holds its secrets. Written in place after that, which
+    # keeps the file's owner, mode and SELinux label.
+    private_dir
+    if ! sed 's/^DJANGO_MODE=.*/DJANGO_MODE=production/' .env > "$PRIVATE/env.mode" || [ ! -s "$PRIVATE/env.mode" ]; then
+        warn "Could not record DJANGO_MODE=production in .env; set it by hand, or the scripts beside this one take this for a development stack."
+        return 0
+    fi
+    cat "$PRIVATE/env.mode" > .env
     ok "Recorded DJANGO_MODE=production in .env, the stack this script runs"
 }
 
