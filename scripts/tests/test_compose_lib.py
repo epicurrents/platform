@@ -1,7 +1,7 @@
 """Tests for scripts/lib/compose.sh, and the pin that holds the copies of its logic to it.
 
 The helper is the one statement of how a host script detects Docker Engine or Podman and spells its compose command.
-The operator scripts that live only in a checkout source it. update.sh, the updater agent and the start.sh a package
+The operator scripts source it, in a checkout and at the root of a package that carries them. update.sh, the updater agent and the start.sh a package
 carries cannot: each runs as a single file with no ``lib/`` beside it, and a release is applied by the previous
 release's update.sh. Those three keep a copy of the detection, and ``TestPinnedCopies`` lifts each copy out of its
 script and runs it beside the helper for every runtime case, so a change to one that is not made to the others fails
@@ -12,11 +12,11 @@ import subprocess
 
 import pytest
 
-from scripts.tests.conftest import SCRIPTS_DIR, run_script, system_path
+from scripts.tests.conftest import SCRIPTS_DIR, run_script, system_path, web_container_stub
 
 HELPER = SCRIPTS_DIR / "lib" / "compose.sh"
 
-#: The scripts that source the helper. Each lives only in a checkout, beside scripts/lib/.
+#: The scripts that source the helper. Four of them ship at a package's root as well, with the helper in lib/.
 SOURCING_SCRIPTS = (
     "manage.sh",
     "logs.sh",
@@ -113,6 +113,22 @@ def _slice(path, start, end):
     first = next(i for i, line in enumerate(lines) if line.startswith(start))
     last = next(i for i in range(first, len(lines)) if lines[i] == end)
     return "\n".join(lines[first : last + 1]) + "\n"
+
+
+class TestDeployedMode:
+    @pytest.mark.parametrize("case", ["docker", "podman"])
+    @pytest.mark.parametrize("running", [True, False])
+    def test_it_is_the_web_containers_own(self, fakebin, tmp_path, case, running):
+        _set_runtime(fakebin, case, root=True)
+        fakebin.stub(case, body=web_container_stub("production", running=running, runtime=case))
+        code = _helper("compose_detect_runtime", f'echo "mode=$(compose_deployed_mode "{tmp_path}")"')
+        result = _bash(fakebin, tmp_path, code)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "mode=production\n"
+
+    def test_it_is_empty_without_a_container(self, fakebin, tmp_path):
+        code = _helper("compose_detect_runtime", f'echo "mode=$(compose_deployed_mode "{tmp_path}")"')
+        assert _bash(fakebin, tmp_path, code).stdout == "mode=\n"
 
 
 class TestDetectRuntime:
