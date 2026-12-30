@@ -30,6 +30,7 @@ from django.utils import timezone
 from epicurrents import assessment
 from epicurrents.checks import check_assessment_currency
 from epicurrents.management.commands.grant_assessments import DEFAULT_OLDER_THAN_DAYS
+from epicurrents.tests.source_scan import in_converter_checkout
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCUMENT = ROOT / "docs" / "anonymisation-compliance.md"
@@ -86,7 +87,7 @@ def _code_files():
         ]
         for name in files:
             path = Path(directory) / name
-            if path.suffix in SCANNED_SUFFIXES:
+            if path.suffix in SCANNED_SUFFIXES and not in_converter_checkout(path):
                 yield path
 
 
