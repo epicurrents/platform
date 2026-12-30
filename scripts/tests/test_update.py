@@ -1323,6 +1323,33 @@ class TestSnapshotOwnership:
         assert result.returncode == 0, result.stderr
         assert any("chown" in c and ".epicurrents-files" in c for c in fakebin.calls()), fakebin.calls()
 
+    @requires_gnu_stat
+    @pytest.mark.skipif(shutil.which("flock") is None, reason="the lock needs flock")
+    def test_what_a_root_run_leaves_in_backups_is_handed_to_the_tree_owner(self, fakebin, tmp_path):
+        # The host agent runs as root under umask 077: the lock it created shut the deployment account out of every
+        # later run, a rollback included. The Borg marker is written in place by the next run too.
+        _deploy(fakebin, tmp_path)
+        fakebin.stub("id", body="echo 0")
+        (tmp_path / "backups").mkdir(exist_ok=True)
+        (tmp_path / "backups" / ".borg-was-running").touch()
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "backups" / ".update.lock").exists()
+        for name in (".update.lock", ".borg-was-running", ".update-unfinished"):
+            assert any(c.startswith("chown") and c.endswith(f"backups/{name}") for c in fakebin.calls()), name
+
+    @pytest.mark.skipif(shutil.which("flock") is None, reason="the lock needs flock")
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write any file")
+    def test_a_lock_of_another_account_is_refused_with_the_way_out(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        (tmp_path / "backups").mkdir(exist_ok=True)
+        lock = tmp_path / "backups" / ".update.lock"
+        lock.touch()
+        lock.chmod(0o400)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
+        assert result.returncode != 0
+        assert "sudo chown" in result.stderr and "backups/.update.lock" in result.stderr
+
 
 class TestRootFlag:
     """The script derives its root from its own location, which is wrong for a
