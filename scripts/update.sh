@@ -597,7 +597,18 @@ take_run_lock() {
     # host) the runs are the operator's to keep apart.
     command -v flock >/dev/null 2>&1 || return 0
     ensure_backup_dir
-    exec 8>"$BACKUP_DIR/.update.lock"
+    # The file outlives the run, so one that root created (the host agent runs
+    # under umask 077) would shut the deployment account out of every later
+    # run, a rollback included. Handed over on each root run, which also mends
+    # a file an earlier version left behind. Never removed: a run holding it
+    # and a run on a new file of the same name would not see each other.
+    local lock="$BACKUP_DIR/.update.lock"
+    if [ -e "$lock" ] && [ ! -w "$lock" ]; then
+        die "$lock belongs to another account, so this run cannot take the lock. An update the host agent ran left it so. Hand it to this account and run again:
+    sudo chown $(id -u):$(id -g) $ROOT/${lock#./}"
+    fi
+    exec 8>"$lock"
+    hand_to_tree_owner "$lock"
     flock -n 8 || refuse locked "Another update.sh is running against $ROOT. Wait for it to finish."
     # A run that was killed leaves its private directory behind, and versions
     # 3 to 6 left one or more on every run. A day is longer than any run lasts,
@@ -1551,6 +1562,7 @@ stop_app_services() {
         BORG_WAS_RUNNING=true
         ensure_backup_dir
         : > "$BORG_MARKER"
+        hand_to_tree_owner "$BORG_MARKER"
     fi
     emit "step=stop"
     info "Stopping application services"

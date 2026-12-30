@@ -12,6 +12,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 - **`init_env` no longer prints the secrets it generates.** The first run of `bootstrap.sh`, or of a distribution's `start.sh`, printed every generated secret, the database password, the Borg passphrase and the signing keys included, and `bootstrap.sh` also left them in `bootstrap.log`, readable by every account on the host, until its next run. The names of the filled keys are printed now, and the values are only in `.env`. **On a host set up with an earlier release, delete `bootstrap.log` and any captured output of the first run**, and replace the secrets if others could have read them. A distribution's first local run still shows the admin password in its closing summary.
 
+### Fixed
+
+- **An update through the host agent no longer locks the operator out of `update.sh`.** The agent runs as root, and the first update it applied created `backups/.update.lock` for root alone, so `./update.sh` stopped with "Permission denied" for the deployment's own account afterwards, `--rollback` included. The file is handed to the account that owns the deployment now, and an update through the agent mends one that is already there. **To mend it by hand**, run `sudo chown --reference=. backups/.update.lock` in the deployment root.
+
 ## [0.4.0] — 2026-12-27
 
 The platform moves to 0.4.0 because a read-permission extension's answer changes meaning, and because an `AccessRight` row a project writes stands only while its giver may share the object. Every project and plugin moves its pin to `>=0.4,<0.5` after checking each `register_read_permission_extension` it makes against the first entry below, and each `AccessRight` row it writes against the entry on delegated grants. Several entries below ask the operator to run a command after upgrading; some of those trust the database as it stands or change rows another reads, so run them in the order [docs/operations.md → Upgrade from 0.3 to 0.4](docs/operations.md#upgrade-from-03-to-04) gives, not the order of the entries.
