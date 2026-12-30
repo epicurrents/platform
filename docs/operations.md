@@ -107,6 +107,25 @@ docker compose down -v       # DESTROYS volumes — all data lost (dev only)
 
 The `-v` form is destructive. For dev resets use [`scripts/reset.sh`](../scripts/reset.sh) — it refuses to run unless `DJANGO_MODE=development`.
 
+### Start after a host restart
+
+Docker's daemon starts the containers again when the host restarts. Podman has no daemon and leaves it to `podman-restart.service`, which most distributions ship disabled; without it every container stays stopped. `scripts/bootstrap-podman.sh` enables the service, and `start.sh` and `update.sh` warn when it is not set up. By hand:
+
+```bash
+sudo systemctl enable podman-restart.service
+```
+
+Up to Podman 5.7 the service starts only containers with the policy `always`, and the compose files use `unless-stopped`, so it needs a drop-in too:
+
+```bash
+sudo mkdir -p /etc/systemd/system/podman-restart.service.d
+printf '[Service]\nExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped\n' \
+    | sudo tee /etc/systemd/system/podman-restart.service.d/unless-stopped.conf
+sudo systemctl daemon-reload
+```
+
+With the drop-in, a container that was stopped on purpose starts again as well, `borg` included.
+
 ### Restart a single service
 
 ```bash

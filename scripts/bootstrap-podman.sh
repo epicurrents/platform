@@ -31,7 +31,7 @@
 #   1. Verifies it's on a RHEL-family host (RHEL, Rocky, Alma, Fedora).
 #   2. Installs git if missing.
 #   3. Installs Podman, docker-compose v2 as its compose provider, and enables
-#      the rootful podman socket.
+#      the rootful podman socket and the start of containers after a host restart.
 #   4-10. The shared bootstrap run — submodules, project clone, image build,
 #      .env generation, frontend bundles, Pyodide vendoring, Borg repositories,
 #      project activation, stack start, lead fields. See bootstrap_steps.sh.
@@ -207,6 +207,29 @@ fi
 info "Enabling rootful podman socket"
 sudo systemctl enable --now podman.socket
 ok "podman.socket active"
+
+# Podman has no daemon, so the compose files' restart policy does nothing after a
+# host restart unless this unit is enabled, which most distributions leave off.
+# Up to Podman 5.7 it starts only `restart: always` containers and the compose
+# files say `unless-stopped`, so there it gets a drop-in. Read from the unit
+# rather than the version, since a distribution may patch it. Not `--now`: that
+# would start containers before this run has set them up.
+info "Enabling the start of containers after a host restart"
+case "$(systemctl cat podman-restart.service 2>/dev/null || true)" in
+    *should-start-on-boot*|*restart-policy=unless-stopped*) ;;
+    *)
+        BOOT_TMP="$(mktemp)"
+        printf '[Service]\nExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped\n' > "$BOOT_TMP"
+        sudo install -D -m 0644 "$BOOT_TMP" /etc/systemd/system/podman-restart.service.d/unless-stopped.conf
+        rm -f "$BOOT_TMP"
+        sudo systemctl daemon-reload
+        ;;
+esac
+if sudo systemctl enable podman-restart.service; then
+    ok "podman-restart.service enabled"
+else
+    warn "Could not enable podman-restart.service: the platform will not start by itself after this host restarts."
+fi
 
 # Confirm `podman compose` now resolves to docker-compose, not whatever
 # else might be lingering on PATH or pinned via containers.conf.

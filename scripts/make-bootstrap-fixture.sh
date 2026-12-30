@@ -1701,6 +1701,39 @@ echo "  Logs:        ${COMPOSE[*]} logs -f web"
 echo "  Stop:        ${COMPOSE[*]} down"
 echo "  Stop + wipe: ${COMPOSE[*]} down -v"
 echo "================================================================"
+
+# Podman has no daemon, so nothing starts the containers after the host restarts
+# unless podman-restart.service is enabled, and most distributions leave it
+# disabled. Up to Podman 5.7 the unit starts only `restart: always` containers,
+# while the compose files say `unless-stopped`, so it needs a drop-in there. The
+# unit's text is what is read, not the version, since a distribution may patch it.
+# A warning rather than a refusal: the stack itself is fine until the restart.
+# The same function is in update.sh; change them together.
+warn_unless_started_on_boot() {
+    [ "$CONTAINER_RUNTIME" = podman ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local dropin=true enabled=true
+    case "$(systemctl cat podman-restart.service 2>/dev/null || true)" in
+        *should-start-on-boot*|*restart-policy=unless-stopped*) dropin=false ;;
+    esac
+    systemctl is-enabled --quiet podman-restart.service 2>/dev/null || enabled=false
+    if [ "$dropin" = false ] && [ "$enabled" = true ]; then
+        return 0
+    fi
+    echo
+    echo "Warning: the platform will not start by itself after this host restarts."
+    echo "Podman leaves that to podman-restart.service. To set it up:"
+    echo
+    if [ "$dropin" = true ]; then
+        echo "  sudo mkdir -p /etc/systemd/system/podman-restart.service.d"
+        printf '%s\n' "  printf '[Service]\\nExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped\\n' \\"
+        echo "      | sudo tee /etc/systemd/system/podman-restart.service.d/unless-stopped.conf"
+        echo "  sudo systemctl daemon-reload"
+    fi
+    echo "  sudo systemctl enable podman-restart.service"
+    echo
+}
+warn_unless_started_on_boot
 [ "$READY" = true ] || exit 1
 START
     } > "$DEST/start.sh"
@@ -2319,6 +2352,21 @@ sudo -E podman compose version
 ```
 
 The last command should name Docker Compose. The copy into `/usr/bin` is for a sudo whose `secure_path` leaves out `/usr/local/bin`.
+
+Podman has no daemon that would start the containers when the server restarts. A system service does that, and it is disabled by default:
+
+```bash
+sudo systemctl enable podman-restart.service
+```
+
+Up to Podman 5.7 (`podman --version`) that service passes over the restart policy the platform uses, and needs this as well:
+
+```bash
+sudo mkdir -p /etc/systemd/system/podman-restart.service.d
+printf '[Service]\nExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped\n' \
+    | sudo tee /etc/systemd/system/podman-restart.service.d/unless-stopped.conf
+sudo systemctl daemon-reload
+```
 
 ## 2. The deployment account
 

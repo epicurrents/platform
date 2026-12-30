@@ -388,6 +388,63 @@ esac
 """
 
 
+class TestStartAfterAHostRestart:
+    """Podman has no daemon to bring the stack back, so an update says when nothing will."""
+
+    WARNING = "will not start by itself after this host restarts"
+
+    def _update(self, fakebin, tmp_path, *, unit_filter, enabled, runtime="podman"):
+        _deploy(fakebin, tmp_path)
+        if runtime == "podman":
+            fakebin.remove("docker")
+            fakebin.stub("podman", body=PODMAN_PS_RUNNING)
+        fakebin.stub(
+            "systemctl",
+            body=f"""
+case "$1" in
+    cat) echo "ExecStart=podman start --all --filter {unit_filter}" ;;
+    is-enabled) exit {0 if enabled else 1} ;;
+esac
+""",
+        )
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    @requires_gnu_stat
+    def test_a_disabled_service_is_named(self, fakebin, tmp_path):
+        out = self._update(fakebin, tmp_path, unit_filter="should-start-on-boot=true", enabled=False)
+        assert self.WARNING in out
+        assert "sudo systemctl enable podman-restart.service" in out
+        assert "unless-stopped.conf" not in out
+
+    @requires_gnu_stat
+    def test_a_service_that_passes_over_our_policy_needs_the_dropin(self, fakebin, tmp_path):
+        out = self._update(fakebin, tmp_path, unit_filter="restart-policy=always", enabled=True)
+        assert self.WARNING in out
+        assert r"printf '[Service]\nExecStart=/usr/bin/podman start --all" in out
+
+    @requires_gnu_stat
+    @pytest.mark.parametrize("unit_filter", ["should-start-on-boot=true", "restart-policy=unless-stopped"])
+    def test_nothing_is_said_when_the_service_is_set_up(self, fakebin, tmp_path, unit_filter):
+        assert self.WARNING not in self._update(fakebin, tmp_path, unit_filter=unit_filter, enabled=True)
+
+    @requires_gnu_stat
+    def test_a_docker_host_is_not_asked(self, fakebin, tmp_path):
+        out = self._update(
+            fakebin, tmp_path, unit_filter="restart-policy=always", enabled=False, runtime="docker"
+        )
+        assert self.WARNING not in out
+
+    def test_the_package_start_script_carries_the_same_function(self):
+        def function(path):
+            text = (SCRIPTS_DIR / path).read_text()
+            start = text.index("warn_unless_started_on_boot() {")
+            return text[start : text.index("\n}\n", start)]
+
+        assert function("update.sh") == function("make-bootstrap-fixture.sh")
+
+
 class TestRuntimeDetection:
     """An update has to drive the same runtime start.sh brought the stack up on.
 

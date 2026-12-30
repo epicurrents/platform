@@ -5,6 +5,8 @@ podman-compose conflict cleanup, and the basic first-pass / second-pass
 behaviour. See ``conftest.py`` for the fakebin pattern.
 """
 
+import pytest
+
 from scripts.tests.conftest import (
     make_env,
     make_env_example,
@@ -95,6 +97,29 @@ class TestBootstrapPodmanDockerComposeInstall:
         )
         assert result.returncode == 0, result.stderr
         assert fakebin.has_call("systemctl enable --now podman.socket")
+
+    @pytest.mark.parametrize(
+        ("unit_filter", "needs_dropin"),
+        [("restart-policy=always", True), ("should-start-on-boot=true", False)],
+    )
+    def test_containers_start_after_a_host_restart(self, fakebin, tmp_path, unit_filter, needs_dropin):
+        """Podman 5.7 and older restart only `always` containers, which none of ours are."""
+        make_env_example(tmp_path)
+        os_release = make_os_release(tmp_path, distro_id="rhel")
+        fakebin.stub(
+            "systemctl",
+            body=f'if [ "$1" = cat ]; then echo "ExecStart=podman start --all --filter {unit_filter}"; fi',
+        )
+        result = run_script(
+            BOOTSTRAP,
+            fakebin,
+            cwd=tmp_path,
+            extra_env={"OS_RELEASE_FILE": str(os_release)},
+        )
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("systemctl enable podman-restart.service")
+        assert fakebin.has_call("podman-restart.service.d/unless-stopped.conf") is needs_dropin
+        assert fakebin.has_call("systemctl daemon-reload") is needs_dropin
 
 
 class TestBootstrapPodmanPhases:

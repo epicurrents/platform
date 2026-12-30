@@ -318,6 +318,38 @@ else
     CONTAINER_RUNTIME=""
     COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 fi
+# Podman has no daemon, so nothing starts the containers after the host restarts
+# unless podman-restart.service is enabled, and most distributions leave it
+# disabled. Up to Podman 5.7 the unit starts only `restart: always` containers,
+# while the compose files say `unless-stopped`, so it needs a drop-in there. The
+# unit's text is what is read, not the version, since a distribution may patch it.
+# A warning rather than a refusal: the stack itself is fine until the restart.
+# The same function is in the start.sh make-bootstrap-fixture.sh writes; change them together.
+warn_unless_started_on_boot() {
+    [ "$CONTAINER_RUNTIME" = podman ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local dropin=true enabled=true
+    case "$(systemctl cat podman-restart.service 2>/dev/null || true)" in
+        *should-start-on-boot*|*restart-policy=unless-stopped*) dropin=false ;;
+    esac
+    systemctl is-enabled --quiet podman-restart.service 2>/dev/null || enabled=false
+    if [ "$dropin" = false ] && [ "$enabled" = true ]; then
+        return 0
+    fi
+    echo
+    echo "Warning: the platform will not start by itself after this host restarts."
+    echo "Podman leaves that to podman-restart.service. To set it up:"
+    echo
+    if [ "$dropin" = true ]; then
+        echo "  sudo mkdir -p /etc/systemd/system/podman-restart.service.d"
+        printf '%s\n' "  printf '[Service]\\nExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped\\n' \\"
+        echo "      | sudo tee /etc/systemd/system/podman-restart.service.d/unless-stopped.conf"
+        echo "  sudo systemctl daemon-reload"
+    fi
+    echo "  sudo systemctl enable podman-restart.service"
+    echo
+}
+
 # The TLS proxy overlay is selected the same way bootstrap.sh selects it — a
 # PROXY_DOMAIN value in .env. This is not cosmetic: a stack brought up with the
 # overlay has to be updated with it too, or `up -d` treats the running caddy
@@ -2823,6 +2855,7 @@ echo
 "${COMPOSE[@]}" ps
 echo
 ok "Update complete."
+warn_unless_started_on_boot
 if [ "$BACKUP" = true ]; then
     echo "    Roll back with: ./update.sh --rollback"
 fi
