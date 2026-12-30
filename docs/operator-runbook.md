@@ -10,14 +10,23 @@ tells you what to capture and hand over.
 Run every command from the deployment directory (where `docker-compose.yml`
 lives). Nothing here edits code or the database directly.
 
-**First, in every new shell**, tell compose that this is a production deployment. Without it, `docker compose up -d` brings the platform back in development mode, with `DEBUG` on, and reports success:
+**First, find out which stack this is.** The command also works while the platform is down:
+
+```bash
+docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$(docker compose ps -a -q web)" | grep '^DJANGO_MODE='
+```
+
+`DJANGO_MODE=production` is a production deployment. Then, in every new shell, tell compose so. Without it, `docker compose up -d` brings the platform back in development mode, with `DEBUG` on, and reports success:
 
 ```bash
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
 if grep -q '^PROXY_DOMAIN=.' .env; then export COMPOSE_FILE="$COMPOSE_FILE:docker-compose.proxy.yml"; fi
+if grep -q '^ACTIVITY_ANCHOR_URL=.' .env && [ -f anchor-signing-key ] && [ -f shipper-password ]; then
+    export COMPOSE_FILE="$COMPOSE_FILE:examples/evidence-host/docker-compose.anchor.yml"
+fi
 ```
 
-`docker compose exec web printenv DJANGO_MODE` must print `production`. [Dev vs production compose](operations.md#dev-vs-production-compose) has the details.
+`DJANGO_MODE=development` is a local trial, started from a package without a `PROXY_DOMAIN`: leave the variable unset. On a site that people use it means that an earlier `docker compose up -d` put it in development mode: set the variable and run `docker compose up -d` again. [Dev vs production compose](operations.md#dev-vs-production-compose) has the details.
 
 ## First response
 

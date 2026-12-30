@@ -662,12 +662,15 @@ scripts/apply-changes.sh
 
 The security fixes in 0.4 add operator steps. Several of them trust the database as it stands or change rows another step reads, so the order matters. Run them in one sitting, straight after the update and before anyone could have written to the database unobserved. Each step names what it needs from the ones before.
 
-**Before step 2, set `COMPOSE_FILE` in the shell you work in**, and again in any new shell. Without it the `docker compose` commands below read the base file alone: they succeed, and `up -d` leaves the site in development mode with `DEBUG` on. Add any other overlay the deployment runs with to the list.
+**Before step 2, set `COMPOSE_FILE` in the shell you work in**, and again in any new shell. Without it the `docker compose` commands below read the base file alone: they succeed, and `up -d` leaves the site in development mode with `DEBUG` on. The lines pick the overlays `update.sh` picks; add any other one the deployment runs with to the list.
 
 ```bash
 # In the deployment root.
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
 if grep -q '^PROXY_DOMAIN=.' .env; then export COMPOSE_FILE="$COMPOSE_FILE:docker-compose.proxy.yml"; fi
+if grep -q '^ACTIVITY_ANCHOR_URL=.' .env && [ -f anchor-signing-key ] && [ -f shipper-password ]; then
+    export COMPOSE_FILE="$COMPOSE_FILE:examples/evidence-host/docker-compose.anchor.yml"
+fi
 ```
 
 1. **Back up, then update.** [Take a backup](#take-a-backup) and keep a copy of `.env` with it. Apply the release with [update.sh](../scripts/update.sh) (it migrates); a deployment that has never received a signed package [installs a release key first](#a-deployment-without-a-release-key). A deployment with no `ACTIVITY_HASH_KEY_V{N}` in `.env` adds one now: step 5 seals under it.
@@ -751,9 +754,12 @@ The platform uses a base [docker-compose.yml](../docker-compose.yml) plus a [doc
 # In the deployment root.
 export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
 if grep -q '^PROXY_DOMAIN=.' .env; then export COMPOSE_FILE="$COMPOSE_FILE:docker-compose.proxy.yml"; fi
+if grep -q '^ACTIVITY_ANCHOR_URL=.' .env && [ -f anchor-signing-key ] && [ -f shipper-password ]; then
+    export COMPOSE_FILE="$COMPOSE_FILE:examples/evidence-host/docker-compose.anchor.yml"
+fi
 ```
 
-…and plain `docker compose logs`, `docker compose ps`, `docker compose up -d` etc. now operate on the production view of the stack. The second line adds the TLS proxy on a deployment that uses it; add any other overlay the deployment runs with the same way. `docker compose exec web printenv DJANGO_MODE` says which mode a running stack is in. If it prints `development` on a production site, set the variable and run `docker compose up -d` again.
+…and plain `docker compose logs`, `docker compose ps`, `docker compose up -d` etc. now operate on the production view of the stack. The other lines add the TLS proxy and the [audit-chain anchoring](../examples/evidence-host/README.md) on a deployment that uses them, by the rule `update.sh` follows: recreated without its overlay, celery stops publishing anchors and nothing says so. Add any other overlay the deployment runs with the same way. `docker compose exec web printenv DJANGO_MODE` says which mode a running stack is in. If it prints `development` on a production site, set the variable and run `docker compose up -d` again.
 
 ### The `frontend-build` service
 
