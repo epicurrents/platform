@@ -304,7 +304,10 @@ sync_frontend_project() {
     tmp="$(mktemp)"
     grep -vE '^VITE_PROJECT=' "$fe_env" > "$tmp" || true
     printf 'VITE_PROJECT=%s\n' "$ACTIVE_PROJECT" >> "$tmp"
-    mv "$tmp" "$fe_env"
+    # Written back rather than moved over it: a moved file keeps the mode and the
+    # SELinux label it had in /tmp, and the build container may read neither.
+    cat "$tmp" > "$fe_env"
+    rm -f "$tmp"
 }
 
 # ── 6a. Install the pinned viewer edition ────────────────────────────────────
