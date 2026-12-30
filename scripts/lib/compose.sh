@@ -95,7 +95,10 @@ compose_add_production_overlays() {
 # runs through it on a production host reaches the production database under
 # development settings: no boot guards and the in-process cache. Prints the stack it chose to stderr, so a developer whose
 # .env still carries .env.example's DJANGO_MODE=production sees why the
-# production overlay was used.
+# production overlay was used. Returns 1 when .env says development and the web
+# container says production: a package's start.sh records development for the
+# local stack, and one that later became a production stack without a domain
+# still says so.
 #
 # COMPOSE_FILE, from the environment or $1/.env, is honoured as compose itself
 # would: its files, relative ones under $1, replace the chosen list, since a
@@ -155,6 +158,13 @@ compose_add_stack_files() {
         return 0
     fi
     if [ "$COMPOSE_STACK" = development ]; then
+        if [ "$(compose_deployed_mode "$root")" = production ]; then
+            echo "Error: DJANGO_MODE in $env_file is 'development', but the web container was created by the production stack." >&2
+            echo "       Going on would recreate its database container from the development files and run under development settings." >&2
+            echo "       On a deployment, set DJANGO_MODE=production in $env_file and run this again." >&2
+            echo "       On a development machine, start the development stack first: ${COMPOSE[*]} -f docker-compose.yml up -d" >&2
+            return 1
+        fi
         COMPOSE+=(-f "$root/docker-compose.yml")
     else
         # compose_add_production_overlays names its files relative to the root,
