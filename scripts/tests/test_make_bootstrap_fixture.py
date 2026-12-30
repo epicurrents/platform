@@ -986,6 +986,29 @@ class TestStartShPreflight:
         assert ("semanage fcontext -a -t container_file_t" in result.stderr) is refused
         assert ("STUB-PODMAN" in result.stderr) is not refused
 
+    @pytest.mark.parametrize(
+        ("name", "printed"),
+        [("pkg-0.4+b", r"pkg-0\.4\+b(/.*)?'"), ("my package", "path without spaces")],
+    )
+    def test_the_printed_selinux_rule_fits_the_path(self, tmp_path, name, printed):
+        # semanage reads a regular expression and takes no path with a space.
+        dest = tmp_path / name
+        assert _run(dest, "--dist").returncode == 0
+        path = _stub_path(
+            tmp_path,
+            podman=_podman_stub(),
+            sudo=_SUDO_STUB,
+            getent="exit 0",
+            getenforce="echo Enforcing",
+            stat='[ "$2" = %C ] && echo "u:object_r:user_home_t:s0" && exit 0\n'
+            + _stat_stub(uid=1000, gid=1000, mode=755),
+            id=_ID_1000,
+        )
+        result = self._start(dest, path)
+        assert result.returncode == 1
+        assert printed in result.stderr
+        assert ("semanage" in result.stderr) is (" " not in name)
+
     def test_podman_wearing_the_docker_name_is_not_taken_for_docker(self, tmp_path):
         # podman-docker answers `docker version` with Podman's own number, which the
         # Docker floor of 25 then rejects — a host that is perfectly able to run this

@@ -259,6 +259,9 @@ fi
 if [ "$root" = "$(cd "${HOME:-/}" && pwd -P)" ] || [ -e "$root/.ssh" ] || [ "$(dirname "$root")" = / ] || [ "$root" = / ]; then
     die "SELinux is enforcing and containers cannot read $root. Labelling it for containers would relabel a home or a system directory, so this script does not. Move the checkout to a directory of its own and run this again."
 fi
+case "$root" in
+    *[[:space:]]*) die "SELinux is enforcing and containers cannot read $root. Its path has a space in it, and SELinux takes no rule for such a path. Move the checkout to a path without spaces and run this again." ;;
+esac
 info "Labelling $root for containers (container_file_t)"
 if ! command -v semanage &>/dev/null; then
     sudo dnf install -y -q policycoreutils-python-utils

@@ -1412,10 +1412,19 @@ if [ "$CONTAINER_RUNTIME" = podman ] && { [ ! -f .env ] || cmp -s .env.example .
     && command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = Enforcing ] \
     && [ "$(stat -c %C . 2>/dev/null | cut -d: -f3)" != container_file_t ]; then
     echo "SELinux is enforcing and containers cannot read $(pwd -P)." >&2
+    case "$(pwd -P)" in
+        *[[:space:]]*)
+            echo "SELinux takes no rule for a path with a space in it. Move the package to a" >&2
+            echo "path without spaces, then run this again." >&2
+            exit 1
+            ;;
+    esac
+    # semanage takes a regular expression, so what the path has of one is escaped.
+    LABEL_PATTERN="$(pwd -P | sed 's/[][\.*^$+?(){}|]/\\&/g')(/.*)?"
     echo "Label it for containers, then run this again:" >&2
     echo "    sudo dnf install -y policycoreutils-python-utils" >&2
-    echo "    sudo semanage fcontext -a -t container_file_t \"$(pwd -P)(/.*)?\"" >&2
-    echo "    sudo restorecon -R $(pwd -P)" >&2
+    echo "    sudo semanage fcontext -a -t container_file_t '${LABEL_PATTERN}'" >&2
+    echo "    sudo restorecon -R '$(pwd -P)'" >&2
     echo "Give the package a directory of its own first if this is a home directory:" >&2
     echo "the label would lock sshd out of its authorized_keys." >&2
     exit 1

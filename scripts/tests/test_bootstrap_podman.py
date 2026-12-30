@@ -152,6 +152,14 @@ class TestBootstrapPodmanSelinux:
         assert result.returncode == 0, result.stderr
         assert fakebin.has_call(r"eeg-0\.4\+x(/.*)?")
 
+    def test_a_path_with_a_space_is_refused_by_name(self, fakebin, tmp_path):
+        # semanage accepts no such path, and its own error is a Python exception.
+        self._host(fakebin, tmp_path)
+        _, result = self._run(fakebin, tmp_path, name="eeg platform")
+        assert result.returncode != 0
+        assert "path without spaces" in result.stderr
+        assert not fakebin.has_call("semanage")
+
     def test_a_labelled_checkout_is_left_alone(self, fakebin, tmp_path):
         self._host(fakebin, tmp_path, label="container_file_t")
         _, result = self._run(fakebin, tmp_path)
