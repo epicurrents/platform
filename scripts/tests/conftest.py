@@ -213,6 +213,8 @@ esac
 """,
     )
     fb.stub("hostname", body="echo testhost")
+    # Whatever the machine running the suite enforces, the scripts see a host that does not.
+    fb.stub("getenforce", body="echo Disabled")
     # The bootstrap scripts target Linux hosts; pin the architecture so
     # arch-keyed branches (pinned-checksum binary installs) take the
     # x86_64 path regardless of the developer machine running the tests.

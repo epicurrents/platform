@@ -1379,6 +1379,24 @@ if command -v getent >/dev/null 2>&1; then
     fi
 fi
 
+# On a host with SELinux enforcing, a container may only touch files labelled for
+# containers. An unlabelled package fails on "Permission denied" for
+# /code/manage.py once the image is built, which names neither the cause nor the
+# way out. First run only: a deployment that has its .env works as it is, by this
+# label or by another arrangement of the host.
+if [ "$CONTAINER_RUNTIME" = podman ] && [ ! -f .env ] \
+    && command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = Enforcing ] \
+    && [ "$(stat -c %C . 2>/dev/null | cut -d: -f3)" != container_file_t ]; then
+    echo "SELinux is enforcing and containers cannot read $(pwd -P)." >&2
+    echo "Label it for containers, then run this again:" >&2
+    echo "    sudo dnf install -y policycoreutils-python-utils" >&2
+    echo "    sudo semanage fcontext -a -t container_file_t \"$(pwd -P)(/.*)?\"" >&2
+    echo "    sudo restorecon -R $(pwd -P)" >&2
+    echo "Give the package a directory of its own first if this is a home directory:" >&2
+    echo "the label would lock sshd out of its authorized_keys." >&2
+    exit 1
+fi
+
 # The maintenance spool: the package drop directory, and under it what the
 # platform and the host agent exchange (maintenance/README.md in the platform
 # repository). Created here, by the account that runs the stack, because a
@@ -2282,7 +2300,7 @@ tar -xzf epicurrents-*.tar.gz -C ~
 
 ## 4. SELinux
 
-With SELinux enforcing (`getenforce` says `Enforcing`), containers cannot read a home directory as it is labelled by default, and the start fails on `Permission denied` for `/code/manage.py`. Label the deployment for containers, with the account's home and the unpacked directory's name filled in:
+With SELinux enforcing (`getenforce` says `Enforcing`), containers cannot read a home directory as it is labelled by default, and the first `./start.sh` stops and says so. Label the deployment for containers, with the account's home and the unpacked directory's name filled in:
 
 ```bash
 sudo semanage fcontext -a -t container_file_t "/home/epicurrents/DIRECTORY(/.*)?"

@@ -942,6 +942,31 @@ class TestStartShPreflight:
         assert "STUB-PODMAN" in result.stderr, "preflight stopped before the build"
         assert "compose -f docker-compose.yml build web" in result.stderr
 
+    @pytest.mark.parametrize(
+        ("label", "configured", "refused"),
+        [("user_home_t", False, True), ("container_file_t", False, False), ("user_home_t", True, False)],
+    )
+    def test_an_unlabelled_package_on_an_enforcing_podman_host(self, tmp_path, label, configured, refused):
+        # Without the check the first container dies on /code/manage.py after the image is built. A deployment that
+        # has its .env runs already, whatever its host is set up like, and is not second-guessed.
+        dest = tmp_path / "dist"
+        assert _run(dest, "--dist").returncode == 0
+        if configured:
+            (dest / ".env").write_text("SECRET_KEY=x\nREDIS_PASSWORD=x\n")
+        path = _stub_path(
+            tmp_path,
+            podman=_podman_stub(),
+            sudo=_SUDO_STUB,
+            getent="exit 0",
+            getenforce="echo Enforcing",
+            stat=f'[ "$2" = %C ] && echo "u:object_r:{label}:s0" && exit 0\n'
+            + _stat_stub(uid=1000, gid=1000, mode=755),
+            id=_ID_1000,
+        )
+        result = self._start(dest, path)
+        assert ("semanage fcontext -a -t container_file_t" in result.stderr) is refused
+        assert ("STUB-PODMAN" in result.stderr) is not refused
+
     def test_podman_wearing_the_docker_name_is_not_taken_for_docker(self, tmp_path):
         # podman-docker answers `docker version` with Podman's own number, which the
         # Docker floor of 25 then rejects — a host that is perfectly able to run this
