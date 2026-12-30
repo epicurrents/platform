@@ -1430,8 +1430,10 @@ fi
 # redis ${REDIS_PASSWORD:?} guard at config-load for every subcommand — so the
 # build and init_env below need a throwaway value. Once init_env writes the real
 # secret into .env we unset it so the running stack uses the real one.
+# A .env that still is .env.example was never filled: an earlier first run
+# stopped between copying it and init_env, so this one is the first run again.
 NEED_INIT=false
-if [ ! -f .env ]; then
+if [ ! -f .env ] || cmp -s .env.example .env; then
     NEED_INIT=true
     export REDIS_PASSWORD="setup-placeholder"
 fi

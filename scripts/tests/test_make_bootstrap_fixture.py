@@ -955,6 +955,29 @@ class TestStartShPreflight:
         assert "STUB-PODMAN" in result.stderr, "preflight stopped before the build"
         assert "compose -f docker-compose.yml build web" in result.stderr
 
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_a_first_run_that_was_cut_short_is_made_again(self, tmp_path, edited):
+        # Compose needs a .env before init_env can run, so the copy of the example is there when a run stops between
+        # the two, and the next one died on the REDIS_PASSWORD it does not hold.
+        dest = tmp_path / "dist"
+        assert _run(dest, "--dist").returncode == 0
+        example = (dest / ".env.example").read_text()
+        (dest / ".env").write_text(example + ("ALLOWED_HOSTS=eeg.example\n" if edited else ""))
+        stub = _podman_stub().replace(
+            'case "$1 $2" in',
+            'case "$*" in *"build web") exit 0 ;; *init_env) echo RAN-INIT >&2; exit 2 ;; esac\ncase "$1 $2" in',
+            1,
+        )
+        path = _stub_path(
+            tmp_path,
+            podman=stub,
+            sudo=_SUDO_STUB,
+            getent="exit 0",
+            stat=_stat_stub(uid=1000, gid=1000, mode=755),
+            id=_ID_1000,
+        )
+        assert ("RAN-INIT" in self._start(dest, path).stderr) is not edited
+
     def test_podman_wearing_the_docker_name_is_not_taken_for_docker(self, tmp_path):
         # podman-docker answers `docker version` with Podman's own number, which the
         # Docker floor of 25 then rejects — a host that is perfectly able to run this
