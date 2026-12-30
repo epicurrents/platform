@@ -126,6 +126,16 @@ class TestDeployedMode:
         assert result.returncode == 0, result.stderr
         assert result.stdout == "mode=production\n"
 
+    @pytest.mark.parametrize("files", ["", "COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml\n"])
+    def test_a_development_record_over_a_production_container_is_refused(self, fakebin, tmp_path, files):
+        """The base file would recreate the production database container; files named by COMPOSE_FILE are the site's own."""
+        _set_runtime(fakebin, "docker")
+        fakebin.stub("docker", body=web_container_stub("production"))
+        (tmp_path / ".env").write_text("DJANGO_MODE=development\n" + files)
+        result = _bash(fakebin, tmp_path, _helper("compose_detect_runtime", f'compose_add_stack_files "{tmp_path}"'))
+        assert (result.returncode == 0) is bool(files)
+        assert ("set DJANGO_MODE=production" in result.stderr) is not bool(files)
+
     def test_it_is_empty_without_a_container(self, fakebin, tmp_path):
         code = _helper("compose_detect_runtime", f'echo "mode=$(compose_deployed_mode "{tmp_path}")"')
         assert _bash(fakebin, tmp_path, code).stdout == "mode=\n"

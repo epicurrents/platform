@@ -117,6 +117,8 @@ class TestOneResolver:
     def test_no_module_outside_the_resolver_matches_recordings_by_stored_name_prefix(self):
         from pathlib import Path
 
+        from epicurrents.tests.source_scan import in_converter_checkout
+
         root = Path(__file__).resolve().parents[2]
         allowed = {Path("recordings/lookup.py"), Path("recordings/models.py")}
         offenders = []
@@ -125,7 +127,7 @@ class TestOneResolver:
             parts = relative.parts
             if "tests" in parts or "migrations" in parts or parts[0] in {"node_modules", "frontend", "docs", ".venv"}:
                 continue
-            if relative in allowed or relative.name == "conftest.py":
+            if relative in allowed or relative.name == "conftest.py" or in_converter_checkout(path):
                 continue
             if "stored_name__startswith" in path.read_text(encoding="utf-8", errors="ignore"):
                 offenders.append(str(relative))
