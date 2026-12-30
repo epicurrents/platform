@@ -7,7 +7,7 @@ declares rather than set on its own, so changing the retention moves the delay w
 
 Three kinds of copy are covered:
 
-- **Borg archives.** The retention (``BACKUP_KEEP_DAILY``, ``_WEEKLY``, ``_MONTHLY``) and the gap
+- **Borg archives.** The retention (``KEEP_WITHIN``, then ``BACKUP_KEEP_DAILY``, ``_WEEKLY``, ``_MONTHLY``) and the gap
   between runs (``BACKUP_INTERVAL`` plus ``RUN_ALLOWANCE`` for the run itself) bound the age at
   which a prune removes an archive. The local repository compacts in the same run.
 - **The append-only remote.** The host's prune only marks an archive as deleted there, and the data
@@ -41,6 +41,10 @@ DEFAULT_KEEP_DAILY = 7
 DEFAULT_KEEP_WEEKLY = 3
 DEFAULT_KEEP_MONTHLY = 5
 DEFAULT_INTERVAL_SECONDS = 86400
+
+# Every archive younger than this is kept, so that one made before an update or by hand is not
+# pruned by the next run of the same day. KEEP_WITHIN_DAYS in borgmatic/emit_runtime_config.py.
+KEEP_WITHIN = timedelta(days=3)
 
 # The entrypoint sleeps BACKUP_INTERVAL after each run ends, so the gap between two prunes is the
 # interval plus however long a run takes. Six hours covers a slow remote; a run longer than that
@@ -76,11 +80,13 @@ def retention_bound(daily: int, weekly: int, monthly: int, gap: timedelta) -> ti
     not count towards a later one, so the periods the rules keep follow each other rather than
     overlap. Each rule spans its count of periods, or of gaps when runs are further apart than the
     period; one more gap is the run that finally removes the archive, and a day covers calendar
-    alignment. The test checks this against a port of borg's own prune over years of runs.
+    alignment. ``KEEP_WITHIN`` comes before them all, and the archives it keeps count towards none, so
+    the rules start at the first archive older than it, which is up to one more gap away. The test
+    checks this against a port of borg's own prune over years of runs.
     """
     gap_days = gap / timedelta(days=1)
     days = daily * max(gap_days, 1) + weekly * max(gap_days, 7) + monthly * max(gap_days, 31) + gap_days + 1
-    return timedelta(days=days)
+    return KEEP_WITHIN + gap + timedelta(days=days)
 
 
 def _whole_number(name: str, default: int | None, reasons: list[str], *, minimum: int = 0) -> int | None:

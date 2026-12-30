@@ -71,6 +71,7 @@ class TestEmitRuntimeConfig:
                 "options": "--exclude-table-data=recordings_submissionfile",
             }
         ]
+        assert config["keep_within"] == "3d"
         assert config["keep_daily"] == 7
         assert config["keep_weekly"] == 3
         assert config["keep_monthly"] == 5
