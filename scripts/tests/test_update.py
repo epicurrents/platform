@@ -909,6 +909,12 @@ def _deploy_apart(fakebin, tmp_path, **kwargs):
 
 
 def _run_apart(fakebin, tmp_path, root, *args):
+    # The script unpacks with the current time on every file, and rsync takes two files of one size and one second
+    # for the same. Runs are minutes apart on a host and can share a second here, so the tree is made older first.
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            stamp = path.stat().st_mtime - 60
+            os.utime(path, (stamp, stamp))
     return run_script("update.sh", fakebin, cwd=tmp_path, args=["--root", str(root), *args])
 
 
@@ -987,6 +993,7 @@ class TestRollbackKeepsWhatIsNotTheReleases:
         result = _run_apart(fakebin, tmp_path, root)
         assert result.returncode == 0, result.stdout + result.stderr
         assert (root / "recordings" / "migrations" / "0002_added.py").exists()
+        assert "0.2.0" in (root / "epicurrents" / "version.py").read_text()
         snap = _restorable(next((root / "backups").glob("pre-update-*")))
         (root / "docker-compose.override.yml").write_text("operator")
         (root / "certs").mkdir()
