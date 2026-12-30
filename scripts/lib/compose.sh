@@ -13,9 +13,9 @@
 # already, since a root-owned caller's host may not have sudo at all.
 #
 # Who sources this and who cannot. The operator scripts do: manage.sh, logs.sh,
-# backup.sh, restore.sh, switch_project.sh and rebuild-frontend.sh, which live
-# only in a checkout, and enable_plugin.sh and disable_plugin.sh, which a
-# package also carries at its root with this file as lib/compose.sh beside them.
+# switch_project.sh and rebuild-frontend.sh, which live only in a checkout, and
+# backup.sh, restore.sh, enable_plugin.sh and disable_plugin.sh, which a package
+# also carries at its root with this file as lib/compose.sh beside them.
 # update.sh, the updater agent and the start.sh a package carries each keep
 # their own copy of the detection, because each runs as a single file with no
 # lib/ beside it — update.sh at a package's root and as the agent's root-owned
@@ -177,18 +177,45 @@ compose_add_stack_files() {
     return 0
 }
 
+# Print the DJANGO_MODE of the web container of the stack at $1, running or
+# stopped; nothing when there is no such container or the runtime does not
+# answer. The overlay that created the container set it, whatever .env says.
+# Call it before the compose files are added to COMPOSE.
+compose_deployed_mode() {
+    local id="" all runtime=("${COMPOSE[@]}")
+    unset "runtime[$((${#runtime[@]} - 1))]"
+    # The running one first, since -a can also list what a `run web` left behind.
+    for all in "" -a; do
+        id="$("${COMPOSE[@]}" -f "$1/docker-compose.yml" ps ${all:+"$all"} -q web 2>/dev/null \
+            | grep -E '^[0-9a-f]{12,}$' | tail -n 1 || true)"
+        if [ -n "$id" ]; then
+            break
+        fi
+    done
+    if [ -z "$id" ]; then
+        return 0
+    fi
+    # The environment holds every secret, so only the one value leaves the pipe.
+    "${runtime[@]}" inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null \
+        | sed -n 's/^DJANGO_MODE=//p' | tail -n 1 || true
+}
+
 # Refuse when the package deployed at $1 has no record of the mode its stack
-# runs in. A package's start.sh starts the local stack, the base file alone,
-# when .env carries no PROXY_DOMAIN value, and writes DJANGO_MODE=development
-# for compose_add_stack_files to read. A deployment installed by a start.sh
-# from before it wrote that, and updated since, runs the local stack with no
-# such record, and compose_add_stack_files would drive it through the
-# production overlays, recreating db and redis with the production definitions.
-# Returns 1 rather than exiting. Call it only for a script at a package's root,
-# before compose_add_stack_files: a checkout deployed with bootstrap.sh is a
-# production stack with or without a domain.
+# runs in, and the stack does not say. A package's start.sh starts the local
+# stack, the base file alone, when .env carries no PROXY_DOMAIN value, and
+# writes DJANGO_MODE=development for compose_add_stack_files to read. A
+# deployment installed by a start.sh from before it wrote that runs the local
+# stack with no such record, and compose_add_stack_files would drive it through
+# the production overlays, recreating db and redis with the production
+# definitions. The same .env is right for a deployment whose TLS is terminated
+# elsewhere: it runs the production stack without a domain, as update.sh brings
+# it up. The web container tells the two apart, and start.sh is never advised
+# for the second, where it would put the development stack over the production
+# database. Returns 1 rather than exiting. Call it only for a script at a
+# package's root, before compose_add_stack_files: a checkout deployed with
+# bootstrap.sh is a production stack with or without a domain.
 compose_require_recorded_mode() {
-    local env_file="$1/.env" mode=""
+    local env_file="$1/.env" mode="" deployed=""
     if [ -f "$env_file" ]; then
         if grep -qE '^PROXY_DOMAIN=[^[:space:]]' "$env_file"; then
             return 0
@@ -198,8 +225,20 @@ compose_require_recorded_mode() {
     if [ "$mode" = development ]; then
         return 0
     fi
-    echo "Error: $env_file names no PROXY_DOMAIN, so this package runs the local stack, but DJANGO_MODE there is '${mode:-<unset>}' and not 'development'." >&2
-    echo "       Run ./start.sh once, which records the mode it starts the stack in, and run this again." >&2
+    deployed="$(compose_deployed_mode "$1")"
+    case "$deployed" in
+        production) return 0 ;;
+        development)
+            echo "Error: this package runs the local stack, but DJANGO_MODE in $env_file is '${mode:-<unset>}' and not 'development'." >&2
+            echo "       Run ./start.sh once, which records the mode it starts the stack in, and run this again." >&2
+            ;;
+        *)
+            echo "Error: $env_file names no PROXY_DOMAIN, and there is no web container to tell whether this deployment runs the production stack or the local one." >&2
+            echo "       If TLS is terminated elsewhere, create the production stack and run this again:" >&2
+            echo "         ${COMPOSE[*]} -f docker-compose.yml -f docker-compose.prod.yml up -d" >&2
+            echo "       If this is a local trial, run ./start.sh instead. Do not run it on a production deployment without a domain: it starts the development server over the database." >&2
+            ;;
+    esac
     return 1
 }
 

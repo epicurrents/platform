@@ -1952,6 +1952,18 @@ PREPARE
         cp -p "$REPO_ROOT/scripts/lib/compose.sh" "$DEST/lib/compose.sh"
         ok "enable_plugin.sh + disable_plugin.sh + their compose helper"
 
+        # start.sh sets up the borg repository and starts the service that
+        # fills it, so the package carries what takes a backup now and, above
+        # all, what restores one. A restore put together by hand skips the
+        # replay that keeps erased accounts and revoked grants closed.
+        info "Bundling the backup and restore scripts"
+        for s in backup.sh restore.sh; do
+            cp -p "$REPO_ROOT/scripts/$s" "$DEST/$s"
+            chmod +x "$DEST/$s"
+        done
+        cp -p "$REPO_ROOT/scripts/lib/borg_repo.sh" "$DEST/lib/borg_repo.sh"
+        ok "backup.sh + restore.sh + their repository helper"
+
         # The application half of the evidence-host arrangement. The sink half —
         # Loki, Alertmanager, the rules — is not here on purpose: it belongs on a
         # different machine, built from a checkout, and a copy riding along in
@@ -2143,6 +2155,29 @@ and `.env`) is written to `backups/` first — undo with `./update.sh --rollback
 signature against `RELEASE_KEY.pub`, its hash, its contents and its version —
 without touching the deployment.
 COMMON
+        if [ "$DIST" = true ]; then
+            cat <<'BACKUPS'
+
+## Back up and restore
+
+A production deployment backs itself up on the schedule in `.env`, into a Docker
+volume on this host. Keep `.env` somewhere else as well: it holds the
+passphrase, and without that no archive can be read. A copy on another machine
+takes `BORG_REMOTE_REPO`.
+
+```bash
+./backup.sh           # back up now
+./backup.sh --list    # list the archives
+./restore.sh          # choose an archive and restore it
+```
+
+Restore with the script, not with borg by hand. It replaces the database and,
+if you say so, the files, then closes again what was erased, revoked or deleted
+since that backup, before anyone can sign in. Everybody signs in again
+afterwards. To undo a deletion instead, run
+`./restore.sh --discard-closures-after TIME` with a UTC time from before it.
+BACKUPS
+        fi
         if [ "$DIST" = true ]; then
             cat <<'TAILNET'
 

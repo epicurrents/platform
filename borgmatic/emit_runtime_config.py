@@ -51,6 +51,14 @@ DEFAULT_ACTIVE_DIR = "/run/borgmatic-active"
 # built against it.
 FAILURE_TOKEN = "EPICURRENTS_BACKUP_FAILURE"
 
+# Every archive this young is kept, whatever the rules below it would drop. The
+# daily rule keeps the newest archive of a day, and the borg service makes one as
+# it starts, so without this the archive update.sh makes before an update was
+# pruned minutes after the update, and one made by hand by the evening.
+# epicurrents/backup_horizon.py adds the same number to the archive bound, and a
+# test keeps the two equal.
+KEEP_WITHIN_DAYS = 3
+
 # Tables whose rows are dumped as schema only. A row in one of them joins a
 # contributor's submission ledger to content the pooled member repeats, and an
 # archive keeps that join for as long as the archive is kept, which the audit
@@ -217,6 +225,7 @@ def main() -> None:
         # other's archives.
         "archive_name_format": f"{archive_prefix}-{{now:%Y-%m-%dT%H:%M:%S.%f}}",
         "checks": [{"name": "repository"}, {"name": "archives"}],
+        "keep_within": f"{KEEP_WITHIN_DAYS}d",
         "keep_daily": keep_daily,
         "keep_weekly": keep_weekly,
         "keep_monthly": keep_monthly,
