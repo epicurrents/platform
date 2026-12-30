@@ -17,13 +17,7 @@ the one-project-per-deployment model did not.
 scripts/enable_plugin.sh dicom
 ```
 
-This adds `dicom` to `EPICURRENTS_PLUGINS` in `.env`, fetches any plugin-specific submodule in a git checkout (DICOM ships its OHIF viewer source as an `update = none` submodule), and applies the plugin's migrations against PostgreSQL. Restart the stack afterward with the command the script prints, which is spelled for the runtime the host has. On Docker Engine that is:
-
-```bash
-docker compose up -d
-```
-
-On Podman it is `sudo -E podman compose up -d`. A host with neither runtime is refused before anything is fetched or edited.
+This adds `dicom` to `EPICURRENTS_PLUGINS` in `.env`, fetches any plugin-specific submodule in a git checkout (DICOM ships its OHIF viewer source as an `update = none` submodule), and applies the plugin's migrations against PostgreSQL. Restart the stack afterward with the command the script prints. It is spelled for the runtime the host has and names the compose files of the stack, so use it as printed: a plain `docker compose up -d` would recreate a production site in development mode. A host with neither runtime is refused before anything is fetched or edited.
 
 The script drives the compose files `DJANGO_MODE` in `.env` stands for, and says which it chose: the base file when it is `development`, and otherwise the production overlay with the proxy and anchoring overlays the deployment uses. A package's start.sh writes the mode it started the stack in, so a package running locally without a domain is driven as the development stack it is. The same holds for [disable_plugin.sh](../scripts/disable_plugin.sh).
 
