@@ -32,6 +32,7 @@ from epicurrents.offload import (
     SERVE_PATH_HEADER,
     offload_file_response,
 )
+from epicurrents.tests.source_scan import in_converter_checkout
 
 REPO_ROOT = Path(settings.BASE_DIR)
 CADDYFILE = REPO_ROOT / "caddy" / "Caddyfile"
@@ -56,7 +57,7 @@ def _repo_python_files():
     would copy."""
     skip = {".venv", "node_modules", "__pycache__", "tests", "migrations"}
     for path in REPO_ROOT.rglob("*.py"):
-        if not any(part in skip for part in path.parts):
+        if not any(part in skip for part in path.parts) and not in_converter_checkout(path):
             yield path
 
 
