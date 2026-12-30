@@ -17,10 +17,19 @@
 # NOTE: The web, celery, and celery-beat containers are stopped during restore
 #       and restarted afterward. The db container stays running.
 #
+# A package carries this script at its root: run ./restore.sh there.
+#
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR/.."
+# In a checkout this script lives in scripts/; in a package it sits at the
+# deployment root, beside the compose file.
+if [ -f "$SCRIPT_DIR/docker-compose.yml" ]; then
+    ROOT="$SCRIPT_DIR"
+else
+    ROOT="$(dirname "$SCRIPT_DIR")"
+fi
+cd "$ROOT"
 
 bold()  { printf '\033[1m%s\033[0m\n'           "$*"; }
 info()  { printf '\n\033[1;34m==> %s\033[0m\n'  "$*"; }
@@ -68,12 +77,17 @@ APP_SERVICES="web celery celery-beat"
 . "$SCRIPT_DIR/lib/compose.sh"
 compose_detect_runtime
 compose_require_runtime || die "No container runtime found."
-compose_add_stack_files "$(pwd)"
+# A package whose .env does not say which stack it runs is asked, and refused
+# when it cannot tell, since the files below would then be the wrong ones.
+if [ "$ROOT" = "$SCRIPT_DIR" ]; then
+    compose_require_recorded_mode "$ROOT" || exit 1
+fi
+compose_add_stack_files "$ROOT"
 
 # Which repository holds the archives depends on which tiers the deployment
 # runs; resolved once so listing and extracting cannot disagree.
 # shellcheck source=scripts/lib/borg_repo.sh
-. "$(dirname "${BASH_SOURCE[0]}")/lib/borg_repo.sh"
+. "$SCRIPT_DIR/lib/borg_repo.sh"
 resolve_borg_repo || die "Cannot restore: no Borg repository is configured."
 
 # ── 1. Select archive ─────────────────────────────────────────────────────────
@@ -85,7 +99,7 @@ if [ -z "$ARCHIVE" ]; then
     ARCHIVE_LIST="$("${COMPOSE[@]}" run --rm borg borg list --short "$BORG_REPO_TARGET" 2>/dev/null)"
 
     if [ -z "$ARCHIVE_LIST" ]; then
-        die "No archives found in the Borg repository. Run './scripts/backup.sh' first."
+        die "No archives found in the Borg repository. Run '$SCRIPT_DIR/backup.sh' first."
     fi
 
     # Number the archives and display
