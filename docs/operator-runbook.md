@@ -10,6 +10,8 @@ tells you what to capture and hand over.
 Run every command from the deployment directory (where `docker-compose.yml`
 lives). Nothing here edits code or the database directly.
 
+**On a Podman host, read `docker` as `sudo -E podman`** in every command here. The `-E` keeps the `COMPOSE_FILE` set below.
+
 **First, find out which stack this is.** The command also works while the platform is down:
 
 ```bash

@@ -8,6 +8,8 @@ All commands below assume you are in the platform repository root and the Docker
 
 > **On a production deployment, set `COMPOSE_FILE` first**, once per shell, as [Dev vs production compose](#dev-vs-production-compose) shows. A plain `docker compose up -d` reads the base file alone and recreates the stack in development mode, with `DEBUG` on, and nothing in its output says so.
 
+> **On a Podman host, read `docker` as `sudo -E podman`** in these commands. The `-E` keeps `COMPOSE_FILE`; without it the proxy is missing from the stack.
+
 ## After making code changes
 
 ### I changed a Python file
