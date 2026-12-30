@@ -100,7 +100,8 @@
 #                        with --tarball unless --unsigned is given. Refused
 #                        when the platform version is not greater than the newest
 #                        release tag, because a remotely applied package must be
-#                        newer than what it replaces.
+#                        newer than what it replaces; the tagged commit itself,
+#                        with no tracked file changed, may be signed.
 #   --unsigned           Build the --tarball without a signature, on purpose: a
 #                        development build, or a version not yet released. A
 #                        deployment applies it only with
@@ -403,6 +404,8 @@ if [ -n "$SIGN_KEY" ]; then
     # refused unless the package is newer than the installed release. A package
     # carrying an already-released version would be refused everywhere it is
     # sent, so refuse it here, where the fix (bump __version__) is one line away.
+    # The release itself is the exception: its tag may be made before its package
+    # is, so an equal version signs from the tagged commit with nothing changed.
     PLATFORM_VERSION="$("$PYTHON" "$RELEASE_SIGN" version)"
     NEWEST_TAG=""
     while IFS= read -r _tag; do
@@ -416,7 +419,27 @@ if [ -n "$SIGN_KEY" ]; then
             NEWEST_TAG="$_tagv"
         fi
     done < <(git -C "$REPO_ROOT" tag -l 'v[0-9]*' 2>/dev/null || true)
-    if [ -n "$NEWEST_TAG" ] && [ "$("$PYTHON" "$RELEASE_SIGN" vercmp "$PLATFORM_VERSION" "$NEWEST_TAG")" != 1 ]; then
+    _order=1
+    if [ -n "$NEWEST_TAG" ]; then
+        _order="$("$PYTHON" "$RELEASE_SIGN" vercmp "$PLATFORM_VERSION" "$NEWEST_TAG")"
+    fi
+    if [ "$_order" = 0 ]; then
+        _tagged="$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/v$NEWEST_TAG^{commit}" 2>/dev/null || true)"
+        _head="$(git -C "$REPO_ROOT" rev-parse -q --verify HEAD 2>/dev/null || true)"
+        if [ -z "$_tagged" ] || [ "$_tagged" != "$_head" ]; then
+            die "Refusing to sign version $PLATFORM_VERSION: the newest release tag is v$NEWEST_TAG and it is on another commit than the one checked out, so this package would carry a released version without being that release. Check out v$NEWEST_TAG to package the release, or bump __version__ in epicurrents/version.py."
+        fi
+        # Tracked files only: a checkout holds untracked work of its own. Nor
+        # the submodules, which a development checkout keeps at commits of its
+        # own: a release package copies nothing from them. The compiled frontend
+        # it does carry is untracked, so no check here says what it was built from.
+        _changed="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no --ignore-submodules=all)" \
+            || die "Refusing to sign version $PLATFORM_VERSION: git could not say whether the checkout matches v$NEWEST_TAG."
+        if [ -n "$_changed" ]; then
+            die "Refusing to sign version $PLATFORM_VERSION: the checkout is at v$NEWEST_TAG but these tracked files differ from it, so the package would not be that release. Restore them first:
+$_changed"
+        fi
+    elif [ "$_order" != 1 ]; then
         die "Refusing to sign version $PLATFORM_VERSION: the newest release tag is v$NEWEST_TAG, and a signed package must be newer than any release it could be applied over. Bump __version__ in epicurrents/version.py first."
     fi
     # The other half: a version above every tag is not thereby a release. The
