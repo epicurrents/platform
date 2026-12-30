@@ -109,6 +109,8 @@ docker compose restart celery celery-beat
 
 If both are running and Celery still exits, check that `REDIS_PASSWORD` is set in `.env` — the compose stack starts Redis with `--requirepass` and injects credentialed broker URLs into the app containers, overriding the `CELERY_BROKER_URL` value in `.env`.
 
+If the log says `invalid username-password pair` although the value is set, look for a `%` in it. The password goes into those URLs as it stands, and a `%` followed by two hex digits is decoded on the way to Redis. Up to 0.4.0 `init_env` generated such a password on about one new install in thirty; the web container then never becomes ready either. Set `REDIS_PASSWORD` to letters and digits only and recreate the stack (`docker compose up -d`, or `./start.sh` in a distribution). Redis holds nothing that depends on the password.
+
 ### A `docker compose run` command prints "Waiting for postgres to become available..." and never returns
 
 The image's entrypoint ([entrypoint.sh](../entrypoint.sh)) waits for PostgreSQL before running anything, with no timeout. `--no-deps` stops compose starting the database, so a run with it on a stack that is not up waits forever. Stop it with Ctrl-C, then start the database first for a command that needs it (`activate_project`, `migrate`, `shell`):

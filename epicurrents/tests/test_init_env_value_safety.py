@@ -37,9 +37,12 @@ belief that legibility was never the point.
 """
 
 import re
+from pathlib import Path
 
 import pytest
 from django.core.management import call_command
+from kombu.utils.url import parse_url as kombu_parse_url
+from redis.connection import parse_url as redis_parse_url
 
 from epicurrents.management.commands.init_env import _ENV_FILE_METACHARACTERS, _KEY_REPLACEMENTS
 
@@ -130,6 +133,30 @@ def test_generated_secrets_carry_no_comment_character(name):
     for _ in range(500):
         value = generate()
         assert not _COMMENT.search(value), f"{name} generated a value that reads as a comment: {value!r}"
+
+
+def _redis_urls():
+    """Every distinct redis:// URL the compose files build from REDIS_PASSWORD."""
+    root = Path(__file__).resolve().parents[2]
+    text = "".join((root / name).read_text() for name in ("docker-compose.yml", "docker-compose.prod.yml"))
+    return sorted(set(re.findall(r"=(redis://\S*\$\{REDIS_PASSWORD\S*)", text)))
+
+
+def test_the_redis_password_survives_the_url_compose_puts_it_in():
+    """Through the clients' own parsers: redis-py for the cache, kombu for the broker.
+
+    A ``%`` followed by two hex digits was decoded on the way, in about one generated password of thirty, and the
+    deployment it belonged to never became ready.
+    """
+    urls = _redis_urls()
+    assert len(urls) >= 3, urls
+    for _ in range(500):
+        password = _KEY_REPLACEMENTS["REDIS_PASSWORD"]()
+        for template in urls:
+            url = re.sub(r"\$\{REDIS_PASSWORD[^}]*\}", password, template)
+            for parsed in (redis_parse_url(url), kombu_parse_url(url)):
+                host = parsed.get("host") or parsed.get("hostname")
+                assert (parsed["password"], host) == (password, "redis"), f"{password!r} became {parsed!r}"
 
 
 def test_a_written_env_file_round_trips(tmp_path):
