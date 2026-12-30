@@ -351,11 +351,11 @@ class TestDisablePlugin:
         assert f"    {compose} up -d" in result.stdout
         assert "neither purged" in result.stdout
 
-    def test_it_runs_no_compose_command_itself(self, fakebin, tmp_path):
+    def test_it_only_asks_compose_which_stack_is_deployed(self, fakebin, tmp_path):
         _make_repo(tmp_path, env="EPICURRENTS_PLUGINS=dicom\n", frontend_env="VITE_PLUGINS=dicom\n")
         result = run_script(DISABLE, fakebin, cwd=tmp_path, args=["dicom"])
         assert result.returncode == 0, result.stderr
-        assert not fakebin.has_call("compose")
+        assert [call for call in fakebin.calls() if call.startswith("docker compose") and " ps " not in call] == []
 
     def test_it_runs_at_the_root_of_a_packaged_deployment(self, fakebin, tmp_path):
         root = tmp_path / "deployment"

@@ -1111,6 +1111,24 @@ class TestKeysEnvDoesNotCarry:
         assert "version=0.2.0" in _progress(result)
 
 
+class TestRecordedMode:
+    """start.sh records the local stack in a package's .env; this script turns the deployment into a production one."""
+
+    @pytest.mark.parametrize(("checkout", "mode"), [(False, "production"), (True, "development")])
+    def test_a_package_that_becomes_production_says_so(self, fakebin, tmp_path, checkout, mode):
+        _deploy(fakebin, tmp_path, DJANGO_MODE="development", LAST="1")
+        if checkout:
+            (tmp_path / ".git").mkdir()
+        env = tmp_path / ".env"
+        before = env.stat().st_ino
+        (TestRollback()._seed_snapshot(tmp_path) / ".env").write_text(env.read_text())
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+        written = env.read_text()
+        assert f"DJANGO_MODE={mode}\n" in written and written.count("DJANGO_MODE") == 1 and written.endswith("LAST=1\n")
+        assert env.stat().st_ino == before
+
+
 class TestBorgPause:
     """borg dumps the database on its own clock, inside the container, and a dump
     in progress holds share locks on every table. A migration's ALTER TABLE queues
