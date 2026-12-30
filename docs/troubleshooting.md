@@ -6,6 +6,8 @@
 
 For *intentional* operations ("I want to do X"), see [docs/operations.md](operations.md). For first-time setup, see [docs/getting-started.md](getting-started.md). For the underlying *process* of investigating a failure — reading logs, failure fields, raising verbosity, inspecting background tasks — see [docs/debugging.md](debugging.md).
 
+> **On a production deployment, set `COMPOSE_FILE` first**, once per shell, as [Dev vs production compose](operations.md#dev-vs-production-compose) shows. A plain `docker compose up -d` reads the base file alone and recreates the stack in development mode, with `DEBUG` on, and nothing in its output says so.
+
 ## Quick diagnostics
 
 When something feels off, two commands usually narrow the problem:
@@ -109,7 +111,7 @@ docker compose restart celery celery-beat
 
 If both are running and Celery still exits, check that `REDIS_PASSWORD` is set in `.env` — the compose stack starts Redis with `--requirepass` and injects credentialed broker URLs into the app containers, overriding the `CELERY_BROKER_URL` value in `.env`.
 
-If the log says `invalid username-password pair` although the value is set, look for a `%` in it. The password goes into those URLs as it stands, and a `%` followed by two hex digits is decoded on the way to Redis. Up to 0.4.0 `init_env` generated such a password on about one new install in thirty; the web container then never becomes ready either. Set `REDIS_PASSWORD` to letters and digits only and recreate the stack (`docker compose up -d`, or `./start.sh` in a distribution). Redis holds nothing that depends on the password.
+If the log says `invalid username-password pair` although the value is set, look for a `%` in it. The password goes into those URLs as it stands, and a `%` followed by two hex digits is decoded on the way to Redis. Up to 0.4.0 `init_env` generated such a password on about one new install in thirty; the web container then never becomes ready either. Set `REDIS_PASSWORD` to letters and digits only and recreate the stack (`docker compose up -d`, on a production deployment with `COMPOSE_FILE` set as above, or `./start.sh` in a distribution that has a `PROXY_DOMAIN` or is a local trial). Redis holds nothing that depends on the password.
 
 ### A `docker compose run` command prints "Waiting for postgres to become available..." and never returns
 
