@@ -97,6 +97,15 @@ class TestBootstrapPodmanDockerComposeInstall:
         assert fakebin.has_call("systemctl enable --now podman.socket")
 
 
+class TestBootstrapPodmanFirstPass:
+    def test_the_pause_names_this_script_for_the_next_run(self, fakebin, tmp_path):
+        make_env_example(tmp_path)
+        os_release = make_os_release(tmp_path, distro_id="almalinux")
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path, extra_env={"OS_RELEASE_FILE": str(os_release)})
+        assert result.returncode == 0, result.stderr
+        assert "./scripts/bootstrap-podman.sh\n" in result.stdout.split("First-run pause", 1)[1]
+
+
 class TestBootstrapPodmanSelinux:
     """On an enforcing host containers read only what is labelled for them.
 

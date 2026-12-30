@@ -259,7 +259,7 @@ if [ "$FIRST_RUN" = true ]; then
     echo "can be restored."
     echo
     bold "Then re-run this script to complete the bootstrap:"
-    echo "  ./scripts/bootstrap.sh"
+    echo "  ./scripts/$(basename "$0")"
     echo
     if [ -n "$TS_AUTHKEY_ARG" ]; then
         warn "Tailnet flags apply to the run that starts the stack — pass them again on the next run."

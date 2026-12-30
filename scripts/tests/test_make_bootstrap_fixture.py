@@ -956,16 +956,22 @@ class TestStartShPreflight:
         assert "compose -f docker-compose.yml build web" in result.stderr
 
     @pytest.mark.parametrize(
-        ("label", "configured", "refused"),
-        [("user_home_t", False, True), ("container_file_t", False, False), ("user_home_t", True, False)],
+        ("label", "env", "refused"),
+        [
+            ("user_home_t", None, True),
+            ("user_home_t", ".env.example", True),
+            ("container_file_t", None, False),
+            ("user_home_t", "SECRET_KEY=x\nREDIS_PASSWORD=x\n", False),
+        ],
     )
-    def test_an_unlabelled_package_on_an_enforcing_podman_host(self, tmp_path, label, configured, refused):
+    def test_an_unlabelled_package_on_an_enforcing_podman_host(self, tmp_path, label, env, refused):
         # Without the check the first container dies on /code/manage.py after the image is built. A deployment that
-        # has its .env runs already, whatever its host is set up like, and is not second-guessed.
+        # has its .env runs already, whatever its host is set up like, and is not second-guessed. An unfilled copy of
+        # the example is no such .env.
         dest = tmp_path / "dist"
         assert _run(dest, "--dist").returncode == 0
-        if configured:
-            (dest / ".env").write_text("SECRET_KEY=x\nREDIS_PASSWORD=x\n")
+        if env:
+            (dest / ".env").write_text((dest / env).read_text() if env == ".env.example" else env)
         path = _stub_path(
             tmp_path,
             podman=_podman_stub(),

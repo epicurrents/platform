@@ -1406,8 +1406,9 @@ fi
 # containers. An unlabelled package fails on "Permission denied" for
 # /code/manage.py once the image is built, which names neither the cause nor the
 # way out. First run only: a deployment that has its .env works as it is, by this
-# label or by another arrangement of the host.
-if [ "$CONTAINER_RUNTIME" = podman ] && [ ! -f .env ] \
+# label or by another arrangement of the host. A .env that still is .env.example
+# is what a first run that failed left behind.
+if [ "$CONTAINER_RUNTIME" = podman ] && { [ ! -f .env ] || cmp -s .env.example .env; } \
     && command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" = Enforcing ] \
     && [ "$(stat -c %C . 2>/dev/null | cut -d: -f3)" != container_file_t ]; then
     echo "SELinux is enforcing and containers cannot read $(pwd -P)." >&2
