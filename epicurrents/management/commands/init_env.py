@@ -114,8 +114,10 @@ def _env_file_safe(generate):
 def _random_password(length: int = 24) -> str:
     # `$` and `#` are absent by construction rather than filtered by
     # _env_file_safe: there is no reason to draw from a character this command
-    # would then reject.
-    alphabet = string.ascii_letters + string.digits + "!@%^&*"
+    # would then reject. `%` is absent because the compose files put
+    # REDIS_PASSWORD into a redis:// URL as it stands: the client decodes the
+    # URL, so `%4a` reaches Redis as `J` and the login is refused.
+    alphabet = string.ascii_letters + string.digits + "!@^&*"
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
