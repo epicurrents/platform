@@ -67,8 +67,9 @@ def release_tags(tmp_path):
     The returned callable installs a `git` ahead of PATH that answers a tag listing from the given
     names and execs the real binary for everything else, so the rest of the build still has a working
     one. It answers for the commit a tag is on as well: another one than HEAD, or HEAD with `at_head`,
-    where `changed` is what `git status` lists for the checkout. Each call gets a directory of its own: two overlays handed out in one test would otherwise
-    both point at the same shim, and the second list would answer for both.
+    where `changed` is what `git status` lists for the checkout. Each call gets a directory of its own:
+    two overlays handed out in one test would otherwise both point at the same shim, and the second list
+    would answer for both.
 
     Signing also refuses a version the changelog gives no heading, which the tree's own changelog
     lacks for as long as the next release is being built. The overlay therefore names a changelog of
@@ -92,7 +93,7 @@ def release_tags(tmp_path):
             f'*"tag -l"*) {listing} ;;\n'
             f'*"^{{commit}}"*) echo {"c" * 40 if at_head else "d" * 40} ;;\n'
             f'*"rev-parse -q --verify HEAD"*) echo {"c" * 40} ;;\n'
-            f'*"status --porcelain --untracked-files=no"*) printf %s {shlex.quote(changed)} ;;\n'
+            f'*"status --porcelain --untracked-files=no --ignore-submodules=all"*) printf %s {shlex.quote(changed)} ;;\n'
             f'*) exec {shlex.quote(real_git)} "$@" ;;\n'
             "esac\n"
         )

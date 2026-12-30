@@ -429,9 +429,11 @@ if [ -n "$SIGN_KEY" ]; then
         if [ -z "$_tagged" ] || [ "$_tagged" != "$_head" ]; then
             die "Refusing to sign version $PLATFORM_VERSION: the newest release tag is v$NEWEST_TAG and it is on another commit than the one checked out, so this package would carry a released version without being that release. Check out v$NEWEST_TAG to package the release, or bump __version__ in epicurrents/version.py."
         fi
-        # Tracked files only: a checkout holds untracked work of its own, and a
-        # submodule's build output says nothing about which commit it is at.
-        _changed="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no --ignore-submodules=dirty)" \
+        # Tracked files only: a checkout holds untracked work of its own. Nor
+        # the submodules, which a development checkout keeps at commits of its
+        # own: a release package copies nothing from them. The compiled frontend
+        # it does carry is untracked, so no check here says what it was built from.
+        _changed="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no --ignore-submodules=all)" \
             || die "Refusing to sign version $PLATFORM_VERSION: git could not say whether the checkout matches v$NEWEST_TAG."
         if [ -n "$_changed" ]; then
             die "Refusing to sign version $PLATFORM_VERSION: the checkout is at v$NEWEST_TAG but these tracked files differ from it, so the package would not be that release. Restore them first:
