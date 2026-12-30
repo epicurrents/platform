@@ -1658,6 +1658,39 @@ report_vendor_failures() {
     fi
 }
 
+ensure_borg_repos() {
+    # borgmatic does not create a missing repository, it fails on every run.
+    # start.sh and bootstrap.sh make them, but start.sh only with a domain, so a
+    # package that became a production stack through this script had none. Called
+    # only where the deployment runs borg, and never fatal: the platform is
+    # serving by then. `borg info` also fails on a repository that is there but
+    # cannot be read, and then `borg init` refuses and changes nothing.
+    if [ -z "$(env_value BORG_PASSPHRASE)" ]; then
+        # Turns repokey backups off, and init would ask for a passphrase.
+        return 0
+    fi
+    local repo remote repos=()
+    case "$(env_value BACKUP_LOCAL_ENABLED | tr '[:upper:]' '[:lower:]')" in
+        0|false|no|off) ;;
+        *) repos+=(/backup) ;;
+    esac
+    remote="$(env_value BORG_REMOTE_REPO)"
+    if [ -n "$remote" ]; then
+        repos+=("$remote")
+    fi
+    for repo in ${repos[@]+"${repos[@]}"}; do
+        if "${COMPOSE[@]}" run --rm -T --entrypoint borg borg info "$repo" </dev/null >/dev/null 2>&1; then
+            continue
+        fi
+        if "${COMPOSE[@]}" run --rm -T --entrypoint borg borg init --encryption repokey "$repo" </dev/null; then
+            warn "There was no Borg repository at $repo, so a new one was made. It holds no earlier backups; export its key."
+        else
+            warn "The Borg repository at $repo cannot be read and could not be made, so backups to it fail. Check it with:"
+            warn "  ${COMPOSE[*]} run --rm -T --entrypoint borg borg info $repo"
+        fi
+    done
+}
+
 recreate_stack() {
     # --force-recreate so a changed .env is re-read (the prod overlay bakes env at
     # container-creation time; a plain restart keeps the stale value). Scoped to
@@ -1696,6 +1729,7 @@ recreate_stack() {
             || die "The application is up but caddy could not be recreated, so the SPA is not being served. Check '${COMPOSE[*]} logs caddy'."
     fi
     if [ "$BORG_WAS_RUNNING" = true ]; then
+        ensure_borg_repos
         # `up` rather than `start`, so a .env the rollback restored is re-read.
         # A backup service that fails to come back is not a failed update: the
         # platform is serving, so say so and leave the stack up.

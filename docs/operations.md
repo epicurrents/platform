@@ -577,7 +577,7 @@ Then move them off this host and delete the originals. Leaving them here protect
 
 Store the exports **apart from the passphrase**. Each export is still wrapped by it, so a file on its own is not a credential — but a file plus the passphrase is full read access to every archive in that repository, which is the pair an escrow arrangement exists to keep separated. `borg key export --paper` prints a checksummed block that can be put on paper and retyped, for the case where the storage holding your exports has failed too.
 
-Re-export after any `borg key change-passphrase`, and after initialising any further repository.
+Re-export after any `borg key change-passphrase`, and after initialising any further repository. `update.sh` initialises one too, and says so, when the deployment runs the `borg` service and the repository is missing: that is how a production deployment without a domain gets its first.
 
 ## Updates
 
