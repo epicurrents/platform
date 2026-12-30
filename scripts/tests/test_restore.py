@@ -8,11 +8,12 @@ vanish with ``--rm``. These tests pin the invocation shape; real volume
 behaviour is Tier 3 territory.
 """
 
+import shutil
 import subprocess
 
 import pytest
 
-from scripts.tests.conftest import stage_script
+from scripts.tests.conftest import SCRIPTS_DIR, stage_script, web_container_stub
 
 RESTORE = "restore.sh"
 
@@ -248,3 +249,86 @@ class TestRestoreComposeFiles:
         assert result.returncode == 0, result.stderr
         assert fakebin.has_call(f"docker compose -f {tmp_path}/docker-compose.yml run --rm --no-deps")
         assert not fakebin.has_call("docker-compose.prod.yml")
+
+
+def _at_a_package_root(name, root):
+    """Put a script and its helpers where a package carries them: beside the compose file, with lib/ there too."""
+    (root / "docker-compose.yml").write_text("services: {}\n")
+    (root / "lib").mkdir()
+    for helper in ("compose.sh", "borg_repo.sh"):
+        shutil.copy(SCRIPTS_DIR / "lib" / helper, root / "lib" / helper)
+    return shutil.copy(SCRIPTS_DIR / name, root / name)
+
+
+class TestFromAPackage:
+    """A package carries backup.sh and restore.sh at its root, where they act on the deployment around them."""
+
+    CALLS = (
+        ("restore.sh", ["archive-2026-06-11"], "run --rm borg borgmatic restore"),
+        ("backup.sh", [], "run --rm borg borgmatic create"),
+        ("backup.sh", ["--list"], "run --rm borg borg list /backup"),
+    )
+
+    def _run(self, fakebin, root, name, args, stub='case "$*" in *"ps --services"*) echo borg ;; esac'):
+        script = _at_a_package_root(name, root)
+        fakebin.stub("docker", body=stub)
+        return subprocess.run(
+            ["bash", str(script), *args],
+            check=False,
+            cwd=root.parent,
+            env={"PATH": f"{fakebin.path}:/usr/bin:/bin", "HOME": str(root), "LC_ALL": "C"},
+            input="y\ny\n",
+            capture_output=True,
+            text=True,
+        )
+
+    @pytest.mark.parametrize(("name", "args", "call"), CALLS)
+    def test_it_drives_the_stack_at_the_package_root(self, fakebin, tmp_path, name, args, call):
+        root = tmp_path / "package"
+        root.mkdir()
+        (root / ".env").write_text("PROXY_DOMAIN=eeg.example\nDJANGO_MODE=production\n")
+        result = self._run(fakebin, root, name, args)
+        assert result.returncode == 0, result.stderr
+        files = " ".join(
+            f"-f {root}/{file}"
+            for file in ("docker-compose.yml", "docker-compose.prod.yml", "docker-compose.proxy.yml")
+        )
+        assert fakebin.has_call(f"docker compose {files} {call}")
+        if name == "restore.sh":
+            assert (root / "update").is_dir() and not (tmp_path / "update").exists()
+
+    @pytest.mark.parametrize("running", [True, False])
+    @pytest.mark.parametrize(("name", "args", "call"), CALLS)
+    def test_a_production_stack_without_a_domain_is_driven_as_one(self, fakebin, tmp_path, name, args, call, running):
+        """TLS terminated elsewhere: .env reads like an unrecorded local stack, and the web container says otherwise."""
+        root = tmp_path / "package"
+        root.mkdir()
+        (root / ".env").write_text("DJANGO_MODE=production\n")
+        result = self._run(fakebin, root, name, args, stub=web_container_stub("production", running=running))
+        assert result.returncode == 0, result.stderr
+        files = f"-f {root}/docker-compose.yml -f {root}/docker-compose.prod.yml"
+        assert fakebin.has_call(f"docker compose {files} {call}")
+        assert "hidden" not in result.stdout + result.stderr
+
+    @pytest.mark.parametrize(("name", "args", "call"), CALLS)
+    def test_a_local_stack_with_no_recorded_mode_is_refused(self, fakebin, tmp_path, name, args, call):
+        """The production overlays would recreate the local stack's database container with other settings."""
+        root = tmp_path / "package"
+        root.mkdir()
+        (root / ".env").write_text("DJANGO_MODE=production\n")
+        result = self._run(fakebin, root, name, args, stub=web_container_stub("development"))
+        assert result.returncode != 0 and "./start.sh once" in result.stderr
+        assert not fakebin.has_call("borg")
+
+    @pytest.mark.parametrize(("name", "args", "call"), CALLS)
+    def test_a_stack_that_cannot_be_told_is_refused_without_sending_production_to_start_sh(
+        self, fakebin, tmp_path, name, args, call
+    ):
+        root = tmp_path / "package"
+        root.mkdir()
+        (root / ".env").write_text("DJANGO_MODE=production\n")
+        result = self._run(fakebin, root, name, args)
+        assert result.returncode != 0
+        assert "-f docker-compose.prod.yml up -d" in result.stderr
+        assert "Do not run it on a production deployment" in result.stderr
+        assert not fakebin.has_call("borg")

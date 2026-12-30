@@ -718,6 +718,19 @@ class TestDistTailnet:
             assert '. "$SCRIPT_DIR/lib/compose.sh"' in body
         assert (dest / "lib" / "compose.sh").read_text() == (REPO_ROOT / "scripts" / "lib" / "compose.sh").read_text()
 
+    def test_bundles_the_backup_and_restore_scripts_with_what_they_source(self, tmp_path):
+        # start.sh starts the backup service, so without these a package deployment made backups that nothing it
+        # held could restore.
+        dest = tmp_path / "dist"
+        assert _run(dest, "--dist").returncode == 0
+        for name in ("backup.sh", "restore.sh"):
+            script = dest / name
+            assert script.is_file() and os.access(script, os.X_OK)
+            for helper in re.findall(r'^\s*\. "\$SCRIPT_DIR/(lib/[\w.]+)"', script.read_text(), re.MULTILINE):
+                assert (dest / helper).read_text() == (REPO_ROOT / "scripts" / helper).read_text()
+            assert (dest / "lib" / "borg_repo.sh").is_file()
+            assert f"./{name}" in (dest / "README.md").read_text()
+
     def test_bundles_the_host_agent_verbatim_and_executable(self, tmp_path):
         # The root-owned half of a remote update ships with every distribution,
         # so the operator installs it from the package they already hold.

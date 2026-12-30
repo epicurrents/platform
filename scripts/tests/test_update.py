@@ -646,6 +646,32 @@ class TestArchiveMode:
         for excl in ("--exclude=/.env", "--exclude=/backups/", "--exclude=/update/"):
             assert excl in line, f"missing {excl} in: {line}"
 
+    def test_a_package_deployment_backs_up_through_its_running_borg_container(self, fakebin, tmp_path):
+        """A package has no scripts/backup.sh, and the update used to skip the full backup without a word.
+
+        The backup.sh at its root is not run: the host agent runs this script as root, and the tree is not root's.
+        """
+        _deploy(fakebin, tmp_path)
+        self._seed_archive(fakebin, tmp_path)
+        planted = tmp_path / "backup.sh"
+        planted.write_text(f"#!/bin/sh\ntouch {tmp_path}/ran-from-the-tree\n")
+        planted.chmod(0o755)
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        calls = fakebin.calls()
+        create_i = _index_of(calls, "exec -T borg borgmatic --config /run/borgmatic-active create")
+        overlay_i = _index_of(calls, "rsync")
+        assert -1 < create_i < overlay_i, calls
+        assert not (tmp_path / "ran-from-the-tree").exists()
+
+    def test_a_failed_full_backup_is_reported_and_does_not_stop_the_update(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        self._seed_archive(fakebin, tmp_path)
+        fakebin.stub("docker", body=_docker_stub('*"borgmatic-active create"*) exit 1 ;;'))
+        result = run_script("update.sh", fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert "Borg backup reported an error" in result.stdout + result.stderr
+
     def test_discovers_newest_archive_in_update_dir(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         self._seed_archive(fakebin, tmp_path)

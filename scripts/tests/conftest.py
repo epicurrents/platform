@@ -384,6 +384,22 @@ def system_path(base: Path, masked: set[str] | None = None) -> str:
     return str(mirror)
 
 
+def web_container_stub(mode: str, *, running: bool = True, runtime: str = "docker") -> str:
+    """Return the body of a container-runtime stub whose stack has a web container created with ``DJANGO_MODE=mode``.
+
+    Stopped unless ``running``, so that only ``ps -a`` lists it. Podman announces its compose provider first, as it does.
+    """
+    listed = '*" ps -q web"|*" ps -a -q web"' if running else '*" ps -a -q web"'
+    announced = "echo '>>>> Executing external compose provider';" if runtime == "podman" else ""
+    return f"""
+case "$*" in
+    {listed}) {announced} echo 0123456789abcdef ;;
+    "inspect "*" 0123456789abcdef") printf 'SECRET_KEY=hidden\\nDJANGO_MODE={mode}\\nPATH=/bin\\n' ;;
+    *"ps --services"*) echo borg ;;
+esac
+"""
+
+
 def run_script(
     script_name: str,
     fakebin: FakeBin,
