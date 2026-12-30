@@ -1670,6 +1670,28 @@ report_vendor_failures() {
     fi
 }
 
+record_production_mode() {
+    # A package's start.sh writes DJANGO_MODE=development for the local stack,
+    # and the scripts at the package's root choose their compose files by it.
+    # This script brings up the production stack, so the record is wrong from
+    # here on: manage.sh or restore.sh would recreate the database container from
+    # the development files. A git checkout is left alone, since a developer's
+    # .env says what they work with.
+    if [ -e .git ] || ! grep -qE "^DJANGO_MODE=[[:space:]\"']*development" .env 2>/dev/null; then
+        return 0
+    fi
+    # The new text is on the disk before .env is emptied, so a full disk is met
+    # while the file still holds its secrets. Written in place after that, which
+    # keeps the file's owner, mode and SELinux label.
+    private_dir
+    if ! sed 's/^DJANGO_MODE=.*/DJANGO_MODE=production/' .env > "$PRIVATE/env.mode" || [ ! -s "$PRIVATE/env.mode" ]; then
+        warn "Could not record DJANGO_MODE=production in .env; set it by hand, or the scripts beside this one take this for a development stack."
+        return 0
+    fi
+    cat "$PRIVATE/env.mode" > .env
+    ok "Recorded DJANGO_MODE=production in .env, the stack this script runs"
+}
+
 recreate_stack() {
     # --force-recreate so a changed .env is re-read (the prod overlay bakes env at
     # container-creation time; a plain restart keeps the stale value). Scoped to
@@ -1691,6 +1713,7 @@ recreate_stack() {
     # created before the mount existed has no such directory, and Podman refuses
     # a bind source that does not exist.
     mkdir -p linked
+    record_production_mode
     "${COMPOSE[@]}" up -d --force-recreate "${services[@]}"
     if grep -qE '^ACTIVITY_ANCHOR_URL=[^[:space:]]' .env 2>/dev/null \
         && [[ " ${COMPOSE[*]} " != *" $ANCHOR_OVERLAY "* ]]; then

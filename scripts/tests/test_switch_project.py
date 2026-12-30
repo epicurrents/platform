@@ -227,7 +227,8 @@ class TestSwitchProjectOrder:
         fakebin.stub("npm", body="exit 1")
         result = run_script(SWITCH, fakebin, cwd=tmp_path, args=["research"])
         assert result.returncode != 0
-        assert not fakebin.has_call("docker compose")
+        # Asking which stack is deployed is all it may have done.
+        assert [call for call in fakebin.calls() if call.startswith("docker compose") and " ps " not in call] == []
         assert (tmp_path / ".env").read_text() == DEV + "EPICURRENTS_PROJECT=example\n"
 
     def test_a_failed_activation_leaves_the_env_naming_the_old_project(self, fakebin, tmp_path):
