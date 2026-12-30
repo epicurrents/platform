@@ -431,9 +431,7 @@ esac
 
     @requires_gnu_stat
     def test_a_docker_host_is_not_asked(self, fakebin, tmp_path):
-        out = self._update(
-            fakebin, tmp_path, unit_filter="restart-policy=always", enabled=False, runtime="docker"
-        )
+        out = self._update(fakebin, tmp_path, unit_filter="restart-policy=always", enabled=False, runtime="docker")
         assert self.WARNING not in out
 
     def test_the_package_start_script_carries_the_same_function(self):
