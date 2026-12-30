@@ -18,6 +18,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.test import Client
 
 from epicurrents.models import AccessRight
+from epicurrents.tests.source_scan import in_converter_checkout
 from recordings.models import Recording, RecordingMeta
 from recordings.processors.edf import _parse_tal_record, parse_edf_header
 from recordings.tests.test_edf_processor import (
@@ -316,7 +317,7 @@ class TestSinglePipelineSource:
         app_root = Path(__file__).resolve().parents[1]
         offenders = []
         for py_file in app_root.rglob("*.py"):
-            if "tests" in py_file.relative_to(app_root).parts:
+            if "tests" in py_file.relative_to(app_root).parts or in_converter_checkout(py_file):
                 continue
             tree = ast.parse(py_file.read_text())
             builder_spans = [

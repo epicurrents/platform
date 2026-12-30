@@ -686,6 +686,8 @@ class TestTheFilenameRuleCoversEveryRoute:
         import re
         from pathlib import Path
 
+        from epicurrents.tests.source_scan import in_converter_checkout
+
         # Every way a row can come into being, not just the one the defect used:
         # a direct `Recording(...)` construction and a get_or_create `defaults`
         # dict reach the field as surely as `objects.create` does, and a scan
@@ -696,7 +698,7 @@ class TestTheFilenameRuleCoversEveryRoute:
         root = Path(__file__).resolve().parents[2]
         offenders = []
         for path in list(root.glob("recordings/**/*.py")) + list(root.glob("projects/**/*.py")):
-            if "tests" in path.parts:
+            if "tests" in path.parts or in_converter_checkout(path):
                 continue
             text = path.read_text(encoding="utf8")
             for match in creation.finditer(text):
