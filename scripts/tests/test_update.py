@@ -1277,6 +1277,55 @@ class TestBorgPause:
         assert result.returncode == 0, result.stderr
         assert fakebin.has_call("stop web celery celery-beat borg")
         assert not fakebin.has_call("up -d borg")
+        assert not fakebin.has_call("--entrypoint borg")
+
+
+class TestBorgRepositories:
+    """borgmatic fails on every run while its repository is missing, and a package that became a
+    production stack through update.sh, without a domain, was never given one.
+    """
+
+    NO_REPOSITORY = '*"borg info"*) exit 2 ;;'
+
+    def _update(self, fakebin, tmp_path, *stub_cases, **env):
+        _deploy(fakebin, tmp_path)
+        env_file = tmp_path / ".env"
+        kept = [line for line in env_file.read_text().splitlines() if line.split("=")[0] not in env]
+        env_file.write_text("\n".join(kept + [f"{key}={value}" for key, value in env.items()]) + "\n")
+        fakebin.stub("docker", body=_docker_stub(*stub_cases))
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
+        assert result.returncode == 0, result.stderr
+        return result
+
+    def test_missing_repositories_are_made_before_borg_starts(self, fakebin, tmp_path):
+        remote = "ssh://borg@example.org/./repo"
+        result = self._update(
+            fakebin, tmp_path, self.NO_REPOSITORY, BORG_PASSPHRASE="synthetic", BORG_REMOTE_REPO=remote
+        )
+        calls = fakebin.calls()
+        local_i = _index_of(calls, "borg init --encryption repokey /backup")
+        remote_i = _index_of(calls, f"borg init --encryption repokey {remote}")
+        assert -1 < local_i < remote_i < _index_of(calls, "up -d borg")
+        assert "holds no earlier backups" in result.stdout
+
+    def test_a_repository_that_is_there_is_left_alone(self, fakebin, tmp_path):
+        self._update(fakebin, tmp_path, BORG_PASSPHRASE="synthetic")
+        assert fakebin.has_call("borg info /backup")
+        assert not fakebin.has_call("borg init")
+
+    @pytest.mark.parametrize(
+        "env", [{"BORG_PASSPHRASE": ""}, {"BORG_PASSPHRASE": "synthetic", "BACKUP_LOCAL_ENABLED": "False"}]
+    )
+    def test_a_tier_switched_off_gets_no_repository(self, fakebin, tmp_path, env):
+        self._update(fakebin, tmp_path, self.NO_REPOSITORY, **env)
+        assert not fakebin.has_call("borg init")
+
+    def test_a_failure_is_reported_and_does_not_fail_the_update(self, fakebin, tmp_path):
+        result = self._update(
+            fakebin, tmp_path, self.NO_REPOSITORY, '*"borg init"*) exit 2 ;;', BORG_PASSPHRASE="synthetic"
+        )
+        assert "The Borg repository at /backup cannot be read and could not be made" in result.stdout
+        assert fakebin.has_call("up -d borg")
 
 
 class TestSkipBeat:
