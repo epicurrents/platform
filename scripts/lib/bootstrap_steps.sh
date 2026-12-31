@@ -269,7 +269,7 @@ if [ "$FIRST_RUN" = true ]; then
     echo "can be restored."
     echo
     bold "Then re-run this script to complete the bootstrap:"
-    echo "  ./scripts/bootstrap.sh"
+    echo "  ./scripts/$(basename "$0")"
     echo
     if [ -n "$TS_AUTHKEY_ARG" ]; then
         warn "Tailnet flags apply to the run that starts the stack — pass them again on the next run."
@@ -314,7 +314,10 @@ sync_frontend_project() {
     tmp="$(mktemp)"
     grep -vE '^VITE_PROJECT=' "$fe_env" > "$tmp" || true
     printf 'VITE_PROJECT=%s\n' "$ACTIVE_PROJECT" >> "$tmp"
-    mv "$tmp" "$fe_env"
+    # Written back rather than moved over it: a moved file keeps the mode and the
+    # SELinux label it had in /tmp, and the build container may read neither.
+    cat "$tmp" > "$fe_env"
+    rm -f "$tmp"
 }
 
 # ── 6a. Install the pinned viewer edition ────────────────────────────────────

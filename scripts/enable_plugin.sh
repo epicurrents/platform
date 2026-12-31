@@ -85,7 +85,10 @@ set_kv() {
         awk -v key="$key" -v value="$value" \
             'index($0, key "=") == 1 { print key "=" value; next } { print }' \
             "$file" > "$tmp"
-        mv "$tmp" "$file"
+        # Written back rather than moved over it, which would leave .env with the mode
+        # and the SELinux label the file had in /tmp.
+        cat "$tmp" > "$file"
+        rm -f "$tmp"
     else
         printf '%s=%s\n' "$key" "$value" >> "$file"
     fi

@@ -83,6 +83,20 @@ class TestBootstrapShSecondPass:
         assert fakebin.has_call("docker-compose.prod.yml")
         assert fakebin.has_call("up -d")
 
+    def test_the_frontend_env_is_written_in_place(self, fakebin, tmp_path):
+        # A file moved over it from /tmp would bring its mode and its SELinux label along, and the build container
+        # could not open it.
+        make_env(tmp_path, EPICURRENTS_PROJECT="")
+        frontend_env = tmp_path / "frontend" / ".env"
+        frontend_env.parent.mkdir(exist_ok=True)
+        frontend_env.write_text("VITE_PROJECT=old\nVITE_OTHER=1\n")
+        before = frontend_env.stat()
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert frontend_env.read_text() == "VITE_OTHER=1\nVITE_PROJECT=\n"
+        after = frontend_env.stat()
+        assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+
     def test_the_spool_directories_exist_before_the_stack_comes_up(self, fakebin, tmp_path):
         # The production overlay bind-mounts ./update; a source the runtime
         # creates itself belongs to root, and the web tier could never write
