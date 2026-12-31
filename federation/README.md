@@ -132,16 +132,17 @@ Rotating this instance's signing key is a two-phase operation by default, using 
 
 ```bash
 scripts/manage.sh rotate_federation_keys --announce
-# Restart web to start publishing the NEXT key at /.well-known/.
-docker compose restart web
+# Recreate web to start publishing the NEXT key at /.well-known/; a restart keeps the old .env values.
+# On production, set COMPOSE_FILE first (docs/operations.md, "Dev vs production compose").
+docker compose up -d
 # Ask each peer admin to refresh: POST /api/v1/federation/peers/{id}/refresh-key/
 ```
 
-**Phase 2 — Promote.** Move the NEXT pair into the current slots and clear NEXT. Outbound signing switches to the new key on the next restart; peers that refreshed during phase 1 verify successfully via their cached `public_key_next`. Peers that haven't refreshed will fail (and need to refresh, or the rotation isn't complete).
+**Phase 2 — Promote.** Move the NEXT pair into the current slots and clear NEXT. Outbound signing switches to the new key when the containers are recreated; peers that refreshed during phase 1 verify successfully via their cached `public_key_next`. Peers that haven't refreshed will fail (and need to refresh, or the rotation isn't complete).
 
 ```bash
 scripts/manage.sh rotate_federation_keys --promote
-docker compose restart web celery celery-beat
+docker compose up -d
 ```
 
 **Emergency one-step rotation.** Use this only when the current key is suspected to be compromised — the overlap flow is otherwise strictly better.

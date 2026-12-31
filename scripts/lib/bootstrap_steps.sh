@@ -530,7 +530,7 @@ fi
 if [ ! -f "$HOME/.ssh/id_borg" ] && [ ! -f "$HOME/.ssh/id_borg.pub" ]; then
     echo "Optional — remote Borg backups:"
     echo "  ssh-keygen -t ed25519 -C 'borg@$(hostname)' -f ~/.ssh/id_borg -N ''"
-    echo "  Then set BORG_SSH_KEY_PATH and BORG_REMOTE_REPO in .env and restart borg."
+    echo "  Then set BORG_SSH_KEY_PATH and BORG_REMOTE_REPO in .env and recreate the borg container."
     echo
 fi
 

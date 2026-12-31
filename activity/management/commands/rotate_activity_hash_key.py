@@ -66,8 +66,8 @@ class Command(BaseCommand):
         if target not in keys:
             raise CommandError(
                 f"ACTIVITY_HASH_KEY_V{target} is not configured. Stage the "
-                "key in .env (and restart the platform so settings sees it) "
-                "before rotating ACTIVITY_HASH_KEY_CURRENT."
+                "key in .env and recreate the containers (docker compose up -d; a "
+                "restart keeps the old values) before rotating ACTIVITY_HASH_KEY_CURRENT."
             )
 
         env_path = Path(options["env_file"])

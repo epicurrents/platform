@@ -46,17 +46,19 @@ Rebuilds the frontend bundles and restarts `web`.
 
 ### I changed `.env`
 
-Restart the services that read the changed variable. For most variables `docker compose restart` is enough:
+Recreate the containers. Compose reads `.env` when it creates a container, so `docker compose restart` starts the old one again with the old values and reports success:
 
 ```bash
-docker compose restart web celery celery-beat
+docker compose up -d
 ```
+
+On a production deployment, set `COMPOSE_FILE` first ([Dev vs production compose](#dev-vs-production-compose)). Only the containers whose configuration changed are replaced.
 
 Special cases:
 
 - `EPICURRENTS_PROJECT` — a deployment keeps one project. On a development stack use [`scripts/switch_project.sh`](../scripts/switch_project.sh); changing the value alone leaves the database in an inconsistent state.
 - `DB_*` — `docker compose down && docker compose up -d` so the `db` service picks up the new credentials.
-- `WEBPUSH_VAPID_*` or `FEDERATION_*` keys — restart `web` and `celery`; existing browser subscriptions and federated peers may need to re-register against the new keys. The federation app refuses to start if `FEDERATION_PUBLIC_KEY` does not match the key derived from `FEDERATION_PRIVATE_KEY` — see [troubleshooting.md](troubleshooting.md#service-wont-start-improperlyconfigured-federation_public_key-does-not-match) if the restart fails. For routine federation key rotation, prefer the two-phase overlap flow (`rotate_federation_keys --announce` → `--promote`) over editing the env vars directly; see [federation/README.md](../federation/README.md#key-rotation).
+- `WEBPUSH_VAPID_*` or `FEDERATION_*` keys — existing browser subscriptions and federated peers may need to re-register against the new keys. The federation app refuses to start if `FEDERATION_PUBLIC_KEY` does not match the key derived from `FEDERATION_PRIVATE_KEY` — see [troubleshooting.md](troubleshooting.md#service-wont-start-improperlyconfigured-federation_public_key-does-not-match) if `web` does not come up. For routine federation key rotation, prefer the two-phase overlap flow (`rotate_federation_keys --announce` → `--promote`) over editing the env vars directly; see [federation/README.md](../federation/README.md#key-rotation).
 
 ### I changed `requirements.txt` or `Dockerfile`
 
@@ -192,7 +194,7 @@ Equivalent to `docker compose logs -f --tail=N [service]`.
 ### Raise log verbosity
 
 Set `LOG_LEVEL` (all application modules) and/or `DJANGO_LOG_LEVEL` (request
-handling, ORM) in `.env`, then restart the service you're watching:
+handling, ORM) in `.env`, then recreate the containers:
 
 ```bash
 # .env
@@ -200,7 +202,7 @@ LOG_LEVEL=DEBUG
 ```
 
 ```bash
-docker compose restart web celery
+docker compose up -d
 ```
 
 Lower it again afterwards — `DEBUG` is noisy and increases log-shipper volume
@@ -284,7 +286,7 @@ Retention is the deployment's regulatory minimum — HIPAA-style deployments mus
 
 The activity signal only fires inside an API request context, so peer deletions performed via the Django shell or admin bypass it. Use the federation API endpoint for any deletion where audit retention matters.
 
-**Tuning per-peer download limits.** Federated download paths enforce a per-peer daily byte budget and per-minute request rate to bound exfiltration by a compromised peer. Defaults (1 TiB/day, 60 req/min) are conservative for the abuse case; legitimate bulk workflows may need to raise them. Set `FEDERATION_PEER_DAILY_BYTE_LIMIT` and/or `FEDERATION_PEER_DOWNLOAD_RATE_LIMIT` in `.env` (`0` disables the corresponding limit) and restart `web`. Investigate suspected runaway clients via `FederationAuditLog` filtered on `status_code=429`. Full design rationale and the charging model (which charges full file size even for Range / slice requests) is in [federation/README.md](../federation/README.md#rate-limiting-and-quotas).
+**Tuning per-peer download limits.** Federated download paths enforce a per-peer daily byte budget and per-minute request rate to bound exfiltration by a compromised peer. Defaults (1 TiB/day, 60 req/min) are conservative for the abuse case; legitimate bulk workflows may need to raise them. Set `FEDERATION_PEER_DAILY_BYTE_LIMIT` and/or `FEDERATION_PEER_DOWNLOAD_RATE_LIMIT` in `.env` (`0` disables the corresponding limit) and run `docker compose up -d`. Investigate suspected runaway clients via `FederationAuditLog` filtered on `status_code=429`. Full design rationale and the charging model (which charges full file size even for Range / slice requests) is in [federation/README.md](../federation/README.md#rate-limiting-and-quotas).
 
 ### Security log stream
 
@@ -335,7 +337,7 @@ CSP is **enforced** in production (`CSP_REPORT_ONLY=False`). It shipped report-o
 
 The tuning pass covered the base platform and an installed project plugin across the SPA, viewer, upload and library views. Two configurations were **not** covered — the dicom plugin, whose OHIF viewer is a submodule that was not checked out at the time, and any project whose own views reach an external origin. If you are running either, go report-only for a cycle first:
 
-1. Set `CSP_REPORT_ONLY=True` in `.env` and restart `web`.
+1. Set `CSP_REPORT_ONLY=True` in `.env` and run `docker compose up -d`.
 2. Exercise the app — especially the viewer and any project-specific view — with the browser console open.
 3. Extend `CONTENT_SECURITY_POLICY` (in `.env`, or in the project's `settings.py`) until no legitimate use produces a violation.
 4. Remove the `CSP_REPORT_ONLY` override so the enforcing default applies again. Restart `web`.
@@ -427,7 +429,7 @@ Run it again after three other events. A database restore to a point before the 
 
 A change row hashed under the unkeyed `v1` algorithm, or sealed under it after an erasure, verifies against a SHA-256 anyone can compute, so a database writer could rewrite it with every check passing. `ACTIVITY_HASH_UNKEYED_THROUGH` names the highest row id that may still be unkeyed; past it such a row fails verification ([activity/README.md → Threat model](../activity/README.md#threat-model)). Rows written before this release also keep the state a rollback restores outside any keyed hash, and rows erased before it carry a seal that leaves out their performer, time, request and project. `seal_audit_history` seals them, and the floor goes into `.env` after it; [the upgrade order](#upgrade-from-03-to-04) gives the commands and where they fall among the others.
 
-Once the floor is set, a row written before this release verifies and rolls back only if `seal_audit_history` sealed it, and a row erased before it verifies only if sealed. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. With the floor set the command seals nothing, and `restore_performer_keys --seal` is refused: either would certify whatever a database writer had left in an unsealed row. Every reseal therefore takes the floor out of `.env` first, which is the step outside the database, and certifies whatever the unsealed rows then hold: on a live database, run `verify_audit_integrity` with the floor still set beforehand and account for every row it names ([upgrade order](#upgrade-from-03-to-04)). `restore_performer_keys` writes back the performer key that rows of an account erased or deleted before this release lost, where the row's own hash names it ([activity/README.md → Subject erasure](../activity/README.md#subject-erasure-gdpr-art-17)). Name an account it cannot find with `--user-id`. If the integrity run reports `audit.user_sequence_behind` after a `loaddata` or a restore, set the user table's sequence past the key it names before anyone creates an account. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal. One installed with 0.4.0 lacks the line and was keyed from its first row all the same: set it to `0` by hand and restart, then run `verify_audit_integrity` and `audit_unkeyed_floor`. A row that fails, or any printed value but `0`, is an integrity alarm and not a value to copy.
+Once the floor is set, a row written before this release verifies and rolls back only if `seal_audit_history` sealed it, and a row erased before it verifies only if sealed. A row the command reports as failing verification is not sealed and cannot be rolled back; treat it as an integrity alarm. With the floor set the command seals nothing, and `restore_performer_keys --seal` is refused: either would certify whatever a database writer had left in an unsealed row. Every reseal therefore takes the floor out of `.env` first, which is the step outside the database, and certifies whatever the unsealed rows then hold: on a live database, run `verify_audit_integrity` with the floor still set beforehand and account for every row it names ([upgrade order](#upgrade-from-03-to-04)). `restore_performer_keys` writes back the performer key that rows of an account erased or deleted before this release lost, where the row's own hash names it ([activity/README.md → Subject erasure](../activity/README.md#subject-erasure-gdpr-art-17)). Name an account it cannot find with `--user-id`. If the integrity run reports `audit.user_sequence_behind` after a `loaddata` or a restore, set the user table's sequence past the key it names before anyone creates an account. A deployment created with `init_env` from this release on gets `ACTIVITY_HASH_UNKEYED_THROUGH=0` in its new `.env` and has no older rows to seal. One installed with 0.4.0 lacks the line and was keyed from its first row all the same: set it to `0` by hand and run `docker compose up -d` (a restart [keeps the old value](#after-making-code-changes)), then run `verify_audit_integrity` and `audit_unkeyed_floor`. A row that fails, or any printed value but `0`, is an integrity alarm and not a value to copy.
 
 A deployment that had `ACTIVITY_HASH_KEY_V1` from its first row prints `0`. Until the line is set, `manage.py check` warns `activity.W001` and each integrity-check run logs a warning. Leave it unchanged afterwards: no release writes an unkeyed row while a key is configured, so the value never needs to rise.
 
@@ -696,10 +698,10 @@ fi
 
 1. **Back up, then update.** [Take a backup](#take-a-backup) and keep a copy of `.env` with it. Apply the release with [update.sh](../scripts/update.sh) (it migrates); a deployment that has never received a signed package [installs a release key first](#a-deployment-without-a-release-key). A deployment with no `ACTIVITY_HASH_KEY_V{N}` in `.env` adds one now: step 5 seals under it.
 2. **Keep the floor out of `.env`.** `ACTIVITY_HASH_UNKEYED_THROUGH` must be unset until step 6. If a rehearsal or an earlier attempt set it, remove the line and run `docker compose up -d`.
-3. **Set `DIGEST_KEY`** and restart, as [Keyed digests](#keyed-digests) shows.
+3. **Set `DIGEST_KEY`** and run `docker compose up -d`, as [Keyed digests](#keyed-digests) shows.
 4. **Restore the performer keys, then rekey.** `restore_performer_keys` must come before `rekey_digests`: the rekey scrubs older change rows, a scrubbed row is never sealed afterwards, and a row still missing its performer fails verification until its key is back. The rekey leaves a row that does not verify alone and counts it.
 5. **Seal the history.** `seal_audit_history` seals every older row that now verifies, rows erased before the upgrade included.
-6. **Set the floor.** `audit_unkeyed_floor` prints the line; add it to `.env` and restart.
+6. **Set the floor.** `audit_unkeyed_floor` prints the line; add it to `.env` and run `docker compose up -d`.
 7. **Record a clean baseline.** `verify_audit_integrity` should report no anomaly. A row it names is an integrity alarm, not an upgrade leftover.
 8. **Read the reports**, in any order. Each reads only and lists by hash or id. `lapsed_dataset_members` lists the memberships that stopped conveying with migration `library.0008`, and in a second table those that convey only through a superuser adder. `overcap_grants` lists the grants the delegation cap would refuse today; its `giver_may_not_share` rows are the delegated grants that lapsed with this release, and each comes back if its giver may share again. `weak_share_tokens` lists share links the platform did not generate. `check_stored_recordings` lists recordings an older de-identification pass left text in. `sweep_recording_files` lists uploads left on disk by an ingest whose worker was killed; run it again with `--delete` once the list is accounted for. `purge_orphaned_annotations` counts the annotations left behind by media files and DICOM studies already purged or erased, and removes them with `--delete`.
 9. **Downstream projects** move their pin to `>=0.4,<0.5` after checking each read extension's answer (a bare `True` now grants de-identified read) and the `AccessRight` rows they write (a row whose target should annotate sets `can_annotate`), and move off the old recording lookup helper names before 0.5. The [CHANGELOG](../CHANGELOG.md) names each.
@@ -730,7 +732,7 @@ Once the floor is set and the history sealed, the same symptoms mean something e
 
 #### After restoring a dump from before the upgrade
 
-A restore brings back older rows without seals and values the rekey had scrubbed. With the floor still in `.env` those rows fail verification, and a rekey would leave them unscrubbed. There is nothing to compare such rows against, so the reseal trusts the dump as it trusted the database at the upgrade. Take the floor line out of `.env` and restart, run steps 4 to 6 again (`restore_performer_keys`, `rekey_digests`, `seal_audit_history`, then the floor), and record a new baseline with step 7.
+A restore brings back older rows without seals and values the rekey had scrubbed. With the floor still in `.env` those rows fail verification, and a rekey would leave them unscrubbed. There is nothing to compare such rows against, so the reseal trusts the dump as it trusted the database at the upgrade. Take the floor line out of `.env`, run `docker compose up -d`, run steps 4 to 6 again (`restore_performer_keys`, `rekey_digests`, `seal_audit_history`, then the floor), and record a new baseline with step 7.
 
 ### The maintenance lock
 
