@@ -61,7 +61,10 @@ bootstrap_require_non_root() {
 #: Read the deployment state the later steps branch on, out of .env.
 bootstrap_env_state() {
     FIRST_RUN=false
-    if [ ! -f .env ]; then
+    # A .env that still is .env.example was never filled: an earlier first pass
+    # stopped between copying it and init_env. Taken as absent, so that the pass
+    # is made again instead of failing later on a secret that is not there.
+    if [ ! -f .env ] || cmp -s .env.example .env; then
         FIRST_RUN=true
     fi
 

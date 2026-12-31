@@ -166,8 +166,8 @@ _KEY_REPLACEMENTS: dict[str, callable] = {
     # enabling the plugin later needs no edit; unused until it is enabled.
     "DICOM_UID_KEY": _env_file_safe(_random_hmac_key),
     # The highest audit row id that may be unkeyed. A deployment init_env creates has ACTIVITY_HASH_KEY_V1 before
-    # its first row, so none may be. Filled only when .env is created (see _FRESH_ONLY): an existing deployment may
-    # hold unkeyed rows and sets it from audit_unkeyed_floor.
+    # its first row, so none may be. Filled only in a new .env (see _FRESH_ONLY): an existing deployment may hold
+    # unkeyed rows and sets it from audit_unkeyed_floor.
     _UNKEYED_FLOOR: lambda: "0",
     # The keyed-digest key (epicurrents.digests).
     "DIGEST_KEY": _env_file_safe(_random_hmac_key),
@@ -223,6 +223,12 @@ class Command(BaseCommand):
             self.stdout.write(f"Creating {output_path} from {example_path}")
 
         lines = source_path.read_text().splitlines(keepends=True)
+
+        # Compose needs a .env before it runs this command, so bootstrap.sh and a distribution's start.sh copy the
+        # example there first. A file that still is the example belongs to a deployment that has not started.
+        fresh = source_path == example_path or (
+            example_path.exists() and output_path.read_bytes() == example_path.read_bytes()
+        )
 
         # ── Load example placeholders for comparison ──────────────────────────
         # When updating an existing .env, a value is treated as "unset" if it
@@ -285,7 +291,7 @@ class Command(BaseCommand):
             indent = line[: len(line) - len(line.lstrip())]
 
             # Leave the line untouched if the value is already customised.
-            if not _needs_fill(key, value) or (key in _FRESH_ONLY and source_path == output_path):
+            if not _needs_fill(key, value) or (key in _FRESH_ONLY and not fresh):
                 out_lines.append(line)
                 continue
 
