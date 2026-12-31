@@ -731,6 +731,14 @@ class TestDistTailnet:
             assert (dest / "lib" / "borg_repo.sh").is_file()
             assert f"./{name}" in (dest / "README.md").read_text()
 
+    def test_bundles_the_management_command_runner(self, tmp_path):
+        # The application's own refusals name it: superusers are managed from a shell on the host.
+        dest = tmp_path / "dist"
+        assert _run(dest, "--dist").returncode == 0
+        assert (dest / "manage.sh").read_text() == (SCRIPTS_DIR / "manage.sh").read_text()
+        assert os.access(dest / "manage.sh", os.X_OK)
+        assert "./manage.sh superuser --help" in (dest / "README.md").read_text()
+
     def test_bundles_the_host_agent_verbatim_and_executable(self, tmp_path):
         # The root-owned half of a remote update ships with every distribution,
         # so the operator installs it from the package they already hold.

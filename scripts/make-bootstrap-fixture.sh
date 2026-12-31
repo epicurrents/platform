@@ -1994,6 +1994,13 @@ PREPARE
         cp -p "$REPO_ROOT/scripts/lib/borg_repo.sh" "$DEST/lib/borg_repo.sh"
         ok "backup.sh + restore.sh + their repository helper"
 
+        # The application and its guides send the operator to a management
+        # command for what no request may do, such as managing a superuser.
+        info "Bundling the management command runner"
+        cp -p "$REPO_ROOT/scripts/manage.sh" "$DEST/manage.sh"
+        chmod +x "$DEST/manage.sh"
+        ok "manage.sh"
+
         # The application half of the evidence-host arrangement. The sink half —
         # Loki, Alertmanager, the rules — is not here on purpose: it belongs on a
         # different machine, built from a checkout, and a copy riding along in
@@ -2206,6 +2213,17 @@ if you say so, the files, then closes again what was erased, revoked or deleted
 since that backup, before anyone can sign in. Everybody signs in again
 afterwards. To undo a deletion instead, run
 `./restore.sh --discard-closures-after TIME` with a UTC time from before it.
+
+## Run a management command
+
+Some tasks are done from a shell on this host and not in the web interface,
+such as managing superusers or erasing an account. Where the documentation says
+`scripts/manage.sh`, run the one here:
+
+```bash
+./manage.sh help                # list the commands
+./manage.sh superuser --help    # the options of one
+```
 BACKUPS
         fi
         if [ "$DIST" = true ]; then

@@ -261,12 +261,13 @@ def _at_a_package_root(name, root):
 
 
 class TestFromAPackage:
-    """A package carries backup.sh and restore.sh at its root, where they act on the deployment around them."""
+    """A package carries backup.sh, restore.sh and manage.sh at its root, where they act on the deployment around them."""
 
     CALLS = (
         ("restore.sh", ["archive-2026-06-11"], "run --rm borg borgmatic restore"),
         ("backup.sh", [], "run --rm borg borgmatic create"),
         ("backup.sh", ["--list"], "run --rm borg borg list /backup"),
+        ("manage.sh", ["superuser", "list"], "run --rm -v {root}:/code web python manage.py superuser list"),
     )
 
     def _run(self, fakebin, root, name, args, stub='case "$*" in *"ps --services"*) echo borg ;; esac'):
@@ -293,7 +294,7 @@ class TestFromAPackage:
             f"-f {root}/{file}"
             for file in ("docker-compose.yml", "docker-compose.prod.yml", "docker-compose.proxy.yml")
         )
-        assert fakebin.has_call(f"docker compose {files} {call}")
+        assert fakebin.has_call(f"docker compose {files} {call.format(root=root)}")
         if name == "restore.sh":
             assert (root / "update").is_dir() and not (tmp_path / "update").exists()
 
@@ -307,7 +308,7 @@ class TestFromAPackage:
         result = self._run(fakebin, root, name, args, stub=web_container_stub("production", running=running))
         assert result.returncode == 0, result.stderr
         files = f"-f {root}/docker-compose.yml -f {root}/docker-compose.prod.yml"
-        assert fakebin.has_call(f"docker compose {files} {call}")
+        assert fakebin.has_call(f"docker compose {files} {call.format(root=root)}")
         assert "hidden" not in result.stdout + result.stderr
 
     @pytest.mark.parametrize(("name", "args", "call"), CALLS)
@@ -318,7 +319,7 @@ class TestFromAPackage:
         (root / ".env").write_text("DJANGO_MODE=production\n")
         result = self._run(fakebin, root, name, args, stub=web_container_stub("development"))
         assert result.returncode != 0 and "./start.sh once" in result.stderr
-        assert not fakebin.has_call("borg")
+        assert not fakebin.has_call(" run ")
 
     @pytest.mark.parametrize(("name", "args", "call"), CALLS)
     def test_a_stack_that_cannot_be_told_is_refused_without_sending_production_to_start_sh(
@@ -331,4 +332,4 @@ class TestFromAPackage:
         assert result.returncode != 0
         assert "-f docker-compose.prod.yml up -d" in result.stderr
         assert "Do not run it on a production deployment" in result.stderr
-        assert not fakebin.has_call("borg")
+        assert not fakebin.has_call(" run ")
