@@ -209,7 +209,16 @@ run_step image step_image
 # admin email, etc.) keep the .env.example defaults — adequate for a test
 # deploy, but should be reviewed before any production traffic.
 
+discard_unfilled_env() {
+    # A failed init_env leaves the copy, which a later run that finds another
+    # .env.example beside it (after a git pull) would take for a finished one.
+    if cmp -s .env.example .env; then
+        rm -f .env
+    fi
+}
+
 step_envgen() {
+    local rc
     # The web service declares `env_file: ./.env`, and docker compose treats a
     # missing env_file as a hard error — so .env must exist before this `run`.
     # Seed it from .env.example (giving every key a placeholder); init_env then
@@ -220,7 +229,8 @@ step_envgen() {
     $COMPOSE run --rm --no-deps \
         --entrypoint python \
         --user "$(id -u):$(id -g)" \
-        web manage.py init_env
+        web manage.py init_env \
+        || { rc=$?; discard_unfilled_env; return "$rc"; }
     # The account running this bootstrap owns the checkout, so it is the one the
     # containers run as: EPICURRENTS_UID / EPICURRENTS_GID, read by compose and by
     # update.sh. Linux only, the same probe the distribution's start.sh uses;

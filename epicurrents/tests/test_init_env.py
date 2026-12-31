@@ -80,6 +80,13 @@ class TestInitEnvFreshCreate:
         call_command("init_env")
         assert _parse((env_dir / ".env").read_text())["ACTIVITY_HASH_UNKEYED_THROUGH"] == "0"
 
+    def test_the_copy_compose_needs_first_counts_as_a_new_deployment(self, env_dir):
+        """bootstrap.sh and start.sh copy the example to .env before they run this command."""
+        _write_example(env_dir)
+        (env_dir / ".env").write_bytes((env_dir / ".env.example").read_bytes())
+        call_command("init_env")
+        assert _parse((env_dir / ".env").read_text())["ACTIVITY_HASH_UNKEYED_THROUGH"] == "0"
+
     def test_an_existing_env_keeps_its_unkeyed_floor_unset(self, env_dir):
         _write_example(env_dir)
         (env_dir / ".env").write_text("SECRET_KEY=kept\nACTIVITY_HASH_UNKEYED_THROUGH=\n")

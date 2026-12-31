@@ -45,6 +45,32 @@ class TestBootstrapShFirstPass:
         assert fakebin.has_call("git submodule update --init --recursive")
         assert fakebin.has_call("git stub-fetch-viewer-packages")
 
+    def test_a_failed_pass_leaves_no_env_behind(self, fakebin, tmp_path):
+        make_env_example(tmp_path)
+        fakebin.stub("cp", body='exec /bin/cp "$@"')
+        fakebin.stub("docker", body='case "$*" in *version*) echo 29.0.0 ;; *init_env*) exit 2 ;; esac')
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode != 0
+        assert fakebin.has_call("manage.py init_env")
+        assert not (tmp_path / ".env").exists()
+
+    def test_an_env_that_was_never_filled_starts_the_first_pass_again(self, fakebin, tmp_path):
+        """A pass that was killed cleans nothing up: its copy of the example is still there."""
+        example = make_env_example(tmp_path)
+        (tmp_path / ".env").write_bytes(example.read_bytes())
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("manage.py init_env")
+        assert "First-run pause" in result.stdout
+        assert not fakebin.has_call("borg init") and not fakebin.has_call("up -d")
+
+    def test_an_edited_env_is_not_taken_for_an_unfilled_one(self, fakebin, tmp_path):
+        make_env_example(tmp_path)
+        make_env(tmp_path, ALLOWED_HOSTS="eeg.example")
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert not fakebin.has_call("manage.py init_env")
+
 
 class TestBootstrapShSecondPass:
     """.env present → frontend build, borg init, stack up."""
