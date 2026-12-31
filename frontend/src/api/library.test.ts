@@ -3,8 +3,10 @@
  * the repeated `hash` parameter of the tag lookup, the subject write naming what to clear, the filters as repeated
  * parameters, the share token a browser page is read with, the tag search, tagging by hash, the batch tagging sending
  * the browser's filters, the browser query carried in a viewer link and read back in its order, the public
- * listing naming the token to list through, and the order action of a dataset item.
+ * listing naming the token to list through, the order action of a dataset item, and the access listing refused to a
+ * plain reader.
  */
+import { AxiosError, type AxiosResponse } from 'axios'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('#lib/http', () => ({
@@ -25,6 +27,7 @@ import {
     listAllCollectionItems,
     listAllCollections,
     listAllDatasetItems,
+    listDatasetAccessIfManager,
     listMatchingRecordings,
     listRecordingTags,
     listTags,
@@ -351,5 +354,33 @@ describe('browser query in a link', () => {
         mockGet.mockResolvedValueOnce({ data: { count: 2, items: [{ hash: 'h0' }, { hash: 'h1' }] } })
         expect((await listMatchingRecordings('abc', null, 'name')).map(row => row.hash)).toEqual(['h0', 'h1'])
         expect(mockGet).toHaveBeenCalledTimes(1)
+    })
+})
+
+describe('listDatasetAccessIfManager', () => {
+    /** An answer of the server with *status*, as axios rejects it. */
+    function refusal (status: number) {
+        return new AxiosError('refused', undefined, undefined, undefined, { status } as AxiosResponse)
+    }
+
+    it('returns the rows the server answers', async () => {
+        mockGet.mockResolvedValueOnce({ data: [{ id: 7 }] })
+        expect(await listDatasetAccessIfManager('abc')).toEqual([{ id: 7 }])
+        expect(mockGet).toHaveBeenCalledWith('/api/v1/library/datasets/abc/access/')
+    })
+
+    it('returns an empty list, not null, for a manager of an unshared dataset', async () => {
+        mockGet.mockResolvedValueOnce({ data: [] })
+        expect(await listDatasetAccessIfManager('abc')).toEqual([])
+    })
+
+    it('returns null when a plain reader is refused', async () => {
+        mockGet.mockRejectedValueOnce(refusal(403))
+        expect(await listDatasetAccessIfManager('abc')).toBeNull()
+    })
+
+    it.each([404, 500])('rejects on a %i', async (status) => {
+        mockGet.mockRejectedValueOnce(refusal(status))
+        await expect(listDatasetAccessIfManager('abc')).rejects.toBeInstanceOf(AxiosError)
     })
 })
