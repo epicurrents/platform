@@ -56,7 +56,7 @@ DJANGO_SETTINGS_MODULE=projects.<name>.settings_test pytest projects/<name>/test
 
 ### `docker compose up` fails with "bind for 0.0.0.0:8000 failed: port is already allocated"
 
-The host port the `web` service exposes is in use by something else. Set `HOST_PORT` in `.env` to an unused port and restart:
+The host port the `web` service exposes is in use by something else. Set `HOST_PORT` in `.env` to an unused port and recreate the container:
 
 ```bash
 # In .env:
@@ -308,7 +308,7 @@ The file is larger than `RECORDINGS_MAX_UPLOAD_SIZE` (default 2 GiB). Either spl
 # In .env (value in bytes):
 RECORDINGS_MAX_UPLOAD_SIZE=4294967296   # 4 GiB
 
-docker compose restart web
+docker compose up -d
 ```
 
 Django's `DATA_UPLOAD_MAX_MEMORY_SIZE` is a separate, much smaller ceiling and does not need raising with it: it bounds non-file request data held in memory, and Django's multipart parser never applies it to a file part. What does have to move in step is `PROXY_MAX_BODY_SIZE` when the reverse-proxy overlay is deployed — the app refuses to start if the proxy's ceiling is the lower of the two.
@@ -376,7 +376,7 @@ The `iss` claim, by contrast, is normalised server-side (`.strip().rstrip("/")`)
 `POST /api/v1/federation/peers/` resolves the candidate URL's hostname and rejects any address that isn't globally routable (loopback, RFC 1918 private, cloud metadata, link-local). This is the federation app's SSRF guard ([federation/README.md](../federation/README.md#outbound-url-safety-ssrf-guard)).
 
 - **In production**: the URL is wrong. A federated peer should always be reachable at a public HTTPS address.
-- **In dev / staging** where you legitimately federate two instances on the same host: set `FEDERATION_ALLOW_PRIVATE_PEER_URLS=True` in `.env` and restart `web`. Never carry that setting into production.
+- **In dev / staging** where you legitimately federate two instances on the same host: set `FEDERATION_ALLOW_PRIVATE_PEER_URLS=True` in `.env` and run `docker compose up -d`. Never carry that setting into production.
 
 ### Federated `inbound_check_object` returns `429` "Per-minute inbound rate limit exceeded"
 
@@ -423,16 +423,16 @@ The peer's token claims an `iat` more than `DEFAULT_MAX_JWT_AGE + DEFAULT_JWT_LE
 A rotation overlap was started but only one half of the NEXT pair is set. The two are required together — see [federation/README.md](../federation/README.md#key-rotation) for the two-phase rotation flow.
 
 - If you ran `rotate_federation_keys --announce`, the command writes both halves. If only one made it to `.env`, the file was edited mid-write — re-run `--announce` to regenerate a consistent pair.
-- If you edited `.env` by hand, set both `FEDERATION_PUBLIC_KEY_NEXT` and `FEDERATION_PRIVATE_KEY_NEXT` (or clear both) and restart.
+- If you edited `.env` by hand, set both `FEDERATION_PUBLIC_KEY_NEXT` and `FEDERATION_PRIVATE_KEY_NEXT` (or clear both) and run `docker compose up -d`.
 
 ### Service won't start: `ImproperlyConfigured: FEDERATION_PUBLIC_KEY does not match...`
 
 `FederationConfig.ready()` derives the public key from `FEDERATION_PRIVATE_KEY` at startup and refuses to start the process if it doesn't match `FEDERATION_PUBLIC_KEY`. This usually means a key rotation completed only partially:
 
-- The `.env` file was edited but the service wasn't restarted (so the old keys are still in memory), or
+- The `.env` file was edited but the containers weren't recreated (`docker compose restart` keeps the old keys), or
 - Only one of the two values was updated.
 
-Fix: re-run `scripts/manage.sh rotate_federation_keys --apply` to regenerate a consistent pair, or manually verify both `FEDERATION_PUBLIC_KEY` and `FEDERATION_PRIVATE_KEY` in `.env` come from the same generation. Then `docker compose restart web celery celery-beat`. After rotation, every remote peer must call their own `POST /peers/{id}/refresh-key/` before they will accept tokens you sign with the new key.
+Fix: re-run `scripts/manage.sh rotate_federation_keys --apply` to regenerate a consistent pair, or manually verify both `FEDERATION_PUBLIC_KEY` and `FEDERATION_PRIVATE_KEY` in `.env` come from the same generation. Then `docker compose up -d`. After rotation, every remote peer must call their own `POST /peers/{id}/refresh-key/` before they will accept tokens you sign with the new key.
 
 If federation is not in use, leave all three of `FEDERATION_INSTANCE_URL`, `FEDERATION_PUBLIC_KEY`, `FEDERATION_PRIVATE_KEY` blank; the check is a no-op when federation is unconfigured.
 
@@ -462,7 +462,7 @@ Generate a fresh keypair if needed:
 ```bash
 scripts/manage.sh generate_vapid_keys
 # Copy the output into .env, then:
-docker compose restart web celery
+docker compose up -d
 ```
 
 Existing browser subscriptions stay valid; just delivery resumes.
@@ -503,7 +503,7 @@ Walk through the chain:
 
 1. **Open the EEG settings panel and verify *Use memory manager* is on.** If it's already on but the trend computation is still slow, the SAB path is actually in use and the slowdown is elsewhere — file an issue with the recording length, channel count, and sample rate.
 2. **If *Use memory manager* is disabled (greyed out), the browser doesn't have `SharedArrayBuffer` available.** Open the browser DevTools console on the viewer page and type `crossOriginIsolated`. It should print `true`. If it prints `false`, the response headers needed for cross-origin isolation aren't reaching the page.
-3. **Enable cross-origin isolation on the instance.** Set `ENABLE_CROSS_ORIGIN_ISOLATION=True` in `.env` and restart the stack. The platform-wide [`CrossOriginIsolationMiddleware`](../epicurrents/middleware.py) sets the COOP/COEP/CORP triple on every response when the setting is true. Once the browser re-fetches the page with the new headers, `crossOriginIsolated` flips to `true`, the *Use memory manager* toggle becomes enabled, and turning it on routes the viewer onto the SAB path.
+3. **Enable cross-origin isolation on the instance.** Set `ENABLE_CROSS_ORIGIN_ISOLATION=True` in `.env` and run `docker compose up -d`. The platform-wide [`CrossOriginIsolationMiddleware`](../epicurrents/middleware.py) sets the COOP/COEP/CORP triple on every response when the setting is true. Once the browser re-fetches the page with the new headers, `crossOriginIsolated` flips to `true`, the *Use memory manager* toggle becomes enabled, and turning it on routes the viewer onto the SAB path.
 4. **If there's a reverse proxy (nginx, Caddy, Traefik, …) in front of Django**, it must pass the headers through or set them itself. Verify with `curl -I https://your-host/` against the proxied URL — all three of `Cross-Origin-Opener-Policy`, `Cross-Origin-Embedder-Policy`, `Cross-Origin-Resource-Policy` must be present.
 
 `ENABLE_CROSS_ORIGIN_ISOLATION` is off by default because `COEP: require-corp` rejects any cross-origin subresource that doesn't send `Cross-Origin-Resource-Policy` — an embed scenario that relies on third-party resources without CORP would break. Audit your deployment's external fetches before enabling.

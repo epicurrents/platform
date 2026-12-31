@@ -430,10 +430,10 @@ docker compose up -d
 
 `activate_project` needs the database, so it is started on its own first; `--no-deps` keeps the run from starting the `migrate` service first, which would migrate the new project before `activate_project` could restore any tables it archived earlier.
 
-If the stack is already running, restart the application containers so they pick up the new project:
+If the stack is already running, recreate the application containers so they pick up the new project:
 
 ```bash
-docker compose restart web celery celery-beat
+docker compose up -d
 ```
 
 ### 11. Verify
@@ -556,7 +556,7 @@ It runs `python manage.py` in the web container, through the compose files of th
 - **Python file** (a view, a task) → `scripts/apply-changes.sh` or `docker compose restart web celery celery-beat`.
 - **Model change** → first `docker compose exec web python manage.py makemigrations && docker compose exec web python manage.py migrate`, then restart.
 - **Frontend file** → either let the Vite dev server hot-reload (if running) or `scripts/rebuild-frontend.sh`.
-- **`.env` change** → `docker compose restart` for most variables; for some (e.g. `EPICURRENTS_PROJECT`, on a development stack) the full sequence of [`scripts/switch_project.sh`](../scripts/switch_project.sh).
+- **`.env` change** → `docker compose up -d`, which recreates the containers with the new values (`docker compose restart` keeps the old ones; [on production, set `COMPOSE_FILE` first](operations.md#dev-vs-production-compose)). `EPICURRENTS_PROJECT`, on a development stack, needs the full sequence of [`scripts/switch_project.sh`](../scripts/switch_project.sh).
 
 The intent-keyed cookbook in [docs/operations.md](operations.md) covers more cases.
 

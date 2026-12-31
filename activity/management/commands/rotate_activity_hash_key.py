@@ -9,7 +9,8 @@ The operator workflow:
    verification of rows already written under it.
 3. Run ``python manage.py rotate_activity_hash_key`` to write the new
    ``ACTIVITY_HASH_KEY_CURRENT`` line into ``.env``.
-4. Restart the platform so new audit rows are written under the new key.
+4. Recreate the containers (``docker compose up -d``, with ``COMPOSE_FILE`` set on
+   production; a restart keeps the old values) so new audit rows are written under the new key.
 
 The command refuses to bump if the next-version key is not present in
 settings, so the operator cannot accidentally roll forward without
@@ -66,8 +67,9 @@ class Command(BaseCommand):
         if target not in keys:
             raise CommandError(
                 f"ACTIVITY_HASH_KEY_V{target} is not configured. Stage the "
-                "key in .env (and restart the platform so settings sees it) "
-                "before rotating ACTIVITY_HASH_KEY_CURRENT."
+                "key in .env and recreate the containers (docker compose up -d, "
+                "with COMPOSE_FILE set on production; a restart keeps the old values) before rotating "
+                "ACTIVITY_HASH_KEY_CURRENT."
             )
 
         env_path = Path(options["env_file"])
@@ -96,7 +98,8 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"ACTIVITY_HASH_KEY_CURRENT rolled forward from {current} to {target}. "
-                "Restart the platform so new audit rows are written under the new key."
+                "Recreate the containers (docker compose up -d, with COMPOSE_FILE set on production; a restart "
+                "keeps the old values) so new audit rows are written under the new key."
             )
         )
         self.stdout.write(

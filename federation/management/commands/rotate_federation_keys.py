@@ -72,7 +72,7 @@ class Command(BaseCommand):
                 "Phase 2 of overlap rotation: promote the NEXT pair to current "
                 "and clear the NEXT slots.  Does not generate new keys — "
                 "uses whatever --announce wrote.  Outbound signing switches "
-                "to the new key after restart."
+                "to the new key once the containers are recreated."
             ),
         )
         parser.add_argument(
@@ -115,7 +115,8 @@ class Command(BaseCommand):
             self.stdout.write("")
             self.stdout.write(
                 self.style.WARNING(
-                    "IMPORTANT: One-step rotation — restart web and celery, then "
+                    "IMPORTANT: One-step rotation — recreate web and celery (docker compose up -d, "
+                    "with COMPOSE_FILE set on production; a restart keeps the old keys), then "
                     "ask all remote instance administrators to refresh this peer's "
                     "public key via:\n"
                     "  POST /api/v1/federation/peers/{id}/refresh-key/\n"
@@ -137,7 +138,8 @@ class Command(BaseCommand):
         self.stdout.write("")
         self.stdout.write(
             self.style.WARNING(
-                "Phase 1 of overlap rotation complete.  Restart web to start "
+                "Phase 1 of overlap rotation complete.  Recreate web (docker compose up -d, "
+                "with COMPOSE_FILE set on production; a restart keeps the old keys) to start "
                 "publishing the NEXT key at /.well-known/.  Ask peers to call "
                 "POST /api/v1/federation/peers/{id}/refresh-key/ — they will "
                 "fetch and cache both keys.  When all peers have refreshed, "
@@ -214,7 +216,8 @@ class Command(BaseCommand):
         self.stdout.write("")
         self.stdout.write(
             self.style.WARNING(
-                "Phase 2 of overlap rotation complete.  Restart web and celery "
+                "Phase 2 of overlap rotation complete.  Recreate web and celery "
+                "(docker compose up -d, with COMPOSE_FILE set on production; a restart keeps the old keys) "
                 "to begin signing with the new key.  Peers that have refreshed "
                 "during the announce window will verify successfully via their "
                 "cached public_key_next; any peer that has not refreshed should "

@@ -2308,7 +2308,7 @@ sudo ./updater/install-updater.sh
 
 or pass `--with-updater` to `prepare-host.sh`. Then set `ENABLED=1` in
 `/etc/epicurrents-updater/config`, and `REMOTE_MAINTENANCE_ENABLED=true` and
-`REMOTE_UPDATE_ENABLED=true` in `.env`, and restart. A superuser uploads the
+`REMOTE_UPDATE_ENABLED=true` in `.env`, and run `./start.sh`. A superuser uploads the
 next release's three files in the tab; the platform is suspended while the
 update runs, comes back on the new release for a verification window, and rolls
 itself back if nobody confirms. `updater/README.md` has the details, and the

@@ -54,7 +54,7 @@ Two environment variables control level, read in both modes:
 | `LOG_LEVEL` | Root logger — all application modules | `INFO` |
 | `DJANGO_LOG_LEVEL` | The `django` logger (request handling, ORM, etc.) | `WARNING` (prod) / `INFO` (dev) |
 
-Set the level in `.env` and restart the service whose logs you're reading:
+Set the level in `.env` and recreate the containers (`docker compose restart` keeps the old value; on a production deployment set `COMPOSE_FILE` first, as [Dev vs production compose](operations.md#dev-vs-production-compose) shows):
 
 ```bash
 # .env
@@ -62,7 +62,7 @@ LOG_LEVEL=DEBUG
 ```
 
 ```bash
-docker compose restart web celery
+docker compose up -d
 scripts/logs.sh celery 200
 ```
 

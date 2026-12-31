@@ -808,7 +808,7 @@ Use `--expect-tier` to override the current mode when auditing the volume after 
 
 | From → To | What to do |
 |---|---|
-| `none` → `failed` or `all` | Mount the originals volume, set `RECORDINGS_ORIGINALS_PATH`, restart the worker and web containers. The startup check fails loudly if the mode is non-default and the path is unset. New uploads start preserving immediately; existing recordings are not backfilled. |
+| `none` → `failed` or `all` | Mount the originals volume, set `RECORDINGS_ORIGINALS_PATH`, recreate the worker and web containers (`docker compose up -d`, [with `COMPOSE_FILE` set on production](../docs/operations.md#dev-vs-production-compose)). The startup check fails loudly if the mode is non-default and the path is unset. New uploads start preserving immediately; existing recordings are not backfilled. |
 | `failed` → `all` | Just flip `RECORDINGS_PRESERVE_MODE`. Past FAILED rows already preserved stay where they are; future *successful* uploads begin preserving as well. |
 | `all` → `failed` | Flip the mode. Existing preserved successful uploads stay on disk (the platform never deletes). Run `validate_originals --expect-tier=failed` to flag the now-redundant successful-upload directories for operator-driven cleanup. |
 | `failed` or `all` → `none` | Flip the mode and remove `RECORDINGS_ORIGINALS_PATH` from the environment. The volume contents are *not* deleted by the platform — operator does the cleanup, informed by `validate_originals --expect-tier=none` (which reports everything as orphans). |

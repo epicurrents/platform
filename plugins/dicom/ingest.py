@@ -137,7 +137,8 @@ class DeidentificationUnavailable(RuntimeError):
 
     message = (
         "DICOM de-identification is on but DICOM_UID_KEY is not set. Run `python manage.py init_env` "
-        "or `scripts/enable_plugin.sh dicom` to generate it, then restart."
+        "or `scripts/enable_plugin.sh dicom` to generate it, then recreate the containers "
+        "(docker compose up -d, with COMPOSE_FILE set on production; a restart keeps the old value)."
     )
 
     def __init__(self):
