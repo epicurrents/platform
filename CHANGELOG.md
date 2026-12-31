@@ -8,6 +8,8 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-31
+
 ### Security
 
 - **`init_env` no longer prints the secrets it generates.** The first run of `bootstrap.sh`, or of a distribution's `start.sh`, printed every generated secret, the database password, the Borg passphrase and the signing keys included, and `bootstrap.sh` also left them in `bootstrap.log`, readable by every account on the host, until its next run. The names of the filled keys are printed now, and the values are only in `.env`. **On a host set up with an earlier release, delete `bootstrap.log` and any captured output of the first run**, and replace the secrets if others could have read them. A distribution's first local run still shows the admin password in its closing summary.
@@ -660,7 +662,8 @@ Started at 0.x rather than 1.0.0 deliberately. The code is not early — it is f
 - `recordings.processors.edf._build_header` is now `build_header`. It was private with sixteen call sites across the federation middleware, the FUSE filesystem and a project. Its de-identifying counterpart `_build_clean_header` stays private on purpose: its blanking values are a PHI contract, not parameters.
 - `pandas` and `PyWavelets` left the platform's dependency closure for the one project that used them. A deployment needing them gets them from that project.
 
-[Unreleased]: https://github.com/epicurrents/platform/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/epicurrents/platform/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/epicurrents/platform/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/epicurrents/platform/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/epicurrents/platform/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/epicurrents/platform/compare/v0.2.1...v0.2.2
