@@ -331,7 +331,7 @@ import ipaddress
 import logging
 import socket
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 logger = logging.getLogger("epicurrents.security")
 
@@ -373,8 +373,21 @@ _PROXY_NAME_TTL = 30
 #: address of a proxy that is gone can be given to another container.
 _PROXY_NAME_KEEP = 300
 
-#: Host name -> (monotonic expiry, its addresses, when they were found).
-_proxy_name_cache: dict[str, tuple[float, frozenset, float]] = {}
+#: Seconds an answer stands before a caller it does not name may have the name looked up again ahead of time, so a
+#: caller that is no proxy costs each process at most one lookup in as long.
+_PROXY_NAME_RECHECK = 1
+
+
+class _ProxyName(NamedTuple):
+    """What is remembered of a proxy's host name; the times are monotonic."""
+
+    expires: float
+    addresses: frozenset
+    found: float
+    failed: bool
+
+
+_proxy_name_cache: dict[str, _ProxyName] = {}
 
 
 def _parse_address(value: str | None):
@@ -386,39 +399,50 @@ def _parse_address(value: str | None):
     return getattr(address, "ipv4_mapped", None) or address
 
 
-def _named_proxy_addresses(name: str) -> frozenset:
+def _named_proxy_addresses(name: str, wanted=None) -> frozenset:
     """The addresses the host *name* resolves to, remembered for ``_PROXY_NAME_TTL`` seconds.
 
     A container's address changes when it is recreated, which is why the name is looked up again rather than once.
     A name that does not resolve keeps the addresses it had for ``_PROXY_NAME_KEEP`` seconds, since without them every
     caller is taken for the proxy; after that, or if it never resolved, it is no address, with a logged warning.
+
+    With *wanted*, an answer that lacks that address is looked up again once it is ``_PROXY_NAME_RECHECK`` seconds old:
+    a proxy that has just been recreated calls from an address the last answer does not hold. A lookup that failed is
+    left to its full time, since a resolver that is down would otherwise hold up one request after another.
     """
     now = time.monotonic()
     cached = _proxy_name_cache.get(name)
-    if cached is not None and cached[0] > now:
-        return cached[1]
+    if cached is not None and cached.expires > now:
+        missed = wanted is not None and wanted not in cached.addresses
+        if not missed or cached.failed or now - cached.found < _PROXY_NAME_RECHECK:
+            return cached.addresses
     try:
         found = {_parse_address(info[4][0]) for info in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)}
     except (OSError, UnicodeError):
-        if cached is not None and cached[1] and now - cached[2] < _PROXY_NAME_KEEP:
-            _proxy_name_cache[name] = (time.monotonic() + _PROXY_NAME_TTL, *cached[1:])
-            return cached[1]
-        found = set()
+        if cached is not None and cached.addresses and now - cached.found < _PROXY_NAME_KEEP:
+            _proxy_name_cache[name] = cached._replace(expires=time.monotonic() + _PROXY_NAME_TTL, failed=True)
+            return cached.addresses
+        found = None
         logger.warning(
             "Invalid TRUSTED_PROXIES entry %r (not a valid CIDR, and no host of that name resolves); this hop will be "
             "treated as untrusted.",
             name,
         )
-    addresses = frozenset(address for address in found if address is not None)
-    _proxy_name_cache[name] = (time.monotonic() + _PROXY_NAME_TTL, addresses, now)
+    addresses = frozenset(address for address in found or () if address is not None)
+    looked_up = time.monotonic()
+    _proxy_name_cache[name] = _ProxyName(looked_up + _PROXY_NAME_TTL, addresses, looked_up, failed=found is None)
     return addresses
 
 
-def _is_trusted_proxy(address) -> bool:
+def _is_trusted_proxy(address, *, connecting: bool = False) -> bool:
     """Whether the parsed *address* belongs to an entry of ``settings.TRUSTED_PROXIES``, a CIDR range or a host name.
 
     An entry that is neither disables that one hop, with a logged warning, rather than failing the request. Names are
     looked up only once no range has matched.
+
+    *connecting* says that the address is the one the request came from, for which a name's remembered answer is
+    refreshed early. An address read from the header is usually the client's, which no name holds, so refreshing for
+    it would look names up all the time.
     """
     from django.conf import settings
 
@@ -431,7 +455,8 @@ def _is_trusted_proxy(address) -> bool:
             continue
         if address in network:
             return True
-    return any(address in _named_proxy_addresses(name) for name in names)
+    wanted = address if connecting else None
+    return any(address in _named_proxy_addresses(name, wanted) for name in names)
 
 
 def _forwarded_address(entry: str):
@@ -473,7 +498,7 @@ def get_client_ip(request) -> str | None:
     if not forwarded:
         return remote_addr
     hop = _parse_address(remote_addr)
-    if hop is None or not _is_trusted_proxy(hop):
+    if hop is None or not _is_trusted_proxy(hop, connecting=True):
         return remote_addr
     client = remote_addr
     for entry in reversed(forwarded.split(",")):

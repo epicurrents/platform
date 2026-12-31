@@ -10,6 +10,7 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ### Fixed
 
+- **Callers keep their own address after the proxy container is recreated.** The web workers remember for 30 seconds which address the proxy's name has, and a recreated container often gets a new one. Until the workers looked again, the security log gave the proxy's address for every caller, and callers without an account shared one request limit. A request from an address the name did not have now makes them look again, at most once a second. Nobody could forge an address through this.
 - **The bundled proxy no longer caches the Pyodide lockfile and the lead-field manifest for a year.** Both can be regenerated under the same address, so a browser has to check them on each load, and the platform's own code says so. The rule in [caddy/Caddyfile](caddy/Caddyfile) did not reach into subdirectories, where both files lie, so after a regeneration a browser could keep the old copy, and an old manifest names files that are gone. A browser that loaded them through the proxy before this release may keep its copy until its cache is cleared.
 - **A dataset's page opens for someone it is shared with.** It asked for the list of who has access, which the server gives only to those who may change or share the dataset, and showed "Failed to load dataset." when that was refused. A reader now sees the items, and not the controls that change the dataset. The Browse page worked all along.
 
