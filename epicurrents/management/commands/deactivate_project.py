@@ -13,7 +13,8 @@ Prerequisites
 ``EPICURRENTS_PROJECT`` must still be set to the project name while this
 command runs so that Django can enumerate the project app's models (and
 therefore its table names).  Remove the variable from ``.env`` **after**
-the command completes, then restart the server.
+the command completes, then recreate the containers (``docker compose up -d``), or
+restart a server that runs outside them.
 
 The server must not be running while this command executes.
 
@@ -28,7 +29,7 @@ Example
     # 1. Deactivate (EPICURRENTS_PROJECT still set)
     EPICURRENTS_PROJECT=clinic_eeg python manage.py deactivate_project
 
-    # 2. Remove EPICURRENTS_PROJECT from .env, then restart the server.
+    # 2. Remove EPICURRENTS_PROJECT from .env, then recreate the containers.
 """
 
 from datetime import datetime, timezone
@@ -142,6 +143,7 @@ class Command(BaseCommand):
 
         self.stdout.write(
             self.style.SUCCESS(
-                f"Project {name!r} deactivated. Remove EPICURRENTS_PROJECT from .env, then restart the server."
+                f"Project {name!r} deactivated. Remove EPICURRENTS_PROJECT from .env, then recreate the containers "
+                "(docker compose up -d), or restart a server that runs outside them."
             )
         )

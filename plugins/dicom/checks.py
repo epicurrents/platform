@@ -17,7 +17,10 @@ def check_uid_key(app_configs, **kwargs):
     return [
         Warning(
             "DICOM de-identification is on and DICOM_UID_KEY is empty, so every DICOM upload and import is refused.",
-            hint="Run `python manage.py init_env` or `scripts/enable_plugin.sh dicom` to generate it, then restart.",
+            hint=(
+                "Run `python manage.py init_env` or `scripts/enable_plugin.sh dicom` to generate it, then recreate the "
+                "containers (docker compose up -d, with COMPOSE_FILE set on production; a restart keeps the old value)."
+            ),
             id="dicom.W001",
         )
     ]

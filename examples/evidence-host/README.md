@@ -291,7 +291,7 @@ An alerting path that has never delivered is indistinguishable from a quiet syst
 
 A fourth check, learned the hard way on the first deployment: **confirm an alert actually arrives at Alertmanager, not merely that a rule fires.** Loki's ruler defaults to Alertmanager's v1 alerts API, which Alertmanager 0.27 removed; every alert is answered `410 Gone` and dropped. Nothing reports a problem — the rules evaluate, Alertmanager runs, `amtool check-config` passes. `enable_alertmanager_v2: true` in `loki-config.yaml` is what prevents it, and `curl .../api/v2/alerts` on the Alertmanager is what proves it.
 
-Anchoring has its own absence rule, and the same test applies: remove [docker-compose.anchor.yml](docker-compose.anchor.yml) from the set and restart celery, and `AuditAnchorMissing` should fire after 20 minutes.
+Anchoring has its own absence rule, and the same test applies: remove [docker-compose.anchor.yml](docker-compose.anchor.yml) from the set and run the `up -d celery` command without it, and `AuditAnchorMissing` should fire after 20 minutes.
 
 Re-run the first two after any change to the shipper's `external_labels`, or to the heartbeat's schedule — those two values are the whole of what ties the absence rule to reality, and neither end fails loudly when they stop agreeing.
 

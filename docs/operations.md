@@ -136,7 +136,7 @@ With the drop-in, a container that was stopped on purpose starts again as well, 
 docker compose restart <service>     # web | celery | celery-beat | db | redis
 ```
 
-Restart is faster than `down`/`up` and preserves volumes. Use it after any change to a service's environment or after a worker crash.
+Restart is faster than `down`/`up` and preserves volumes. Use it after a worker crash. It does not apply a change to a service's environment: see [I changed `.env`](#after-making-code-changes).
 
 ### TLS certificates
 
@@ -340,7 +340,7 @@ The tuning pass covered the base platform and an installed project plugin across
 1. Set `CSP_REPORT_ONLY=True` in `.env` and run `docker compose up -d`.
 2. Exercise the app — especially the viewer and any project-specific view — with the browser console open.
 3. Extend `CONTENT_SECURITY_POLICY` (in `.env`, or in the project's `settings.py`) until no legitimate use produces a violation.
-4. Remove the `CSP_REPORT_ONLY` override so the enforcing default applies again. Restart `web`.
+4. Remove the `CSP_REPORT_ONLY` override so the enforcing default applies again, and run `docker compose up -d`.
 
 Adding a `report-uri` / `report-to` directive to `CONTENT_SECURITY_POLICY` lets a collector gather violations instead, which is worth doing on a deployment with users you cannot ask.
 

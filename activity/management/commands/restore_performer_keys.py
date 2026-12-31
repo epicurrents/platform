@@ -80,8 +80,8 @@ class Command(BaseCommand):
             raise CommandError(
                 "ACTIVITY_HASH_UNKEYED_THROUGH is set, so --seal is refused: it would seal a row a database writer "
                 "rewrote since the floor was set. Remove the floor from .env, recreate the containers "
-                "(docker compose up -d; a restart keeps the old value), run this command and seal_audit_history, "
-                "then set the floor again."
+                "(docker compose up -d, with COMPOSE_FILE set on production; a restart keeps the old value), run this "
+                "command and seal_audit_history, then set the floor again."
             )
         candidates = _candidate_keys(named)
         seal_version = _seal_key_version() if options["seal"] else None
@@ -156,8 +156,9 @@ class Command(BaseCommand):
                     "was sealed and whose floor was set, that is an integrity alarm unless a restore of a dump from "
                     "before the upgrade explains it: a stripped seal looks the same. Run verify_audit_integrity with "
                     "the floor set and account for every row it names. Only then remove the floor from .env, recreate "
-                    "the containers (docker compose up -d; a restart keeps the old value), run this command "
-                    "and seal_audit_history, and set the floor again; the reseal certifies whatever the rows hold."
+                    "the containers (docker compose up -d, with COMPOSE_FILE set on production; a restart keeps the "
+                    "old value), run this command and seal_audit_history, and set the floor again; the reseal certifies "
+                    "whatever the rows hold."
                 )
             )
 

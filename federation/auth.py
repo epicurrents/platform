@@ -237,8 +237,9 @@ def assert_local_keys_consistent() -> None:
         raise ImproperlyConfigured(
             "FEDERATION_PUBLIC_KEY does not match the public key derived from "
             "FEDERATION_PRIVATE_KEY. This usually means a key rotation completed "
-            "partially (env file edited, service not restarted, or vice versa). "
-            "Verify both env vars and restart."
+            "partially (env file edited, containers not recreated, or vice versa). "
+            "Verify both env vars and recreate the containers (docker compose up -d, with "
+            "COMPOSE_FILE set on production; a restart keeps the old values)."
         )
 
     # If a rotation overlap is announced, the NEXT pair must also be consistent.

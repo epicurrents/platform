@@ -458,7 +458,7 @@ Symptoms:
 - Studies stored as uncompressed render fine; compressed studies show blank canvas or a decode error.
 
 Fix:
-1. Set `ENABLE_CROSS_ORIGIN_ISOLATION=True` in `.env`, restart the stack.
+1. Set `ENABLE_CROSS_ORIGIN_ISOLATION=True` in `.env` and run `docker compose up -d` ([with `COMPOSE_FILE` set on production](../../docs/operations.md#dev-vs-production-compose)).
 2. Verify the response headers reach the browser — `curl -I https://your-host/plugin/dicom/ohif/` should show all three headers (`Cross-Origin-Opener-Policy`, `Cross-Origin-Embedder-Policy`, `Cross-Origin-Resource-Policy`).
 3. If you're behind a reverse proxy (nginx, Caddy, Traefik, …) the proxy must pass through or set the headers itself. See `nginx.conf.example`.
 
