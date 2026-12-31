@@ -120,18 +120,21 @@
 		file_server
 	}
 
-	# ── /vendor/ — the Pyodide lockfile ──────────────────────────────────────
+	# ── /vendor/ — the Pyodide lockfile and the lead-field manifest ──────────
 	# Unlike the wheels beside it the lockfile is not version-pinned: it is
 	# edited after vendoring (the mne/pooch merge) and may be regenerated, so it
 	# has to revalidate. An immutable entry pins a stale lock and, once a service
-	# worker has cached it, survives even DevTools' "disable cache".
+	# worker has cached it, survives even DevTools' "disable cache". The same
+	# goes for the manifest, which names blobs a regeneration deletes. Both lie
+	# in subdirectories, so the matcher is a regexp for the reason given at
+	# @viewer_lib below.
 	#
 	# It gets its own block rather than a matcher inside the block below because
 	# two `header Cache-Control` lines in one block do not narrow the way they
 	# read: the unconditional one wins and the matcher-scoped one is silently
 	# inert. Mutually exclusive handle blocks are unambiguous. The contract test
 	# enforces one Cache-Control per block for exactly this reason.
-	@vendor_lock path /vendor/*.json
+	@vendor_lock path_regexp ^/vendor/.*\.json$
 	handle @vendor_lock {
 		root * /srv
 		header Cache-Control no-cache

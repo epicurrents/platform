@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Fixed
+
+- **The bundled proxy no longer caches the Pyodide lockfile and the lead-field manifest for a year.** Both can be regenerated under the same address, so a browser has to check them on each load, and the platform's own code says so. The rule in [caddy/Caddyfile](caddy/Caddyfile) did not reach into subdirectories, where both files lie, so after a regeneration a browser could keep the old copy, and an old manifest names files that are gone. A browser that loaded them through the proxy before this release may keep its copy until its cache is cleared.
+
 ## [0.4.1] — 2026-12-31
 
 ### Security
