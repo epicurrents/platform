@@ -173,6 +173,13 @@ def _view_cache_control(view, path) -> str:
     return response["Cache-Control"]
 
 
+def _path_regexp(name) -> str:
+    """The expression of a one-line ``path_regexp`` matcher."""
+    match = re.search(rf"^\t{re.escape(name)} path_regexp (\S+)$", CADDYFILE.read_text(), re.MULTILINE)
+    assert match, f"{name} is not a path_regexp matcher; a path glob does not cross a path separator"
+    return match.group(1)
+
+
 def _block(blocks, matcher) -> HandleBlock:
     matches = [b for b in blocks if b.directive == "handle" and b.matcher == matcher]
     assert len(matches) == 1, f"expected exactly one handle block for {matcher!r}, found {len(matches)}"
@@ -205,6 +212,25 @@ class TestCacheControlParity:
     def test_vendor_lockfile(self, blocks, asset_tree):
         expected = _view_cache_control(views.vendor_view, "pyodide-lock.json")
         assert _block(blocks, "@vendor_lock").headers("Cache-Control") == [expected]
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "pyodide-lock.json",
+            "pyodide/0.29.0/pyodide-lock.json",
+            "leadfields/manifest.json",
+            "leadfields/standard_1020.0a1b2c.bin",
+            "pyodide/0.29.0/pyodide.asm.wasm",
+            "pyodide/0.29.0/config.json.whl",
+        ],
+    )
+    def test_the_lock_matcher_picks_the_files_the_view_revalidates(self, asset_tree, path):
+        """Both files lie in subdirectories, which a path glob does not reach."""
+        file = asset_tree[2] / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("x")
+        revalidates = _view_cache_control(views.vendor_view, path) == "no-cache"
+        assert bool(re.search(_path_regexp("@vendor_lock"), f"/vendor/{path}")) is revalidates
 
     def test_collected_static_is_not_cached(self, blocks):
         no_store = SecurityHeadersMiddleware(lambda _: HttpResponse("x"))(RequestFactory().get("/static/x.css"))[
@@ -312,3 +338,18 @@ class TestRoutingInvariants:
         source = CADDYFILE.read_text()
         assert "@viewer_lib path_regexp" in source
         assert "@viewer_worker path_regexp" in source
+
+    @pytest.mark.parametrize(
+        ("narrow", "broad"),
+        [
+            ("@vendor_lock", "/vendor/*"),
+            ("@viewer_lib", "@viewer_asset"),
+            ("@viewer_worker", "@viewer_asset"),
+        ],
+    )
+    def test_a_regexp_block_stands_above_the_block_it_narrows(self, blocks, narrow, broad):
+        """Caddy sorts path globs by length but keeps a regexp and a glob in file order.
+
+        Below the broad block the narrow one never answers, and its files take the broad block's caching.
+        """
+        assert blocks.index(_block(blocks, narrow)) < blocks.index(_block(blocks, broad))
