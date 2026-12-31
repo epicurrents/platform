@@ -1276,7 +1276,7 @@ const assessFn = (right: AccessRight, payload: AssessmentPayload) =>
                                             </wa-tag>
                                         </template>
                                         <template #actions>
-                                            <template v-if="!isPool">
+                                            <template v-if="isManager && !isPool">
                                                 <wa-dropdown-item value="edit">
                                                     <wa-icon name="pencil" slot="icon"></wa-icon>
                                                     {{ t('Edit', SCOPE) }}
