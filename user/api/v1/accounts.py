@@ -324,7 +324,7 @@ def _refuse_self(actor, account, what: str) -> None:
 
 
 SUPERUSER_SHELL_ONLY = (
-    "Superuser accounts are managed from a shell on the host: scripts/manage.sh superuser --help. "
+    "Superuser accounts are managed from a shell on the host: manage.sh superuser --help. "
     "No request makes or unmakes a superuser, or changes another superuser's account."
 )
 
@@ -431,7 +431,7 @@ def _guard_last_superuser(account, *, is_active: bool, is_superuser: bool) -> No
         raise HttpError(
             409,
             "This is the last active superuser. Promote another account from a shell first "
-            "(scripts/manage.sh superuser promote), or the deployment loses access to account administration "
+            "(manage.sh superuser promote), or the deployment loses access to account administration "
             "entirely.",
         )
 
