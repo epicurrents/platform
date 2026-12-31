@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Fixed
+
+- **Callers keep their own address after the proxy container is recreated.** The web workers remember for 30 seconds which address the proxy's name has, and a recreated container often gets a new one. Until the workers looked again, the security log gave the proxy's address for every caller, and callers without an account shared one request limit. A request from an address the name did not have now makes them look again, at most once a second. Nobody could forge an address through this.
+
 ## [0.4.1] — 2026-12-31
 
 ### Security
