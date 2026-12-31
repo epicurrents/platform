@@ -126,7 +126,7 @@ printf '[Service]\nExecStart=/usr/bin/podman start --all --filter restart-policy
 sudo systemctl daemon-reload
 ```
 
-With the drop-in, a container that was stopped on purpose starts again as well, `borg` included.
+With the drop-in, a container that was stopped on purpose starts again as well, `borg` included. Remove it after an upgrade to Podman 5.8 or later, which does without: delete `/etc/systemd/system/podman-restart.service.d/unless-stopped.conf` and run `sudo systemctl daemon-reload`.
 
 ### Restart a single service
 
