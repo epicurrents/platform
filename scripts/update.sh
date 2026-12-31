@@ -682,6 +682,12 @@ take_run_lock() {
     if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
         die "$lock is not a plain file, so this run does not open it. Remove it and run again."
     fi
+    # A second name for some other file: handing the lock over would hand over
+    # that file. The kernel lets no account link a file it does not own while
+    # fs.protected_hardlinks is on, which is a setting.
+    if [ -e "$lock" ] && [ "$(stat -c %h "$lock" 2>/dev/null || stat -f %l "$lock" 2>/dev/null || echo 1)" != 1 ]; then
+        die "$lock is a hard link to another file, so this run does not open it. Remove it and run again."
+    fi
     if [ -e "$lock" ] && [ ! -w "$lock" ]; then
         die "$lock belongs to another account, so this run cannot take the lock. An update the host agent ran left it so. Hand it to this account and run again:
     sudo chown $(id -u):$(id -g) $ROOT/${lock#./}"
@@ -2132,8 +2138,9 @@ snapshot_code() {
     old_umask="$(umask)"
     umask 077
     # Made here, never found: the name is a timestamp, so a link could have been
-    # waiting at it. It stays root's until the database is in it, since its
-    # owner could put a link at the dump's name while the dump is made.
+    # waiting at it. It stays root's until the database is in it, so nobody can
+    # put a link at the dump's name while the dump is made. Its own name is
+    # still the account's to change, as the note on private working space says.
     mkdir "$1" || die "Could not make the snapshot directory $1."
     SNAPSHOT_IN_PROGRESS="$1"
     info "Snapshotting current code to $1"

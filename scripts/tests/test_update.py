@@ -303,6 +303,16 @@ requires_gnu_stat = pytest.mark.skipif(
 )
 
 
+def _mv_has_no_target_option():
+    with tempfile.TemporaryDirectory() as scratch:
+        (Path(scratch) / "a").touch()
+        return subprocess.run(["mv", "-T", "a", "b"], cwd=scratch, capture_output=True, check=False).returncode != 0
+
+
+#: Without `mv -T` a link at a marker's name is refused rather than replaced.
+requires_gnu_mv = pytest.mark.skipif(_mv_has_no_target_option(), reason="mv has no -T here")
+
+
 class TestOwnershipPreflight:
     """A tree uid 1000 cannot write is a deployment that fails on its first write.
 
@@ -1466,13 +1476,17 @@ class TestLinksUnderBackups:
         assert not (tmp_path / "absent").exists()
 
     @pytest.mark.skipif(shutil.which("flock") is None, reason="the lock needs flock")
-    def test_opening_the_lock_empties_nothing(self, fakebin, tmp_path):
-        # What a hard link at the name would lose.
+    def test_a_hard_linked_lock_is_refused(self, fakebin, tmp_path):
+        # Opened, it would be handed to the deployment account, and the file it names with it.
         victim = self._deploy_with(fakebin, tmp_path)
         os.link(victim, tmp_path / "backups" / ".update.lock")
-        assert self._update(fakebin, tmp_path).returncode == 0
+        result = self._update(fakebin, tmp_path)
+        assert result.returncode != 0
+        assert ".update.lock is a hard link" in result.stderr
         assert victim.read_text() == "precious\n"
+        assert not any(c.startswith("chown") and c.endswith(".update.lock") for c in fakebin.calls())
 
+    @requires_gnu_mv
     def test_a_link_at_the_borg_marker_is_replaced(self, fakebin, tmp_path):
         victim = self._deploy_with(fakebin, tmp_path)
         marker = tmp_path / "backups" / ".borg-was-running"
@@ -1482,6 +1496,7 @@ class TestLinksUnderBackups:
         assert victim.read_text() == "precious\n"
         assert marker.is_file() and not marker.is_symlink()
 
+    @requires_gnu_mv
     def test_a_link_at_the_unfinished_marker_is_replaced(self, fakebin, tmp_path):
         self._deploy_with(fakebin, tmp_path)
         marker = tmp_path / "backups" / ".update-unfinished"
@@ -1510,6 +1525,7 @@ class TestLinksUnderBackups:
         assert "Could not make the snapshot directory" in result.stderr
         assert list(outside.iterdir()) == []
 
+    @requires_gnu_stat
     def test_a_snapshot_stays_roots_until_the_database_is_in_it(self, fakebin, tmp_path):
         # Handed over after the code archive, it let its new owner put a link at db.sql.gz while the dump was made.
         self._deploy_with(fakebin, tmp_path)
@@ -1518,6 +1534,7 @@ class TestLinksUnderBackups:
         chowns = [i for i, c in enumerate(calls) if c.startswith("chown") and "pre-update-" in c]
         assert chowns and chowns[0] > _index_of(calls, "pg_dump")
 
+    @requires_gnu_stat
     def test_a_snapshot_whose_dump_was_interrupted_is_handed_over(self, fakebin, tmp_path):
         self._deploy_with(fakebin, tmp_path)
         fakebin.stub("cp", body='case "$1" in .env) exit 1 ;; esac; exec /bin/cp "$@"')
