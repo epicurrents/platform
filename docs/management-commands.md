@@ -10,6 +10,8 @@ All commands run inside the Docker stack. The helper script handles the invocati
 scripts/manage.sh <command> [args...]
 ```
 
+A distribution carries it at its root, so run `./manage.sh <command> [args...]` there.
+
 It's a thin wrapper around:
 
 ```bash

@@ -1554,7 +1554,7 @@ function groupOut(group: MockAuthGroup) {
 
 /** The API's refusal of a request that manages a superuser account (manage.py superuser does that). */
 const SUPERUSER_SHELL_ONLY =
-    'Superuser accounts are managed from a shell on the host: scripts/manage.sh superuser --help. '
+    'Superuser accounts are managed from a shell on the host: manage.sh superuser --help. '
     + 'No request makes or unmakes a superuser, or changes another superuser\'s account.'
 
 /**
