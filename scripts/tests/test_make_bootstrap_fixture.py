@@ -963,6 +963,60 @@ class TestStartShPreflight:
         assert "STUB-PODMAN" in result.stderr, "preflight stopped before the build"
         assert "compose -f docker-compose.yml build web" in result.stderr
 
+    @pytest.mark.parametrize(
+        ("label", "env", "refused"),
+        [
+            ("user_home_t", None, True),
+            ("user_home_t", ".env.example", True),
+            ("container_file_t", None, False),
+            ("user_home_t", "SECRET_KEY=x\nREDIS_PASSWORD=x\n", False),
+        ],
+    )
+    def test_an_unlabelled_package_on_an_enforcing_podman_host(self, tmp_path, label, env, refused):
+        # Without the check the first container dies on /code/manage.py after the image is built. A deployment that
+        # has its .env runs already, whatever its host is set up like, and is not second-guessed. An unfilled copy of
+        # the example is no such .env.
+        dest = tmp_path / "dist"
+        assert _run(dest, "--dist").returncode == 0
+        if env:
+            (dest / ".env").write_text((dest / env).read_text() if env == ".env.example" else env)
+        path = _stub_path(
+            tmp_path,
+            podman=_podman_stub(),
+            sudo=_SUDO_STUB,
+            getent="exit 0",
+            getenforce="echo Enforcing",
+            stat=f'[ "$2" = %C ] && echo "u:object_r:{label}:s0" && exit 0\n'
+            + _stat_stub(uid=1000, gid=1000, mode=755),
+            id=_ID_1000,
+        )
+        result = self._start(dest, path)
+        assert ("semanage fcontext -a -t container_file_t" in result.stderr) is refused
+        assert ("STUB-PODMAN" in result.stderr) is not refused
+
+    @pytest.mark.parametrize(
+        ("name", "printed"),
+        [("pkg-0.4+b", r"pkg-0\.4\+b(/.*)?'"), ("my package", "path without spaces")],
+    )
+    def test_the_printed_selinux_rule_fits_the_path(self, tmp_path, name, printed):
+        # semanage reads a regular expression and takes no path with a space.
+        dest = tmp_path / name
+        assert _run(dest, "--dist").returncode == 0
+        path = _stub_path(
+            tmp_path,
+            podman=_podman_stub(),
+            sudo=_SUDO_STUB,
+            getent="exit 0",
+            getenforce="echo Enforcing",
+            stat='[ "$2" = %C ] && echo "u:object_r:user_home_t:s0" && exit 0\n'
+            + _stat_stub(uid=1000, gid=1000, mode=755),
+            id=_ID_1000,
+        )
+        result = self._start(dest, path)
+        assert result.returncode == 1
+        assert printed in result.stderr
+        assert ("semanage" in result.stderr) is (" " not in name)
+
     @pytest.mark.parametrize("edited", [False, True])
     def test_a_first_run_that_was_cut_short_is_made_again(self, tmp_path, edited):
         # Compose needs a .env before init_env can run, so the copy of the example is there when a run stops between

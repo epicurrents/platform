@@ -18,6 +18,8 @@ container through the same helper. See ``conftest.py`` for the fakebin pattern.
 import shutil
 import subprocess
 
+import pytest
+
 from scripts.tests.conftest import SCRIPTS_DIR, run_script, system_path, web_container_stub
 
 ENABLE = "enable_plugin.sh"
@@ -67,6 +69,18 @@ def _run_packaged(script_name, fakebin, root, args):
         capture_output=True,
         text=True,
     )
+
+
+@pytest.mark.parametrize(("script", "after"), [(ENABLE, "other,dicom"), (DISABLE, "other")])
+def test_env_is_written_in_place(fakebin, tmp_path, script, after):
+    """A file moved over it from /tmp would bring its SELinux label along, which no container may read."""
+    _make_repo(tmp_path, env="EPICURRENTS_PLUGINS=other" + (",dicom" if script == DISABLE else "") + "\n")
+    before = (tmp_path / ".env").stat()
+    result = run_script(script, fakebin, cwd=tmp_path, args=["dicom"])
+    assert result.returncode == 0, result.stderr
+    assert f"EPICURRENTS_PLUGINS={after}\n" in (tmp_path / ".env").read_text()
+    written = (tmp_path / ".env").stat()
+    assert (written.st_ino, written.st_mode) == (before.st_ino, before.st_mode)
 
 
 class TestEnablePlugin:

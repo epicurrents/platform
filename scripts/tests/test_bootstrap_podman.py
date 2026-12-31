@@ -97,6 +97,98 @@ class TestBootstrapPodmanDockerComposeInstall:
         assert fakebin.has_call("systemctl enable --now podman.socket")
 
 
+class TestBootstrapPodmanFirstPass:
+    def test_the_pause_names_this_script_for_the_next_run(self, fakebin, tmp_path):
+        make_env_example(tmp_path)
+        os_release = make_os_release(tmp_path, distro_id="almalinux")
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path, extra_env={"OS_RELEASE_FILE": str(os_release)})
+        assert result.returncode == 0, result.stderr
+        assert "./scripts/bootstrap-podman.sh\n" in result.stdout.split("First-run pause", 1)[1]
+
+
+class TestBootstrapPodmanSelinux:
+    """On an enforcing host containers read only what is labelled for them.
+
+    The stubs keep the label in a file: ``stat -c %C`` answers from it and ``restorecon`` changes it once ``semanage``
+    has recorded a rule, so a run that skips the rule stays unlabelled, as on a real host.
+    """
+
+    def _host(self, fakebin, tmp_path, *, label="user_home_t", mode="Enforcing"):
+        state = tmp_path / "selinux"
+        state.mkdir()
+        (state / "label").write_text(label)
+        fakebin.stub("getenforce", body=f"echo {mode}")
+        fakebin.stub(
+            "stat",
+            body=f'[ "$2" = %C ] && echo "unconfined_u:object_r:$(cat {state}/label):s0" && exit 0\nexec /usr/bin/stat "$@"',
+        )
+        fakebin.stub("semanage", body=f"touch {state}/rule")
+        fakebin.stub("restorecon", body=f"[ -e {state}/rule ] && printf container_file_t > {state}/label")
+
+    def _run(self, fakebin, tmp_path, *, name="platform", home=None):
+        checkout = tmp_path / name
+        checkout.mkdir()
+        make_env_example(checkout)
+        env = {
+            "OS_RELEASE_FILE": str(make_os_release(tmp_path, distro_id="almalinux")),
+            "HOME": str(home or tmp_path),
+        }
+        return checkout, run_script(BOOTSTRAP, fakebin, cwd=checkout, extra_env=env)
+
+    def test_an_unlabelled_checkout_is_labelled_before_the_first_container(self, fakebin, tmp_path):
+        self._host(fakebin, tmp_path)
+        checkout, result = self._run(fakebin, tmp_path)
+        assert result.returncode == 0, result.stderr
+        calls = fakebin.calls()
+        rule = calls.index(f"semanage fcontext -a -t container_file_t {checkout}(/.*)?")
+        relabel = calls.index(f"restorecon -R {checkout}")
+        first_run = next(i for i, c in enumerate(calls) if "podman compose" in c and " run " in c)
+        assert rule < relabel < first_run
+
+    def test_the_path_is_escaped_in_the_rule(self, fakebin, tmp_path):
+        # semanage reads a regular expression: an unescaped dot also labels a neighbour, a plus labels nothing.
+        self._host(fakebin, tmp_path)
+        _, result = self._run(fakebin, tmp_path, name="eeg-0.4+x")
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call(r"eeg-0\.4\+x(/.*)?")
+
+    def test_a_path_with_a_space_is_refused_by_name(self, fakebin, tmp_path):
+        # semanage accepts no such path, and its own error is a Python exception.
+        self._host(fakebin, tmp_path)
+        _, result = self._run(fakebin, tmp_path, name="eeg platform")
+        assert result.returncode != 0
+        assert "path without spaces" in result.stderr
+        assert not fakebin.has_call("semanage")
+
+    def test_a_labelled_checkout_is_left_alone(self, fakebin, tmp_path):
+        self._host(fakebin, tmp_path, label="container_file_t")
+        _, result = self._run(fakebin, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert not fakebin.has_call("semanage") and not fakebin.has_call("restorecon")
+
+    def test_a_host_that_does_not_enforce_is_left_alone(self, fakebin, tmp_path):
+        self._host(fakebin, tmp_path, mode="Permissive")
+        _, result = self._run(fakebin, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert not fakebin.has_call("semanage") and not fakebin.has_call("restorecon")
+
+    def test_a_home_directory_is_refused_rather_than_relabelled(self, fakebin, tmp_path):
+        # The label would take authorized_keys away from sshd, and the operator with it.
+        self._host(fakebin, tmp_path)
+        _, result = self._run(fakebin, tmp_path, home=tmp_path / "platform")
+        assert result.returncode != 0
+        assert "directory of its own" in result.stderr
+        assert not fakebin.has_call("semanage") and not fakebin.has_call("restorecon")
+
+    def test_a_label_that_does_not_take_stops_the_run(self, fakebin, tmp_path):
+        self._host(fakebin, tmp_path)
+        fakebin.stub("restorecon")
+        _, result = self._run(fakebin, tmp_path)
+        assert result.returncode != 0
+        assert "still labelled user_home_t" in result.stderr
+        assert not fakebin.has_call("init_env")
+
+
 class TestBootstrapPodmanPhases:
     def test_first_pass_writes_env_and_exits(self, fakebin, tmp_path):
         make_env_example(tmp_path)

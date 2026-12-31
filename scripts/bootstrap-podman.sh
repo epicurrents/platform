@@ -32,6 +32,8 @@
 #   2. Installs git if missing.
 #   3. Installs Podman, docker-compose v2 as its compose provider, and enables
 #      the rootful podman socket.
+#   3b. Where SELinux is enforcing, labels the checkout container_file_t, which
+#      is what containers may read and write. The rule is recorded.
 #   4-10. The shared bootstrap run — submodules, project clone, image build,
 #      .env generation, frontend bundles, Pyodide vendoring, Borg repositories,
 #      project activation, stack start, lead fields. See bootstrap_steps.sh.
@@ -80,6 +82,7 @@ bootstrap_env_state
 progress_step distro "Check the host distribution"      direct
 progress_step git    "Check git"                        direct
 progress_step podman "Check Podman + compose provider"  direct
+progress_step selinux "Check the SELinux label"         direct
 bootstrap_plan_common
 bootstrap_begin
 
@@ -230,6 +233,51 @@ for a pinned compose_providers entry."
 esac
 }
 run_step podman step_podman
+
+# ── 3b. SELinux ──────────────────────────────────────────────────────────────
+# On an enforcing host a container may only touch files labelled for containers,
+# and a checkout carries the label of wherever it was cloned (user_home_t under
+# a home directory), so the first container dies on "Permission denied" for
+# /code/manage.py. Before the shared steps: what they create inherits the label.
+
+step_selinux() {
+if ! command -v getenforce &>/dev/null || [ "$(getenforce)" != Enforcing ]; then
+    ok "SELinux is not enforcing"
+    return 0
+fi
+local root label pattern
+root="$(pwd -P)"
+label="$(stat -c %C . 2>/dev/null | cut -d: -f3 || true)"
+# A tree labelled already is left alone, however it came by its label: restorecon
+# would take back one an operator set with chcon and no rule.
+if [ "$label" = container_file_t ]; then
+    ok "$root is labelled for containers"
+    return 0
+fi
+# The label covers everything below. On a home directory it would lock sshd out
+# of authorized_keys, and on /opt or /srv reach what belongs to other services.
+if [ "$root" = "$(cd "${HOME:-/}" && pwd -P)" ] || [ -e "$root/.ssh" ] || [ "$(dirname "$root")" = / ] || [ "$root" = / ]; then
+    die "SELinux is enforcing and containers cannot read $root. Labelling it for containers would relabel a home or a system directory, so this script does not. Move the checkout to a directory of its own and run this again."
+fi
+case "$root" in
+    *[[:space:]]*) die "SELinux is enforcing and containers cannot read $root. Its path has a space in it, and SELinux takes no rule for such a path. Move the checkout to a path without spaces and run this again." ;;
+esac
+info "Labelling $root for containers (container_file_t)"
+if ! command -v semanage &>/dev/null; then
+    sudo dnf install -y -q policycoreutils-python-utils
+fi
+# semanage takes a regular expression, so what the path has of one is escaped.
+pattern="$(printf '%s' "$root" | sed 's/[][\.*^$+?(){}|]/\\&/g')(/.*)?"
+sudo semanage fcontext -a -t container_file_t "$pattern" 2>/dev/null \
+    || sudo semanage fcontext -m -t container_file_t "$pattern" \
+    || die "Could not record the SELinux rule for $root."
+sudo restorecon -R "$root"
+label="$(stat -c %C . 2>/dev/null | cut -d: -f3 || true)"
+[ "$label" = container_file_t ] \
+    || die "$root is still labelled ${label:-unknown} after restorecon; containers cannot read it. Look for another rule with: sudo semanage fcontext -l -C"
+ok "Labelled; a later relabel of the file system keeps it"
+}
+run_step selinux step_selinux
 
 # shellcheck source=scripts/lib/bootstrap_steps.sh
 . "$SCRIPT_DIR/lib/bootstrap_steps.sh"
