@@ -10,6 +10,8 @@ tells you what to capture and hand over.
 Run every command from the deployment directory (where `docker-compose.yml`
 lives). Nothing here edits code or the database directly.
 
+**On a Podman host, read `docker` as `sudo -E podman`** in every command here. The `-E` keeps the `COMPOSE_FILE` set below.
+
 **First, find out which stack this is.** The command also works while the platform is down:
 
 ```bash
@@ -70,6 +72,8 @@ Bring a service back:
 docker compose restart <service>      # restart one service
 docker compose up -d                  # (re)start anything that's stopped
 ```
+
+If everything was down after the server restarted, and the server runs Podman, bring the platform back and then set up its [start after a host restart](operations.md#start-after-a-host-restart).
 
 If `db` or `redis` is down, start it first, then restart the services that
 depend on it (`web`, `celery`, `celery-beat`).

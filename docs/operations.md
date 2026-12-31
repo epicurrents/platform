@@ -8,6 +8,8 @@ All commands below assume you are in the platform repository root and the Docker
 
 > **On a production deployment, set `COMPOSE_FILE` first**, once per shell, as [Dev vs production compose](#dev-vs-production-compose) shows. A plain `docker compose up -d` reads the base file alone and recreates the stack in development mode, with `DEBUG` on, and nothing in its output says so.
 
+> **On a Podman host, read `docker` as `sudo -E podman`** in these commands. The `-E` keeps `COMPOSE_FILE`; without it the proxy is missing from the stack.
+
 ## After making code changes
 
 ### I changed a Python file
@@ -106,6 +108,25 @@ docker compose down -v       # DESTROYS volumes — all data lost (dev only)
 ```
 
 The `-v` form is destructive. For dev resets use [`scripts/reset.sh`](../scripts/reset.sh) — it refuses to run unless `DJANGO_MODE=development`.
+
+### Start after a host restart
+
+Docker's daemon starts the containers again when the host restarts. Podman has no daemon and leaves it to `podman-restart.service`, which most distributions ship disabled; without it every container stays stopped. `scripts/bootstrap-podman.sh` enables the service, and `start.sh` and `update.sh` warn when it is not set up. By hand:
+
+```bash
+sudo systemctl enable podman-restart.service
+```
+
+Up to Podman 5.7 the service starts only containers with the policy `always`, and the compose files use `unless-stopped`, so it needs a drop-in too:
+
+```bash
+sudo mkdir -p /etc/systemd/system/podman-restart.service.d
+printf '[Service]\nExecStart=/usr/bin/podman start --all --filter restart-policy=unless-stopped\n' \
+    | sudo tee /etc/systemd/system/podman-restart.service.d/unless-stopped.conf
+sudo systemctl daemon-reload
+```
+
+With the drop-in, a container that was stopped on purpose starts again as well, `borg` included. Remove it after an upgrade to Podman 5.8 or later, which does without: delete `/etc/systemd/system/podman-restart.service.d/unless-stopped.conf` and run `sudo systemctl daemon-reload`.
 
 ### Restart a single service
 
