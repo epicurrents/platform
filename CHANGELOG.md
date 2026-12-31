@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Fixed
+
+- **A dataset's page opens for someone it is shared with.** It asked for the list of who has access, which the server gives only to those who may change or share the dataset, and showed "Failed to load dataset." when that was refused. A reader now sees the items, and not the controls that change the dataset. The Browse page worked all along.
+
 ## [0.4.1] — 2026-12-31
 
 ### Security

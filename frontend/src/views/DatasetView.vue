@@ -26,7 +26,7 @@ import {
     deleteDatasetFolder,
     moveDatasetItem,
     orderDatasetItem,
-    listDatasetAccess,
+    listDatasetAccessIfManager,
     grantDatasetAccess,
     revokeDatasetAccess,
     assessDatasetAccess,
@@ -77,6 +77,9 @@ const dataset = ref<Collection | null>(null)
 const items = ref<DatasetItem[]>([])
 const folders = ref<DatasetFolder[]>([])
 const accessRights = ref<AccessRight[]>([])
+// Whether the caller may write to or share the dataset, which is who the server answers the access listing to. A
+// plain reader sees the items without the controls that change them; the server decides on every write regardless.
+const isManager = ref(false)
 const loading = ref(true)
 const error = ref<string | null>(null)
 
@@ -86,12 +89,13 @@ onMounted(async () => {
             getDataset(datasetId.value),
             listAllDatasetItems(datasetId.value),
             listDatasetFolders(datasetId.value),
-            listDatasetAccess(datasetId.value),
+            listDatasetAccessIfManager(datasetId.value),
         ])
         dataset.value = ds
         items.value = its
         folders.value = tree
-        accessRights.value = rights
+        accessRights.value = rights ?? []
+        isManager.value = rights !== null
         loadReview()
 
         if (!recordingsStore.recordings.length) {
@@ -523,11 +527,11 @@ function canMoveItem (item: DatasetItem) {
 }
 
 /**
- * Whether the caller can remove an item by hand, which a pool never offers.
+ * Whether the caller can remove an item by hand, which a pool never offers and a plain reader may not.
  * @param item - A row of the items section.
  */
 function canRemoveItem (item: DatasetItem) {
-    return !isPool.value && item.id !== null
+    return isManager.value && !isPool.value && item.id !== null
 }
 
 /**
@@ -1155,15 +1159,15 @@ const assessFn = (right: AccessRight, payload: AssessmentPayload) =>
                         <wa-icon name="arrow-up-right-from-square" slot="icon" variant="brand"></wa-icon>
                         {{ t('Open in viewer', SCOPE) }}
                     </wa-dropdown-item>
-                    <wa-dropdown-item value="edit">
+                    <wa-dropdown-item v-if="isManager" value="edit">
                         <wa-icon name="pencil" slot="icon"></wa-icon>
                         {{ t('Edit', SCOPE) }}
                     </wa-dropdown-item>
-                    <wa-dropdown-item value="share">
+                    <wa-dropdown-item v-if="isManager" value="share">
                         <wa-icon name="share" slot="icon"></wa-icon>
                         {{ t('Grant access', SCOPE) }}
                     </wa-dropdown-item>
-                    <wa-dropdown-item value="delete" variant="danger">
+                    <wa-dropdown-item v-if="isManager" value="delete" variant="danger">
                         <wa-icon name="trash" slot="icon"></wa-icon>
                         {{ t('Move to trash', SCOPE) }}
                     </wa-dropdown-item>
@@ -1175,7 +1179,7 @@ const assessFn = (right: AccessRight, payload: AssessmentPayload) =>
             <!-- ── Items section ──────────────────────────────────────── -->
             <div class="section-header">
                 <h2>{{ t('Items', SCOPE) }}</h2>
-                <wa-dropdown v-if="!isPool || canManageFolders"
+                <wa-dropdown v-if="canManageFolders || (isManager && !isPool)"
                     placement="bottom-end"
                     @wa-select="handleAddNew"
                 >
@@ -1455,22 +1459,23 @@ const assessFn = (right: AccessRight, payload: AssessmentPayload) =>
                 </wa-tab-panel>
             </wa-tab-group>
 
-            <wa-divider class="section-divider"></wa-divider>
-
             <!-- ── Access rights section ──────────────────────────────── -->
-            <AccessRightsPanel
-                ref="accessPanel"
-                v-model:accessRights="accessRights"
-                :assessFn="assessFn"
-                :grantFn="grantFn"
-                :infoMessage="t('Anyone with read access to this dataset can read all recordings in it, including recordings added in the future.', SCOPE)"
-                :listedRightId="listedRightId"
-                :readPermLabel="t('Read (grants access to all recordings)', SCOPE)"
-                :revokeFn="revokeFn"
-                :tokenHint="t('Provide this token to users so they can access the dataset.', SCOPE)"
-                :tokenLinks="tokenLinks"
-                :tokenPlaceholder="t('e.g. team-neuro-2025', SCOPE)"
-            ></AccessRightsPanel>
+            <template v-if="isManager">
+                <wa-divider class="section-divider"></wa-divider>
+                <AccessRightsPanel
+                    ref="accessPanel"
+                    v-model:accessRights="accessRights"
+                    :assessFn="assessFn"
+                    :grantFn="grantFn"
+                    :infoMessage="t('Anyone with read access to this dataset can read all recordings in it, including recordings added in the future.', SCOPE)"
+                    :listedRightId="listedRightId"
+                    :readPermLabel="t('Read (grants access to all recordings)', SCOPE)"
+                    :revokeFn="revokeFn"
+                    :tokenHint="t('Provide this token to users so they can access the dataset.', SCOPE)"
+                    :tokenLinks="tokenLinks"
+                    :tokenPlaceholder="t('e.g. team-neuro-2025', SCOPE)"
+                ></AccessRightsPanel>
+            </template>
 
             <template v-if="canEditConfig">
                 <wa-divider class="section-divider"></wa-divider>
