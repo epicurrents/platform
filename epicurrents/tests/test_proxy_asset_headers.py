@@ -338,3 +338,18 @@ class TestRoutingInvariants:
         source = CADDYFILE.read_text()
         assert "@viewer_lib path_regexp" in source
         assert "@viewer_worker path_regexp" in source
+
+    @pytest.mark.parametrize(
+        ("narrow", "broad"),
+        [
+            ("@vendor_lock", "/vendor/*"),
+            ("@viewer_lib", "@viewer_asset"),
+            ("@viewer_worker", "@viewer_asset"),
+        ],
+    )
+    def test_a_regexp_block_stands_above_the_block_it_narrows(self, blocks, narrow, broad):
+        """Caddy sorts path globs by length but keeps a regexp and a glob in file order.
+
+        Below the broad block the narrow one never answers, and its files take the broad block's caching.
+        """
+        assert blocks.index(_block(blocks, narrow)) < blocks.index(_block(blocks, broad))

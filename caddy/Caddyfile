@@ -129,6 +129,10 @@
 	# in subdirectories, so the matcher is a regexp for the reason given at
 	# @viewer_lib below.
 	#
+	# It has to stand above `handle /vendor/*`. Caddy sorts two path globs by
+	# length, but keeps a regexp and a glob in file order, and the first match
+	# answers. The same holds for the /viewer/ blocks below.
+	#
 	# It gets its own block rather than a matcher inside the block below because
 	# two `header Cache-Control` lines in one block do not narrow the way they
 	# read: the unconditional one wins and the matcher-scoped one is silently
