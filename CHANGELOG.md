@@ -11,6 +11,7 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 ### Fixed
 
 - **`update.sh` follows no link under `backups/`.** The host agent runs it as root in a directory the deployment account owns, so a link left at the name of its lock, a marker or a snapshot made it empty or overwrite a file outside the deployment, and a rollback could copy a file only root can read into `.env`. Links are replaced or refused now, and a snapshot that is a link or holds one is not restored. A `backups/` that is itself a link to another disk still works for a run as root when the directory it leads to belongs to the account that owns the deployment, or when root made the link; otherwise the run stops and says so.
+- **A dataset's page opens for someone it is shared with.** It asked for the list of who has access, which the server gives only to those who may change or share the dataset, and showed "Failed to load dataset." when that was refused. A reader now sees the items, and not the controls that change the dataset. The Browse page worked all along.
 
 ## [0.4.1] — 2026-12-31
 

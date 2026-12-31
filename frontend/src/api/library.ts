@@ -1,3 +1,5 @@
+import axios from 'axios'
+
 import { http } from '#lib/http'
 import type { NameWarning } from '#lib/nameWarnings'
 import type { ViewerSettingsOverrides } from '#lib/viewerConfig'
@@ -580,6 +582,24 @@ export async function exportCollectionToDataset(
 export async function listDatasetAccess(datasetId: number | string): Promise<AccessRight[]> {
     const response = await http.get<AccessRight[]>(`/api/v1/library/datasets/${datasetId}/access/`)
     return response.data
+}
+
+/**
+ * The access rights of a dataset, or null when the caller manages neither its content nor its sharing.
+ *
+ * The server answers the listing to those who may write to or share the dataset and refuses it to a plain reader,
+ * who still sees the dataset itself. Any other failure rejects.
+ * @param datasetId - The dataset's object hash or primary key.
+ */
+export async function listDatasetAccessIfManager(datasetId: number | string): Promise<AccessRight[] | null> {
+    try {
+        return await listDatasetAccess(datasetId)
+    } catch (err) {
+        if (axios.isAxiosError(err) && err.response?.status === 403) {
+            return null
+        }
+        throw err
+    }
 }
 
 export async function grantDatasetAccess(datasetId: number | string, payload: GrantAccessPayload): Promise<AccessRight> {
