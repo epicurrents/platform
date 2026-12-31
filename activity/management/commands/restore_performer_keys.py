@@ -156,8 +156,8 @@ class Command(BaseCommand):
                     "was sealed and whose floor was set, that is an integrity alarm unless a restore of a dump from "
                     "before the upgrade explains it: a stripped seal looks the same. Run verify_audit_integrity with "
                     "the floor set and account for every row it names. Only then remove the floor from .env, recreate "
-                    "the containers (docker compose up -d; a restart keeps the old value), run this "
-                    "command and seal_audit_history, and set the floor again; the reseal certifies whatever the rows hold."
+                    "the containers (docker compose up -d; a restart keeps the old value), run this command "
+                    "and seal_audit_history, and set the floor again; the reseal certifies whatever the rows hold."
                 )
             )
 
