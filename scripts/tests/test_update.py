@@ -1411,7 +1411,7 @@ class TestSnapshotOwnership:
     @pytest.mark.skipif(shutil.which("flock") is None, reason="the lock needs flock")
     def test_what_a_root_run_leaves_in_backups_is_handed_to_the_tree_owner(self, fakebin, tmp_path):
         # The host agent runs as root under umask 077: the lock it created shut the deployment account out of every
-        # later run, a rollback included. The Borg marker is written in place by the next run too.
+        # later run, a rollback included.
         _deploy(fakebin, tmp_path)
         fakebin.stub("id", body="echo 0")
         (tmp_path / "backups").mkdir(exist_ok=True)
@@ -1433,6 +1433,153 @@ class TestSnapshotOwnership:
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
         assert result.returncode != 0
         assert "sudo chown" in result.stderr and "backups/.update.lock" in result.stderr
+
+
+class TestLinksUnderBackups:
+    """backups/ belongs to the deployment account and the host agent runs
+    update.sh as root, so a link that account left at any name in it must
+    neither be written through nor read."""
+
+    STAMP = "20300101-000000"
+
+    def _deploy_with(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        fakebin.stub("id", body="echo 0")
+        (tmp_path / "backups").mkdir(exist_ok=True)
+        victim = tmp_path / "victim"
+        victim.write_text("precious\n")
+        return victim
+
+    def _update(self, fakebin, tmp_path):
+        return run_script("update.sh", fakebin, cwd=tmp_path, args=["--from", "repo", "--no-pull"])
+
+    @pytest.mark.skipif(shutil.which("flock") is None, reason="the lock needs flock")
+    @pytest.mark.parametrize("dangling", [False, True])
+    def test_a_linked_lock_is_refused(self, fakebin, tmp_path, dangling):
+        victim = self._deploy_with(fakebin, tmp_path)
+        target = tmp_path / "absent" if dangling else victim
+        (tmp_path / "backups" / ".update.lock").symlink_to(target)
+        result = self._update(fakebin, tmp_path)
+        assert result.returncode != 0
+        assert ".update.lock is not a plain file" in result.stderr
+        assert victim.read_text() == "precious\n"
+        assert not (tmp_path / "absent").exists()
+
+    @pytest.mark.skipif(shutil.which("flock") is None, reason="the lock needs flock")
+    def test_opening_the_lock_empties_nothing(self, fakebin, tmp_path):
+        # What a hard link at the name would lose.
+        victim = self._deploy_with(fakebin, tmp_path)
+        os.link(victim, tmp_path / "backups" / ".update.lock")
+        assert self._update(fakebin, tmp_path).returncode == 0
+        assert victim.read_text() == "precious\n"
+
+    def test_a_link_at_the_borg_marker_is_replaced(self, fakebin, tmp_path):
+        victim = self._deploy_with(fakebin, tmp_path)
+        marker = tmp_path / "backups" / ".borg-was-running"
+        marker.symlink_to(victim)
+        fakebin.stub("docker", body=_docker_stub('*"manage.py migrate"*) exit 1 ;;'))
+        self._update(fakebin, tmp_path)
+        assert victim.read_text() == "precious\n"
+        assert marker.is_file() and not marker.is_symlink()
+
+    def test_a_link_at_the_unfinished_marker_is_replaced(self, fakebin, tmp_path):
+        self._deploy_with(fakebin, tmp_path)
+        marker = tmp_path / "backups" / ".update-unfinished"
+        marker.symlink_to(tmp_path / "absent")
+        fakebin.stub("docker", body=_docker_stub('*"--profile vendor build"*) exit 1 ;;'))
+        self._update(fakebin, tmp_path)
+        assert not (tmp_path / "absent").exists()
+        assert not marker.is_symlink()
+        assert marker.read_text().startswith("pre-update-")
+
+    def test_a_linked_unfinished_marker_is_not_read_into_the_message(self, fakebin, tmp_path):
+        victim = self._deploy_with(fakebin, tmp_path)
+        (tmp_path / "backups" / ".update-unfinished").symlink_to(victim)
+        result = self._update(fakebin, tmp_path)
+        assert "refused=unfinished" in _progress(result)
+        assert "precious" not in result.stdout + result.stderr
+
+    def test_a_link_waiting_at_the_snapshot_name_stops_the_run(self, fakebin, tmp_path):
+        self._deploy_with(fakebin, tmp_path)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        fakebin.stub("date", body=f'case "$*" in *%H%M%S*) echo {self.STAMP} ;; *) /bin/date "$@" ;; esac')
+        (tmp_path / "backups" / f"pre-update-{self.STAMP}").symlink_to(outside)
+        result = self._update(fakebin, tmp_path)
+        assert result.returncode != 0
+        assert "Could not make the snapshot directory" in result.stderr
+        assert list(outside.iterdir()) == []
+
+    def test_a_snapshot_stays_roots_until_the_database_is_in_it(self, fakebin, tmp_path):
+        # Handed over after the code archive, it let its new owner put a link at db.sql.gz while the dump was made.
+        self._deploy_with(fakebin, tmp_path)
+        assert self._update(fakebin, tmp_path).returncode == 0
+        calls = fakebin.calls()
+        chowns = [i for i, c in enumerate(calls) if c.startswith("chown") and "pre-update-" in c]
+        assert chowns and chowns[0] > _index_of(calls, "pg_dump")
+
+    def test_a_snapshot_whose_dump_was_interrupted_is_handed_over(self, fakebin, tmp_path):
+        self._deploy_with(fakebin, tmp_path)
+        fakebin.stub("cp", body='case "$1" in .env) exit 1 ;; esac; exec /bin/cp "$@"')
+        result = self._update(fakebin, tmp_path)
+        assert result.returncode != 0
+        assert any(c.startswith("chown") and "pre-update-" in c for c in fakebin.calls())
+
+    def test_a_link_at_the_manifest_is_not_appended_to(self, fakebin, tmp_path):
+        victim = self._deploy_with(fakebin, tmp_path)
+        plant = f'for d in backups/pre-update-*; do ln -sf "{victim}" "$d/MANIFEST"; done'
+        fakebin.stub("docker", body=_docker_stub(f'*"manage.py migrate"*) {plant} ;;'))
+        assert self._update(fakebin, tmp_path).returncode == 0
+        assert victim.read_text() == "precious\n"
+
+    @pytest.mark.parametrize("name", [".env", "db.sql.gz", "MANIFEST"])
+    @pytest.mark.parametrize("named", [False, True])
+    def test_a_snapshot_holding_a_link_is_not_restored(self, fakebin, tmp_path, name, named):
+        self._deploy_with(fakebin, tmp_path)
+        snap = TestRollback()._seed_snapshot(tmp_path)
+        before = (tmp_path / ".env").read_text()
+        secret = tmp_path / "secret"
+        # Valid content, so that only the link is what is wrong with it.
+        (snap / name).rename(secret)
+        (snap / name).symlink_to(secret)
+        args = ["--rollback", "--yes", *(["--snapshot", snap.name] if named else [])]
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=args)
+        assert result.returncode != 0
+        assert "is a link" in result.stderr
+        assert (tmp_path / ".env").read_text() == before
+        assert not fakebin.has_call("stop web celery")
+
+    @pytest.mark.parametrize(
+        ("link_owner", "target_owner", "followed"), [(1000, 4242, False), (1000, 1000, True), (0, 4242, True)]
+    )
+    def test_a_linked_backups_directory(self, fakebin, tmp_path, link_owner, target_owner, followed):
+        # A site may keep its snapshots on another disk. The link stands when root made it, or when it leads to a
+        # directory the deployment account owns.
+        self._deploy_with(fakebin, tmp_path)
+        (tmp_path / "backups").rmdir()
+        disk = tmp_path / "disk"
+        disk.mkdir(mode=0o755)
+        (tmp_path / "backups").symlink_to(disk)
+        fakebin.stub(
+            "stat",
+            body=(
+                'case "$*" in\n'
+                f'  "-L -c %u ./backups") echo {target_owner} ;;\n'
+                f'  "-c %u ./backups") echo {link_owner} ;;\n'
+                '  "-c %u .") echo 1000 ;;\n'
+                '  *) exec /usr/bin/stat "$@" ;;\n'
+                "esac"
+            ),
+        )
+        result = self._update(fakebin, tmp_path)
+        if followed:
+            assert result.returncode == 0, result.stderr
+            assert list(disk.glob("pre-update-*"))
+        else:
+            assert result.returncode != 0
+            assert "does not follow it" in result.stderr
+            assert list(disk.iterdir()) == []
+            assert disk.stat().st_mode & 0o777 == 0o755
 
 
 class TestRootFlag:
