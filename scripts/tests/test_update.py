@@ -703,7 +703,7 @@ class TestArchiveMode:
         self._seed_archive(fakebin, tmp_path)
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
-        rsync = [c for c in fakebin.calls() if c.startswith("rsync")]
+        rsync = [c for c in fakebin.calls() if c.startswith("rsync -a")]
         assert rsync, "archive mode must rsync the new tree"
         line = rsync[0]
         # The data-loss footgun guard: overlay-only, never --delete at the root.
@@ -725,7 +725,7 @@ class TestArchiveMode:
         assert result.returncode == 0, result.stderr
         calls = fakebin.calls()
         create_i = _index_of(calls, "exec -T borg borgmatic --config /run/borgmatic-active create")
-        overlay_i = _index_of(calls, "rsync")
+        overlay_i = _index_of(calls, "rsync -a")
         assert -1 < create_i < overlay_i, calls
         assert not (tmp_path / "ran-from-the-tree").exists()
 
@@ -1110,7 +1110,7 @@ class TestRollbackKeepsWhatIsNotTheReleases:
         root = _deploy_apart(fakebin, tmp_path)
         (root / ".epicurrents-files").write_text("docker-compose.yml\nepicurrents/version.py\n")
         _build_package(root, files={"recordings/migrations/0002_added.py": ""})
-        fakebin.stub("rsync", body=REAL_RSYNC.replace("exec ", "") + "\nexit 23")
+        fakebin.stub("rsync", body=REAL_RSYNC.replace("exec ", "") + '\ncase "$1" in -a) exit 23 ;; esac')
         result = _run_apart(fakebin, tmp_path, root)
         assert result.returncode != 0
         assert (root / "recordings" / "migrations" / "0002_added.py").exists()
@@ -1597,6 +1597,59 @@ class TestLinksUnderBackups:
             assert "does not follow it" in result.stderr
             assert list(disk.iterdir()) == []
             assert disk.stat().st_mode & 0o777 == 0o755
+
+
+class TestBackupsOutOfReach:
+    """What a run finds out about backups/ before it stops anything."""
+
+    #: rsync under the host agent, kept by SELinux from a backups/ without the deployment's label.
+    DENIED = 'echo "rsync: send_files failed to open: Permission denied (13)" >&2; exit 23'
+
+    def _refused_before_anything(self, fakebin, tmp_path, args):
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=args)
+        assert result.returncode != 0
+        assert "rsync cannot read under ./backups" in result.stderr
+        pattern = str((tmp_path / "backups").resolve()).replace(".", r"\.")
+        assert f"container_file_t '{pattern}(/.*)?'" in result.stderr
+        assert not any(" stop " in c for c in fakebin.calls())
+        assert not (tmp_path / "update" / "maintenance.json").exists()
+
+    def test_an_update_is_refused(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        fakebin.stub("rsync", body=self.DENIED)
+        disk = tmp_path / "disk.v1"
+        disk.mkdir()
+        (tmp_path / "backups").symlink_to(disk)
+        self._refused_before_anything(fakebin, tmp_path, ["--from", "repo", "--no-pull"])
+        assert not list(disk.glob("pre-update-*"))
+
+    def test_a_rollback_that_restores_code_is_refused(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        fakebin.stub("rsync", body=self.DENIED)
+        TestRollback()._seed_snapshot(tmp_path, with_code=True)
+        before = (tmp_path / ".env").read_text()
+        self._refused_before_anything(fakebin, tmp_path, ["--rollback", "--yes"])
+        assert (tmp_path / ".env").read_text() == before
+        assert not fakebin.has_call("psql -v ON_ERROR_STOP=1 -U")
+
+    def test_a_rollback_without_code_needs_no_rsync(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        fakebin.stub("rsync", body=self.DENIED)
+        TestRollback()._seed_snapshot(tmp_path)
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can read any directory")
+    def test_a_rollback_by_an_account_that_cannot_read_backups_says_so(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        TestRollback()._seed_snapshot(tmp_path)
+        (tmp_path / "backups").chmod(0)
+        try:
+            result = run_script("update.sh", fakebin, cwd=tmp_path, args=["--rollback", "--yes"])
+        finally:
+            (tmp_path / "backups").chmod(0o700)
+        assert result.returncode != 0
+        assert "cannot read ./backups" in result.stderr
 
 
 class TestRootFlag:

@@ -117,7 +117,7 @@ class TestUpdateRefusesAPackageCarryingASecret:
         fakebin.stub("rsync")
         result = run_script("update.sh", fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
-        line = next(c for c in fakebin.calls() if c.startswith("rsync"))
+        line = next(c for c in fakebin.calls() if c.startswith("rsync -a"))
         assert "--include=.env.example" in line
         for name in _update_sh_names():
             assert f"--exclude={name}" in line, name
