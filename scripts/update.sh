@@ -678,9 +678,12 @@ check_rsync_reaches_backups() {
     private_dir
     echo probe > "$PRIVATE/rsync-probe"
     if ! rsync "$PRIVATE/rsync-probe" "$PRIVATE/rsync-probe-copy" >/dev/null; then
+        local real
+        real="$(cd "$BACKUP_DIR" && pwd -P)"
+        # semanage takes a regular expression, so what the path has of one is escaped.
         die "rsync cannot read under $BACKUP_DIR, so neither an update nor a rollback could copy the code from there. Nothing was changed. On a host with SELinux, the directory lacks the label of the deployment, as one that $BACKUP_DIR links to can; set it and run again:
-    sudo semanage fcontext -a -t container_file_t '$(cd "$BACKUP_DIR" && pwd -P)(/.*)?'
-    sudo restorecon -R '$(cd "$BACKUP_DIR" && pwd -P)'"
+    sudo semanage fcontext -a -t container_file_t '$(printf '%s' "$real" | sed 's/[][\.*^$+?(){}|]/\\&/g')(/.*)?'
+    sudo restorecon -R '$real'"
     fi
     rm -f "$PRIVATE/rsync-probe" "$PRIVATE/rsync-probe-copy"
 }

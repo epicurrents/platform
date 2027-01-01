@@ -2445,6 +2445,13 @@ sudo restorecon -R /home/epicurrents/DIRECTORY
 
 `semanage` comes with `policycoreutils-python-utils`. The rule is recorded, so a later relabel of the file system keeps it, and files the stack creates inherit the label.
 
+If `backups/` is a link to a directory elsewhere, such as another disk, give that directory the same label. Without it the host agent's updates cannot read the package and the snapshots there:
+
+```bash
+sudo semanage fcontext -a -t container_file_t "/path/to/folder(/.*)?"
+sudo restorecon -R /path/to/folder
+```
+
 The host agent that applies updates from the Maintenance tab needs a policy module as well, which `updater/install-updater.sh` installs on its own when SELinux is enabled; without it every update from the tab fails and its automatic rollback with it. See `updater/README.md`.
 
 ## 5. Start

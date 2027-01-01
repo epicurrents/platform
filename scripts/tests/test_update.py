@@ -1609,14 +1609,15 @@ class TestBackupsOutOfReach:
         result = run_script("update.sh", fakebin, cwd=tmp_path, args=args)
         assert result.returncode != 0
         assert "rsync cannot read under ./backups" in result.stderr
-        assert f"container_file_t '{(tmp_path / 'backups').resolve()}(/.*)?'" in result.stderr
+        pattern = str((tmp_path / "backups").resolve()).replace(".", r"\.")
+        assert f"container_file_t '{pattern}(/.*)?'" in result.stderr
         assert not any(" stop " in c for c in fakebin.calls())
         assert not (tmp_path / "update" / "maintenance.json").exists()
 
     def test_an_update_is_refused(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         fakebin.stub("rsync", body=self.DENIED)
-        disk = tmp_path / "disk"
+        disk = tmp_path / "disk.v1"
         disk.mkdir()
         (tmp_path / "backups").symlink_to(disk)
         self._refused_before_anything(fakebin, tmp_path, ["--from", "repo", "--no-pull"])

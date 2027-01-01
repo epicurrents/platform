@@ -660,6 +660,13 @@ Before touching anything, [update.sh](../scripts/update.sh) raises the maintenan
 
 The snapshots may live on another disk with `backups/` as a link to it. A run as root, the host agent's included, follows that link only when the directory it leads to belongs to the account that owns the deployment, or when root made the link. A link inside `backups/` is never followed: one at the lock's or a snapshot's name stops the run, one at a marker is replaced, and a snapshot that is a link or holds one is not restored.
 
+Where SELinux is enforcing, AlmaLinux and RHEL by default, the directory the link leads to needs the label the deployment has, or the host agent's `rsync` cannot read the package and the snapshots in it. [update.sh](../scripts/update.sh) then refuses before it stops anything; 0.4.1 and earlier stopped the site first and could not roll back, so label the directory before updating from one of those:
+
+```bash
+sudo semanage fcontext -a -t container_file_t '/path/to/folder(/.*)?'
+sudo restorecon -R /path/to/folder
+```
+
 The vendoring steps after the build — the viewer edition, the Pyodide runtime, the static lead fields — do not end the run when one fails. They execute with the services stopped, so a fatal failure there would leave the stack down over an asset tree; each is reported, the recreate and the health check still run, and the summary repeats what did not happen. A project whose public viewer mode names no Pyodide asset path has nothing to vendor, and `vendor_pyodide` says so instead of failing.
 
 Both directions stop `borg` alongside the application services and start it again at the end if it was running — as recorded in `backups/.borg-was-running`, which the stop writes and the restart clears, so a run that stops borg and then fails does not leave the next run believing the deployment never ran backups: a scheduled backup dumps the database from inside the container, and a dump in progress holds locks that a migration queues behind and the restore's schema drop would wait on for good. The restore waits a bounded time for its locks and then fails rather than hanging; a lock timeout in its output means something else is still connected to the database.
