@@ -579,7 +579,50 @@ require_sha256_tool() {
 # lives under backups/, which no container mounts, so it shares the
 # deployment's filesystem (a rename stays a rename) and its disk check.
 
+# What a root run writes there it writes for an account that owns the directory
+# and can put a link at any name in it. So a file is built in the private
+# directory and renamed into place, the lock is opened only when it is a plain
+# file, a snapshot directory is made rather than found, and a link is neither
+# followed nor read. The names are still resolved by path: an account that swaps
+# one while a run is under way is not kept out, only one that planted it before.
+
 PRIVATE=""
+
+check_backup_link() {
+    # backups/ itself may be a link to another disk. Run as root, one is
+    # followed only when the tree's owner could have written there anyway or
+    # when root made it: anything else would have root restrict and fill a
+    # directory of somebody else's choosing. GNU stat only, like the ownership
+    # preflight.
+    [ -L "$BACKUP_DIR" ] && [ "$(id -u)" = 0 ] || return 0
+    local owner
+    owner="$(stat -c %u . 2>/dev/null || true)"
+    [ -n "$owner" ] || return 0
+    [ "$(stat -c %u "$BACKUP_DIR" 2>/dev/null || true)" != 0 ] || return 0
+    [ "$(stat -L -c %u "$BACKUP_DIR" 2>/dev/null || true)" != "$owner" ] || return 0
+    die "$BACKUP_DIR is a link to a directory that does not belong to the account that owns $ROOT, so this run, as root, does not follow it. Hand the directory it leads to to that account, or make the link again as root."
+}
+
+place_file() {
+    # $1 = a file in the private directory, $2 = where it goes. A rename
+    # replaces whatever stands at the name, a link included, and never writes
+    # through it. -T keeps a directory at the name from turning the rename into
+    # a move into it; where mv has no -T, such a name is refused instead.
+    if mv -T "$1" "$2" 2>/dev/null; then
+        :
+    elif [ -d "$2" ] || [ -L "$2" ]; then
+        die "$2 is a directory or a link; remove it and re-run."
+    else
+        mv -f "$1" "$2"
+    fi
+}
+
+unfinished_snapshot() {
+    # The snapshot an unfinished update names, or nothing. A link is not read:
+    # its target would end up in a message.
+    [ -f "$UNFINISHED_MARKER" ] && [ ! -L "$UNFINISHED_MARKER" ] || return 0
+    cat "$UNFINISHED_MARKER" 2>/dev/null || true
+}
 
 ensure_backup_dir() {
     # backups/ holds full database dumps and copies of .env, so it is the
@@ -588,6 +631,7 @@ ensure_backup_dir() {
     # restore its own snapshots. A directory an earlier version left 0755 is
     # tightened on the next run. The chmod may fail for a run that is neither
     # its owner nor root, which then could not write a snapshot anyway.
+    check_backup_link
     if [ ! -d "$BACKUP_DIR" ]; then
         mkdir -p "$BACKUP_DIR"
         if [ "$(id -u)" = 0 ]; then
@@ -635,11 +679,21 @@ take_run_lock() {
     # a file an earlier version left behind. Never removed: a run holding it
     # and a run on a new file of the same name would not see each other.
     local lock="$BACKUP_DIR/.update.lock"
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+        die "$lock is not a plain file, so this run does not open it. Remove it and run again."
+    fi
+    # A second name for some other file: handing the lock over would hand over
+    # that file. The kernel lets no account link a file it does not own while
+    # fs.protected_hardlinks is on, which is a setting.
+    if [ -e "$lock" ] && [ "$(stat -c %h "$lock" 2>/dev/null || stat -f %l "$lock" 2>/dev/null || echo 1)" != 1 ]; then
+        die "$lock is a hard link to another file, so this run does not open it. Remove it and run again."
+    fi
     if [ -e "$lock" ] && [ ! -w "$lock" ]; then
         die "$lock belongs to another account, so this run cannot take the lock. An update the host agent ran left it so. Hand it to this account and run again:
     sudo chown $(id -u):$(id -g) $ROOT/${lock#./}"
     fi
-    exec 8>"$lock"
+    # Opened to append, which empties nothing.
+    exec 8>>"$lock"
     hand_to_tree_owner "$lock"
     flock -n 8 || refuse locked "Another update.sh is running against $ROOT. Wait for it to finish."
     # A run that was killed leaves its private directory behind, and versions
@@ -663,6 +717,8 @@ FLAG_WRITTEN=false
 SERVICES_STOPPED=false
 WORKERS_STOPPED=false
 TREE_CHANGED=false
+# A snapshot directory that is still being filled, and still root's.
+SNAPSHOT_IN_PROGRESS=""
 tmp=""
 
 flag_present() {
@@ -695,17 +751,7 @@ write_maintenance_flag() {
     printf '{"protocol": 1, "phase": "%s", "job_id": null, "since": "%s", "expected_until": null, "message": "%s"}\n' \
         "$1" "$now" "$2" > "$staged"
     chmod 0644 "$staged"
-    # A rename replaces whatever stands at the name — a link included — and
-    # never writes through it. -T keeps a directory at the name from turning
-    # the rename into a move into it; where mv has no -T, such a name is
-    # refused instead.
-    if mv -T "$staged" "$MAINTENANCE_FLAG" 2>/dev/null; then
-        :
-    elif [ -d "$MAINTENANCE_FLAG" ] || [ -L "$MAINTENANCE_FLAG" ]; then
-        die "$MAINTENANCE_FLAG is a directory or a link; remove it and re-run."
-    else
-        mv -f "$staged" "$MAINTENANCE_FLAG"
-    fi
+    place_file "$staged" "$MAINTENANCE_FLAG"
     FLAG_WRITTEN=true
 }
 
@@ -713,6 +759,7 @@ cleanup() {
     local rc=$?
     [ -n "$tmp" ] && rm -rf "$tmp"
     [ -n "$PRIVATE" ] && rm -rf "$PRIVATE"
+    [ -d "$SNAPSHOT_IN_PROGRESS" ] && hand_to_tree_owner "$SNAPSHOT_IN_PROGRESS"
     if [ "$rc" -ne 0 ] && [ "$TREE_CHANGED" = false ] && [ "$WORKERS_STOPPED" = true ] && [ "$SERVICES_STOPPED" = false ]; then
         # Stopped for the dump, and the run ended before it changed anything:
         # bring the workers back as they were.
@@ -1577,9 +1624,7 @@ BORG_WAS_RUNNING=false
 # Survives a run that stops borg and then dies: the next run finds borg stopped
 # and cannot tell "never ran here" from "the last update stopped it", and the
 # difference is whether a deployment silently loses its backups. Under backups/,
-# which nothing this script syncs or snapshots touches and no container mounts:
-# written by a script that may run as root, it must not sit where the web tier
-# could have left a link at its name.
+# which nothing this script syncs or snapshots touches and no container mounts.
 BORG_MARKER="$BACKUP_DIR/.borg-was-running"
 
 stop_app_services() {
@@ -1592,8 +1637,9 @@ stop_app_services() {
     # ran.
     if service_running borg || [ -f "$BORG_MARKER" ]; then
         BORG_WAS_RUNNING=true
-        ensure_backup_dir
-        : > "$BORG_MARKER"
+        private_dir
+        : > "$PRIVATE/borg-was-running"
+        place_file "$PRIVATE/borg-was-running" "$BORG_MARKER"
         hand_to_tree_owner "$BORG_MARKER"
     fi
     emit "step=stop"
@@ -1917,6 +1963,15 @@ snapshot_complete() {
     # database and .env present, and a code archive that reads if there is one.
     # Warnings go to stderr deliberately: callers run inside a command
     # substitution, where anything on stdout becomes part of the returned path.
+    # Nothing in it may be a link: a rollback as root would restore, or print,
+    # a file its owner cannot read.
+    local path
+    for path in "$1" "$1/db.sql.gz" "$1/.env" "$1/code.tar.gz" "$1/MANIFEST" "$1/migrations.txt"; do
+        if [ -L "$path" ]; then
+            warn "Skipping snapshot $(basename "$1") — $path is a link" >&2
+            return 1
+        fi
+    done
     if [ ! -f "$1/db.sql.gz" ] || [ ! -f "$1/.env" ]; then
         warn "Skipping incomplete snapshot $(basename "$1") (no database or .env)" >&2
         return 1
@@ -2015,9 +2070,9 @@ prune_snapshots_by_age() {
     # on no copy outliving this limit. Kept: the snapshot an unfinished update
     # waits to be rolled back to, and anything that is not a stamped directory.
     # The stamp in the name rather than the mtime, which a restore can change.
-    local days="$1" cutoff keep_name="" d name stamp
+    local days="$1" cutoff keep_name d name stamp
     cutoff="$(utc_stamp_days_ago "$days")"
-    [ ! -f "$UNFINISHED_MARKER" ] || keep_name="$(cat "$UNFINISHED_MARKER" 2>/dev/null || true)"
+    keep_name="$(unfinished_snapshot)"
     for d in "$BACKUP_DIR"/*; do
         [[ -d "$d" && ! -L "$d" ]] || continue
         name="$(basename "$d")"
@@ -2038,8 +2093,8 @@ prune_backups() {
     # Named snapshots (--snapshot LABEL) are not touched: whoever took one
     # removes it, and neither is the snapshot an unfinished update is waiting
     # to be rolled back to.
-    local keep_name=""
-    [ ! -f "$UNFINISHED_MARKER" ] || keep_name="$(cat "$UNFINISHED_MARKER" 2>/dev/null || true)"
+    local keep_name
+    keep_name="$(unfinished_snapshot)"
     # shellcheck disable=SC2012
     ls -1dt "$BACKUP_DIR"/pre-update-* 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | while read -r old; do
         [ "$(basename "$old")" != "$keep_name" ] || continue
@@ -2082,7 +2137,12 @@ snapshot_code() {
     # archive carries any project's own .env, the dump every row.
     old_umask="$(umask)"
     umask 077
-    mkdir -p "$1"
+    # Made here, never found: the name is a timestamp, so a link could have been
+    # waiting at it. It stays root's until the database is in it, so nobody can
+    # put a link at the dump's name while the dump is made. Its own name is
+    # still the account's to change, as the note on private working space says.
+    mkdir "$1" || die "Could not make the snapshot directory $1."
+    SNAPSHOT_IN_PROGRESS="$1"
     info "Snapshotting current code to $1"
     if tar -czf "$1/code.tar.gz" \
             "${data[@]}" \
@@ -2097,7 +2157,6 @@ snapshot_code() {
             -C . . 2>/dev/null; then
         umask "$old_umask"
         ok "Code snapshotted ($(du -h "$1/code.tar.gz" | cut -f1))"
-        hand_to_tree_owner "$1"
     else
         rm -rf "$1"
         die "Code snapshot failed; aborting before any change. (Pass --no-backup to override.)"
@@ -2109,28 +2168,26 @@ hand_to_tree_owner() {
     # deploy account can then neither prune a snapshot nor restore from it, nor
     # replace the installed file list. Hand it to whoever owns the tree. GNU
     # stat only, like the ownership preflight. Called after each write, not
-    # once per run: the database dump lands in a snapshot directory minutes
-    # after the code archive did, and a single chown after the archive left
-    # the dump, .env and MANIFEST root-owned.
+    # once per run, and for a snapshot once the database is in it. -h hands
+    # over a link itself, never what it leads to.
     if [ "$(id -u)" = 0 ]; then
         local owner
         owner="$(stat -c %u:%g . 2>/dev/null || true)"
-        [ -n "$owner" ] && chown -R "$owner" "$1"
+        [ -n "$owner" ] && chown -R -h "$owner" "$1"
     fi
     return 0
 }
 
 snapshot_database() {
-    # $1 = snapshot directory, $2 = the MANIFEST body (lines) describing why.
+    # $1 = the directory snapshot_code made, $2 = the MANIFEST body (lines)
+    # describing why.
     # Local snapshot = database + .env: small, fast, and the part an update can
     # destroy. Recording / media file volumes are out of scope here — they are
     # untouched by migrations; enable borg for full data-volume backups.
     local old_umask
     ensure_db_up
-    ensure_backup_dir
     old_umask="$(umask)"
     umask 077
-    mkdir -p "$1"
     info "Backing up the database to $1"
     # The submission spool's rows are dumped as schema only: a row joins a
     # contributor's ledger to content the pooled member repeats, and a snapshot
@@ -2163,6 +2220,7 @@ snapshot_database() {
     printf '%s\n' "$2" > "$1/MANIFEST"
     umask "$old_umask"
     hand_to_tree_owner "$1"
+    SNAPSHOT_IN_PROGRESS=""
     ok ".env + manifest saved"
     emit "snapshot=$1"
 }
@@ -2623,7 +2681,8 @@ take_run_lock
 protect_env_file
 refuse_foreign_flag
 if [ -f "$UNFINISHED_MARKER" ]; then
-    refuse unfinished "An earlier update did not finish; its pre-update snapshot is $(cat "$UNFINISHED_MARKER" 2>/dev/null || echo unknown). Roll it back first (./update.sh --rollback --snapshot <that name>), or remove $UNFINISHED_MARKER once the deployment is known to be in order."
+    waiting="$(unfinished_snapshot)"
+    refuse unfinished "An earlier update did not finish; its pre-update snapshot is ${waiting:-unknown}. Roll it back first (./update.sh --rollback --snapshot <that name>), or remove $UNFINISHED_MARKER once the deployment is known to be in order."
 fi
 
 ARCHIVE_SOURCE=""
@@ -2674,6 +2733,12 @@ fi
 write_maintenance_flag updating "The platform is being updated."
 stamp="$(date -u +%Y%m%d-%H%M%S)"
 snap="$BACKUP_DIR/pre-update-$stamp"
+if [ -d "$snap" ] && [ ! -L "$snap" ]; then
+    # Another run's snapshot of this same second: take the next one's name.
+    sleep 1
+    stamp="$(date -u +%Y%m%d-%H%M%S)"
+    snap="$BACKUP_DIR/pre-update-$stamp"
+fi
 # The version the tree carries now, before the overlay replaces it: what the
 # snapshot's code is, recorded in its MANIFEST the way a named snapshot does.
 PRE_VERSION="$(installed_version)"
@@ -2715,7 +2780,9 @@ $source_line"
 
     prune_backups
     UNFINISHED_SNAPSHOT="$(basename "$snap")"
-    printf '%s\n' "$UNFINISHED_SNAPSHOT" > "$UNFINISHED_MARKER"
+    private_dir
+    printf '%s\n' "$UNFINISHED_SNAPSHOT" > "$PRIVATE/update-unfinished"
+    place_file "$PRIVATE/update-unfinished" "$UNFINISHED_MARKER"
     hand_to_tree_owner "$UNFINISHED_MARKER"
 else
     warn "Skipping backup (--no-backup)."
@@ -2775,8 +2842,9 @@ if [ "$MODE" = archive ]; then
     # The package's list goes beside the snapshot before its first file lands,
     # so a rollback knows what to take out even when this run dies in the
     # overlay, with the installed list still the previous release's.
-    if [ -d "$snap" ] && [ -f "$src/FILELIST" ] && [ ! -L "$src/FILELIST" ]; then
-        cp "$src/FILELIST" "$snap/$INCOMING_FILELIST"
+    if [ -d "$snap" ] && [ ! -L "$snap" ] && [ -f "$src/FILELIST" ] && [ ! -L "$src/FILELIST" ]; then
+        cp "$src/FILELIST" "$PRIVATE/$INCOMING_FILELIST"
+        place_file "$PRIVATE/$INCOMING_FILELIST" "$snap/$INCOMING_FILELIST"
         hand_to_tree_owner "$snap/$INCOMING_FILELIST"
     fi
     info "Updating files (preserving .env and every secret file, data, backups, update)"
@@ -2899,8 +2967,11 @@ else
     warn "Could not read the applied migrations; a rollback of this release will restore the database too."
 fi
 emit "migrations=$MIGRATIONS"
-if [ "$BACKUP" = true ] && [ -f "$snap/MANIFEST" ]; then
-    printf 'migrations=%s\n' "$MIGRATIONS" >> "$snap/MANIFEST"
+if [ "$BACKUP" = true ] && [ ! -L "$snap" ] && [ -f "$snap/MANIFEST" ] && [ ! -L "$snap/MANIFEST" ]; then
+    private_dir
+    { cat "$snap/MANIFEST"; printf 'migrations=%s\n' "$MIGRATIONS"; } > "$PRIVATE/MANIFEST"
+    chmod 0600 "$PRIVATE/MANIFEST"
+    place_file "$PRIVATE/MANIFEST" "$snap/MANIFEST"
     hand_to_tree_owner "$snap/MANIFEST"
 fi
 
