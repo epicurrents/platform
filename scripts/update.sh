@@ -622,6 +622,25 @@ private_dir() {
     fi
 }
 
+check_rsync_reaches_backups() {
+    # An update copies the package into the tree with rsync, and a rollback the
+    # snapshot's code, both from the private directory. Where SELinux confines
+    # rsync, as it does under the host agent, a backups/ on another disk without
+    # the label of the deployment is out of its reach. Found out at the copy,
+    # the stack is down and the rollback fails at the same place, so it is asked
+    # before anything stops. A real copy: --dry-run reports success for a file it
+    # could not open.
+    command -v rsync >/dev/null 2>&1 || return 0
+    private_dir
+    echo probe > "$PRIVATE/rsync-probe"
+    if ! rsync "$PRIVATE/rsync-probe" "$PRIVATE/rsync-probe-copy" >/dev/null; then
+        die "rsync cannot read under $BACKUP_DIR, so neither an update nor a rollback could copy the code from there. Nothing was changed. On a host with SELinux, the directory lacks the label of the deployment, as one that $BACKUP_DIR links to can; set it and run again:
+    sudo semanage fcontext -a -t container_file_t '$(cd "$BACKUP_DIR" && pwd -P)(/.*)?'
+    sudo restorecon -R '$(cd "$BACKUP_DIR" && pwd -P)'"
+    fi
+    rm -f "$PRIVATE/rsync-probe" "$PRIVATE/rsync-probe-copy"
+}
+
 take_run_lock() {
     # One mutating run at a time. Two runs would prune each other's snapshots
     # and interleave their overlays; the lock file is under backups/, out of
@@ -2254,6 +2273,10 @@ fi
 
 # ── Rollback path ─────────────────────────────────────────────────────────────
 
+if [ "$ROLLBACK" = true ] && [ -d "$BACKUP_DIR" ] && { [ ! -r "$BACKUP_DIR" ] || [ ! -x "$BACKUP_DIR" ]; }; then
+    die "This account cannot read $BACKUP_DIR, so it cannot tell which snapshots there are. Run the rollback as root, or hand the directory and what is in it to the account that owns the deployment."
+fi
+
 if [ "$ROLLBACK" = true ] && [ "$CONFIG_ONLY" = true ]; then
     # .env alone, and the containers recreated to read it: what undoes a
     # configuration change. Neither the database nor the code is touched, so
@@ -2341,6 +2364,7 @@ if [ "$ROLLBACK" = true ]; then
             || die "Rollback aborted."
     fi
     take_run_lock
+    [ -z "$rollback_code" ] || check_rsync_reaches_backups
     # A rollback is the repair a failed update asks for, so a flag left up by
     # that update, or by the agent, is taken over rather than refused.
     if [ "$KEEP_LOCK" = false ] && flag_present; then
@@ -2671,6 +2695,7 @@ fi
 # Retaining "the previous archive" instead would be cheaper and does not work:
 # this script never moves, copies or records the archive it applied, so after a
 # few updates nothing identifies the deployed lineage.
+check_rsync_reaches_backups
 write_maintenance_flag updating "The platform is being updated."
 stamp="$(date -u +%Y%m%d-%H%M%S)"
 snap="$BACKUP_DIR/pre-update-$stamp"
