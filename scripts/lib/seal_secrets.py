@@ -9,9 +9,11 @@ release key can make one the site accepts. The site's operator applies it with
 ``epicurrents-updater.sh apply-secrets``; the format is described in
 ``scripts/updater/README.md``.
 
-``trust`` stores a site's public key after comparing it with the fingerprint the
-operator reads out over the telephone. That comparison is what stands between the
-secrets and a key somebody swapped on the way, so ``seal`` uses stored keys only.
+``trust`` stores a site's public key. One downloaded from the site's own
+Maintenance tab is taken as it is, since HTTPS and the sign-in say which site it came
+from; one that came any other way is compared with the fingerprint the operator reads
+out over the telephone. That is what stands between the secrets and a key somebody
+swapped on the way, so ``seal`` uses stored keys only.
 """
 
 from __future__ import annotations
@@ -141,16 +143,21 @@ def seal(site_key, site: str, release_key, values: dict[str, str], *, issued_at:
 
 
 def cmd_trust(args: argparse.Namespace) -> None:
-    """Store a site's public key once the typed fingerprint matches it."""
+    """Store a site's public key: as downloaded from the site, or once the typed fingerprint matches it."""
     target = _site_path(args)
     source = Path(args.public_key)
     _, fingerprint = _load_site_key(source)
-    print("Ask the site's operator, over the telephone, for the fingerprint secrets-key printed on their host.")
-    typed = re.sub(r"[^0-9a-f]", "", input("Fingerprint they read out: ").lower())
-    if typed != fingerprint[:FINGERPRINT_HEX]:
-        sys.exit(
-            "That is not this key's fingerprint. Nothing was stored. If it was typed as read out, "
-            "the key was replaced on its way here: do not use it."
+    if not args.downloaded:
+        print("Ask the site's operator, over the telephone, for the fingerprint secrets-key printed on their host.")
+        typed = re.sub(r"[^0-9a-f]", "", input("Fingerprint they read out: ").lower())
+        if typed != fingerprint[:FINGERPRINT_HEX]:
+            sys.exit(
+                "That is not this key's fingerprint. Nothing was stored. If it was typed as read out, "
+                "the key was replaced on its way here: do not use it."
+            )
+    if target.is_file() and _load_site_key(target)[1] != fingerprint:
+        print(
+            f"This replaces another key stored for {args.site}. A site's key changes only with secrets-key --replace."
         )
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     target.write_bytes(source.read_bytes())
@@ -210,9 +217,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--sites", default="~/.epicurrents/sites", help="where trusted site keys are kept")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("trust", help="store a site's public key after comparing its fingerprint")
+    p = sub.add_parser("trust", help="store a site's public key")
     p.add_argument("site", help="a name of your own for the site")
-    p.add_argument("public_key", help="the file the site's operator sent")
+    p.add_argument("public_key", help="the file downloaded from the site, or sent by its operator")
+    p.add_argument(
+        "--downloaded",
+        action="store_true",
+        help="you downloaded the file yourself from the site's Maintenance tab; no fingerprint is asked for",
+    )
     p.set_defaults(func=cmd_trust)
 
     p = sub.add_parser("seal", help="make a sealed file for a site")

@@ -1637,6 +1637,7 @@ write_heartbeat() {
         "updater_script=$(updater_script_version)"
         "key_id=$(opt "$key_id")"
         "next_key_id=$(opt "$next_key_id")"
+        "secrets_key=$(opt "$(cat "$SECRETS_PUB" 2>/dev/null || true)")"
         "snapshots=@json:$(snapshots_json)"
     )
     json_write "$STATE_HEARTBEAT" "${HEARTBEAT_FIELDS[@]}" "last_run=$(now_iso)"
@@ -3684,9 +3685,10 @@ secrets_key() {
     cat "$SECRETS_PUB"
     {
         echo
-        echo "Send the key above to whoever prepares this site's secrets. It is not secret."
-        echo "Then read them this fingerprint over the telephone, so that nobody can have"
-        echo "put another key in its place on the way:"
+        echo "Whoever prepares this site's secrets downloads the key above from the site's"
+        echo "Maintenance tab, where it appears within a minute. If they cannot sign in"
+        echo "there, send them the key, which is not secret, and read them this fingerprint"
+        echo "over the telephone, so that nobody can have put another key in its place:"
         echo
         echo "    $(grouped_fingerprint)"
     } >&2

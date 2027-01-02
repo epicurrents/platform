@@ -443,6 +443,22 @@ class TestSpoolFiles:
         summary = spool.agent_summary()
         assert summary["snapshots"] == [] and summary["self_update"] is None and summary["key_id"] is None
 
+    def test_the_agent_summary_passes_on_a_public_key_and_nothing_else(self, spool_dir):
+        pem = "-----BEGIN PUBLIC KEY-----\n" + "A" * 64 + "\nAB==\n-----END PUBLIC KEY-----\n"
+        private = pem.replace("PUBLIC", "PRIVATE")
+        for published, expected in ((pem, pem), (private, None), (pem + private, None), (pem * 2, None), (5, None)):
+            spool.write_json_atomic(
+                spool.spool_path() / "agent.json",
+                {
+                    "protocol": 1,
+                    "version": "11",
+                    "enabled": True,
+                    "last_run": spool.now_iso(),
+                    "secrets_key": published,
+                },
+            )
+            assert spool.agent_summary()["secrets_key"] == expected
+
     def test_migrations_applied_follows_the_status_file(self, spool_dir, superuser, write_status, no_push):
         job = _host_job(superuser, state="running")
         write_status(job.job_id, "awaiting_verification", migrations_applied=False)

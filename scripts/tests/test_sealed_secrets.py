@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from scripts.tests.conftest import SCRIPTS_DIR
@@ -297,6 +298,13 @@ class TestSiteKey:
         assert (site.config_dir / "secrets.key").stat().st_mode & 0o777 == 0o600
         assert "PRIVATE" not in replaced.stdout + replaced.stderr
 
+    def test_the_heartbeat_carries_the_public_key_once_there_is_one(self, site, site_pair):
+        assert _agent(site).returncode == 0
+        assert site.heartbeat()["secrets_key"] == site_pair[1].read_text().strip()
+        (site.config_dir / "secrets.pub").unlink()
+        assert _agent(site).returncode == 0
+        assert site.heartbeat()["secrets_key"] is None
+
     def test_an_unknown_command_does_not_run_the_agent(self, site):
         result = _agent(site, "aply-secrets", "x")
         assert result.returncode != 0 and "Unknown command" in result.stderr and site.heartbeat() is None
@@ -340,6 +348,28 @@ class TestMaker:
             with pytest.raises(SystemExit, match="not this key's fingerprint"):
                 maker("trust", "north", str(site_pair[1]), typed=[typed])
         assert not (tmp_path / "sites").exists()
+
+    def test_a_key_as_the_maintenance_tab_hands_it_out_needs_no_fingerprint(
+        self, maker, site, site_pair, settings, tmp_path, capsys
+    ):
+        from maintenance import spool
+
+        assert _agent(site).returncode == 0
+        settings.MAINTENANCE_SPOOL_PATH = str(site.root / "update")
+        (tmp_path / "north.pub").write_text(spool.agent_summary()["secrets_key"])
+        maker("trust", "north", "north.pub", "--downloaded")
+        assert "replaces another key" not in capsys.readouterr().out
+        maker("seal", "north", "EMAIL_PORT=2525", "--out", "out.sealed")
+        assert _apply(site, tmp_path / "out.sealed").returncode == 0
+
+    def test_replacing_a_stored_key_is_said(self, maker, site_pair, tmp_path, capsys):
+        self._trust(maker, site_pair)
+        other = rsa.generate_private_key(public_exponent=65537, key_size=4096).public_key()
+        (tmp_path / "other.pub").write_bytes(
+            other.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        )
+        maker("trust", "north", "other.pub", "--downloaded")
+        assert "replaces another key" in capsys.readouterr().out
 
     def test_a_secret_on_the_command_line_is_refused(self, maker, site_pair):
         self._trust(maker, site_pair)

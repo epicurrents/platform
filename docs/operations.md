@@ -478,17 +478,19 @@ docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' $(docker comp
 
 A relay password or an Entra client secret often sits with someone who has no shell on the site, and ordinary mail is no place for it. Where the site's operator can make the credential themselves in the relay's or Entra's own console, that is better: nothing travels. Otherwise it goes as a sealed file, encrypted to a key only root on the site can read and signed with the release key. It needs the host agent ([Remote maintenance](#remote-maintenance)), installed but not necessarily enabled.
 
-**Once per site.** The operator makes the site's key and mails the file, which is not secret:
+**Once per site.** The operator makes the site's key:
 
 ```bash
-sudo /usr/local/lib/epicurrents-updater/epicurrents-updater.sh secrets-key > site.pub
+sudo /usr/local/lib/epicurrents-updater/epicurrents-updater.sh secrets-key
 ```
 
-The command also prints a fingerprint. Whoever holds the release key stores the site's key under a name of their own and types the fingerprint the operator **reads out over the telephone**. A key somebody swapped in the mail fails there, and nowhere else:
+Within a minute its public half can be downloaded from the site's Maintenance tab, by staff and superusers. Whoever holds the release key signs in there, over HTTPS, downloads it and stores it under a name of their own:
 
 ```bash
-.venv/bin/python scripts/lib/seal_secrets.py trust north site.pub
+.venv/bin/python scripts/lib/seal_secrets.py trust north north.example.org.pub --downloaded
 ```
+
+Use `--downloaded` only for a file you downloaded yourself. Where the tab is off or you have no account, the operator mails what `secrets-key` printed, and `trust` without the option asks for the fingerprint they **read out over the telephone**: a key somebody swapped in the mail fails there, and nowhere else.
 
 **For each rotation.**
 

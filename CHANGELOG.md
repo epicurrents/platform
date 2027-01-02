@@ -10,7 +10,7 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ### Added
 
-- **A site's mail and login secrets can be sent to it safely.** They are set from a shell on the host and never through the web interface, so whoever holds them had to get them to the operator, often by ordinary mail. [scripts/lib/seal_secrets.py](scripts/lib/seal_secrets.py) now makes a file only that site can open, signed with the release key, and the host agent's `apply-secrets` applies it without showing a password. **Each site runs `secrets-key` once first**, on agent 11 or later: re-run [the installer](scripts/updater/install-updater.sh) where `SELF_UPDATE` is off. See [docs/operations.md](docs/operations.md#send-a-site-its-secrets), which also says how to rotate the database, Redis and Borg passwords. **A password already sent by ordinary mail should be rotated.**
+- **A site's mail and login secrets can be sent to it safely.** They are set from a shell on the host and never through the web interface, so whoever holds them had to get them to the operator, often by ordinary mail. [scripts/lib/seal_secrets.py](scripts/lib/seal_secrets.py) now makes a file only that site can open, signed with the release key, and the host agent's `apply-secrets` applies it without showing a password. The site's public key is downloaded from its Maintenance tab. **Each site runs `secrets-key` once first**, on agent 11 or later: re-run [the installer](scripts/updater/install-updater.sh) where `SELF_UPDATE` is off. See [docs/operations.md](docs/operations.md#send-a-site-its-secrets), which also says how to rotate the database, Redis and Borg passwords. **A password already sent by ordinary mail should be rotated.**
 
 ### Fixed
 

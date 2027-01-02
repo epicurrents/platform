@@ -110,10 +110,12 @@ Login and mail settings are refused in every request, and the person who holds t
 
 | Command | What it does |
 |---|---|
-| `secrets-key [--replace]` | Makes the site's RSA-4096 key pair, or prints the one it has: the public key on stdout, its fingerprint on stderr. `--replace` makes a new pair, after which files sealed to the old one are refused. |
+| `secrets-key [--replace]` | Makes the site's RSA-4096 key pair, or prints the one it has: the public key on stdout, its fingerprint on stderr. The heartbeat carries the public key, and the Maintenance tab offers it for download. `--replace` makes a new pair, after which files sealed to the old one are refused. |
 | `apply-secrets FILE [--yes]` | Checks the file, shows what it changes, asks, rewrites `.env` and recreates the containers that read the settings. |
 
 **The file.** `{"format": "epicurrents-sealed-secrets", "body": <base64>, "signature": <base64>}`. The signature is Ed25519 by the release key over the line `epicurrents sealed secrets v1` and the body's bytes, so a signature over a package manifest cannot stand for one over a sealed file. The body is JSON: `protocol`, `site` (the SHA-256 of the DER encoding of the site's public key), `issued_at` and `expires_at` in epoch seconds, and `values`, each an RSA-OAEP block with SHA-256. Setting names are readable in it.
+
+**Where the public key comes from.** Downloaded from the site's own Maintenance tab, it is as genuine as the site. Somebody who controls the web tier could show a key of their own there and would gain little: the containers of that tier receive all of `.env`, so from their next start they hold every setting a sealed file can carry. They would also need the file itself, and the real host refuses it as made for another site. A key that came by mail has none of this behind it, which is why `trust` then asks for the fingerprint.
 
 **What is checked.** The signature against `release.pub` or `release.pub.next`, the site, the expiry, and that the file was made after the last one applied here, which the agent keeps in its state directory: an old file would otherwise bring back a revoked password. Then every setting against `SEALABLE_KEYS` in the agent and every value against its kind, as for [a configuration change](#configuration-changes). The signature adds no trust, since whoever holds the release key already decides what runs here as root.
 

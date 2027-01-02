@@ -18,7 +18,8 @@
  * the Configuration section requests it. One job runs at a time, except that
  * a worker job may run beside a configuration change awaiting confirmation.
  * Login and mail settings are not among the configurable ones: they are set
- * from a shell on the host.
+ * from a shell on the host, by hand or from a file sealed to the site's key,
+ * whose public half can be downloaded here.
  *
  * A package is uploaded as the three files the packager writes, picked
  * together from one file input and sorted by name; the server checks the
@@ -56,6 +57,7 @@ import {
 import { useDialog } from '#composables/useDialog'
 import { usePolling } from '#composables/usePolling'
 import { t } from '#i18n'
+import { saveBlob } from '#lib/download'
 import { errorDetail } from '#lib/http'
 import { packageStateHint, packageStateLabel } from '#lib/maintenanceLabels'
 import { stepUpBody } from '#lib/stepUp'
@@ -167,6 +169,8 @@ const releaseKeySummary = computed(() => {
     const trusted = agent.next_key_id ? `${agent.key_id}, ${agent.next_key_id}` : agent.key_id
     return t('{platform} (agent trusts {trusted})', SCOPE, { platform, trusted })
 })
+/** The public key files with this site's mail and login secrets are encrypted to. */
+const secretsKey = computed(() => status.value?.agent.secrets_key ?? null)
 const uploadReady = computed(() => Boolean(picked.package && picked.manifest && picked.signature))
 
 const agentSummary = computed(() => {
@@ -394,6 +398,14 @@ async function confirmRun () {
         'neutral',
     )
     router.push({ name: 'admin-maintenance-job', params: { id: job.job_id } })
+}
+
+/** Save the site's public key under the site's own name, which tells several sites' files apart. */
+function downloadSecretsKey () {
+    if (!secretsKey.value) {
+        return
+    }
+    saveBlob(new Blob([secretsKey.value.trimEnd(), '\n'], { type: 'application/x-pem-file' }), `${location.hostname}.pub`)
 }
 
 /** Open the update form with this package chosen. */
@@ -644,6 +656,15 @@ onBeforeUnmount(() => {
                 <template v-if="hostTier">
                     <dt>{{ t('Release key', SCOPE) }}</dt>
                     <dd>{{ releaseKeySummary }}</dd>
+                </template>
+                <template v-if="secretsKey">
+                    <dt>{{ t('Key for sealed files', SCOPE) }}</dt>
+                    <dd>
+                        <wa-button appearance="plain" size="s" @click="downloadSecretsKey">
+                            <wa-icon name="download" slot="start"></wa-icon>
+                            {{ t('Download public key', SCOPE) }}
+                        </wa-button>
+                    </dd>
                 </template>
             </dl>
 

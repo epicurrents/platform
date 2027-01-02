@@ -101,7 +101,7 @@ Federated peers receive the same 503 with `Retry-After`; the federation client m
 
 ```
 update/agent.json                 agent (published): heartbeat — version, enabled, self_update, runtime, last_run,
-                                  capabilities, updater_script, key_id, next_key_id,
+                                  capabilities, updater_script, key_id, next_key_id, secrets_key,
                                   snapshots[{name, taken_at, version, code, migrations}]
 update/maintenance.json           agent or update.sh (published): lock flag, see above
 update/erasures.jsonl             Django: account erasures {at, user_id, date_joined}, appended by erase_user; the agent

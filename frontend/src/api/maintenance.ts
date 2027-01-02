@@ -42,6 +42,8 @@ export interface AgentStatus {
     key_id: string | null
     /** The id of a successor key a release announced, trusted until a package signed with it verifies. */
     next_key_id: string | null
+    /** The public key files with this site's mail and login secrets are encrypted to, once the host has made one. */
+    secrets_key?: string | null
     /** The version of the agent's list of configurable settings, when it carries one. */
     configurable_keys?: string | null
     snapshots: HostSnapshot[]
