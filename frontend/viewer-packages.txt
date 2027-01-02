@@ -4,11 +4,11 @@
 # "builder" is the frontend/viewer commit the rest was built with. Bumping the submodule means
 # recording a set that builds with it; a release's manifest.json names the commits it was made from.
 # Every public package is here, since the lockfile and the interface's type-check need them all.
-builder a6bc27ffd1433da203f8de35ba809f6b7433cae4
+builder 4e12db17eb1d02ce6238337c77e17496e1623870
 util/scoped-event-log https://github.com/sam-19/scoped-event-log adf2574447de04597fd1f9711ad912defb85a2d5
 util/scoped-event-bus https://github.com/sam-19/scoped-event-bus f2671266728e1ce5cdefd497670cca2d680f723f
-util/asymmetric-io-mutex https://github.com/sam-19/asymmetric-io-mutex e2236a5bcc562db12ba40e6eb2ec0ec026940909
-epicurrents/core https://github.com/epicurrents/core 275a5163f8f256f8ec4d7b084811e417eedd9ad4
+util/asymmetric-io-mutex https://github.com/sam-19/asymmetric-io-mutex ac98113bfccd101fcd079aef227649e1b247f108
+epicurrents/core https://github.com/epicurrents/core a0714e02a62244b4e0b3660e7c72e01bb592052c
 epicurrents/acc-module https://github.com/epicurrents/acc-module 737691b2ae89c5c830c5cf19862f954560c2f089
 epicurrents/doc-module https://github.com/epicurrents/doc-module 031f5fa681c79cd7d66fe90cde2f13d1d287fea9
 epicurrents/eeg-module https://github.com/epicurrents/eeg-module b1e5490a1d17a7b476c1159869d5b94b7fe20691
@@ -22,5 +22,5 @@ epicurrents/htm-reader https://github.com/epicurrents/htm-reader ffffb7372f1a94b
 epicurrents/pdf-reader https://github.com/epicurrents/pdf-reader befc56426a4dd5aa607354214c384f33faa0bb0e
 epicurrents/wav-reader https://github.com/epicurrents/wav-reader 2c6cef13c79008dda7578552c3ee4936453a1648
 epicurrents/onnx-service https://github.com/epicurrents/onnx-service e29044552364438b2b08f78cca67d908a19f0abd
-epicurrents/pyodide-service https://github.com/epicurrents/pyodide-service 205fb6b0fa89207637bbe25993468273ae8ce427
+epicurrents/pyodide-service https://github.com/epicurrents/pyodide-service d9c667968220557b5fdd9dc0e1fa0e3e9f09750a
 interface https://github.com/epicurrents/interface d29fd45b037fa2a33d26e1d4fc52d74929bb8335
