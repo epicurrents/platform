@@ -203,6 +203,18 @@ step_image() {
 }
 run_step image step_image
 
+# ── The bind-mount sources ───────────────────────────────────────────────────
+# The package drop directory, and under it what the platform and the host agent
+# exchange; and the default source of the read-only linked-recordings mount.
+# Created by this unprivileged run before the first container that mounts either:
+# Docker makes a missing source itself, as root, and the web tier could then
+# never write a request into the spool; Podman refuses to start without it. Not
+# a step of its own — there is nothing to report.
+if ! mkdir -p update/packages update/jobs; then
+    die "This account cannot write to update/, which an earlier run may have left to root. Hand it over with \`sudo chown -R \"\$(id -un):\$(id -gn)\" update\` and run this script again."
+fi
+mkdir -p linked
+
 # ── 6. Generate .env (first run) ─────────────────────────────────────────────
 # init_env auto-fills SECRET_KEY, BORG_PASSPHRASE, ADMIN_PASSWORD, the VAPID
 # keypair, and the federation Ed25519 keypair. Other values (DB credentials,
@@ -454,17 +466,6 @@ fi
 if [ -f .env ] && grep -qE '^PROXY_DOMAIN=[^[:space:]]' .env; then
     COMPOSE_PROD="$COMPOSE_PROD -f docker-compose.proxy.yml"
 fi
-
-# ── The maintenance spool ────────────────────────────────────────────────────
-# The package drop directory, and under it what the platform and the host agent
-# exchange. Created by this unprivileged run before the production overlay
-# bind-mounts it: a source the runtime creates itself belongs to root, and the
-# web tier could then never write a request into it. Not a step of its own —
-# there is nothing to report.
-mkdir -p update/packages update/jobs
-# The default source of the read-only linked-recordings mount, created for the same reason: Podman refuses a
-# bind source that does not exist, and Docker would create it as root.
-mkdir -p linked
 
 # ── 9. Start the stack ───────────────────────────────────────────────────────
 
