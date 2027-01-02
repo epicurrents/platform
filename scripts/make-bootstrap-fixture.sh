@@ -40,7 +40,14 @@
 #   --with-project NAME  Also copy projects/NAME. Repeatable. With --dist (or the
 #                        default fixture) a single project is activated
 #                        (EPICURRENTS_PROJECT) so its migrations run and API mounts.
+#                        Only the files git tracks ship, and the rest are named in
+#                        the output; the same holds for a plugin or a converter that is
+#                        a git repository of its own. See --with-untracked.
 #   --with-projects      Copy every projects/* tree (none auto-activated).
+#   --with-untracked     Ship the untracked files of those too, such as
+#                        an asset its .gitignore leaves out. Only the names in
+#                        SECRET_EXCLUDES are then kept back, so look at what lies
+#                        in the directory first.
 #   --with-plugin NAME   Also copy plugins/NAME and activate it
 #                        (EPICURRENTS_PLUGINS) so its migrations run and its API
 #                        mounts. Repeatable. With --dist every other plugin is
@@ -282,6 +289,7 @@ FEDERATION=false
 PROJECTS=()
 PLUGINS=()
 CONVERTERS=()
+WITH_UNTRACKED=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -289,6 +297,7 @@ while [ $# -gt 0 ]; do
         --with-frontend) WITH_FRONTEND=true ;;
         --with-projects) WITH_ALL_PROJECTS=true ;;
         --with-plugins) WITH_ALL_PLUGINS=true ;;
+        --with-untracked) WITH_UNTRACKED=true ;;
         --demo) DEMO=true ;;
         --dist) DIST=true ;;
         --tarball) TARBALL=true ;;
@@ -687,7 +696,8 @@ COMMON_EXCLUDES=(
 )
 # A site's secrets, at any depth, in every copy: a project or plugin is its own
 # repository and may keep a .env or a key in its working tree, ignored by its
-# .gitignore, and the copy works from the tree, not from git. Applied to a
+# .gitignore. copy_addon leaves out what git does not track, so this list is what
+# holds for the other copies and for a secret somebody committed. Applied to a
 # package these would replace the target deployment's own files. The template
 # is the one env file that ships. update.sh refuses a package carrying any of
 # these names and keeps the deployment's own; scripts/tests/test_update_secrets.py
@@ -734,6 +744,84 @@ FRONTEND_EXCLUDES=(
     --exclude '.vite'
     --exclude '*.tsbuildinfo'
 )
+
+# Copy an add-on's directory, $1 (projects/NAME, plugins/NAME or a converter's
+# checkout), to $2 in the package. Further arguments are passed to rsync.
+#
+# A working tree holds what its owner keeps beside the code: an env file under a
+# name of their own, a credentials file, a database dump, a recording. No list of
+# names covers those, so only what git tracks ships, with SECRET_EXCLUDES as the
+# second check. The directories the platform itself tracks under plugins/ keep the
+# plain copy, because the built OHIF viewer there is untracked and has to ship, and
+# so does a converter unpacked from an archive, which git knows nothing about.
+copy_addon() {
+    local rel="$1" to="$DEST/$2" src="$REPO_ROOT/$1" lists left sub
+    shift 2
+    if [ "$WITH_UNTRACKED" = true ] || { [[ "$rel" != projects/* ]] && [ ! -e "$src/.git" ]; }; then
+        rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" "$@" "$src/" "$to/"
+        return 0
+    fi
+    lists="$(mktemp -d)"
+    if ! tracked_in "$src" "" "$lists"; then
+        rm -rf "$lists"
+        die "git cannot list the files of $rel, so the package cannot tell the code from what lies beside it. Make $rel a git repository, or pass --with-untracked after looking at what it holds."
+    fi
+    if [ ! -s "$lists/files" ]; then
+        rm -rf "$lists"
+        die "git tracks no file in $rel. Add and commit its code there first, or pass --with-untracked after looking at what it holds."
+    fi
+    mkdir -p "$to"
+    rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" "$@" --from0 --files-from="$lists/files" "$src/" "$to/"
+    left="$(untracked_in "$src" "")"
+    while IFS= read -r -d '' sub; do
+        left="$left"$'\n'"$(untracked_in "$src/$sub" "$sub/")"
+    done < "$lists/nested"
+    while IFS= read -r -d '' sub; do
+        warn "Nothing of $rel/$sub ships: $rel tracks it as a git repository of its own, and it is not checked out here. Check it out if the package needs it (git submodule update --init, for a submodule)."
+    done < "$lists/absent"
+    rm -rf "$lists"
+    left="$(printf '%s\n' "$left" | sed '/^$/d')"
+    if [ -n "$left" ]; then
+        warn "Left out of $rel, because git does not track it (git add what the package needs, or pass --with-untracked):"
+        printf '%s\n' "$left" | sed 's/^/    /' >&2
+    fi
+}
+
+# Append the tracked files of the repository $1 to the file "files" in the
+# directory $3, each behind the prefix $2 and ended by a NUL. A repository inside
+# it, which git lists as one entry of mode 160000, contributes its own tracked
+# files, whether or not a .gitmodules names it: rsync would make an empty
+# directory of the bare entry. The nested repositories go to "nested", those not checked out to "absent".
+tracked_in() {
+    local dir="$1" prefix="$2" out="$3" entry f stage
+    touch "$out/files" "$out/nested" "$out/absent"
+    stage="$(mktemp "$out/stage.XXXXXX")"
+    git -C "$dir" ls-files -z --stage > "$stage" || return 1
+    while IFS= read -r -d '' entry; do
+        f="${entry#*$'\t'}"
+        if [[ "$entry" == 160000\ * ]]; then
+            # Without a .git of its own, git would answer for the repository around it.
+            if [ -e "$dir/$f/.git" ]; then
+                printf '%s\0' "$prefix$f" >> "$out/nested"
+                tracked_in "$dir/$f" "$prefix$f/" "$out" || return 1
+            else
+                printf '%s\0' "$prefix$f" >> "$out/absent"
+            fi
+        # A tracked file deleted in the working tree is still listed, and rsync
+        # would fail on it.
+        elif [ -e "$dir/$f" ] || [ -L "$dir/$f" ]; then
+            printf '%s\0' "$prefix$f" >> "$out/files"
+        fi
+    done < "$stage"
+}
+
+# The untracked files of the repository $1, each behind the prefix $2, without the
+# caches nobody would look for in a package.
+untracked_in() {
+    git -C "$1" -c core.quotePath=false ls-files --others --directory --no-empty-directory \
+        | grep -vE '(^|/)(__pycache__|node_modules|\.pytest_cache|\.ruff_cache|\.DS_Store)(/|$)' \
+        | while IFS= read -r f; do printf '%s%s\n' "$2" "$f"; done || true
+}
 
 # ── Copy ─────────────────────────────────────────────────────────────────────
 
@@ -951,8 +1039,7 @@ if [ ${#PROJECTS[@]} -gt 0 ]; then
     mkdir -p "$DEST/projects"
     for p in "${PROJECTS[@]}"; do
         [ -d "$REPO_ROOT/projects/$p" ] || die "Project not found: projects/$p"
-        rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" \
-            "$REPO_ROOT/projects/$p/" "$DEST/projects/$p/"
+        copy_addon "projects/$p" "projects/$p"
         ok "projects/$p/"
     done
     if [ ${#PROJECTS[@]} -eq 1 ]; then
@@ -994,8 +1081,7 @@ if [ ${#CARRIED_PLUGINS[@]} -gt 0 ]; then
     mkdir -p "$DEST/plugins"
     for p in "${CARRIED_PLUGINS[@]}"; do
         [ -d "$REPO_ROOT/plugins/$p" ] || die "Plugin not found: plugins/$p"
-        rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" \
-            "$REPO_ROOT/plugins/$p/" "$DEST/plugins/$p/"
+        copy_addon "plugins/$p" "plugins/$p"
         ok "plugins/$p/"
     done
     # Mirror of the projects marker above: each plugin imports as plugins.<name>.
@@ -1017,9 +1103,8 @@ ok "bundled-converters/README.md"
 ACTIVE_CONVERTERS=""
 CONVERTER_SOURCES=""
 for c in ${CONVERTERS[@]+"${CONVERTERS[@]}"}; do
-    rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" \
-        --exclude '/build/' --exclude '/dist/' --exclude '*.egg-info' --exclude '.venv' --exclude '.tox' \
-        "$REPO_ROOT/recordings/converters/$c/" "$DEST/bundled-converters/$c/"
+    copy_addon "recordings/converters/$c" "bundled-converters/$c" \
+        --exclude '/build/' --exclude '/dist/' --exclude '*.egg-info' --exclude '.venv' --exclude '.tox'
     _licence="$(sed -n 's/^license[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
         "$REPO_ROOT/recordings/converters/$c/pyproject.toml" 2>/dev/null || true)"
     ok "bundled-converters/$c/ (licence: ${_licence:-not read from pyproject.toml; check its LICENSE})"

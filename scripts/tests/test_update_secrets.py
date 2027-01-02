@@ -183,22 +183,90 @@ class TestThePackagerLeavesSecretsBehind:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(BUILDER)
         (tree / ".env.example").write_text("PROJECT_SECRET=\n")
+        # Everything is tracked at this point: the names are the check that holds for a secret somebody committed.
+        subprocess.run(["git", "init", "-q", str(tree)], check=True)
+        subprocess.run(["git", "-C", str(tree), "add", "-A", "-f"], check=True)
         try:
             yield name
         finally:
             shutil.rmtree(tree)
 
-    def test_only_the_template_ships(self, tmp_path, project_with_secrets):
-        dest = tmp_path / "pkg"
-        result = subprocess.run(
-            ["bash", str(PACKAGER), str(dest), "--with-project", project_with_secrets],
+    def _package(self, tmp_path, project, *args):
+        return subprocess.run(
+            ["bash", str(PACKAGER), str(tmp_path / "pkg"), "--with-project", project, *args],
             check=False,
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
         )
+
+    def test_what_git_does_not_track_is_left_out_and_named(self, tmp_path, project_with_secrets):
+        tree = REPO_ROOT / "projects" / project_with_secrets
+        (tree / ".gitignore").write_text("*.netrc\n")
+        (tree / "prod.env").write_text(BUILDER)
+        (tree / "my.netrc").write_text(BUILDER)
+        (tree / "deleted.py").write_text("")
+        subprocess.run(["git", "-C", str(tree), "add", "deleted.py"], check=True)
+        (tree / "deleted.py").unlink()
+        result = self._package(tmp_path, project_with_secrets)
         assert result.returncode == 0, result.stderr
-        shipped = dest / "projects" / project_with_secrets
+        shipped = tmp_path / "pkg" / "projects" / project_with_secrets
+        assert (shipped / "apps.py").is_file()
+        assert (shipped / "migrations" / "__init__.py").is_file()
+        for rel in ("prod.env", "my.netrc", ".git"):
+            assert not (shipped / rel).exists(), rel
+        left_out = result.stderr.split("Left out of", 1)[1]
+        assert "prod.env" in left_out and "my.netrc" in left_out
+
+    def test_a_nested_repository_ships_what_it_tracks_and_names_the_rest(self, tmp_path, project_with_secrets):
+        # git lists a repository inside another one as a single entry, so the packager asks it separately.
+        tree = REPO_ROOT / "projects" / project_with_secrets
+        nested = tree / "vendored"
+        nested.mkdir()
+        (nested / "code.py").write_text("")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"]
+        git += ["-c", "core.hooksPath=/dev/null", "-C"]
+        subprocess.run([*git, str(nested), "init", "-q"], check=True)
+        subprocess.run([*git, str(nested), "add", "code.py"], check=True)
+        subprocess.run([*git, str(nested), "commit", "-q", "-m", "code"], check=True)
+        subprocess.run([*git, str(tree), "add", "vendored"], check=True, capture_output=True)
+        (nested / "prod.env").write_text(BUILDER)
+        result = self._package(tmp_path, project_with_secrets)
+        assert result.returncode == 0, result.stderr
+        shipped = tmp_path / "pkg" / "projects" / project_with_secrets / "vendored"
+        assert (shipped / "code.py").is_file()
+        assert not (shipped / "prod.env").exists()
+        assert not (shipped / ".git").exists()
+        assert "    vendored/prod.env\n" in result.stderr
+
+    def test_a_nested_repository_that_is_not_checked_out_is_named(self, tmp_path, project_with_secrets):
+        tree = REPO_ROOT / "projects" / project_with_secrets
+        entry = f"160000,{'1' * 40},vendored"
+        subprocess.run(["git", "-C", str(tree), "update-index", "--add", "--cacheinfo", entry], check=True)
+        (tree / "vendored").mkdir()
+        result = self._package(tmp_path, project_with_secrets)
+        assert result.returncode == 0, result.stderr
+        assert not (tmp_path / "pkg" / "projects" / project_with_secrets / "vendored").exists()
+        assert f"Nothing of projects/{project_with_secrets}/vendored ships" in result.stderr
+
+    def test_untracked_files_ship_on_request_and_the_names_still_hold(self, tmp_path, project_with_secrets):
+        (REPO_ROOT / "projects" / project_with_secrets / "model.onnx").write_text("weights")
+        result = self._package(tmp_path, project_with_secrets, "--with-untracked")
+        assert result.returncode == 0, result.stderr
+        shipped = tmp_path / "pkg" / "projects" / project_with_secrets
+        assert (shipped / "model.onnx").is_file()
+        assert not (shipped / ".env").exists()
+
+    def test_a_project_git_does_not_know_is_refused(self, tmp_path, project_with_secrets):
+        shutil.rmtree(REPO_ROOT / "projects" / project_with_secrets / ".git")
+        result = self._package(tmp_path, project_with_secrets)
+        assert result.returncode != 0
+        assert "git tracks no file in" in result.stderr and "--with-untracked" in result.stderr
+
+    def test_only_the_template_ships(self, tmp_path, project_with_secrets):
+        result = self._package(tmp_path, project_with_secrets)
+        assert result.returncode == 0, result.stderr
+        shipped = tmp_path / "pkg" / "projects" / project_with_secrets
         assert (shipped / "apps.py").is_file()
         assert (shipped / ".env.example").is_file()
         for rel in (".env", ".env.production", "signing.pem", "keys/oidc.key", ".coverage", "smtp-password"):

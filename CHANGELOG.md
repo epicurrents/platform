@@ -8,6 +8,11 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Changed
+
+- **A package carries only the files of a project that git tracks.** `scripts/make-bootstrap-fixture.sh` copied the project's whole directory except a list of names such as `.env` and `*.key`, so a `prod.env`, a `.netrc`, a database dump or a recording kept beside the code went into the package. The same holds for a plugin or a converter that is a git repository of its own. The packager names what it leaves out. **If a package needs an untracked file**, such as a model your `.gitignore` leaves out, commit it or pass `--with-untracked`, which brings back the earlier copy. A project that is no git repository needs the flag too. **Look through packages you have already handed out** for files that should not have left the machine.
+- **The frontend is built from newer viewer packages.** [frontend/viewer-packages.txt](frontend/viewer-packages.txt) names the commits that go with the viewer submodule. They bring annotation sets, which hold the annotations of several authors apart, and take the viewer's build to a Vite version without the known flaws of its development server.
+
 ### Fixed
 
 - **An update through the host agent no longer takes a site down when SELinux keeps `rsync` from `backups/`.** That happens on AlmaLinux when `backups/` is a link to a directory without the `container_file_t` label. The update failed at the copy, the automatic rollback failed at the same place, and the site stayed down until somebody repaired it from a shell. `update.sh` now tries the read before it stops anything, and refuses with the two commands that label the directory. The agent runs the installed release's copy of `update.sh`, so the check counts from the update after this one: label the directory before this one.
