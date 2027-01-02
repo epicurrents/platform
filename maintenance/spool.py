@@ -65,6 +65,8 @@ AGENT_STALE_SECONDS = 120
 LOG_TAIL_BYTES = 64 * 1024
 # The agent bounds its failure report at this many characters (FAILURE_CAP in the agent).
 FAILURE_CAP = 8000
+# The public key sealed files are encrypted to, as the agent publishes it.
+SECRETS_KEY_RE = re.compile(r"-----BEGIN PUBLIC KEY-----\n(?:[A-Za-z0-9+/=]{1,64}\n){1,24}-----END PUBLIC KEY-----\n?")
 # A snapshot name as the agent reports them; anything else in a heartbeat's
 # snapshot list is dropped rather than shown.
 SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]{8}-[0-9]{6}$")
@@ -341,6 +343,7 @@ def agent_summary(now: datetime | None = None) -> dict:
             "self_update": None,
             "key_id": None,
             "next_key_id": None,
+            "secrets_key": None,
             "configurable_keys": None,
             "snapshots": [],
         }
@@ -348,6 +351,9 @@ def agent_summary(now: datetime | None = None) -> dict:
     last_run = data.get("last_run") if isinstance(data.get("last_run"), str) else None
     seen = parse_timestamp(last_run)
     stale = seen is None or (now - seen).total_seconds() > AGENT_STALE_SECONDS
+    secrets_key = data.get("secrets_key")
+    if not isinstance(secrets_key, str) or not SECRETS_KEY_RE.fullmatch(secrets_key):
+        secrets_key = None
     capabilities = data.get("capabilities")
     # The agent writes numbers as strings; either spelling is accepted.
     updater_script = data.get("updater_script")
@@ -367,6 +373,7 @@ def agent_summary(now: datetime | None = None) -> dict:
         "self_update": data["self_update"] if isinstance(data.get("self_update"), bool) else None,
         "key_id": _optional_str(data.get("key_id")),
         "next_key_id": _optional_str(data.get("next_key_id")),
+        "secrets_key": secrets_key,
         "configurable_keys": _optional_str(data.get("configurable_keys")),
         "snapshots": _snapshot_rows(data.get("snapshots")),
     }

@@ -47,6 +47,14 @@
 # whether the platform answers ready, whether or not it is enabled for
 # updates: an outbound ping, for a deployment no monitor can reach.
 #
+# Two commands are for root at a shell and never run from the timer or on a
+# request. secrets-key makes the key pair sealed files are encrypted to and
+# prints its public half. apply-secrets FILE checks a file the release key
+# signed, shows what it changes without showing a password, and writes it into
+# .env. Login and mail settings travel this way and no other.
+#   epicurrents-updater.sh secrets-key [--replace]
+#   epicurrents-updater.sh apply-secrets FILE [--yes]
+#
 # Configuration: /etc/epicurrents-updater/config (see install-updater.sh).
 # The full protocol is in docs/engineering-notes/remote-maintenance-design.md.
 #
@@ -55,7 +63,7 @@ set -euo pipefail
 # the files it publishes into the spool set their own mode.
 umask 077
 
-AGENT_VERSION=10
+AGENT_VERSION=11
 PROTOCOL=1
 OPERATION_UPDATE="platform.update"
 OPERATION_BACKUP="platform.backup"
@@ -67,6 +75,9 @@ UPDATER_SCRIPT_CODE_ONLY=3
 UPDATER_SCRIPT_PRUNE=5
 # update.sh from this version on takes --rollback --config-only.
 UPDATER_SCRIPT_CONFIG_ONLY=7
+# update.sh from this version on keeps, through a rollback, what a sealed file
+# set after the snapshot was taken.
+UPDATER_SCRIPT_KEEPS_SEALED=10
 
 CONFIG_DIR="${EPICURRENTS_UPDATER_CONFIG_DIR:-/etc/epicurrents-updater}"
 LIB_DIR="${EPICURRENTS_UPDATER_LIB_DIR:-/usr/local/lib/epicurrents-updater}"
@@ -121,11 +132,39 @@ CONFIG_NEVER_SET='^(SECRET_KEY|DB_[A-Z0-9_]*|REDIS_PASSWORD|CELERY_BROKER_URL|CE
 # maintenance/configuration.py, which refuses them in every settings file.
 CONFIG_SHELL_ONLY='^(OIDC_[A-Z0-9_]*|EMAIL_[A-Z0-9_]*|FRONTEND_URL)$'
 CONFIG_REFUSED="$CONFIG_NEVER_SET|$CONFIG_SHELL_ONLY"
+# The key pair sealed files are encrypted to, made by secrets-key.
+SECRETS_KEY="$CONFIG_DIR/secrets.key"
+SECRETS_PUB="$CONFIG_DIR/secrets.pub"
+# The settings a sealed file may set, in the shape of the configurable list.
+# The same table as SEALABLE in scripts/lib/seal_secrets.py, which makes the
+# files; scripts/tests/test_sealed_secrets.py keeps the two equal.
+SEALABLE_KEYS='{"protocol": 1, "version": "0.0.0", "keys": {
+"BORG_MONITOR_URL": {"kind": "url", "secret": true},
+"EMAIL_BACKEND": {"kind": "choice", "secret": false, "choices": ["django.core.mail.backends.smtp.EmailBackend", "django.core.mail.backends.console.EmailBackend"]},
+"EMAIL_FROM": {"kind": "email", "secret": false},
+"EMAIL_HOST": {"kind": "hostname", "secret": false},
+"EMAIL_HOST_PASSWORD": {"kind": "token", "secret": true},
+"EMAIL_HOST_USER": {"kind": "token", "secret": false},
+"EMAIL_PORT": {"kind": "integer", "secret": false, "min": 1, "max": 65535},
+"EMAIL_TIMEOUT": {"kind": "integer", "secret": false, "min": 1, "max": 300},
+"EMAIL_USE_SSL": {"kind": "boolean", "secret": false},
+"EMAIL_USE_TLS": {"kind": "boolean", "secret": false},
+"OIDC_AUTO_CREATE_USERS": {"kind": "boolean", "secret": false},
+"OIDC_ENABLED": {"kind": "boolean", "secret": false},
+"OIDC_ENTRA_ALLOWED_DOMAINS": {"kind": "hostname_list", "secret": false},
+"OIDC_ENTRA_CLIENT_ID": {"kind": "token", "secret": false},
+"OIDC_ENTRA_CLIENT_SECRET": {"kind": "token", "secret": true},
+"OIDC_ENTRA_TENANT_ID": {"kind": "token", "secret": false},
+"OIDC_LINK_BY_VERIFIED_EMAIL": {"kind": "boolean", "secret": false},
+"OIDC_REDIRECT_URI": {"kind": "url", "secret": false}
+}}'
 # The state of record, root's own. The spool holds copies of some of it.
 STATE_JOBS="$STATE_DIR/jobs"
 ACTIVE_LOCK="$STATE_DIR/active.lock"
 STATE_FLAG="$STATE_DIR/maintenance.json"
 STATE_HEARTBEAT="$STATE_DIR/agent.json"
+# When the last sealed file applied here was made; an older one is refused.
+STATE_SECRETS="$STATE_DIR/secrets.json"
 # When the run of update.sh in progress should have ended, as epoch seconds;
 # absent between runs.
 RUN_DEADLINE="$STATE_DIR/run-deadline"
@@ -881,6 +920,17 @@ PY
 #   report LIST ROOT OUT NEVER   write to OUT what .env holds for each setting
 #                                on the list: the value of one that is not
 #                                secret, set-or-unset alone for one that is
+#   fingerprint PUB              the SHA-256 of a public key's DER encoding
+#   open-sealed FILE SITE_KEY SITE_PUB STATE ROOT DELTA RELEASE_KEY...
+#                                every check a sealed file must pass, with the
+#                                sealable table on stdin; writes its values to
+#                                DELTA and prints what it changes, one line per
+#                                setting, a secret's value left out
+#   apply-sealed DELTA ROOT SAVED STATE   keep .env as SAVED, rewrite it as apply does
+#                                and note in ROOT/.env.rotated which settings
+#                                were set and when
+#   restore-sealed ROOT SAVED    put .env and .env.rotated back as they were
+#   record-sealed DELTA STATE    remember when the applied file was made
 # A value is checked twice over. Whatever its kind it carries no control
 # character, no whitespace at either end, and none of the characters that mean
 # something to a reader of the file: $ and backslash, which compose expands, #,
@@ -888,7 +938,7 @@ PY
 # is no kind that takes free text.
 
 read -r -d '' CONFIG_PY <<'PY' || true
-import datetime, json, os, re, secrets, stat, sys
+import base64, datetime, hashlib, json, os, re, secrets, stat, subprocess, sys, tempfile
 
 KEY = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
@@ -1113,68 +1163,78 @@ def cmd_check(list_path, delta_path, root, never, request_path):
     print("; ".join(parts))
 
 
+def write_beside(root_fd, name, data, info):
+    """Replace *name* in the deployment root with *data*, keeping the owner and mode in *info*."""
+    for entry in os.listdir(root_fd):
+        if TEMP.fullmatch(entry):
+            try:
+                os.unlink(entry, dir_fd=root_fd)
+            except OSError:
+                pass
+    temp = f".env.agent-{secrets.token_hex(8)}.tmp"
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | CLOEXEC, 0o600, dir_fd=root_fd)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            if os.geteuid() == 0:
+                os.fchown(fd, info.st_uid, info.st_gid)
+            os.fchmod(fd, stat.S_IMODE(info.st_mode))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(temp, name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    except BaseException:
+        try:
+            os.unlink(temp, dir_fd=root_fd)
+        except OSError:
+            pass
+        raise
+    os.fsync(root_fd)
+
+
+def rewritten(text, sets, clears, origin):
+    """The text of .env with *sets* and *clears* carried out, and a line on what was done to each."""
+    sets, clears = dict(sets), set(clears)
+    lines = split_lines(text)
+    # Checked at acceptance too; the file may have been edited since.
+    refuse_duplicates(lines, set(sets) | clears)
+    out, done = [], []
+    for line in lines:
+        name = key_of(line)
+        if name in clears:
+            clears.discard(name)
+            done.append(f"removed {name}")
+            continue
+        if name in sets:
+            # The line's own indentation, `export` and ending are kept.
+            lead = line[: ENV_LINE.match(line).start(1)]
+            ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+            out.append(f"{lead}{name}={sets.pop(name)}{ending}")
+            done.append(f"replaced {name}")
+            continue
+        out.append(line)
+    done.extend(f"absent {name}, nothing to remove" for name in sorted(clears))
+    if sets:
+        ending = "\r\n" if lines and lines[-1].endswith("\r\n") else "\n"
+        if out and not out[-1].endswith("\n"):
+            out[-1] += ending
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        out.append(f"{ending if out else ''}# Set from {origin} on {today}.{ending}")
+        for name in sorted(sets):
+            out.append(f"{name}={sets[name]}{ending}")
+            done.append(f"added {name}")
+    return "".join(out).encode("utf-8", "surrogateescape"), done
+
+
 def cmd_apply(delta_path, root):
     sets, clears = read_delta(delta_path)
-    sets, clears = dict(sets), set(clears)
     root_fd = open_root(root)
     try:
         text, info = read_env(root_fd)
-        lines = split_lines(text)
-        # Checked at acceptance too; the file may have been edited since.
-        refuse_duplicates(lines, set(sets) | clears)
-        out, done = [], []
-        for line in lines:
-            name = key_of(line)
-            if name in clears:
-                clears.discard(name)
-                done.append(f"removed {name}")
-                continue
-            if name in sets:
-                # The line's own indentation, `export` and ending are kept.
-                lead = line[: ENV_LINE.match(line).start(1)]
-                ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
-                out.append(f"{lead}{name}={sets.pop(name)}{ending}")
-                done.append(f"replaced {name}")
-                continue
-            out.append(line)
-        done.extend(f"absent {name}, nothing to remove" for name in sorted(clears))
-        if sets:
-            ending = "\r\n" if lines and lines[-1].endswith("\r\n") else "\n"
-            if out and not out[-1].endswith("\n"):
-                out[-1] += ending
-            today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-            out.append(f"{ending if out else ''}# Set from the Maintenance tab on {today}.{ending}")
-            for name in sorted(sets):
-                out.append(f"{name}={sets[name]}{ending}")
-                done.append(f"added {name}")
-        data = "".join(out).encode("utf-8", "surrogateescape")
-        for name in os.listdir(root_fd):
-            if TEMP.fullmatch(name):
-                try:
-                    os.unlink(name, dir_fd=root_fd)
-                except OSError:
-                    pass
-        temp = f".env.agent-{secrets.token_hex(8)}.tmp"
-        try:
-            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | CLOEXEC, 0o600, dir_fd=root_fd)
-            try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(fd, view):]
-                if os.geteuid() == 0:
-                    os.fchown(fd, info.st_uid, info.st_gid)
-                os.fchmod(fd, stat.S_IMODE(info.st_mode))
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.rename(temp, ".env", src_dir_fd=root_fd, dst_dir_fd=root_fd)
-        except BaseException:
-            try:
-                os.unlink(temp, dir_fd=root_fd)
-            except OSError:
-                pass
-            raise
-        os.fsync(root_fd)
+        data, done = rewritten(text, sets, clears, "the Maintenance tab")
+        write_beside(root_fd, ".env", data, info)
     finally:
         os.close(root_fd)
     for line in done:
@@ -1225,7 +1285,238 @@ def cmd_report(list_path, root, out, never):
         handle.write("\n")
 
 
-COMMANDS = {"list-version": cmd_list_version, "check": cmd_check, "apply": cmd_apply, "report": cmd_report}
+# ── Sealed files ──
+# {"format": "epicurrents-sealed-secrets", "body": base64, "signature": base64}.
+# The signature is the release key's, over SEALED_PREFIX and the body's bytes;
+# the prefix keeps a signature made for a package manifest from standing here,
+# and the other way round. The body is JSON: protocol, site (the fingerprint of
+# the key it is encrypted to), issued_at and expires_at in epoch seconds, and
+# values, each one RSA-OAEP block. Names are readable, values are not.
+
+SEALED_FORMAT = "epicurrents-sealed-secrets"
+SEALED_PREFIX = b"epicurrents sealed secrets v1\n"
+SEALED_CAP = 256 * 1024
+ROTATED = ".env.rotated"
+ROTATED_LINE = re.compile(r"([A-Z][A-Z0-9_]{0,63})\t([0-9]{8}-[0-9]{6})")
+
+
+def openssl(*args, data=None):
+    """The output of an openssl run, or None when it failed or the host has none."""
+    try:
+        done = subprocess.run(["openssl", *args], input=data, capture_output=True, check=False)
+    except OSError:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def verified(message, signature, key_path):
+    version = openssl("version") or b""
+    if re.match(rb"OpenSSL ([3-9]|[1-9][0-9])\.", version):
+        with tempfile.TemporaryDirectory() as scratch:
+            paths = [os.path.join(scratch, name) for name in ("message", "signature")]
+            for path, content in zip(paths, (message, signature)):
+                with open(path, "wb") as handle:
+                    handle.write(content)
+            return (
+                openssl(
+                    "pkeyutl", "-verify", "-pubin", "-inkey", key_path, "-rawin", "-in", paths[0], "-sigfile", paths[1]
+                )
+                is not None
+            )
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import serialization
+    except ImportError:
+        raise Refused("host", "this host needs OpenSSL 3, or python3 with cryptography, to check the signature")
+    try:
+        with open(key_path, "rb") as handle:
+            serialization.load_pem_public_key(handle.read()).verify(signature, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def fingerprint(path):
+    try:
+        with open(path, encoding="ascii") as handle:
+            pem = handle.read(65536)
+        lines = [line.strip() for line in pem.split("-----BEGIN PUBLIC KEY-----")[1].split("-----END")[0].splitlines()]
+        return hashlib.sha256(base64.b64decode("".join(lines), validate=True)).hexdigest()
+    except (OSError, ValueError, IndexError):
+        raise Refused("site", "this site has no key for sealed files; make one with secrets-key")
+
+
+def whole(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def moment(seconds):
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def unsealed_body(path, release_keys):
+    outer = load_json(path, SEALED_CAP, "file", "the sealed file")
+    if outer.get("format") != SEALED_FORMAT:
+        raise Refused("file", "this is not a sealed file")
+    try:
+        body = base64.b64decode(outer["body"], validate=True)
+        signature = base64.b64decode(outer["signature"], validate=True)
+    except (KeyError, TypeError, ValueError):
+        raise Refused("file", "the sealed file is damaged")
+    if not any(verified(SEALED_PREFIX + body, signature, key) for key in release_keys):
+        raise Refused("signature", "the file is not signed by a release key this host trusts; do not use it")
+    data = json.loads(body.decode("utf-8"))
+    if data.get("protocol") != 1:
+        raise Refused("file", "the file was made for a newer agent; update the platform first")
+    if not whole(data.get("issued_at")) or not whole(data.get("expires_at")):
+        raise Refused("file", "the file does not say when it was made")
+    if not isinstance(data.get("values"), dict) or not data["values"]:
+        raise Refused("file", "the file sets nothing")
+    return data
+
+
+def cmd_fingerprint(path):
+    print(fingerprint(path))
+
+
+def refuse_replay(issued_at, state):
+    if not os.path.lexists(state):
+        return
+    last = load_json(state, 65536, "state", f"the record of the last sealed file, {state},").get("issued_at")
+    if not whole(last):
+        raise Refused("state", f"the record of the last sealed file, {state}, is damaged")
+    if issued_at <= last:
+        raise Refused("replayed", f"a file made on {moment(last)} was already applied, and this one is not newer")
+
+
+def cmd_open_sealed(path, site_key, site_pub, state, root, delta_path, *release_keys):
+    keys = json.load(sys.stdin)["keys"]
+    site = fingerprint(site_pub)
+    data = unsealed_body(path, release_keys)
+    if data.get("site") != site:
+        raise Refused("site", "the file was made for another site, or for a key this site has since replaced")
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    if data["expires_at"] <= now:
+        raise Refused("expired", f"the file expired on {moment(data['expires_at'])}; ask for a new one")
+    if data["issued_at"] > now + 86400:
+        raise Refused("expired", "the file is dated in the future; check this host's clock")
+    refuse_replay(data["issued_at"], state)
+    sets = {}
+    for name, sealed in sorted(data["values"].items()):
+        if name not in keys:
+            shown = name if KEY.fullmatch(name) else "a setting with an unreadable name"
+            raise Refused("key", f"{shown} is not a setting this agent takes from a sealed file")
+        plain = openssl(
+            "pkeyutl", "-decrypt", "-inkey", site_key, "-pkeyopt", "rsa_padding_mode:oaep",
+            "-pkeyopt", "rsa_oaep_md:sha256", "-pkeyopt", "rsa_mgf1_md:sha256",
+            data=base64.b64decode(sealed, validate=True),
+        )
+        if plain is None:
+            raise Refused("site", f"{name} cannot be decrypted with this site's key")
+        try:
+            value = plain.decode("utf-8")
+        except ValueError:
+            raise Refused("value", f"{name}: the value is not text")
+        problem = value_problem(keys[name], value)
+        if problem:
+            raise Refused(problem[0], f"{name}: {problem[1]}")
+        sets[name] = value
+    root_fd = open_root(root)
+    try:
+        text, _ = read_env(root_fd)
+    finally:
+        os.close(root_fd)
+    lines = split_lines(text)
+    refuse_duplicates(lines, set(sets))
+    current = {key_of(line): file_value(line) for line in lines if key_of(line) in sets}
+    fd = os.open(delta_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"issued_at": data["issued_at"], "set": sets}, handle)
+    print(f"Signed by a trusted release key, made on {moment(data['issued_at'])}.")
+    for name, value in sets.items():
+        if keys[name].get("secret") is not False:
+            shown = "a new value, not shown"
+            was = "" if name in current else " (not set now)"
+            if current.get(name) == value:
+                shown = "the value it already has, not shown"
+        else:
+            shown = value
+            was = " (not set now)" if name not in current else f" (now {current[name] or 'empty'})"
+        print(f"  {name}: {shown}{was}")
+
+
+def read_small(root_fd, name):
+    """A plain file of the deployment root as bytes, or None when it is absent or not a plain file."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | CLOEXEC, dir_fd=root_fd)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read(65536) if stat.S_ISREG(os.fstat(fd).st_mode) else None
+
+
+def cmd_apply_sealed(delta_path, root, saved, state):
+    delta = load_json(delta_path, DELTA_CAP, "request", "the opened file")
+    # Again, now under the lock: a newer file may have been applied while this one waited at the prompt.
+    refuse_replay(delta["issued_at"], state)
+    sets = delta["set"]
+    root_fd = open_root(root)
+    try:
+        text, info = read_env(root_fd)
+        data, done = rewritten(text, sets, [], "a sealed file")
+        rotated = read_small(root_fd, ROTATED)
+        before = {"env": text, "rotated": None if rotated is None else rotated.decode("utf-8", "replace")}
+        fd = os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            json.dump(before, handle)
+        stamps = dict(ROTATED_LINE.findall(before["rotated"] or ""))
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+        stamps.update(dict.fromkeys(sets, now))
+        # First, so that no moment has a new value in .env that a rollback would not know to keep.
+        write_beside(root_fd, ROTATED, "".join(f"{k}\t{v}\n" for k, v in sorted(stamps.items())).encode(), info)
+        write_beside(root_fd, ".env", data, info)
+    finally:
+        os.close(root_fd)
+    for line in done:
+        print(line)
+
+
+def cmd_restore_sealed(root, saved):
+    before = load_json(saved, 4 * ENV_CAP, "env", "the saved .env")
+    root_fd = open_root(root)
+    try:
+        _, info = read_env(root_fd)
+        write_beside(root_fd, ".env", before["env"].encode("utf-8", "surrogateescape"), info)
+        if before["rotated"] is None:
+            os.unlink(ROTATED, dir_fd=root_fd)
+        else:
+            write_beside(root_fd, ROTATED, before["rotated"].encode(), info)
+    finally:
+        os.close(root_fd)
+
+
+def cmd_record_sealed(delta_path, state):
+    delta = load_json(delta_path, DELTA_CAP, "request", "the opened file")
+    temp = f"{state}.tmp"
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump({"protocol": 1, "issued_at": delta["issued_at"], "keys": sorted(delta["set"])}, handle)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.rename(temp, state)
+
+
+COMMANDS = {
+    "list-version": cmd_list_version,
+    "check": cmd_check,
+    "apply": cmd_apply,
+    "report": cmd_report,
+    "fingerprint": cmd_fingerprint,
+    "open-sealed": cmd_open_sealed,
+    "apply-sealed": cmd_apply_sealed,
+    "restore-sealed": cmd_restore_sealed,
+    "record-sealed": cmd_record_sealed,
+}
 
 try:
     COMMANDS[sys.argv[1]](*sys.argv[2:])
@@ -1346,6 +1637,7 @@ write_heartbeat() {
         "updater_script=$(updater_script_version)"
         "key_id=$(opt "$key_id")"
         "next_key_id=$(opt "$next_key_id")"
+        "secrets_key=$(opt "$(cat "$SECRETS_PUB" 2>/dev/null || true)")"
         "snapshots=@json:$(snapshots_json)"
     )
     json_write "$STATE_HEARTBEAT" "${HEARTBEAT_FIELDS[@]}" "last_run=$(now_iso)"
@@ -3346,6 +3638,195 @@ ping_uptime() {
     return 0
 }
 
+# ── Sealed files, from a shell ────────────────────────────────────────────────
+# What changes the settings no request may: a file somebody holding the release
+# key made for this site. That key already decides what runs here as root, so
+# the file is trusted no further than a package is, and the web tier, which can
+# at most carry the file, cannot make one. Root runs this at a shell.
+
+need_root_config() {
+    load_config || die "no configuration at $CONFIG_DIR/config; run install-updater.sh first."
+    # EPICURRENTS_UPDATER_ALLOW_UNPRIVILEGED is for the tests.
+    [ "$(id -u)" = 0 ] || [ -n "${EPICURRENTS_UPDATER_ALLOW_UNPRIVILEGED:-}" ] || die "run this as root."
+}
+
+grouped_fingerprint() {
+    # The first 32 hex digits in groups of four, which is what two people can
+    # compare over the telephone.
+    local print
+    print="$(configure_py fingerprint "$SECRETS_PUB")" || return 1
+    printf '%s' "${print:0:32}" | sed 's/..../& /g; s/ $//'
+}
+
+secrets_key() {
+    # $1 = --replace or nothing. The public half goes to stdout alone, so it
+    # can be redirected into the file that is sent.
+    local tmp
+    case "${1:-}" in
+        ""|--replace) ;;
+        *) die "secrets-key takes --replace or nothing." ;;
+    esac
+    need_root_config
+    if [ "${1:-}" = --replace ] || [ ! -f "$SECRETS_KEY" ]; then
+        command -v openssl >/dev/null 2>&1 || die "openssl is needed to make the key."
+        tmp="$(mktemp "$CONFIG_DIR/.secrets.XXXXXX")"
+        if ! openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$tmp" 2>/dev/null \
+            || ! openssl pkey -in "$tmp" -pubout -out "$tmp.pub" 2>/dev/null; then
+            rm -f "$tmp" "$tmp.pub"
+            die "openssl could not make the key."
+        fi
+        chmod 0600 "$tmp" "$tmp.pub"
+        mv -f "$tmp" "$SECRETS_KEY"
+        mv -f "$tmp.pub" "$SECRETS_PUB"
+        log "made a new key pair for sealed files"
+    elif [ ! -f "$SECRETS_PUB" ]; then
+        openssl pkey -in "$SECRETS_KEY" -pubout -out "$SECRETS_PUB" || die "$SECRETS_KEY cannot be read."
+    fi
+    cat "$SECRETS_PUB"
+    {
+        echo
+        echo "Whoever prepares this site's secrets downloads the key above from the site's"
+        echo "Maintenance tab, where it appears within a minute. If they cannot sign in"
+        echo "there, send them the key, which is not secret, and read them this fingerprint"
+        echo "over the telephone, so that nobody can have put another key in its place:"
+        echo
+        echo "    $(grouped_fingerprint)"
+    } >&2
+}
+
+backup_running() {
+    # A recreate would cut off a backup in progress. The service's loop runs
+    # borgmatic and sleeps, so the process is there only while one runs.
+    compose exec -T borg ps 2>/dev/null </dev/null | grep '[b]orgmatic --config' >/dev/null
+}
+
+SEALED_DIR=""
+
+end_sealed() {
+    # The opened values and the old .env live for the length of one run.
+    [ -z "$SEALED_DIR" ] || rm -rf "$SEALED_DIR"
+}
+
+sweep_sealed() {
+    # What a run that was killed, or a power cut, left behind holds passwords.
+    # The hour spares a run that is still waiting at its prompt.
+    [ ! -d "$STATE_DIR/work" ] \
+        || find "$STATE_DIR/work" -mindepth 1 -maxdepth 1 -type d -name '.sealed.*' -mmin +60 \
+            -exec rm -rf {} + 2>/dev/null || true
+}
+
+undo_sealed() {
+    # $1 = why. Puts .env back and recreates the services with it.
+    log "$1; restoring the previous .env"
+    configure_py restore-sealed "$DEPLOY_ROOT" "$SEALED_DIR/saved" >/dev/null \
+        || die ".env could not be restored. Its settings are those of the sealed file."
+    if ! compose up -d --no-build --force-recreate "${CONFIGURE_SERVICES[@]}" >&2 </dev/null \
+        || { [ "$SEALED_GATE" = true ] && ! gate ""; }; then
+        die "the previous .env is back, but the platform is not ready; look at the containers."
+    fi
+    die "the change was taken back and the platform runs on its previous settings."
+}
+
+apply_secrets() {
+    local file="" assume_yes=false argument keys=("$RELEASE_KEY") answer rc reply before line
+    for argument in "$@"; do
+        case "$argument" in
+            --yes) assume_yes=true ;;
+            -*) die "Unknown argument: $argument" ;;
+            *)
+                [ -z "$file" ] || die "apply-secrets takes one file."
+                file="$argument"
+                ;;
+        esac
+    done
+    [ -n "$file" ] || die "Usage: epicurrents-updater.sh apply-secrets FILE [--yes]"
+    [ -f "$file" ] || die "No such file: $file"
+    need_root_config
+    [ -f "$SECRETS_KEY" ] || die "this site has no key for sealed files; make one with secrets-key."
+    [ ! -f "$RELEASE_KEY_NEXT" ] || keys+=("$RELEASE_KEY_NEXT")
+    detect_runtime || die "no container runtime found (Docker Engine or Podman with Compose v2)."
+    mkdir -p "$STATE_JOBS" "$STATE_DIR/work"
+    chmod 0700 "$STATE_DIR"
+    sweep_sealed
+    trap end_sealed EXIT
+    SEALED_DIR="$(mktemp -d "$STATE_DIR/work/.sealed.XXXXXX")"
+
+    rc=0
+    answer="$(configure_py open-sealed "$file" "$SECRETS_KEY" "$SECRETS_PUB" "$STATE_SECRETS" "$DEPLOY_ROOT" \
+        "$SEALED_DIR/values" "${keys[@]}" <<< "$SEALABLE_KEYS")" || rc=$?
+    [ "$rc" -eq 0 ] || die "refused: ${answer#*$'\t'}. Nothing was changed."
+    printf '%s\n' "$answer" >&2
+    if [ "$assume_yes" = false ]; then
+        [ -t 0 ] || die "nobody is at a terminal to confirm; pass --yes to apply without asking. Nothing was changed."
+        printf '\nApply these to %s and recreate the containers that read them? [y/N] ' "$DEPLOY_ROOT" >&2
+        read -r reply
+        [[ "$reply" =~ ^[Yy]$ ]] || die "stopped. Nothing was changed."
+    fi
+
+    # Held from here on, so that no tick of the agent starts a job meanwhile.
+    if command -v flock >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$RUN_LOCK")" 2>/dev/null || true
+        exec 9>"$RUN_LOCK"
+        flock -w 60 9 || die "the agent is busy with a job; try again when it has finished. Nothing was changed."
+    fi
+    if in_flight_elsewhere ""; then
+        die "a job from the Maintenance tab is unfinished or waits for its confirmation; settle it first. Nothing was changed."
+    fi
+    if update_sh_running; then
+        die "update.sh is running; try again when it has finished. Nothing was changed."
+    fi
+
+    # The agent's checks below write to a job's log; here they speak to the
+    # terminal and the journal.
+    job_note() { log "$*"; }
+    CONFIGURE_SERVICES=()
+    SEALED_GATE=false
+    if grep -E '^  (EMAIL|OIDC)_' >/dev/null <<< "$answer"; then
+        CONFIGURE_SERVICES+=(web celery celery-beat)
+        SEALED_GATE=true
+    fi
+    if grep -E '^  BORG_' >/dev/null <<< "$answer" && [ -n "$(compose ps -q borg 2>/dev/null </dev/null)" ]; then
+        if backup_running; then
+            die "a backup is running; try again when it has finished. Nothing was changed."
+        fi
+        CONFIGURE_SERVICES+=(borg)
+    fi
+    before="$(service_ids </dev/null)"
+
+    # A dropped connection or an impatient Ctrl-C must not leave .env and the
+    # containers disagreeing; what follows is bounded by HEALTH_TIMEOUT.
+    trap '' INT HUP TERM
+    log "applying a sealed file, run by ${SUDO_USER:-$(id -un)}"
+    rc=0
+    answer="$(configure_py apply-sealed "$SEALED_DIR/values" "$DEPLOY_ROOT" "$SEALED_DIR/saved" \
+        "$STATE_SECRETS")" || rc=$?
+    [ "$rc" -eq 0 ] || die ".env could not be rewritten (${answer#*$'\t'}). Nothing was changed."
+    while IFS= read -r line; do
+        log ".env: $line"
+    done <<< "$answer"
+    if [ "${#CONFIGURE_SERVICES[@]}" -gt 0 ]; then
+        log "recreating ${CONFIGURE_SERVICES[*]}"
+        compose up -d --no-build --force-recreate "${CONFIGURE_SERVICES[@]}" >&2 </dev/null \
+            || undo_sealed "the containers could not be recreated"
+        if [ "$SEALED_GATE" = true ] && ! gate ""; then
+            undo_sealed "the platform did not become ready"
+        fi
+        recreated "$before" || undo_sealed "a container was not recreated"
+    fi
+    configure_py record-sealed "$SEALED_DIR/values" "$STATE_SECRETS" >/dev/null \
+        || log "WARNING: could not record this file as applied; an older one would still be accepted"
+    log "the sealed file is applied"
+    if [ "$(updater_script_version)" -lt "$UPDATER_SCRIPT_KEEPS_SEALED" ]; then
+        log "WARNING: the agent's update.sh is older than this agent; a rollback would bring the previous values back"
+    fi
+    {
+        echo
+        echo "Before the old credential is revoked, check that the new one works:"
+        echo "a test mail (Maintenance tab, or ./manage.sh send_test_email) for mail,"
+        echo "a sign-in with an external account for login. Then delete the sealed file."
+    } >&2
+}
+
 main() {
     if ! load_config; then
         log "no configuration at $CONFIG_DIR/config; nothing to do"
@@ -3373,6 +3854,7 @@ main() {
     # One left by a run that was killed with its agent says nothing of this tick.
     rm -f "$RUN_DEADLINE"
     start_heartbeat_keeper
+    sweep_sealed
     handle_stale_lock || exit 0
     ping_uptime
     tick
@@ -3380,4 +3862,9 @@ main() {
     prune_snapshots_daily
 }
 
-main "$@"
+case "${1:-}" in
+    secrets-key) shift; secrets_key "$@" ;;
+    apply-secrets) shift; apply_secrets "$@" ;;
+    "") main ;;
+    *) die "Unknown command: $1 (secrets-key, apply-secrets, or none for one run of the agent)" ;;
+esac

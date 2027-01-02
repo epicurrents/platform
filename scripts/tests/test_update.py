@@ -3353,6 +3353,35 @@ class TestConfigOnlyRollback:
         assert not (tmp_path / "update" / "maintenance.json").exists()
         assert "the database and the code were kept" in result.stdout
 
+    def test_a_setting_sealed_since_the_snapshot_keeps_its_value(self, fakebin, tmp_path):
+        """A rollback must not bring back a credential that was revoked after its rotation."""
+        _deploy(fakebin, tmp_path)
+        before = "export EMAIL_HOST_PASSWORD=old\nOIDC_ENTRA_CLIENT_SECRET=newer\nEMAIL_HOST=a.example\n"
+        snap = self._seed(tmp_path, env=f"HOST_PORT=8000\n# mail\n{before}")
+        current = "EMAIL_HOST_PASSWORD=a&b\\1|c\nOIDC_ENTRA_CLIENT_SECRET=older\nEMAIL_HOST=b.example\nEMAIL_PORT=25\n"
+        (tmp_path / ".env").write_text((tmp_path / ".env").read_text() + current)
+        (tmp_path / ".env.rotated").write_text(
+            "EMAIL_HOST_PASSWORD\t20260101-000001\n"
+            "EMAIL_PORT\t20260102-000000\n"
+            "OIDC_ENTRA_CLIENT_SECRET\t20251231-235959\n"
+        )
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, snap.name])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / ".env").read_text() == (
+            "HOST_PORT=8000\n# mail\nEMAIL_HOST_PASSWORD=a&b\\1|c\n"
+            "OIDC_ENTRA_CLIENT_SECRET=newer\nEMAIL_HOST=a.example\nEMAIL_PORT=25\n"
+        )
+        assert "EMAIL_HOST_PASSWORD keeps its current value" in result.stdout
+        assert "a&b" not in result.stdout + result.stderr
+
+    def test_a_snapshot_from_after_the_change_is_restored_as_it_is(self, fakebin, tmp_path):
+        _deploy(fakebin, tmp_path)
+        snap = self._seed(tmp_path)
+        (tmp_path / ".env.rotated").write_text("EMAIL_HOST\t20251231-000000\n")
+        result = run_script("update.sh", fakebin, cwd=tmp_path, args=[*self.ARGS, snap.name])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / ".env").read_text() == (snap / ".env").read_text()
+
     def test_a_snapshot_with_nothing_but_env_is_enough(self, fakebin, tmp_path):
         _deploy(fakebin, tmp_path)
         snap = self._seed(tmp_path)

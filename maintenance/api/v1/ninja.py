@@ -116,6 +116,7 @@ class AgentOut(Schema):
     self_update: bool | None
     key_id: str | None
     next_key_id: str | None
+    secrets_key: str | None
     configurable_keys: str | None
     snapshots: list[SnapshotOut]
 

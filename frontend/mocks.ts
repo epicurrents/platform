@@ -2458,6 +2458,7 @@ export async function handleMock(
                     self_update: false,
                     key_id: '0123456789abcdef',
                     next_key_id: null,
+                    secrets_key: `-----BEGIN PUBLIC KEY-----\n${'A'.repeat(64)}\n-----END PUBLIC KEY-----\n`,
                     snapshots: snapshotsOut(),
                 },
                 lock,

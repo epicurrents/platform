@@ -69,7 +69,7 @@ export function filenameFromDisposition(disposition: string | undefined): string
 }
 
 /** Trigger a save dialog for *blob* under *filename*. */
-function saveBlob(blob: Blob, filename: string) {
+export function saveBlob(blob: Blob, filename: string) {
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
     anchor.href = url

@@ -110,8 +110,9 @@ set -euo pipefail
 # removes a module under a migrations directory the package ships into that the
 # package does not carry, added --adopt-plugins and refuses a rollback that
 # would enable a plugin its code lacks; 9 applies a package naming the plugins
-# it carries over a deployment enabling any of them, leaving .env to decide.
-UPDATER_SCRIPT_VERSION=9
+# it carries over a deployment enabling any of them, leaving .env to decide; 10
+# keeps, through a rollback, the settings a sealed file changed since.
+UPDATER_SCRIPT_VERSION=10
 
 info() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 ok()   { printf '    \033[32m✓\033[0m  %s\n'  "$*"; }
@@ -652,6 +653,54 @@ protect_env_file() {
     # from an older snapshot.
     [ -f .env ] || return 0
     chmod 0600 .env 2>/dev/null || warn "Could not make .env private (chmod 0600); it is readable by $(stat -c %A .env 2>/dev/null || echo others)."
+}
+
+restore_env() {
+    # $1 = the snapshot whose .env to put back. A setting rotated after the
+    # snapshot was taken keeps the value it has now: the old one is a credential
+    # that has since been revoked, or a passphrase that opens nothing any more.
+    # .env.rotated names such settings, a name and a UTC time per line, never a
+    # value: the host agent writes it when it applies a sealed file, an operator
+    # as docs/operations.md says when rotating a generated one. A
+    # snapshot whose name carries no time counts as older than all of them.
+    local stamp="" key
+    [[ "$(basename "$1")" =~ -([0-9]{8}-[0-9]{6})$ ]] && stamp="${BASH_REMATCH[1]}"
+    private_dir
+    : > "$PRIVATE/env.keep"
+    if [ -f .env.rotated ] && [ ! -r .env.rotated ]; then
+        warn ".env.rotated cannot be read, so a secret rotated since the snapshot comes back as it was; set it again by hand."
+    elif [ -f .env.rotated ] && [ ! -L .env.rotated ] && [ -f .env ]; then
+        LC_ALL=C awk -F '\t' -v stamp="$stamp" \
+            '$1 ~ /^[A-Z][A-Z0-9_]*$/ && $2 ~ /^[0-9]+-[0-9]+$/ && ($2 "") >= (stamp "") && !seen[$1]++ { print $1 }' \
+            .env.rotated > "$PRIVATE/env.keep"
+    fi
+    if [ ! -s "$PRIVATE/env.keep" ]; then
+        cp "$1/.env" ./.env
+    else
+        # Whole lines move, so no value passes through a shell or an argument.
+        LC_ALL=C awk '
+            function name(line) {
+                sub(/^[ \t]*(export[ \t]+)?/, "", line)
+                if (line !~ /^[A-Za-z_][A-Za-z0-9_]*[ \t]*=/) return ""
+                sub(/[ \t]*=.*/, "", line)
+                return line
+            }
+            FILENAME == ARGV[1] { keep[$0] = 1; next }
+            FILENAME == ARGV[2] { key = name($0); if (key in keep) now[key] = $0; next }
+            { key = name($0) }
+            key in now { if (!(key in done)) { print now[key]; done[key] = 1 } next }
+            { print }
+            END { for (key in now) if (!(key in done)) print now[key] }
+        ' "$PRIVATE/env.keep" .env "$1/.env" > "$PRIVATE/env.restored"
+        cat "$PRIVATE/env.restored" > .env
+        rm -f "$PRIVATE/env.restored"
+        while IFS= read -r key; do
+            ! grep -qE "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" .env \
+                || ok "$key keeps its current value, set after this snapshot was taken"
+        done < "$PRIVATE/env.keep"
+    fi
+    rm -f "$PRIVATE/env.keep"
+    protect_env_file
 }
 
 private_dir() {
@@ -2363,8 +2412,7 @@ if [ "$ROLLBACK" = true ] && [ "$CONFIG_ONLY" = true ]; then
     fi
     write_maintenance_flag rolling_back "The platform's configuration is being restored."
     emit "step=restore-env"
-    cp "$latest/.env" ./.env
-    protect_env_file
+    restore_env "$latest"
     ok ".env restored"
     emit "restored=$(installed_version)"
     # From here a failure leaves the containers in an unknown state, which is
@@ -2467,8 +2515,7 @@ if [ "$ROLLBACK" = true ]; then
             warn "Could not purge the task queue; tasks queued before the restore may run against the restored database."
         fi
         emit "step=restore-env"
-        cp "$latest/.env" ./.env
-        protect_env_file
+        restore_env "$latest"
         ok ".env restored"
     fi
 
