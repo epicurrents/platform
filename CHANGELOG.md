@@ -8,6 +8,10 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Changed
+
+- **The frontend is built from newer viewer packages.** [frontend/viewer-packages.txt](frontend/viewer-packages.txt) names the commits that go with the viewer submodule. They bring annotation sets, which hold the annotations of several authors apart, and take the viewer's build to a Vite version without the known flaws of its development server.
+
 ### Fixed
 
 - **An update through the host agent no longer takes a site down when SELinux keeps `rsync` from `backups/`.** That happens on AlmaLinux when `backups/` is a link to a directory without the `container_file_t` label. The update failed at the copy, the automatic rollback failed at the same place, and the site stayed down until somebody repaired it from a shell. `update.sh` now tries the read before it stops anything, and refuses with the two commands that label the directory. The agent runs the installed release's copy of `update.sh`, so the check counts from the update after this one: label the directory before this one.
