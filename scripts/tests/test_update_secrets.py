@@ -218,6 +218,24 @@ class TestThePackagerLeavesSecretsBehind:
         left_out = result.stderr.split("Left out of", 1)[1]
         assert "prod.env" in left_out and "my.netrc" in left_out
 
+    def test_what_is_left_out_of_a_nested_repository_is_named_too(self, tmp_path, project_with_secrets):
+        # git lists nothing of a repository inside another one, so the packager asks it separately.
+        tree = REPO_ROOT / "projects" / project_with_secrets
+        nested = tree / "vendored"
+        nested.mkdir()
+        (nested / "code.py").write_text("")
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"]
+        git += ["-c", "core.hooksPath=/dev/null", "-C"]
+        subprocess.run([*git, str(nested), "init", "-q"], check=True)
+        subprocess.run([*git, str(nested), "add", "code.py"], check=True)
+        subprocess.run([*git, str(nested), "commit", "-q", "-m", "code"], check=True)
+        subprocess.run([*git, str(tree), "add", "vendored"], check=True, capture_output=True)
+        (nested / "prod.env").write_text(BUILDER)
+        result = self._package(tmp_path, project_with_secrets)
+        assert result.returncode == 0, result.stderr
+        assert not (tmp_path / "pkg" / "projects" / project_with_secrets / "vendored" / "prod.env").exists()
+        assert "    vendored/prod.env\n" in result.stderr
+
     def test_untracked_files_ship_on_request_and_the_names_still_hold(self, tmp_path, project_with_secrets):
         (REPO_ROOT / "projects" / project_with_secrets / "model.onnx").write_text("weights")
         result = self._package(tmp_path, project_with_secrets, "--with-untracked")

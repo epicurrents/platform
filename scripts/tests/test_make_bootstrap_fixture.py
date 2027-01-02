@@ -505,11 +505,17 @@ class TestWithConverter:
         assert manifest["converter_sources"] == {converter_checkout: commit}
         # An edit nobody committed ships too, so the commit alone would misname what was packaged.
         (checkout / "src" / "zzconv" / "__init__.py").write_text('"""Edited."""\n')
+        (checkout / "prod.env").write_text("TOKEN=from-the-builders-working-tree\n")
         result = _run(tmp_path / "edited", "--with-converter", converter_checkout, "--tarball", "--unsigned")
         assert result.returncode == 0, result.stderr
         manifest = json.loads((tmp_path / "edited.tar.gz.manifest.json").read_text())
         assert manifest["converter_sources"] == {converter_checkout: f"{commit}+modified"}
         assert "uncommitted changes" in result.stdout + result.stderr
+        # What git does not track stays behind, and the edit ships.
+        shipped = tmp_path / "edited" / "bundled-converters" / converter_checkout
+        assert (shipped / "src" / "zzconv" / "__init__.py").read_text() == '"""Edited."""\n'
+        assert not (shipped / "prod.env").exists()
+        assert "    prod.env\n" in result.stderr
 
     def test_a_converter_versioned_from_git_is_refused(self, tmp_path, converter_checkout):
         pyproject = REPO_ROOT / "recordings" / "converters" / converter_checkout / "pyproject.toml"
