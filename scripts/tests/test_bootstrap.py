@@ -5,6 +5,8 @@ Exercises the major branches via the fakebin pattern documented in
 invoke (or skip) a specific command for the branch under test.
 """
 
+import shutil
+
 from scripts.tests.conftest import (
     make_env,
     make_env_example,
@@ -105,6 +107,35 @@ class TestBootstrapShSecondPass:
         result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
         assert result.returncode == 0, result.stderr
         assert (tmp_path / "update" / "packages").is_dir() and (tmp_path / "update" / "jobs").is_dir()
+
+    def test_the_mounted_directories_exist_before_any_container_runs(self, fakebin, tmp_path):
+        # Activating a project runs a container of its own before the stack starts, and generating .env runs one on
+        # the first pass. Docker makes a missing bind source as root, and the run then stopped on `mkdir update/...`.
+        seen = tmp_path / "missing-at-run"
+        check = (
+            'case " $* " in *"version --format"*) echo 25.0.0 ;; '
+            f'*" run "*) [ -d update/jobs ] && [ -d linked ] || echo "$*" >> {seen} ;; esac'
+        )
+        fakebin.stub("docker", body=check)
+        make_env_example(tmp_path)
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("manage.py init_env")
+        make_env(tmp_path, EPICURRENTS_PROJECT="example")
+        (tmp_path / "projects" / "example").mkdir(parents=True)
+        for name in ("update", "linked"):
+            shutil.rmtree(tmp_path / name)
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert fakebin.has_call("activate_project")
+        assert not seen.exists(), seen.read_text()
+
+    def test_a_spool_left_to_root_is_named_with_the_way_out(self, fakebin, tmp_path):
+        make_env(tmp_path)
+        fakebin.stub("mkdir", body='case "$*" in *update/packages*) exit 1 ;; esac; /bin/mkdir "$@"')
+        result = run_script(BOOTSTRAP, fakebin, cwd=tmp_path)
+        assert result.returncode != 0
+        assert 'sudo chown -R "$(id -un):$(id -gn)" update' in result.stderr
 
     def test_vendored_assets_are_produced(self, fakebin, tmp_path):
         # frontend/vendor is gitignored, absent from the image and excluded from the
