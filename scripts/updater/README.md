@@ -104,6 +104,25 @@ A setting of a kind the agent does not know is refused as `key`, which is what a
 
 **The report.** Every tick the agent publishes `update/configuration.json`: for each setting on its list, whether `.env` sets it, whether it stands there more than once, and its value unless the list marks it secret.
 
+## Sealed files
+
+Login and mail settings are refused in every request, and the person who holds the values is often not the one with a shell. A sealed file carries them: made with [scripts/lib/seal_secrets.py](../lib/seal_secrets.py) where packages are signed, applied by root on the host with two commands of this agent. Neither runs from the timer, and nothing in the spool can start one. The walkthrough is in [operations.md → Send a site its secrets](../../docs/operations.md#send-a-site-its-secrets).
+
+| Command | What it does |
+|---|---|
+| `secrets-key [--replace]` | Makes the site's RSA-4096 key pair, or prints the one it has: the public key on stdout, its fingerprint on stderr. `--replace` makes a new pair, after which files sealed to the old one are refused. |
+| `apply-secrets FILE [--yes]` | Checks the file, shows what it changes, asks, rewrites `.env` and recreates the containers that read the settings. |
+
+**The file.** `{"format": "epicurrents-sealed-secrets", "body": <base64>, "signature": <base64>}`. The signature is Ed25519 by the release key over the line `epicurrents sealed secrets v1` and the body's bytes, so a signature over a package manifest cannot stand for one over a sealed file. The body is JSON: `protocol`, `site` (the SHA-256 of the DER encoding of the site's public key), `issued_at` and `expires_at` in epoch seconds, and `values`, each an RSA-OAEP block with SHA-256. Setting names are readable in it.
+
+**What is checked.** The signature against `release.pub` or `release.pub.next`, the site, the expiry, and that the file was made after the last one applied here, which the agent keeps in its state directory: an old file would otherwise bring back a revoked password. Then every setting against `SEALABLE_KEYS` in the agent and every value against its kind, as for [a configuration change](#configuration-changes). The signature adds no trust, since whoever holds the release key already decides what runs here as root.
+
+**What is shown.** The value of a setting that is not secret, beside the one it replaces, because a mail server or a tenant decides where reset links go and who signs in. Of a secret, only that it changes. The opened values live in root's state directory until the command ends, and the timer removes what a killed run left once it is an hour old. Root can read `.env`, so this keeps a password off the screen and out of the journal, not from the operator.
+
+**The change.** It is refused while a job is in flight or in its window, while [update.sh](../update.sh) runs, and, when it changes the backup monitor, while a backup runs. `.env` is rewritten as for a configuration change, `web`, `celery` and `celery-beat` are recreated for login and mail settings and `borg` for `BORG_MONITOR_URL`. When the platform does not answer ready from new containers, the previous `.env` is put back and the services are recreated again. There is no window: readiness says nothing about whether the relay or Entra accepts the credential, so the old one is revoked only after a test mail or a sign-in.
+
+**Rollbacks.** The names and the time go into `.env.rotated` at the deployment root. [update.sh](../update.sh) 10 or later keeps the current value of each when it restores the `.env` of a snapshot taken earlier, and a release is applied by the script of the one before it.
+
 ## Self-update
 
 The agent's own copy of `update.sh` is replaced with the one every verified package ships, so the next package finds the script it was built for. The agent itself is replaced only with `SELF_UPDATE=1` in the config: after a package verifies and applies, the agent installs the package's `updater/epicurrents-updater.sh` when it parses and carries a newer `AGENT_VERSION`, keeps the copy it replaced as `epicurrents-updater.sh.previous`, and runs the new one from the next tick. The systemd units are not touched. Off, a newer agent is installed by running the package's `updater/install-updater.sh` again, which is the route on a host where an unattended change to a root-owned script is not wanted.
@@ -116,7 +135,7 @@ The deployment tree belongs to the deployment account, the one every container r
 
 The spool is trusted less than that, because the web containers mount it read-write: whoever controls the web tier controls every byte of it. So the spool is one-way. The agent's record — each job's status, the job logs, the active-run lock, the flag and the heartbeat — lives in `/var/lib/epicurrents-updater/`, and the spool receives copies. Each copy is a fresh file created with `O_EXCL|O_NOFOLLOW` in a directory opened without following links, handed to the deployment account and renamed over whatever stood at the name, so a link planted there is replaced rather than written through. What the agent reads there — a request, a package — is refused unless it is a regular file with a single link. A status file or a lock in the spool that the agent did not write means nothing to it, and a snapshot name from its own record is checked again before a path is built from it. Request files are read as JSON through `python3` and nothing in them is evaluated: the operation must be one of the three keys, a package hash must match `[0-9a-f]{64}`, a snapshot name must match `<label>-<date>-<time>` and exist, the window is clamped, the job id must be a UUID, and any value that reaches the log is stripped of control characters.
 
-A request is not authenticated: a compromised web tier can write any request the protocol admits, and the agent carries it out within the checks above and its own refusals ([maintenance/README.md → What the host trusts the web tier with](../../maintenance/README.md#what-the-host-trusts-the-web-tier-with)). That is why login and mail settings, which decide who signs in and where reset links go, are refused by `CONFIG_SHELL_ONLY` (from agent 9) whatever the list says, and set from a shell.
+A request is not authenticated: a compromised web tier can write any request the protocol admits, and the agent carries it out within the checks above and its own refusals ([maintenance/README.md → What the host trusts the web tier with](../../maintenance/README.md#what-the-host-trusts-the-web-tier-with)). That is why login and mail settings, which decide who signs in and where reset links go, are refused by `CONFIG_SHELL_ONLY` (from agent 9) whatever the list says, and set from a shell, by hand or from a [sealed file](#sealed-files).
 
 The systemd unit sets `UMask=0077` and no mount-namespace sandboxing (`ProtectSystem`, `PrivateTmp` and the like) or `NoNewPrivileges`: rootful Podman sets up a container's mounts in the namespace of the process that starts it, and `NoNewPrivileges` forbids the SELinux transition a container makes on a Red Hat host. The unit file says so beside the settings.
 
@@ -128,6 +147,8 @@ The systemd unit sets `UMask=0077` and no mount-namespace sandboxing (`ProtectSy
 | `/etc/epicurrents-updater/release.pub` | root, 0600 | the release public key |
 | `/etc/epicurrents-updater/release.pub.next` | root, 0600 | a successor key a release announced, until a package signed with it verifies |
 | `/etc/epicurrents-updater/configurable-keys` | root, 0600 | the settings a [configuration change](#configuration-changes) may touch, from the last verified package |
+| `/etc/epicurrents-updater/secrets.key`, `secrets.pub` | root, 0600 | the key pair [sealed files](#sealed-files) are encrypted to |
+| `/var/lib/epicurrents-updater/secrets.json` | root, 0600 | when the last sealed file applied here was made, and the names of its settings |
 | `/usr/local/lib/epicurrents-updater/` | root | `epicurrents-updater.sh` (and `.previous` after a self-update), `update.sh`, this file |
 | `/var/lib/epicurrents-updater/jobs/` | root, 0700 | the status of record, the log and the claimed request of every job, and the values of a configuration change until it ends; logs and requests of jobs finished more than 90 days ago are pruned |
 | `/var/lib/epicurrents-updater/active.lock` | root | which process is executing which job, from the claim until the status that ends the run is written |

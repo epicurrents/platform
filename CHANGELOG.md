@@ -8,8 +8,14 @@ Entries are written for the person deciding whether to upgrade, so the ones that
 
 ## [Unreleased]
 
+### Added
+
+- **A site's mail and login secrets can be sent to it safely.** They are set from a shell on the host and never through the web interface, so whoever holds them had to get them to the operator, often by ordinary mail. [scripts/lib/seal_secrets.py](scripts/lib/seal_secrets.py) now makes a file only that site can open, signed with the release key, and the host agent's `apply-secrets` applies it without showing a password. **Each site runs `secrets-key` once first**, on agent 11 or later: re-run [the installer](scripts/updater/install-updater.sh) where `SELF_UPDATE` is off. See [docs/operations.md](docs/operations.md#send-a-site-its-secrets), which also says how to rotate the database, Redis and Borg passwords. **A password already sent by ordinary mail should be rotated.**
+
 ### Fixed
 
+- **A rollback keeps a secret that was rotated after the snapshot**, for settings changed from a sealed file or noted in `.env.rotated` as the guide says. The restored `.env` used to hold the revoked password, so mail, login or backups stopped working. A release is applied by the update script of the one before it, so this holds from the update after this release.
+- **The operations guide said that a recreate changes the database password.** Postgres reads it only for an empty database, so following it locked the platform out; the guide has the working steps.
 - **An update through the host agent no longer takes a site down when SELinux keeps `rsync` from `backups/`.** That happens on AlmaLinux when `backups/` is a link to a directory without the `container_file_t` label. The update failed at the copy, the automatic rollback failed at the same place, and the site stayed down until somebody repaired it from a shell. `update.sh` now tries the read before it stops anything, and refuses with the two commands that label the directory. The agent runs the installed release's copy of `update.sh`, so the check counts from the update after this one: label the directory before this one.
 - **A rollback by an account that cannot read `backups/` says so.** It said that there was no complete snapshot.
 - **`update.sh` follows no link under `backups/`.** The host agent runs it as root in a directory the deployment account owns, so a link left at the name of its lock, a marker or a snapshot made it empty or overwrite a file outside the deployment, and a rollback could copy a file only root can read into `.env`. Links are replaced or refused now, and a snapshot that is a link or holds one is not restored. A `backups/` that is itself a link to another disk still works for a run as root when the directory it leads to belongs to the account that owns the deployment, or when root made the link; otherwise the run stops and says so.

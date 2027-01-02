@@ -57,7 +57,9 @@ On a production deployment, set `COMPOSE_FILE` first ([Dev vs production compose
 Special cases:
 
 - `EPICURRENTS_PROJECT` — a deployment keeps one project. On a development stack use [`scripts/switch_project.sh`](../scripts/switch_project.sh); changing the value alone leaves the database in an inconsistent state.
-- `DB_*` — `docker compose down && docker compose up -d` so the `db` service picks up the new credentials.
+- `DB_PASSWORD`, `REDIS_PASSWORD` and `BORG_PASSPHRASE` — changing the line alone locks the platform or the backups out; see [Rotate the generated secrets](#rotate-the-generated-secrets).
+- `DB_NAME` and `DB_USERNAME` — Postgres reads them only when it creates an empty database; on an existing one they have to be renamed in Postgres as well.
+- `OIDC_*` and `EMAIL_*` — by hand here, or from a file prepared elsewhere: [Send a site its secrets](#send-a-site-its-secrets).
 - `WEBPUSH_VAPID_*` or `FEDERATION_*` keys — existing browser subscriptions and federated peers may need to re-register against the new keys. The federation app refuses to start if `FEDERATION_PUBLIC_KEY` does not match the key derived from `FEDERATION_PRIVATE_KEY` — see [troubleshooting.md](troubleshooting.md#service-wont-start-improperlyconfigured-federation_public_key-does-not-match) if `web` does not come up. For routine federation key rotation, prefer the two-phase overlap flow (`rotate_federation_keys --announce` → `--promote`) over editing the env vars directly; see [federation/README.md](../federation/README.md#key-rotation).
 
 ### I changed `requirements.txt` or `Dockerfile`
@@ -469,6 +471,89 @@ docker inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' $(docker comp
 ```
 
 `OOMKilled` true means the cap, not the code. Raise `CELERY_MEM_LIMIT` and re-run the same recording before looking for a bug.
+
+## Secrets
+
+### Send a site its secrets
+
+A relay password or an Entra client secret often sits with someone who has no shell on the site, and ordinary mail is no place for it. Where the site's operator can make the credential themselves in the relay's or Entra's own console, that is better: nothing travels. Otherwise it goes as a sealed file, encrypted to a key only root on the site can read and signed with the release key. It needs the host agent ([Remote maintenance](#remote-maintenance)), installed but not necessarily enabled.
+
+**Once per site.** The operator makes the site's key and mails the file, which is not secret:
+
+```bash
+sudo /usr/local/lib/epicurrents-updater/epicurrents-updater.sh secrets-key > site.pub
+```
+
+The command also prints a fingerprint. Whoever holds the release key stores the site's key under a name of their own and types the fingerprint the operator **reads out over the telephone**. A key somebody swapped in the mail fails there, and nowhere else:
+
+```bash
+.venv/bin/python scripts/lib/seal_secrets.py trust north site.pub
+```
+
+**For each rotation.**
+
+1. Make the new credential beside the old one. Entra keeps several client secrets at a time, and most relays several passwords.
+2. Seal it, on the machine that signs releases. A secret is asked for and not shown; a setting that is none can be given as `KEY=value`:
+
+    ```bash
+    .venv/bin/python scripts/lib/seal_secrets.py seal north EMAIL_HOST=smtp.example.org EMAIL_HOST_PASSWORD
+    ```
+
+3. Mail the file it wrote. It can be applied for 14 days (`--days`), at this site only, and not after a newer one.
+4. The operator applies it. The command shows which settings change, and the values of those that are not secret:
+
+    ```bash
+    sudo /usr/local/lib/epicurrents-updater/epicurrents-updater.sh apply-secrets FILE
+    ```
+
+5. Check that the credential works, with the test mail on the Maintenance tab or a sign-in with an external account. The platform answers ready with a wrong one.
+6. Revoke the old credential and delete the file.
+
+A password with a space, a quote, or one of `$`, `#` and the backslash is refused, because readers of `.env` disagree about those characters; generate another. The settings a file can carry are `EMAIL_*`, `OIDC_*` and `BORG_MONITOR_URL`. An operator with root can read the applied values in `.env`; the file protects them on the way and keeps them off the screen. A password that has been sent by ordinary mail before is exposed already, so rotate it first. What is checked, and how a failed change is undone, is in [scripts/updater/README.md → Sealed files](../scripts/updater/README.md#sealed-files).
+
+### Rotate the generated secrets
+
+The database, Redis and Borg passwords are made on the host and never need to leave it, except for the copy of the Borg passphrase kept elsewhere. Run these in the deployment root as the account that owns `.env`, with `COMPOSE_FILE` set as [Dev vs production compose](#dev-vs-production-compose) shows, and not while an update runs. This defines what each of them uses:
+
+```bash
+new="$(openssl rand -hex 32)"
+put() {
+    sed -i -f /dev/stdin .env <<< "s/^$1=.*/$1=$new/"
+    printf '%s\t%s\n' "$1" "$(date -u +%Y%m%d-%H%M%S)" >> .env.rotated
+}
+```
+
+Make a fresh `new` for each secret. `.env.rotated` holds names and times and no values; [update.sh](../scripts/update.sh) reads it, so that a rollback to an older snapshot keeps the new secret instead of restoring one that opens nothing.
+
+**Database.** Postgres reads `DB_PASSWORD` only when it creates an empty database, so the role is changed first:
+
+```bash
+printf "ALTER ROLE CURRENT_USER PASSWORD '%s';\n" "$new" \
+    | docker compose exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    && put DB_PASSWORD && docker compose up -d
+```
+
+**Redis.** The recreate gives the server and everything that connects to it the new password:
+
+```bash
+put REDIS_PASSWORD && docker compose up -d
+```
+
+**Borg passphrase.** Each repository holds its own key, so each is changed, the local one and the remote one. An append-only remote allows it. Store the new passphrase [off the host](#keep-the-passphrase-somewhere-the-host-loss-cannot-reach) before anything else, since a run that stops half way leaves the two repositories on different ones:
+
+```bash
+echo "$new"    # into the password manager, now
+docker compose stop borg
+change() {
+    printf '%s\n' "$new" | docker compose run --rm -T --entrypoint sh borg -c \
+        'IFS= read -r BORG_NEW_PASSPHRASE; export BORG_NEW_PASSPHRASE; borg key change-passphrase "$1"' sh "$1"
+}
+change /backup                                                       # the local repository, unless it is off
+change "$(sed -n 's/^BORG_REMOTE_REPO=//p' .env)"                    # the remote one, if there is one
+put BORG_PASSPHRASE && docker compose up -d borg
+```
+
+Then list the archives of each repository, [export both keys again](#export-the-repository-keys-one-per-repository) and destroy the old exports. The passphrase wraps the repository's key and the archives are not encrypted anew, so someone who holds the old passphrase **and** an old copy of the repository or an old key export can still read them. An append-only remote keeps the old key in its history as well. After a real leak, start a new repository.
 
 ## Backups
 
