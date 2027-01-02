@@ -1304,7 +1304,7 @@ Both shapes work on Docker Engine ≥ 25; the revert simply trades 5 volumes for
 
 The viewer submodule carries its build scripts and lockfile but none of its packages, which are separate repositories, so the `frontend-build` service failed on any host that had not set up the viewer before. [scripts/fetch-viewer-packages.sh](scripts/fetch-viewer-packages.sh) now fetches them, called by both bootstraps and by `update.sh --from repo`, and the service builds them ([frontend/README.md](frontend/README.md#the-viewers-packages)).
 
-The viewer's own `npm run setup`, which this entry used to propose, takes the head of every main branch, and on 2026-12-26 the heads did not build together: core used a mutex API that the mutex package's main did not have. The packages are therefore pinned by commit in [frontend/viewer-packages.txt](frontend/viewer-packages.txt), 16 of them to the commits the full 1.3.0 release was made from. The release's manifest does not cover `ncs-module`, `tab-module` and `onnx-service`, which the lockfile and the interface's type-check need too.
+The viewer's own `npm run setup`, which this entry used to propose, takes the head of every main branch, and on 2026-12-26 the heads did not build together: core used a mutex API that the mutex package's main did not have. The packages are therefore pinned by commit in [frontend/viewer-packages.txt](frontend/viewer-packages.txt), at first 16 of them to the commits the full 1.3.0 release was made from. The pins recorded on 2027-01-02 are the heads of every main branch, which build together since the mutex API was pushed. The 1.3.0 release's manifest does not cover `ncs-module`, `tab-module` and `onnx-service`, which the lockfile and the interface's type-check need too.
 
 ### Still open
 
