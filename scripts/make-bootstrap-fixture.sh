@@ -755,44 +755,64 @@ FRONTEND_EXCLUDES=(
 # plain copy, because the built OHIF viewer there is untracked and has to ship, and
 # so does a converter unpacked from an archive, which git knows nothing about.
 copy_addon() {
-    local rel="$1" to="$DEST/$2" src="$REPO_ROOT/$1" list left sub submodules=()
+    local rel="$1" to="$DEST/$2" src="$REPO_ROOT/$1" lists left sub
     shift 2
     if [ "$WITH_UNTRACKED" = true ] || { [[ "$rel" != projects/* ]] && [ ! -e "$src/.git" ]; }; then
         rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" "$@" "$src/" "$to/"
         return 0
     fi
-    list="$(mktemp)"
-    [ ! -f "$src/.gitmodules" ] || submodules=(--recurse-submodules)
-    if ! git -C "$src" ls-files -z --cached ${submodules[@]+"${submodules[@]}"} > "$list.all"; then
-        rm -f "$list" "$list.all"
+    lists="$(mktemp -d)"
+    if ! tracked_in "$src" "" "$lists"; then
+        rm -rf "$lists"
         die "git cannot list the files of $rel, so the package cannot tell the code from what lies beside it. Make $rel a git repository, or pass --with-untracked after looking at what it holds."
     fi
-    # A tracked file deleted in the working tree is still listed, and rsync would
-    # fail on it.
-    while IFS= read -r -d '' f; do
-        if [ -e "$src/$f" ] || [ -L "$src/$f" ]; then
-            printf '%s\0' "$f"
-        fi
-    done < "$list.all" > "$list"
-    if [ ! -s "$list" ]; then
-        rm -f "$list" "$list.all"
+    if [ ! -s "$lists/files" ]; then
+        rm -rf "$lists"
         die "git tracks no file in $rel. Add and commit its code there first, or pass --with-untracked after looking at what it holds."
     fi
     mkdir -p "$to"
-    rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" "$@" --from0 --files-from="$list" "$src/" "$to/"
-    rm -f "$list" "$list.all"
+    rsync -a "${COMMON_EXCLUDES[@]}" "${ADDON_EXCLUDES[@]}" "$@" --from0 --files-from="$lists/files" "$src/" "$to/"
     left="$(untracked_in "$src" "")"
-    # A submodule is a repository of its own, and its untracked files are not in
-    # the list of the one around it. Mode 160000 is git's for a submodule.
-    while IFS= read -r sub; do
-        [ -e "$src/$sub/.git" ] || continue
+    while IFS= read -r -d '' sub; do
         left="$left"$'\n'"$(untracked_in "$src/$sub" "$sub/")"
-    done < <(git -C "$src" -c core.quotePath=false ls-files --stage | awk -F'\t' '/^160000 / { print $2 }')
+    done < "$lists/nested"
+    while IFS= read -r -d '' sub; do
+        warn "Nothing of $rel/$sub ships: $rel tracks it as a git repository of its own, and it is not checked out here. Check it out if the package needs it (git submodule update --init, for a submodule)."
+    done < "$lists/absent"
+    rm -rf "$lists"
     left="$(printf '%s\n' "$left" | sed '/^$/d')"
     if [ -n "$left" ]; then
         warn "Left out of $rel, because git does not track it (git add what the package needs, or pass --with-untracked):"
         printf '%s\n' "$left" | sed 's/^/    /' >&2
     fi
+}
+
+# Append the tracked files of the repository $1 to the file "files" in the
+# directory $3, each behind the prefix $2 and ended by a NUL. A repository inside
+# it, which git lists as one entry of mode 160000, contributes its own tracked
+# files, whether or not a .gitmodules names it: rsync would make an empty
+# directory of the bare entry. The nested repositories go to "nested", those not checked out to "absent".
+tracked_in() {
+    local dir="$1" prefix="$2" out="$3" entry f stage
+    touch "$out/files" "$out/nested" "$out/absent"
+    stage="$(mktemp "$out/stage.XXXXXX")"
+    git -C "$dir" ls-files -z --stage > "$stage" || return 1
+    while IFS= read -r -d '' entry; do
+        f="${entry#*$'\t'}"
+        if [[ "$entry" == 160000\ * ]]; then
+            # Without a .git of its own, git would answer for the repository around it.
+            if [ -e "$dir/$f/.git" ]; then
+                printf '%s\0' "$prefix$f" >> "$out/nested"
+                tracked_in "$dir/$f" "$prefix$f/" "$out" || return 1
+            else
+                printf '%s\0' "$prefix$f" >> "$out/absent"
+            fi
+        # A tracked file deleted in the working tree is still listed, and rsync
+        # would fail on it.
+        elif [ -e "$dir/$f" ] || [ -L "$dir/$f" ]; then
+            printf '%s\0' "$prefix$f" >> "$out/files"
+        fi
+    done < "$stage"
 }
 
 # The untracked files of the repository $1, each behind the prefix $2, without the

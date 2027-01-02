@@ -218,8 +218,8 @@ class TestThePackagerLeavesSecretsBehind:
         left_out = result.stderr.split("Left out of", 1)[1]
         assert "prod.env" in left_out and "my.netrc" in left_out
 
-    def test_what_is_left_out_of_a_nested_repository_is_named_too(self, tmp_path, project_with_secrets):
-        # git lists nothing of a repository inside another one, so the packager asks it separately.
+    def test_a_nested_repository_ships_what_it_tracks_and_names_the_rest(self, tmp_path, project_with_secrets):
+        # git lists a repository inside another one as a single entry, so the packager asks it separately.
         tree = REPO_ROOT / "projects" / project_with_secrets
         nested = tree / "vendored"
         nested.mkdir()
@@ -233,8 +233,21 @@ class TestThePackagerLeavesSecretsBehind:
         (nested / "prod.env").write_text(BUILDER)
         result = self._package(tmp_path, project_with_secrets)
         assert result.returncode == 0, result.stderr
-        assert not (tmp_path / "pkg" / "projects" / project_with_secrets / "vendored" / "prod.env").exists()
+        shipped = tmp_path / "pkg" / "projects" / project_with_secrets / "vendored"
+        assert (shipped / "code.py").is_file()
+        assert not (shipped / "prod.env").exists()
+        assert not (shipped / ".git").exists()
         assert "    vendored/prod.env\n" in result.stderr
+
+    def test_a_nested_repository_that_is_not_checked_out_is_named(self, tmp_path, project_with_secrets):
+        tree = REPO_ROOT / "projects" / project_with_secrets
+        entry = f"160000,{'1' * 40},vendored"
+        subprocess.run(["git", "-C", str(tree), "update-index", "--add", "--cacheinfo", entry], check=True)
+        (tree / "vendored").mkdir()
+        result = self._package(tmp_path, project_with_secrets)
+        assert result.returncode == 0, result.stderr
+        assert not (tmp_path / "pkg" / "projects" / project_with_secrets / "vendored").exists()
+        assert f"Nothing of projects/{project_with_secrets}/vendored ships" in result.stderr
 
     def test_untracked_files_ship_on_request_and_the_names_still_hold(self, tmp_path, project_with_secrets):
         (REPO_ROOT / "projects" / project_with_secrets / "model.onnx").write_text("weights")
